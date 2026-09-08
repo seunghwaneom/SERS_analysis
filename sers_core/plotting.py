@@ -1,0 +1,2856 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+from threading import RLock
+from textwrap import fill
+import hashlib
+import json
+from pathlib import Path
+import os
+import re
+import secrets
+import shutil
+import stat
+from typing import Any, Callable
+
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+from matplotlib.axes import Axes
+from matplotlib.colors import Normalize
+from matplotlib.cm import ScalarMappable
+from matplotlib.lines import Line2D
+import numpy as np
+
+from .analysis import _linear_fit_with_scores, compute_correlated_slope_inference
+from .config import validate_resolved_analysis_plan
+from .models import asymmetric_pseudo_voigt, pseudo_voigt
+from .publication_export import export_publication_figure
+from .nir_publication_plot import (
+    build_nir_publication_figures as _build_nir_publication_figures,
+)
+from .nir_publication_plot_types import PublicationFigureAsset
+from .nir_publication_export import export_nir_publication_figures as _export_nir_publication_figures
+from .nir_publication_result import PublicationQuantificationResult
+from .types import (
+    AnalysisResult,
+    FitResult,
+    GalleryBuildResult,
+    GalleryManifestEntry,
+    GalleryOmission,
+    MANDATORY_GALLERY_FIGURE_NAMES,
+    MatrixFitProvenance,
+    OPTIONAL_GALLERY_FIGURE_NAMES,
+    PeakComponentFit,
+    RegionAnalysisResult,
+    ResolvedAnalysisPlan,
+    SpectralRecord,
+    SpotSlopeResult,
+)
+from .visuals import VisualStyle, get_visual_style
+
+# One lock shared by native canvases, notebook rendering, and the Agg worker.
+MATPLOTLIB_LOCK = RLock()
+_HEADLESS_FIGURES: ContextVar[bool] = ContextVar("sers_headless_figures", default=False)
+COMPONENT_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
+COMPONENT_LINESTYLES = ("--", "-.", ":")
+JOINT_GALLERY_FIGURE_NAMES = ("joint-component-overlay", "joint-center-voltage")
+
+
+@contextmanager
+def headless_figures():
+    """Create only object-oriented figures in this thread; never change backends."""
+    token = _HEADLESS_FIGURES.set(True)
+    try:
+        yield
+    finally:
+        _HEADLESS_FIGURES.reset(token)
+
+
+
+def _serialized_matplotlib(function):
+    @wraps(function)
+    def render(*args, **kwargs):
+        with MATPLOTLIB_LOCK:
+            return function(*args, **kwargs)
+    return render
+
+
+def _serialized_matplotlib_iterator(function):
+    @wraps(function)
+    def render(*args, **kwargs):
+        iterator = function(*args, **kwargs)
+        try:
+            while True:
+                with MATPLOTLIB_LOCK:
+                    try:
+                        item = next(iterator)
+                    except StopIteration:
+                        return
+                yield item
+                del item
+        finally:
+            with MATPLOTLIB_LOCK:
+                iterator.close()
+    return render
+
+
+def _figure(**kwargs) -> Figure:
+    return Figure(**kwargs) if _HEADLESS_FIGURES.get() else plt.figure(**kwargs)
+
+
+def _subplots(nrows=1, ncols=1, *, squeeze=True, sharex=False, sharey=False,
+              gridspec_kw=None, **kwargs):
+    figure = _figure(**kwargs)
+    return figure, figure.subplots(nrows, ncols, squeeze=squeeze, sharex=sharex,
+                                  sharey=sharey, gridspec_kw=gridspec_kw)
+
+
+@_serialized_matplotlib
+def build_nir_publication_figures(
+    result: PublicationQuantificationResult,
+    *,
+    style: VisualStyle | None = None,
+) -> tuple[PublicationFigureAsset, ...]:
+    """Build all exact-table-backed NIR publication figure groups."""
+    visual = (
+        style
+        if style is not None
+        else get_visual_style("paper", "light", export=True)
+    )
+    return _build_nir_publication_figures(result, visual)
+
+
+@_serialized_matplotlib
+def export_nir_publication_figures(
+    assets: tuple[PublicationFigureAsset, ...], output_dir: str | Path,
+) -> Path:
+    """Export exact NIR publication assets through the plotting surface."""
+    return _export_nir_publication_figures(assets, output_dir)
+
+
+def component_style(index: int) -> dict[str, object]:
+    return {"color": COMPONENT_COLORS[index % len(COMPONENT_COLORS)],
+            "ls": COMPONENT_LINESTYLES[index % len(COMPONENT_LINESTYLES)],
+            "label": f"P{index + 1}"}
+
+
+CM_INV = "cm⁻¹"
+CENTER_VOLTAGE_MANIFEST_FILENAME = ".center_voltage_manifest.json"
+CENTER_VOLTAGE_MANIFEST_SCHEMA_VERSION = "sers-center-voltage-manifest/v1"
+
+
+def _result_intensity_units(result: AnalysisResult) -> str | None:
+    """Use recorded preprocessing, never an inferred scale of the plotted values."""
+    normalization: object = None
+    for plan in (result.plan, result.draft):
+        if plan is None:
+            continue
+        provenance = dict(plan.preprocessing_provenance)
+        if "normalization" in provenance:
+            normalization = provenance["normalization"]
+            break
+    else:
+        if isinstance(result.diagnostics, Mapping):
+            normalization = result.diagnostics.get("normalization")
+    if normalization == "none":
+        return "counts"
+    if normalization in ("background_match", "minmax"):
+        return "normalized units"
+    return None
+
+
+def _with_intensity_units(quantity: str, units: str | None) -> str:
+    return quantity if units is None else f"{quantity} ({units})"
+
+
+def intensity_axis_label(result: AnalysisResult, quantity: str = "Intensity") -> str:
+    """Label native or normalized intensities only when provenance identifies them."""
+    return _with_intensity_units(quantity, _result_intensity_units(result))
+
+
+def _finite_number(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def _cancel(cancel_check: Callable[[], object] | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise RuntimeError("Plot operation cancelled.")
+
+
+def _has_figure_budget(
+    figures: dict[object, Figure],
+    max_figures: int | None,
+) -> bool:
+    return max_figures is None or len(figures) < max_figures
+
+
+def _sha256_file(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    byte_size = 0
+    with path.open("rb") as source:
+        while block := source.read(1024 * 1024):
+            byte_size += len(block)
+            digest.update(block)
+    return byte_size, digest.hexdigest()
+
+
+def _remove_export_tree(path: Path, *, ignore_errors: bool = False) -> None:
+    def retry_readonly_remove(function: Callable[[str], object], failed_path: str, _error: object) -> None:
+        try:
+            failed = Path(failed_path)
+            failed.chmod(failed.stat().st_mode | stat.S_IWUSR)
+            function(failed_path)
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    try:
+        shutil.rmtree(path, onerror=retry_readonly_remove)
+    except OSError:
+        if not ignore_errors:
+            raise
+
+
+def _center_voltage_manifest_path(directory: Path) -> Path:
+    return directory / CENTER_VOLTAGE_MANIFEST_FILENAME
+
+
+def _load_center_voltage_manifest(directory: Path) -> dict[str, dict[str, object]] | None:
+    path = _center_voltage_manifest_path(directory)
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != CENTER_VOLTAGE_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported center-voltage manifest schema: {path.name}")
+    if data.get("type") != "center_voltage_plots":
+        raise ValueError(f"Unsupported center-voltage manifest type: {path.name}")
+    assets = data.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError(f"Invalid center-voltage manifest assets: {path.name}")
+    manifest: dict[str, dict[str, object]] = {}
+    seen_names: set[str] = set()
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValueError(f"Invalid center-voltage manifest asset: {path.name}")
+        asset_path = asset.get("path")
+        asset_sha = asset.get("sha256")
+        asset_size = asset.get("byte_size")
+        if (
+            not isinstance(asset_path, str)
+            or re.fullmatch(r"[A-Za-z0-9._-]+_voltage\.(png|pdf)", asset_path) is None
+            or Path(asset_path).name != asset_path
+        ):
+            raise ValueError(f"Invalid center-voltage manifest asset path: {path.name}")
+        extension = Path(asset_path).suffix[1:]
+        if asset.get("format", extension) != extension:
+            raise ValueError(f"Invalid center-voltage manifest asset format: {path.name}")
+        if not isinstance(asset_sha, str) or re.fullmatch(r"[0-9a-f]{64}", asset_sha) is None:
+            raise ValueError(f"Invalid center-voltage manifest asset hash: {path.name}")
+        if not isinstance(asset_size, int) or asset_size < 0:
+            raise ValueError(f"Invalid center-voltage manifest asset size: {path.name}")
+        normalized_name = asset_path.casefold()
+        if normalized_name in seen_names:
+            raise ValueError(f"Duplicate center-voltage manifest asset: {asset_path}")
+        seen_names.add(normalized_name)
+        manifest[asset_path] = {"sha256": asset_sha, "byte_size": asset_size}
+    return manifest
+
+
+def _require_resolved_result(result: AnalysisResult) -> ResolvedAnalysisPlan:
+    if result.draft is not None or not isinstance(result.plan, ResolvedAnalysisPlan):
+        raise ValueError("Plots require a resolved analysis plan.")
+    return validate_resolved_analysis_plan(result.plan)
+
+
+def _fit_xy(fit: FitResult) -> tuple[np.ndarray, np.ndarray] | None:
+    for x_value, y_value in (
+        (fit.x_corrected, fit.y_corrected),
+        (fit.x_roi, fit.y_roi),
+    ):
+        if x_value is None or y_value is None:
+            continue
+        x = np.asarray(x_value, dtype=float)
+        y = np.asarray(y_value, dtype=float)
+        if x.ndim == y.ndim == 1 and x.size == y.size and x.size > 2:
+            return x, y
+    return None
+
+
+def _fit_curve_xy(
+    fit: FitResult,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    if fit.fitted_y is None:
+        return None
+    fitted = np.asarray(fit.fitted_y, dtype=float)
+    if fitted.ndim != 1 or fitted.size <= 2:
+        return None
+
+    if fit.x_roi is not None and fit.y_roi is not None:
+        x_roi = np.asarray(fit.x_roi, dtype=float)
+        y_roi = np.asarray(fit.y_roi, dtype=float)
+        if x_roi.ndim == y_roi.ndim == 1 and x_roi.size == y_roi.size == fitted.size:
+            return x_roi, y_roi, fitted
+
+    if (
+        fit.x_corrected is not None
+        and fit.y_corrected is not None
+        and fit.fit_mask is not None
+    ):
+        x_corrected = np.asarray(fit.x_corrected, dtype=float)
+        y_corrected = np.asarray(fit.y_corrected, dtype=float)
+        fit_mask = np.asarray(fit.fit_mask, dtype=bool)
+        if (
+            x_corrected.ndim == y_corrected.ndim == fit_mask.ndim == 1
+            and x_corrected.size == y_corrected.size == fit_mask.size
+            and np.count_nonzero(fit_mask) == fitted.size
+        ):
+            return x_corrected[fit_mask], y_corrected[fit_mask], fitted
+
+    if fit.x_corrected is not None and fit.y_corrected is not None:
+        x_corrected = np.asarray(fit.x_corrected, dtype=float)
+        y_corrected = np.asarray(fit.y_corrected, dtype=float)
+        if (
+            x_corrected.ndim == y_corrected.ndim == 1
+            and x_corrected.size == y_corrected.size == fitted.size
+        ):
+            return x_corrected, y_corrected, fitted
+    return None
+
+
+def component_curve(fit: FitResult, component: object, x: np.ndarray) -> np.ndarray:
+    if fit.model_family == "asymmetric_pseudo_voigt" and component.asymmetry is not None:
+        return asymmetric_pseudo_voigt(
+            x,
+            component.height,
+            component.center_cm1,
+            component.sigma_cm1,
+            component.eta,
+            component.asymmetry,
+        )
+    return pseudo_voigt(
+        x,
+        component.height,
+        component.center_cm1,
+        component.sigma_cm1,
+        component.eta,
+    )
+
+
+
+_component_curve = component_curve
+
+def _center_standard_error(component: PeakComponentFit) -> float | None:
+    for uncertainty in component.standard_errors:
+        if uncertainty.name.endswith("center_cm1"):
+            value = float(uncertainty.standard_error)
+            if np.isfinite(value) and value >= 0.0:
+                return value
+    return None
+
+
+def _legend_unique(axis, *, fontsize: int = 7) -> None:
+    handles, labels = axis.get_legend_handles_labels()
+    unique = {}
+    for handle, label in zip(handles, labels):
+        unique.setdefault(label, handle)
+    if unique:
+        axis.legend(unique.values(), unique.keys(), fontsize=fontsize)
+
+
+def _evidence_lines(
+    plan: ResolvedAnalysisPlan,
+    region_id: str,
+    fit: FitResult,
+) -> list[str]:
+    baseline = plan.acquisition_profile.discovery.baseline
+    lines = [f"Baseline: {baseline.method} ({baseline.provider} {baseline.provider_version})"]
+    challenge = plan.acquisition_profile.discovery.challengers
+    methods = challenge.methods if challenge.enabled else ()
+    lines.append("Sensitivity challengers: " + (", ".join(methods) if methods else "no challengers"))
+    flags = sorted(
+        {
+            flag
+            for component in fit.components
+            for candidate in plan.candidates.candidates
+            if candidate.candidate_id == component.candidate_id
+            for flag in candidate.flags
+        }
+    )
+    if flags:
+        lines.append("Candidate flags: " + ", ".join(flags))
+    recommendation = next(item for item in plan.recommendations if item.region_id == region_id)
+    decision = next(item for item in plan.final_decisions if item.region_id == region_id)
+    residual_flags = sorted(
+        {
+            flag
+            for assessment in recommendation.assessments
+            if assessment.choice == decision.choice
+            for residual in assessment.residuals
+            for flag in residual.flags
+        }
+    )
+    if residual_flags:
+        lines.append("Residual flags: " + ", ".join(residual_flags))
+    rmse = _finite_number(fit.rmse)
+    if rmse is not None:
+        lines.append(f"Residual RMSE: {rmse:g}")
+    return lines
+
+
+def _valid_fits(
+    result: AnalysisResult,
+    cancel_check: Callable[[], object] | None,
+):
+    _require_resolved_result(result)
+    for region_result in result.region_results:
+        _cancel(cancel_check)
+        for fit in region_result.fits:
+            _cancel(cancel_check)
+            if fit.success and fit.components and _fit_xy(fit) is not None:
+                yield region_result.region.region_id, fit
+
+
+@_serialized_matplotlib
+def build_staged_fit_overlay_figures(
+    result: AnalysisResult,
+    *,
+    group: str = "all",
+    cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None,
+    headless: bool = False,
+) -> dict[tuple[str, str], Figure]:
+    figures = {}
+    try:
+        for key, figure in iter_staged_fit_overlay_figures(
+            result, group=group, cancel_check=cancel_check,
+            max_figures=max_figures, headless=headless,
+        ):
+            figures[key] = figure
+        return figures
+    except BaseException:
+        _close_gallery_figures(figures)
+        raise
+
+
+@_serialized_matplotlib_iterator
+def iter_staged_fit_overlay_figures(
+    result: AnalysisResult,
+    *,
+    group: str = "all",
+    cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None,
+    headless: bool = False,
+):
+    del group
+    plan = _require_resolved_result(result)
+    figure_factory = Figure if headless else _figure
+    produced: set[tuple[str, str]] = set()
+    current: Figure | None = None
+    try:
+        for region_id, fit in _valid_fits(result, cancel_check):
+            if not _has_figure_budget(produced, max_figures):
+                break
+            values = _fit_xy(fit)
+            if values is None:
+                continue
+            x, y = values
+            current = figure_factory(figsize=(8.4, 6.2))
+            overlay, residual = current.subplots(
+                2,
+                1,
+                squeeze=True,
+                gridspec_kw={"height_ratios": (3.0, 1.0)},
+            )
+            overlay.plot(x, y, color="black", lw=1.1, label="corrected data")
+            total = np.zeros_like(x)
+            for component_index, component in enumerate(fit.components):
+                curve = component_curve(fit, component, x)
+                total += curve
+                overlay.plot(x, curve, lw=1.2, **component_style(component_index))
+            prediction = (
+                np.asarray(fit.fitted_y, dtype=float)
+                if fit.fitted_y is not None and np.asarray(fit.fitted_y).size == x.size
+                else total
+            )
+            overlay.plot(x, prediction, color="tab:red", lw=1.6, label="total fit")
+            residual.plot(x, y - prediction, color="tab:purple", lw=1.0, label="residual")
+            residual.axhline(0.0, color="gray", lw=0.8, ls=":")
+            current.suptitle(f"{region_id} — {Path(fit.filepath).name}", y=0.98)
+            overlay.set_ylabel(intensity_axis_label(result, "Corrected intensity"))
+            residual.set_xlabel(f"Raman shift ({CM_INV})")
+            residual.set_ylabel(intensity_axis_label(result, "Residual"))
+            current.text(
+                0.11,
+                0.02,
+                "  ·  ".join(_evidence_lines(plan, region_id, fit)),
+                va="bottom",
+                fontsize=8,
+                color="#334155",
+            )
+            overlay.grid(axis="y", color="#d9e2ec", lw=0.6, alpha=0.7)
+            residual.grid(axis="y", color="#d9e2ec", lw=0.6, alpha=0.7)
+            _legend_unique(overlay)
+            _legend_unique(residual)
+            current.subplots_adjust(left=0.11, right=0.97, top=0.90, bottom=0.18, hspace=0.12)
+            _cancel(cancel_check)
+            key = (region_id, fit.filepath)
+            if key in produced:
+                raise ValueError(f"Duplicate fit plot identity: {key!r}")
+            produced.add(key)
+            completed = current
+            current = None
+            yield key, completed
+            del completed
+        return
+    except BaseException:
+        if current is not None:
+            plt.close(current)
+        raise
+
+
+@_serialized_matplotlib
+def build_staged_center_voltage_figures(
+    result: AnalysisResult,
+    *, group: str = "all", cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None, headless: bool = False,
+) -> dict[tuple[str, str], Figure]:
+    figures = {}
+    try:
+        for key, figure in iter_staged_center_voltage_figures(
+            result, group=group, cancel_check=cancel_check, max_figures=max_figures, headless=headless,
+        ):
+            figures[key] = figure
+        return figures
+    except BaseException:
+        for figure in figures.values():
+            plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib_iterator
+def iter_staged_center_voltage_figures(
+    result: AnalysisResult,
+    *,
+    group: str = "all",
+    cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None,
+    headless: bool = False,
+):
+    del group
+    _require_resolved_result(result)
+    figure_factory = Figure if headless else _figure
+    trend_diagnostics = {
+        (identity[0], identity[4], identity[5]): diagnostic
+        for region_result in result.region_results
+        for identity, diagnostic in _region_center_trends(region_result).items()
+    }
+    measurements: dict[
+        tuple[str, str],
+        list[tuple[float, float, str | None, float | None, str]],
+    ] = defaultdict(list)
+    quality: dict[str, dict[str, int]] = defaultdict(lambda: {"failed": 0, "excluded": 0})
+    figure_count = 0
+    current: Figure | None = None
+    try:
+        for region_result in result.region_results:
+            _cancel(cancel_check)
+            region_id = region_result.region.region_id
+            region_quality = quality[region_id]
+            for fit in region_result.fits:
+                _cancel(cancel_check)
+                if not fit.success:
+                    region_quality["failed"] += 1
+                    continue
+                if (
+                    not fit.is_voltage_applied
+                    or not np.isfinite(fit.voltage)
+                    or not fit.components
+                ):
+                    region_quality["excluded"] += 1
+                    continue
+                included = False
+                for component in fit.components:
+                    if not np.isfinite(component.center_cm1):
+                        continue
+                    grouping = _fit_spot_identity(fit) if fit.fit_strategy == "global_voltage_set" else (
+                        fit.spot_folder
+                        or fit.spot_letter
+                        or component.candidate_id
+                        or "ungrouped"
+                    )
+                    measurements[(region_id, component.component_id)].append(
+                        (
+                            float(fit.voltage),
+                            float(component.center_cm1),
+                            component.candidate_id,
+                            _center_standard_error(component),
+                            str(grouping),
+                        )
+                    )
+                    included = True
+                if not included:
+                    region_quality["excluded"] += 1
+        if not measurements:
+            if not (max_figures is None or figure_count < max_figures):
+                return
+            current = figure_factory(figsize=(7.0, 4.2))
+            axis = current.subplots()
+            axis.set_axis_off()
+            axis.set_title("No center-vs-voltage plot available")
+            status_lines = ["No plottable applied-voltage centers were found."]
+            for region_id in sorted(quality):
+                status_lines.append(
+                    f"{region_id}: failed={quality[region_id]['failed']}, excluded={quality[region_id]['excluded']}"
+                )
+            axis.text(
+                0.02,
+                0.52,
+                "\n".join(status_lines),
+                transform=axis.transAxes,
+                va="center",
+                ha="left",
+                fontsize=9.5,
+                color="#334155",
+            )
+            completed = current
+            current = None
+            figure_count += 1
+            yield ("status", "no-plottable"), completed
+            del completed
+            return
+        plottable_regions = {region_id for region_id, _component_id in measurements}
+        for missing_region_id in sorted(set(quality) - plottable_regions):
+            if not (max_figures is None or figure_count < max_figures):
+                return
+            _cancel(cancel_check)
+            current = figure_factory(figsize=(7.0, 4.2))
+            axis = current.subplots()
+            axis.set_axis_off()
+            axis.set_title(
+                f"{missing_region_id} — no center-vs-voltage plot available"
+            )
+            axis.text(
+                0.02,
+                0.52,
+                "No plottable applied-voltage centers were found.\n"
+                f"{missing_region_id}: failed={quality[missing_region_id]['failed']}, "
+                f"excluded={quality[missing_region_id]['excluded']}",
+                transform=axis.transAxes,
+                va="center",
+                ha="left",
+                fontsize=9.5,
+                color="#334155",
+            )
+            _cancel(cancel_check)
+            completed = current
+            current = None
+            figure_count += 1
+            yield (missing_region_id, "status"), completed
+            del completed
+        for key in sorted(measurements):
+            if not (max_figures is None or figure_count < max_figures):
+                break
+            _cancel(cancel_check)
+            region_id, component_id = key
+            values = sorted(measurements[key], key=lambda item: item[0])
+            voltages = np.asarray([item[0] for item in values], dtype=float)
+            centers = np.asarray([item[1] for item in values], dtype=float)
+            errors = np.asarray(
+                [np.nan if item[3] is None else item[3] for item in values],
+                dtype=float,
+            )
+            current = figure_factory(figsize=(7.6, 4.8))
+            axis = current.subplots()
+            groups = sorted({item[4] for item in values})
+            colors = plt.get_cmap("tab10")
+            displayed_error_count = 0
+            displayed_center_count = 0
+            summary = [
+                "  ·  ".join(
+                    (
+                        f"n={voltages.size}",
+                        f"failed={quality[region_id]['failed']}",
+                        f"excluded={quality[region_id]['excluded']}",
+                        "fit-center covariance "
+                        f"SE={np.count_nonzero(np.isfinite(errors))}/{voltages.size}",
+                    )
+                )
+            ]
+            for group_index, group_label in enumerate(groups):
+                indices = np.asarray(
+                    [item[4] == group_label for item in values],
+                    dtype=bool,
+                )
+                group_voltages = voltages[indices]
+                group_centers = centers[indices]
+                group_errors = errors[indices]
+                diagnostic = trend_diagnostics.get((region_id, component_id, group_label))
+                if diagnostic is not None:
+                    group_voltages = diagnostic["voltages"]
+                    group_centers = diagnostic["centers"]
+                    group_errors = diagnostic["center_standard_errors"]
+                    if group_errors is None:
+                        group_errors = np.full(group_voltages.size, np.nan)
+                displayed_error_count += int(np.count_nonzero(np.isfinite(group_errors)))
+                displayed_center_count += int(group_voltages.size)
+                color = colors(group_index % 10)
+                label = "center observations" if len(groups) == 1 else f"observations — {group_label}"
+                axis.scatter(
+                    group_voltages,
+                    group_centers,
+                    color=color,
+                    s=36,
+                    zorder=3,
+                    label=label,
+                )
+                uncertainty_indices = np.isfinite(group_errors)
+                if np.any(uncertainty_indices):
+                    axis.errorbar(
+                        group_voltages[uncertainty_indices],
+                        group_centers[uncertainty_indices],
+                        yerr=group_errors[uncertainty_indices],
+                        fmt="none",
+                        ecolor=color,
+                        elinewidth=1.0,
+                        capsize=3,
+                        alpha=0.8,
+                        label=(
+                            "fit-center covariance uncertainty (±1 SE)"
+                            if group_index == 0
+                            else "_nolegend_"
+                        ),
+                    )
+                group_summary = [f"{group_label}: n={group_voltages.size}"]
+                unique_group_voltages = np.unique(group_voltages)
+                if unique_group_voltages.size >= 2:
+                    if np.all(np.isfinite(group_errors)) and np.all(group_errors > 0.0):
+                        fit_weights = 1.0 / group_errors
+                        weight_disclosure = "weights=1/fit-center covariance SE"
+                    else:
+                        fit_weights = None
+                        weight_disclosure = "weights=none (unweighted)"
+                    if diagnostic is not None:
+                        scores = dict(diagnostic)
+                        scores["r2"] = np.nan if scores["r2"] is None else scores["r2"]
+                        scores["outlier_count"] = 0
+                        weight_disclosure = "full center covariance (GLS)" if diagnostic["method"] == "correlated_gls" else "descriptive OLS; covariance unavailable"
+                    else:
+                        scores = _linear_fit_with_scores(
+                            group_voltages, group_centers, weights=fit_weights,
+                        )
+                    slope = scores["slope"]
+                    intercept = scores["intercept"]
+                    grid = np.linspace(float(np.min(group_voltages)), float(np.max(group_voltages)), 100)
+                    axis.plot(
+                        grid,
+                        slope * grid + intercept,
+                        color=color,
+                        lw=1.4,
+                        ls="--",
+                        label=(
+                            ("GLS trend" if diagnostic is not None and diagnostic["method"] == "correlated_gls" else "least-squares trend")
+                            if len(groups) == 1
+                            else f"{'GLS' if diagnostic is not None and diagnostic['method'] == 'correlated_gls' else 'least-squares'} trend — {group_label}"
+                        ),
+                    )
+                    group_summary.extend(
+                        (
+                            weight_disclosure,
+                            f"slope={slope:.3g} {CM_INV}/V",
+                            f"{'unweighted R²' if diagnostic is not None else 'R²'}={scores['r2']:.3f}"
+                            if np.isfinite(scores["r2"])
+                            else "R²=undefined",
+                            f"{'center residual RMSE' if diagnostic is not None else 'RMSE'}={scores['rmse']:.3g} {CM_INV}",
+                            "no center clipping" if diagnostic is not None else f"sigma-clipped={scores['outlier_count']}",
+                        )
+                    )
+                    if diagnostic is not None and diagnostic["trend_q_per_dof"] is not None:
+                        group_summary.append(f"trend Q/dof={diagnostic['trend_q_per_dof']:.3g} (descriptive)")
+                else:
+                    group_summary.append("trend=not estimated (needs ≥2 distinct voltages)")
+                if len(group_summary) > 2:
+                    summary.extend(
+                        (
+                            "  ·  ".join(group_summary[:2]),
+                            "    " + "  ·  ".join(group_summary[2:]),
+                        )
+                    )
+                else:
+                    summary.append("  ·  ".join(group_summary))
+            summary[0] = (
+                f"n={displayed_center_count}  ·  failed={quality[region_id]['failed']}  ·  "
+                f"excluded={quality[region_id]['excluded']}  ·  "
+                f"fit-center covariance SE={displayed_error_count}/{displayed_center_count}"
+            )
+            component_label = (
+                f"peak ≈ {np.median(centers):.1f} {CM_INV}"
+                if any(identity[:2] == (region_id, component_id) for identity in trend_diagnostics)
+                else component_id
+            )
+            axis.set_title(f"{region_id} / {component_label} center vs voltage")
+            axis.set_xlabel("Voltage (V)")
+            axis.set_ylabel(f"Peak center ({CM_INV})")
+            figure_height = 4.8 + 0.18 * max(0, len(summary) - 1)
+            current.set_size_inches(7.6, figure_height, forward=True)
+            current.text(
+                0.11,
+                0.025,
+                "\n".join(summary),
+                va="bottom",
+                fontsize=8.2,
+                color="#334155",
+                linespacing=1.2,
+            )
+            axis.grid(color="#d9e2ec", lw=0.7, alpha=0.8)
+            _legend_unique(axis, fontsize=8)
+            footer_height = 0.65 + 0.18 * len(summary)
+            current.subplots_adjust(
+                left=0.12,
+                right=0.97,
+                top=0.88,
+                bottom=min(0.58, footer_height / figure_height),
+            )
+            _cancel(cancel_check)
+            completed = current
+            current = None
+            figure_count += 1
+            yield key, completed
+            del completed
+        return
+    except BaseException:
+        if current is not None:
+            plt.close(current)
+        raise
+
+
+def count_staged_fit_overlay_figures(
+    result: AnalysisResult,
+    *,
+    cancel_check: Callable[[], object] | None = None,
+) -> int:
+    return sum(1 for _region_id, _fit in _valid_fits(result, cancel_check))
+
+
+def _voltage_set_label(fit: FitResult) -> str:
+    if fit.global_fit_id:
+        return f"global-{fit.global_fit_id}"
+    if fit.spot_folder:
+        return fit.spot_folder
+    parent = Path(fit.filepath).parent
+    return str(parent) if str(parent) not in ("", ".") else "ungrouped"
+
+
+def _compact_display_label(value: object, limit: int) -> str:
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    retained_tail = 12
+    return f"{text[:limit - retained_tail - 1]}…{text[-retained_tail:]}"
+
+
+def group_voltage_fits(result: AnalysisResult, *, global_only: bool = False,
+                       cancel_check=None) -> dict[tuple[str, str], tuple[FitResult, ...]]:
+    """Index usable voltage sets once; figure builders reuse this index."""
+    grouped: dict[tuple[str, str], list[FitResult]] = defaultdict(list)
+    for region in result.region_results:
+        _cancel(cancel_check)
+        for fit in region.fits:
+            if (fit.success and fit.components and fit.is_voltage_applied
+                    and np.isfinite(fit.voltage) and _fit_xy(fit) is not None
+                    and (not global_only or fit.fit_strategy == "global_voltage_set")):
+                grouped[(region.region.region_id, _voltage_set_label(fit))].append(fit)
+    return {key: tuple(sorted(fits, key=lambda fit: (float(fit.voltage), fit.filepath)))
+            for key, fits in sorted(grouped.items())}
+
+
+def center_covariance_index(region: RegionAnalysisResult) -> dict:
+    """Exact canonical identities only; ambiguous provenance is unavailable."""
+    indexed = {}
+    ambiguous = set()
+    choice = _gallery_choice_id(region)
+    eligible_identities = {
+        (row[0], _fit_spot_identity(row[-1]), float(np.float64(row[-1].voltage)).hex(),
+         row[-1].filepath, component.candidate_id, component.component_id)
+        for row in _gallery_representative_rows(region) for component in row[-1].components
+    }
+    for provenance in _region_fit_provenances(region):
+        covariance = provenance.center_covariance
+        if (covariance is None or provenance.choice_id != choice
+                or provenance.fit_status != "fit_success" or not provenance.used_all_active_native_points):
+            continue
+        for position, entry in enumerate(covariance.order):
+            if entry.identity not in eligible_identities:
+                continue
+            if entry.identity in indexed:
+                ambiguous.add(entry.identity)
+            else:
+                indexed[entry.identity] = (covariance, position)
+    for identity in ambiguous:
+        indexed.pop(identity, None)
+    return indexed
+
+
+def center_difference_standard_error(indexed, left_fit: FitResult, left_component,
+                                     right_fit: FitResult, right_component) -> float | None:
+    """SE(left - right), including their full native-fit cross covariance."""
+    def identity(fit, component):
+        return (fit.global_fit_id, _fit_spot_identity(fit), float(np.float64(fit.voltage)).hex(),
+                fit.filepath, component.candidate_id, component.component_id)
+    left = indexed.get(identity(left_fit, left_component))
+    right = indexed.get(identity(right_fit, right_component))
+    if left is None or right is None or left[0] is not right[0]:
+        return None
+    covariance, i = left
+    j = right[1]
+    values = covariance.values
+    variance = float(values[i, i] + values[j, j] - 2.0 * values[i, j])
+    tolerance = np.finfo(float).eps * 32 * max(abs(values[i, i]), abs(values[j, j]), 1.0)
+    if not np.isfinite(variance) or variance < -tolerance:
+        return None
+    return float(np.sqrt(max(variance, 0.0)))
+
+
+def _errorbar_available(axis, x, y, standard_errors, *, color):
+    errors = np.asarray([np.nan if value is None else value for value in standard_errors])
+    available = np.isfinite(errors)
+    if np.any(available):
+        axis.errorbar(np.asarray(x)[available], np.asarray(y)[available], yerr=errors[available],
+                      fmt="none", color=color, capsize=2, lw=0.8)
+    return int(np.count_nonzero(available))
+
+
+@_serialized_matplotlib
+def build_staged_voltage_set_summary_figures(
+    result: AnalysisResult,
+    *,
+    group: str = "all",
+    cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None,
+    region_ids: tuple[str, ...] | None = None,
+    global_only: bool = False,
+    _grouped_fits: Mapping | None = None,
+) -> dict[tuple[str, str], Figure]:
+    del group
+    _require_resolved_result(result)
+    allowed_regions = None if region_ids is None else frozenset(region_ids)
+    indexed_groups = (_grouped_fits if _grouped_fits is not None else
+                      group_voltage_fits(result, global_only=global_only, cancel_check=cancel_check))
+    grouped = {key: fits for key, fits in indexed_groups.items()
+               if allowed_regions is None or key[0] in allowed_regions}
+    covariance_indices = {region.region.region_id: center_covariance_index(region)
+                          for region in result.region_results if allowed_regions is None
+                          or region.region.region_id in allowed_regions}
+
+    figures: dict[tuple[str, str], Figure] = {}
+    current: Figure | None = None
+    try:
+        for (region_id, set_label), fits in sorted(grouped.items()):
+            if not _has_figure_budget(figures, max_figures):
+                break
+            _cancel(cancel_check)
+            voltages = np.asarray([fit.voltage for fit in fits], dtype=float)
+            if np.unique(voltages).size < 2:
+                continue
+            ordered = sorted(fits, key=lambda item: (float(item.voltage), item.filepath))
+            component_ids = tuple(component.component_id for component in ordered[0].components)
+            component_count = len(component_ids)
+            if component_count == 0:
+                continue
+            if any(len(fit.components) != component_count for fit in ordered):
+                continue
+
+            columns = 3 if component_count >= 2 else 2
+            current, axes = _subplots(2, columns, figsize=(4.1 * columns, 7.3),
+                                      squeeze=False, constrained_layout=True)
+            stack_axis = axes[0][0]
+            shift_axis = axes[0][1]
+            height_axis = axes[1][0]
+            quality_axis = axes[1][1]
+            separation_axis = axes[0][2] if component_count >= 2 else None
+            if component_count >= 2:
+                map_axis = axes[1][2]
+            else:
+                map_axis = None
+
+            colors = plt.get_cmap("viridis")
+            voltage_values = np.asarray([fit.voltage for fit in ordered], dtype=float)
+            voltage_norm = Normalize(float(np.min(voltage_values)), float(np.max(voltage_values)))
+            covariance_index = covariance_indices[region_id]
+            spot_series = [(spot, np.asarray([i for i, fit in enumerate(ordered)
+                                             if _fit_spot_identity(fit) == spot], dtype=int))
+                           for spot in sorted({_fit_spot_identity(fit) for fit in ordered})]
+            max_span = max(
+                (
+                    float(np.ptp(np.asarray(_fit_xy(fit)[1], dtype=float)))
+                    for fit in ordered
+                    if _fit_xy(fit) is not None
+                ),
+                default=1.0,
+            )
+            offset_step = max(max_span * 0.24, 1e-9)
+            for index, fit in enumerate(ordered):
+                curve_values = _fit_curve_xy(fit)
+                values = curve_values[:2] if curve_values is not None else _fit_xy(fit)
+                if values is None:
+                    continue
+                x, y = values
+                color = colors(voltage_norm(float(fit.voltage)))
+                offset = index * offset_step
+                stack_axis.plot(
+                    x,
+                    y + offset,
+                    color=color,
+                    lw=0.6, marker=".", markersize=2,
+                    alpha=0.75,
+                    label="_nolegend_", gid="observed",
+                )
+                if curve_values is not None:
+                    stack_axis.plot(
+                        x,
+                        curve_values[2] + offset,
+                        color=color,
+                        lw=1.35,
+                        ls="-",
+                        label="_nolegend_", gid="fit",
+                    )
+            stack_axis.set_title("Corrected stacked overlay + fit")
+            stack_axis.set_xlabel(f"Raman shift ({CM_INV})")
+            stack_axis.set_ylabel(intensity_axis_label(result, "Offset corrected intensity"))
+            stack_axis.legend(handles=(
+                Line2D([], [], color="#334155", marker=".", lw=0.6, label="observed"),
+                Line2D([], [], color="#334155", lw=1.35, label="fit"),
+            ), fontsize=7, loc="upper left")
+            current.colorbar(ScalarMappable(norm=voltage_norm, cmap=colors), ax=stack_axis,
+                             fraction=0.046, pad=0.04, label="Voltage (V)")
+
+            shift_available = shift_total = 0
+            references = []
+            for component_index in range(component_count):
+                centers = np.asarray([fit.components[component_index].center_cm1 for fit in ordered])
+                heights = np.asarray([fit.components[component_index].height for fit in ordered])
+                style = component_style(component_index)
+                for spot, indices in spot_series:
+                    reference_index = int(indices[np.argmin(np.abs(voltage_values[indices]))])
+                    if component_index == 0:
+                        references.append(f"{spot}: {voltage_values[reference_index]:g} V")
+                    shifts = centers[indices] - centers[reference_index]
+                    label = f"P{component_index + 1} · {np.median(centers[indices]):.1f} {CM_INV}"
+                    if len(spot_series) > 1:
+                        label += f" · {spot}"
+                    shift_axis.plot(voltage_values[indices], shifts, marker="o", lw=1.2,
+                                    color=style["color"], ls=style["ls"], label=label)
+                    errors = [center_difference_standard_error(
+                        covariance_index, ordered[i], ordered[i].components[component_index],
+                        ordered[reference_index], ordered[reference_index].components[component_index],
+                    ) for i in indices]
+                    shift_available += _errorbar_available(shift_axis, voltage_values[indices], shifts,
+                                                           errors, color=style["color"])
+                    shift_total += len(indices)
+                    height_axis.plot(voltage_values[indices], heights[indices], marker="o", lw=1.2,
+                                     color=style["color"], ls=style["ls"], label=label)
+            shift_axis.axhline(0.0, color="gray", lw=0.8, ls=":")
+            shift_axis.set_title("Relative peak shift (±1 SE)")
+            shift_axis.set_xlabel("Voltage (V)")
+            shift_axis.set_ylabel(f"Δ center ({CM_INV})")
+            height_axis.set_title("Peak height")
+            height_axis.set_xlabel("Voltage (V)")
+            height_axis.set_ylabel(intensity_axis_label(result, "Height"))
+
+            rmse_values = np.asarray(
+                [np.nan if fit.rmse is None else fit.rmse for fit in ordered],
+                dtype=float,
+            )
+            for spot_index, (spot, indices) in enumerate(spot_series):
+                quality_axis.plot(voltage_values[indices], rmse_values[indices], marker="o",
+                                  color=COMPONENT_COLORS[spot_index % len(COMPONENT_COLORS)],
+                                  lw=1.2, label=f"Spot {_compact_display_label(spot, 22)}")
+            quality_axis.set_title("Fit quality")
+            quality_axis.set_xlabel("Voltage (V)")
+            quality_axis.set_ylabel(intensity_axis_label(result, "RMSE"))
+
+            separation_available = separation_total = 0
+            if separation_axis is not None:
+                for component_index in range(component_count - 1):
+                    separations = np.asarray(
+                        [
+                            fit.components[component_index + 1].center_cm1
+                            - fit.components[component_index].center_cm1
+                            for fit in ordered
+                        ],
+                        dtype=float,
+                    )
+                    style = component_style(component_index)
+                    for spot, indices in spot_series:
+                        label = f"P{component_index + 2} − P{component_index + 1}"
+                        if len(spot_series) > 1:
+                            label += f" · {spot}"
+                        separation_axis.plot(voltage_values[indices], separations[indices], marker="o",
+                                             lw=1.2, color=style["color"], ls=style["ls"], label=label)
+                        errors = [center_difference_standard_error(
+                            covariance_index, ordered[i], ordered[i].components[component_index + 1],
+                            ordered[i], ordered[i].components[component_index]) for i in indices]
+                        separation_available += _errorbar_available(
+                            separation_axis, voltage_values[indices], separations[indices], errors,
+                            color=style["color"])
+                        separation_total += len(indices)
+                separation_axis.set_title("Adjacent peak separation (±1 SE)")
+                separation_axis.set_xlabel("Voltage (V)")
+                separation_axis.set_ylabel(f"Separation ({CM_INV})")
+
+            if map_axis is not None:
+                first_curve = _fit_curve_xy(ordered[0])
+                if first_curve is None:
+                    map_axis.set_axis_off()
+                    first_curve = None
+                common_x = None if first_curve is None else first_curve[0]
+                fitted_rows: list[np.ndarray] = []
+                mapped_fits: list[FitResult] = []
+                for fit in ordered:
+                    curve_values = _fit_curve_xy(fit)
+                    if curve_values is None or common_x is None:
+                        continue
+                    fit_x, _fit_y, fitted_y = curve_values
+                    if np.array_equal(fit_x, common_x):
+                        fitted_rows.append(fitted_y)
+                    else:
+                        fitted_rows.append(np.interp(common_x, fit_x, fitted_y))
+                    mapped_fits.append(fit)
+                if fitted_rows and common_x is not None:
+                    image = map_axis.imshow(
+                        np.vstack(fitted_rows),
+                        aspect="auto",
+                        origin="lower",
+                        extent=(
+                            float(common_x[0]),
+                            float(common_x[-1]),
+                            -0.5,
+                            len(fitted_rows) - 0.5,
+                        ),
+                        cmap="viridis",
+                    )
+                    current.colorbar(
+                        image, ax=map_axis, fraction=0.046, pad=0.04,
+                        label=intensity_axis_label(result, "Fitted intensity"),
+                    )
+                    map_axis.set_title("fitted intensity map")
+                    map_axis.set_xlabel(f"Raman shift ({CM_INV})")
+                    row_ticks = np.unique(np.linspace(0, len(fitted_rows) - 1,
+                                                     min(10, len(fitted_rows)), dtype=int))
+                    map_axis.set_yticks(row_ticks, [
+                        f"{_compact_display_label(_fit_spot_identity(mapped_fits[i]), 14)} · {mapped_fits[i].voltage:g} V"
+                        for i in row_ticks
+                    ], fontsize=7)
+                    map_axis.set_ylabel("Spectrum (spot · voltage)")
+                else:
+                    map_axis.set_axis_off()
+
+            strategy = (
+                "Global voltage-set fit"
+                if any(fit.fit_strategy == "global_voltage_set" for fit in ordered)
+                else "Individual fit summary"
+            )
+            spot_label = ", ".join(sorted({_fit_spot_identity(fit) for fit in ordered}))
+            current.suptitle(
+                f"{_compact_display_label(region_id, 30)} / "
+                f"spots {_compact_display_label(spot_label, 30)} · {strategy}",
+            )
+            for axis in current.axes:
+                if axis.has_data():
+                    axis.grid(color="#d9e2ec", lw=0.65, alpha=0.75)
+                    _legend_unique(axis, fontsize=7)
+            unavailable = shift_total + separation_total - shift_available - separation_available
+            footer = ("Reference per spot: " + "; ".join(references)
+                      + " · Error bars: local-linear ±1 SE, full center covariance")
+            if unavailable:
+                footer += f" · SE unavailable: {unavailable}"
+            current.text(0.08, 0.02, footer, fontsize=7, color="#475569", wrap=True)
+            current.get_layout_engine().set(rect=(0.01, 0.07, 0.98, 0.91),
+                                            h_pad=0.08, w_pad=0.08, hspace=0.08, wspace=0.06)
+            key = (
+                (region_id, "global-fit-voltage-set")
+                if any(fit.fit_strategy == "global_voltage_set" for fit in ordered)
+                else (region_id, f"voltage-set-{_safe_part(set_label)}")
+            )
+            if key in figures:
+                key = (region_id, f"{key[1]}-{_safe_part(set_label)}")
+            figures[key] = current
+            current = None
+        return figures
+    except BaseException:
+        if current is not None:
+            plt.close(current)
+        for figure in figures.values():
+            plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def build_staged_global_fit_voltage_figures(
+    result: AnalysisResult,
+    *,
+    group: str = "all",
+    cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None,
+    region_ids: tuple[str, ...] | None = None,
+    _grouped_fits: Mapping[tuple[str, str], tuple[FitResult, ...]] | None = None,
+) -> dict[tuple[str, str], Figure]:
+    return {
+        key: figure
+        for key, figure in build_staged_voltage_set_summary_figures(
+            result,
+            group=group,
+            cancel_check=cancel_check,
+            max_figures=max_figures,
+            region_ids=region_ids,
+            global_only=True,
+            _grouped_fits=_grouped_fits,
+        ).items()
+        if key[1].startswith("global-fit-voltage-set")
+    }
+
+
+def _safe_part(value: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._")
+    if not safe:
+        raise ValueError("Plot filename parts must contain a safe character.")
+    return safe
+
+
+def _center_voltage_plot_name(group: str, region_id: str, component_id: str) -> str:
+    if region_id == "status" and component_id == "no-plottable":
+        return f"{_safe_part(group)}_status_no_plottable_voltage.png"
+    return f"{_safe_part(group)}_{_safe_part(region_id)}_{_safe_part(component_id)}_voltage.png"
+
+
+def export_staged_center_voltage_plots(
+    result: AnalysisResult,
+    output_dir: str | Path,
+    *,
+    group: str = "all",
+    cancel_check: Callable[[], object] | None = None,
+) -> dict[tuple[str, str], Path]:
+    _require_resolved_result(result)
+    keys = set()
+    region_ids = set()
+    for region in result.region_results:
+        region_id = region.region.region_id
+        region_ids.add(region_id)
+        for fit in region.fits:
+            if fit.success and fit.is_voltage_applied and np.isfinite(fit.voltage):
+                keys.update((region_id, component.component_id) for component in fit.components
+                            if np.isfinite(component.center_cm1))
+    if keys:
+        keys.update((region_id, "status") for region_id in region_ids - {key[0] for key in keys})
+    else:
+        keys.add(("status", "no-plottable"))
+    figures = iter_staged_center_voltage_figures(
+        result, group=group, cancel_check=cancel_check, headless=True)
+    destination = Path(output_dir).resolve(strict=False)
+    stage = destination.parent / f".{destination.name}.staging-{secrets.token_hex(8)}"
+    backup = destination.parent / f".{destination.name}.backup-{secrets.token_hex(8)}"
+    names: dict[tuple[str, str], str] = {}
+    used_names: set[str] = set()
+    for region_id, component_id in sorted(keys):
+        name = _center_voltage_plot_name(group, region_id, component_id)
+        if name.casefold() in used_names:
+            raise ValueError(f"Plot filename collision: {name}")
+        used_names.update(Path(name).with_suffix(extension).name.casefold()
+                          for extension in (".png", ".pdf"))
+        names[(region_id, component_id)] = name
+    promoted = False
+    try:
+        _cancel(cancel_check)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists():
+            shutil.copytree(destination, stage)
+        else:
+            stage.mkdir()
+        existing_manifest = _load_center_voltage_manifest(stage)
+        manifest_assets = existing_manifest or {}
+        manifest_assets_by_name = {
+            name.casefold(): entry for name, entry in manifest_assets.items()
+        }
+        for existing in stage.iterdir():
+            if existing.name == CENTER_VOLTAGE_MANIFEST_FILENAME:
+                continue
+            if existing.name.casefold() in used_names and not existing.is_file():
+                raise ValueError(f"Plot filename collision: {existing.name}")
+            if not existing.is_file():
+                continue
+            manifest_entry = manifest_assets_by_name.get(existing.name.casefold())
+            if existing.name.casefold() in used_names:
+                if manifest_entry is None:
+                    raise ValueError(f"Plot filename collision: {existing.name}")
+                _size, digest = _sha256_file(existing)
+                if digest != manifest_entry["sha256"]:
+                    raise ValueError(f"Managed plot changed outside export: {existing.name}")
+                existing.unlink()
+                continue
+            if manifest_entry is not None:
+                _size, digest = _sha256_file(existing)
+                if digest == manifest_entry["sha256"]:
+                    existing.unlink()
+        saved_assets: list[dict[str, object]] = []
+        for key, figure in figures:
+            try:
+                _cancel(cancel_check)
+                destination_path = stage / names[key]
+                with MATPLOTLIB_LOCK:
+                    # Keep diagnostic prose verbatim in each companion's caption,
+                    # rather than shrinking it into an unreadable fixed-page footer.
+                    caption = "\n".join(text.get_text() for text in figure.texts)
+                    for text in tuple(figure.texts):
+                        text.remove()
+                    figure.set_layout_engine("constrained")
+                    for axis in figure.axes:
+                        axis.set_title(fill(axis.get_title(), 85), fontsize=9)
+                        axis.tick_params(labelsize=8)
+                        axis.xaxis.label.set_fontsize(9)
+                        axis.yaxis.label.set_fontsize(9)
+                        for text in axis.texts:
+                            text.set_text("\n".join(fill(line, 85) for line in text.get_text().splitlines()))
+                            text.set_fontsize(9)
+                        legend = axis.get_legend()
+                        if legend is not None:
+                            handles, labels = axis.get_legend_handles_labels()
+                            legend.remove()
+                            figure.legend(handles, [fill(label, 85) for label in labels],
+                                          loc="outside upper center", fontsize=8)
+                    companions = export_publication_figure(
+                        figure, destination_path.with_suffix(""), column="double",
+                    )
+            finally:
+                with MATPLOTLIB_LOCK:
+                    plt.close(figure)
+                    figure.clear()
+            region_id, component_id = key
+            for extension, companion in companions.items():
+                byte_size, digest = _sha256_file(companion)
+                saved_assets.append(
+                    {
+                        "path": companion.name,
+                        "format": extension,
+                        "byte_size": byte_size,
+                        "sha256": digest,
+                        "region_id": region_id,
+                        "component_id": component_id,
+                        "caption": caption,
+                    }
+                )
+            _cancel(cancel_check)
+        manifest = {
+            "schema_version": CENTER_VOLTAGE_MANIFEST_SCHEMA_VERSION,
+            "type": "center_voltage_plots",
+            "group": group,
+            "assets": sorted(saved_assets, key=lambda item: str(item["path"])),
+        }
+        _center_voltage_manifest_path(stage).write_text(
+            json.dumps(
+                manifest,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        if destination.exists():
+            os.replace(destination, backup)
+        os.replace(stage, destination)
+        promoted = True
+        if backup.exists():
+            _remove_export_tree(backup)
+        return {key: destination / name for key, name in names.items()}
+    finally:
+        figures.close()
+        if stage.exists():
+            _remove_export_tree(stage, ignore_errors=True)
+        if not promoted and backup.exists() and not destination.exists():
+            os.replace(backup, destination)
+
+
+def _scientific_style(style: VisualStyle | None) -> VisualStyle:
+    return style if style is not None else get_visual_style("report", "light", export=True)
+
+
+def _style_scientific_figure(figure: Figure, style: VisualStyle) -> None:
+    figure.patch.set_facecolor(style.background)
+    for axis in figure.axes:
+        axis.set_facecolor(style.axes_background)
+        axis.tick_params(colors=style.text, labelsize=style.tick_size)
+        axis.xaxis.label.set_color(style.text)
+        axis.yaxis.label.set_color(style.text)
+        axis.title.set_color(style.text)
+        for spine in axis.spines.values():
+            spine.set_color(style.edge)
+
+
+def _draw_manual_qa_fixture_family(axis: Any, figure_key: str) -> None:
+    axis.set_facecolor("#fbfdff")
+    axis.tick_params(labelsize=6)
+    axis.grid(alpha=0.18, linestyle=":")
+    if figure_key == "voltage-matrix-qc":
+        cells = (
+            (0.0, 1.0, "OBS", "o", "#2f855a"), (1.0, 1.0, "DUP×2", "s", "#b7791f"),
+            (2.0, 1.0, "OBS", "o", "#2f855a"), (0.0, 0.0, "OBS", "o", "#2f855a"),
+            (1.0, 0.0, "MISS", "X", "#c53030"), (2.0, 0.0, "OBS", "o", "#2f855a"),
+        )
+        for voltage, spot, label, marker, color in cells:
+            axis.scatter([voltage], [spot], marker=marker, s=58, c=[color],
+                         edgecolors="#1f2933", linewidths=0.7, zorder=3)
+            axis.annotate(label, (voltage, spot), xytext=(0, 8),
+                          textcoords="offset points", ha="center", fontsize=5.8)
+        axis.set_xticks((0.0, 1.0, 2.0), ("0 V", "1 V", "2 V"))
+        axis.set_yticks((0.0, 1.0), ("spot B", "spot A"))
+        axis.set(xlim=(-0.42, 2.42), ylim=(-0.55, 1.55), xlabel="Voltage (V)", ylabel="Spot")
+        return
+    if figure_key == "global-model-evidence":
+        labels, positions = ("PV 1", "PV 2", "asym 1"), (0.0, 1.0, 2.0)
+        axis.barh([y - 0.16 for y in positions], (1.0, 0.0, 2.2), height=0.26,
+                  color="#2563eb", edgecolor="#1f2933", linewidth=0.5, label="ΔAICc")
+        axis.barh([y + 0.16 for y in positions], (1.35, 0.45, 2.8), height=0.26,
+                  color="#f59e0b", edgecolor="#1f2933", linewidth=0.5, hatch="//", label="ΔBIC")
+        statuses = ("★ selected", "○ eligible", "X ineligible")
+        for y_value, marker, label, color in zip(
+            positions, ("*", "o", "X"), statuses,
+            ("#16a34a", "#16a34a", "#dc2626"), strict=True,
+        ):
+            axis.scatter([-0.42], [y_value], marker=marker, s=70, c=[color],
+                         edgecolors="#1f2933", zorder=4, label=label)
+        axis.set_yticks(positions, tuple(f"{name}  {status}" for name, status in zip(labels, statuses, strict=True)))
+        axis.invert_yaxis()
+        axis.axvline(0.0, color="#1f2933", lw=0.75, ls=":", label="zero reference")
+        axis.set(xlim=(-0.68, 3.25), xlabel="Δ score  (solid = AICc; hatched = BIC; lower is better)")
+        return
+    if figure_key == "spot-slope-small-multiples":
+        axis.set(xlim=(-0.1, 2.1), ylim=(0.0, 1.0), xlabel="Voltage (V)",
+                 ylabel="Separated spot trends")
+        axis.set_yticks(())
+        axis.grid(False)
+        for bounds, spot, centers, marker, line_style, slope, status in (
+            ((0.08, 0.48, 0.38, 0.40), "spot A", (1000.00, 1000.24, 1000.48), "o", "-", "+0.24", "included"),
+            ((0.54, 0.48, 0.38, 0.40), "spot B", (999.92, 1000.06, 1000.18), "X", ":", "+0.13", "descriptive"),
+        ):
+            panel = axis.inset_axes(bounds)
+            panel.plot((0.0, 1.0, 2.0), centers, marker=marker, lw=1.15,
+                       ls=line_style, label=f"{spot} · {status}")
+            panel.set_title(f"{spot} · slope {slope}", fontsize=5, pad=1)
+            panel.set_xticks((0.0, 1.0, 2.0), ("0", "1", "2"))
+            panel.tick_params(labelsize=4.5)
+            panel.grid(alpha=0.18, linestyle=":")
+        axis.text(0.03, 0.05, "slope: A +0.24 · B +0.13 cm⁻¹/V · solid ○ / dotted X", transform=axis.transAxes,
+                  fontsize=5.8, va="bottom")
+        return
+    if figure_key == "aggregate-slope-forest":
+        for y_value, slope, interval, marker in zip((2.0, 1.0), (0.24, 0.13),
+                                                     ((0.16, 0.32), (0.08, 0.18)),
+                                                     ("o", "s"), strict=True):
+            lower, upper = interval
+            axis.errorbar([slope], [y_value], xerr=[[slope - lower], [upper - slope]],
+                          fmt=marker, capsize=3, color="#2563eb", ecolor="#2563eb",
+                          markeredgecolor="#1f2933", lw=1.1, label="spot interval")
+        axis.hlines(0.0, 0.13, 0.30, color="#16a34a", lw=1.6, label="mean interval")
+        axis.plot([0.21], [0.0], marker="D", markersize=6.5, color="#16a34a",
+                  markeredgecolor="#1f2933", label="aggregate")
+        axis.axvline(0.0, color="#1f2933", lw=0.75, ls="--", label="zero slope reference")
+        axis.set_yticks((2.0, 1.0, 0.0), ("spot A", "spot B", "aggregate"))
+        axis.set(xlim=(-0.05, 0.38), xlabel="Slope (cm⁻¹ / V)")
+        return
+    if figure_key == "representative-fit-residual":
+        x_values = np.linspace(990.0, 1040.0, 25)
+        fitted = 0.55 + 0.34 * np.exp(-((x_values - 1013.0) / 12.0) ** 2)
+        observed = fitted + 0.018 * np.sin(x_values)
+        axis.set_frame_on(False)
+        axis.set_xticks(())
+        axis.set_yticks(())
+        axis.grid(False)
+        fit_axis = axis.inset_axes((0.10, 0.43, 0.84, 0.46))
+        fit_axis.plot(x_values, observed, marker=".", lw=0.9, color="#1f2933", label="observed")
+        fit_axis.plot(x_values, fitted, lw=1.4, color="#2563eb", label="global fit")
+        fit_axis.set_ylabel("Intensity", fontsize=6)
+        fit_axis.tick_params(labelbottom=False, labelsize=5)
+        fit_axis.grid(alpha=0.18, linestyle=":")
+        fit_axis.legend(loc="upper right", fontsize=5, frameon=False)
+        residual_axis = axis.inset_axes((0.10, 0.08, 0.84, 0.24))
+        residual_axis.plot(x_values, observed - fitted, marker=".", lw=0.75,
+                           color="#7c2d12", label="residual")
+        residual_axis.axhline(0.0, color="#1f2933", lw=0.75, ls="--", label="zero residual")
+        residual_axis.set(xlabel="Raman shift (cm⁻¹)", ylabel="Residual")
+        residual_axis.tick_params(labelsize=5)
+        residual_axis.grid(alpha=0.18, linestyle=":")
+        return
+    if figure_key == "global-fit-voltage-set":
+        x_values = np.linspace(990.0, 1040.0, 25)
+        axis.set_frame_on(False)
+        axis.set_xticks(())
+        axis.set_yticks(())
+        axis.grid(False)
+        traces_axis = axis.inset_axes((0.08, 0.12, 0.52, 0.76))
+        for voltage, offset, marker in zip((0, 1, 2), (0.0, 0.28, 0.56), ("o", "s", "^"), strict=True):
+            fitted = offset + 0.05 + 0.22 * np.exp(-((x_values - 1013.0) / 12.0) ** 2)
+            traces_axis.plot(x_values, fitted + 0.012 * np.sin(x_values), marker=marker, markevery=5,
+                             lw=0.7, ls=":", label=f"{voltage} V observed")
+            traces_axis.plot(x_values, fitted, lw=1.15, label=f"{voltage} V fit")
+        traces_axis.set(xlabel="Raman shift", ylabel="Offset intensity")
+        traces_axis.tick_params(labelsize=4.8)
+        traces_axis.grid(alpha=0.18, linestyle=":")
+        trend_axis = axis.inset_axes((0.68, 0.54, 0.26, 0.34))
+        trend_axis.plot((0, 1, 2), (1000.0, 1000.2, 1000.4), marker="o", lw=0.8)
+        trend_axis.set_title("center trend", fontsize=5)
+        trend_axis.tick_params(labelsize=4.5)
+        quality_axis = axis.inset_axes((0.68, 0.14, 0.26, 0.24))
+        quality_axis.bar((0, 1, 2), (0.12, 0.08, 0.10), color="#64748b", hatch="//", edgecolor="#1f2933")
+        quality_axis.set(xlabel="RMSE", ylabel="error")
+        quality_axis.tick_params(labelsize=4.5)
+        return
+    raise ValueError(f"Unknown manual QA figure key: {figure_key}")
+
+
+def _choice_label(choice: object) -> str:
+    family = str(getattr(choice, "family", "unknown")).replace("_", " ")
+    component_count = getattr(choice, "component_count", "?")
+    return f"{family} · {component_count} component{'s' if component_count != 1 else ''}"
+
+
+@_serialized_matplotlib
+def build_voltage_matrix_qc_figure(
+    region_result: RegionAnalysisResult,
+    *,
+    style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    matrices = tuple(sorted(region_result.voltage_matrices, key=lambda item: item.matrix_id))
+    columns = max(1, len(matrices))
+    figure, axes = _subplots(
+        1,
+        columns,
+        figsize=(max(8.4, 5.2 * columns), 5.4),
+        squeeze=False,
+        constrained_layout=True,
+    )
+    try:
+        if not matrices:
+            axis = axes[0, 0]
+            axis.set_axis_off()
+            axis.text(
+                0.5,
+                0.56,
+                "No voltage matrices available",
+                ha="center",
+                va="center",
+                color=visual.text,
+                fontsize=visual.title_size,
+                weight="semibold",
+                transform=axis.transAxes,
+            )
+            axis.text(
+                0.5,
+                0.43,
+                "missing · failed · ineligible states remain explicit",
+                ha="center",
+                va="center",
+                color=visual.muted_text,
+                fontsize=visual.subtitle_size,
+                transform=axis.transAxes,
+            )
+        for axis, matrix in zip(axes.flat, matrices):
+            cells = tuple(
+                sorted(
+                    matrix.qc_cells,
+                    key=lambda cell: (cell.spot_id, float(cell.voltage)),
+                )
+            )
+            spots = tuple(sorted({cell.spot_id for cell in cells}))
+            spot_positions = {spot_id: index for index, spot_id in enumerate(spots)}
+            status_style = {
+                "observed": ("o", visual.success, "OBS"),
+                "duplicate_replicate": ("s", visual.warning, "×n"),
+                "missing_expected_voltage": ("X", visual.error, "MISS"),
+            }
+            for cell in cells:
+                marker, color, text_code = status_style[cell.status]
+                y_value = spot_positions[cell.spot_id]
+                axis.scatter(
+                    [cell.voltage],
+                    [y_value],
+                    marker=marker,
+                    s=105,
+                    c=[color],
+                    edgecolors=visual.text,
+                    linewidths=0.75,
+                    zorder=3,
+                )
+                label = str(len(cell.record_ids)) if cell.status == "duplicate_replicate" else text_code
+                axis.annotate(
+                    label,
+                    (cell.voltage, y_value),
+                    xytext=(0, 11),
+                    textcoords="offset points",
+                    ha="center",
+                    fontsize=7,
+                    color=visual.text,
+                )
+            axis.set_yticks(range(len(spots)), spots or ("no QC cells",))
+            axis.set_xlabel("Voltage (V)")
+            axis.set_ylabel("Spot")
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            eligibility = "eligible" if matrix.status == "global_eligible" else "ineligible"
+            axis.set_title(
+                f"{Path(matrix.canonical_parent).name or matrix.canonical_parent}\n"
+                f"{eligibility} · {matrix.status}",
+                fontsize=visual.subtitle_size,
+            )
+        for axis in axes.flat[len(matrices) :]:
+            axis.set_axis_off()
+
+        failed_count = sum(
+            assessment.fit_status == "fit_failed"
+            for assessment in region_result.recommendation.assessments
+        )
+        ineligible_count = sum(
+            matrix.status != "global_eligible" for matrix in region_result.voltage_matrices
+        )
+        handles = [
+            Line2D([], [], marker="o", linestyle="None", color=visual.success, markeredgecolor=visual.text, label="observed (OBS)"),
+            Line2D([], [], marker="s", linestyle="None", color=visual.warning, markeredgecolor=visual.text, label="duplicate replicate (×n)"),
+            Line2D([], [], marker="X", linestyle="None", color=visual.error, markeredgecolor=visual.text, label="missing expected voltage (MISS)"),
+            Line2D([], [], marker="P", linestyle="None", color=visual.error, markeredgecolor=visual.text, label=f"failed model fits ({failed_count})"),
+            Line2D([], [], marker="v", linestyle="None", color=visual.muted_text, markeredgecolor=visual.text, label=f"ineligible matrices ({ineligible_count})"),
+        ]
+        figure.legend(
+            handles=handles,
+            loc="outside lower center",
+            ncols=min(3, len(handles)),
+            fontsize=visual.legend_fontsize,
+            frameon=False,
+        )
+        figure.suptitle(
+            f"{region_result.region.region_id} · voltage matrix QC",
+            fontsize=visual.title_size,
+            color=visual.text,
+            weight="semibold",
+        )
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def build_global_model_evidence_figure(
+    region_result: RegionAnalysisResult,
+    *,
+    style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    assessments = tuple(region_result.recommendation.assessments)
+    figure, axis = _subplots(figsize=(9.4, max(4.8, 0.68 * len(assessments) + 2.4)), constrained_layout=True)
+    try:
+        if not assessments:
+            axis.set_axis_off()
+            axis.text(0.5, 0.55, "No pooled model evidence available", ha="center", va="center", transform=axis.transAxes)
+            axis.text(0.5, 0.43, region_result.recommendation.rationale, ha="center", va="center", color=visual.muted_text, transform=axis.transAxes)
+        else:
+            labels = [_choice_label(item.choice) for item in assessments]
+            finite_aicc = [float(item.aicc) for item in assessments if _finite_number(item.aicc) is not None]
+            finite_bic = [float(item.bic) for item in assessments if _finite_number(item.bic) is not None]
+            min_aicc = min(finite_aicc) if finite_aicc else None
+            min_bic = min(finite_bic) if finite_bic else None
+            delta_aicc = [np.nan if _finite_number(item.aicc) is None or min_aicc is None else float(item.aicc) - min_aicc for item in assessments]
+            delta_bic = [np.nan if _finite_number(item.bic) is None or min_bic is None else float(item.bic) - min_bic for item in assessments]
+            y = np.arange(len(assessments), dtype=float)
+            axis.barh(y - 0.16, delta_aicc, height=0.28, color=visual.accent, edgecolor=visual.text, linewidth=0.6, label="ΔAICc")
+            axis.barh(y + 0.16, delta_bic, height=0.28, color=visual.accent_alt, edgecolor=visual.text, linewidth=0.6, hatch="//", label="ΔBIC")
+            axis.set_yticks(y, labels)
+            axis.invert_yaxis()
+            axis.set_xlabel("Pooled evidence difference (lower is better)")
+            axis.axvline(0.0, color=visual.text, lw=0.9, linestyle=":")
+            axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            for index, assessment in enumerate(assessments):
+                selected = assessment.choice == region_result.final_decision.choice
+                eligibility = "eligible" if assessment.eligible else "ineligible"
+                flags = [eligibility]
+                if selected:
+                    flags.append("selected")
+                if assessment.fit_status == "fit_failed":
+                    flags.append("fit_failed")
+                if assessment.rejection_reasons:
+                    flags.extend(assessment.rejection_reasons)
+                axis.text(
+                    1.02,
+                    index,
+                    fill(" · ".join(dict.fromkeys(flags)), width=34),
+                    va="center",
+                    transform=axis.get_yaxis_transform(),
+                    fontsize=8,
+                    color=visual.text if assessment.eligible else visual.muted_text,
+                    weight="semibold" if selected else "normal",
+                )
+                axis.scatter(
+                    [0.0],
+                    [index],
+                    marker="*" if selected else ("o" if assessment.eligible else "X"),
+                    s=100 if selected else 55,
+                    facecolor=visual.success if assessment.eligible else visual.error,
+                    edgecolor=visual.text,
+                    linewidth=0.7,
+                    zorder=5,
+                )
+            axis.legend(frameon=False, fontsize=visual.legend_fontsize, loc="lower right")
+            axis.set_title(
+                fill(f"Decision: {region_result.recommendation.status} · "
+                     f"{region_result.recommendation.rationale}", width=75),
+                loc="left",
+                pad=10,
+                fontsize=visual.subtitle_size,
+                color=visual.muted_text,
+            )
+        figure.suptitle(
+            f"{region_result.region.region_id} · pooled global model evidence",
+            fontsize=visual.title_size,
+            color=visual.text,
+            weight="semibold",
+        )
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+def _region_fit_provenances(region_result: RegionAnalysisResult) -> tuple[MatrixFitProvenance, ...]:
+    if region_result.final_fit_provenance:
+        return region_result.final_fit_provenance
+    return tuple(
+        provenance
+        for assessment in region_result.recommendation.assessments
+        for provenance in assessment.matrix_fit_provenance
+    )
+
+
+def _region_center_trends(region_result: RegionAnalysisResult) -> dict[tuple[str, ...], dict[str, Any]]:
+    if not region_result.spot_slopes:
+        return {}
+    choice = region_result.final_decision.choice
+    diagnostics: dict[tuple[str, ...], dict[str, Any]] = {}
+    compute_correlated_slope_inference(
+        region_result.region.region_id,
+        f"{choice.family}_{choice.component_count}",
+        region_result.fits,
+        _region_fit_provenances(region_result),
+        diagnostic_collector=diagnostics,
+    )
+    return diagnostics
+
+
+def _fit_spot_identity(fit: FitResult) -> str:
+    if fit.spot_letter:
+        return str(fit.spot_letter)
+    if fit.spot_folder:
+        return str(fit.spot_folder)
+    return Path(fit.filepath).parent.name
+
+
+def _globally_fitted_center_points(
+    region_result: RegionAnalysisResult,
+    slope: SpotSlopeResult,
+) -> tuple[tuple[float, float], ...]:
+    provenances: tuple[MatrixFitProvenance, ...] = tuple(
+        provenance
+        for provenance in _region_fit_provenances(region_result)
+        if provenance.fit_status == "fit_success"
+        and provenance.matrix_id == slope.matrix_id
+        and provenance.choice_id == slope.selected_choice_id
+    )
+    if len(provenances) != 1:
+        return ()
+
+    provenance = provenances[0]
+    rows = tuple(
+        row
+        for row in provenance.objective_row_ids
+        if row[0] == slope.matrix_id and row[1] == slope.spot_id
+    )
+    points: list[tuple[float, float]] = []
+    for matrix_id, spot_id, voltage_hex, record_id in rows:
+        matching_fits = tuple(
+            fit
+            for fit in region_result.fits
+            if fit.success
+            and fit.fit_strategy == "global_voltage_set"
+            and fit.global_fit_id == matrix_id
+            and fit.filepath == record_id
+            and fit.is_voltage_applied
+            and np.isfinite(fit.voltage)
+            and float(np.float64(fit.voltage)).hex() == voltage_hex
+            and _fit_spot_identity(fit) == spot_id
+        )
+        if len(matching_fits) != 1:
+            return ()
+        matching_components = tuple(
+            component
+            for component in matching_fits[0].components
+            if component.candidate_id == slope.candidate_id
+            and component.component_id == slope.component_id
+            and np.isfinite(component.center_cm1)
+        )
+        if len(matching_components) != 1:
+            return ()
+        points.append(
+            (float.fromhex(voltage_hex), float(matching_components[0].center_cm1))
+        )
+
+    if len({voltage for voltage, _center in points}) != slope.voltage_count:
+        return ()
+    return tuple(sorted(points))
+
+
+def _slope_peak_label(
+    region_result: RegionAnalysisResult,
+    candidate_id: str,
+    component_id: str,
+) -> str:
+    matched = [
+        (index + 1, component.center_cm1)
+        for fit in region_result.fits
+        if fit.success
+        for index, component in enumerate(fit.components)
+        if component.candidate_id == candidate_id
+        and component.component_id == component_id
+        and np.isfinite(component.center_cm1)
+    ]
+    if matched:
+        center = float(np.median([value for _index, value in matched]))
+        return f"Peak ≈ {center:.1f} {CM_INV} · component {matched[0][0]}"
+    candidates = region_result.region.candidate_ids
+    label = f"Peak {candidates.index(candidate_id) + 1}" if candidate_id in candidates else "Peak"
+    lower, upper = region_result.region.bounds_cm1
+    return f"{label} · region {lower:g}–{upper:g} {CM_INV}"
+
+
+@_serialized_matplotlib
+def build_spot_slope_small_multiples_figure(
+    region_result: RegionAnalysisResult,
+    *,
+    style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    slopes = tuple(sorted(region_result.spot_slopes, key=lambda item: (item.candidate_id, item.component_id, item.spot_id)))
+    diagnostics = _region_center_trends(region_result)
+    columns = min(3, max(1, len(slopes)))
+    rows = max(1, int(np.ceil(len(slopes) / columns)))
+    figure, axes = _subplots(
+        rows * 3,
+        columns,
+        figsize=(4.8 * columns, 7.3 * rows),
+        squeeze=False,
+        gridspec_kw={"height_ratios": [3.0, 1.0, 0.95] * rows},
+        constrained_layout=True,
+    )
+    try:
+        if not slopes:
+            axis = axes[0, 0]
+            axis.set_axis_off()
+            axes[1, 0].set_axis_off()
+            axes[2, 0].set_axis_off()
+            axis.text(0.5, 0.55, "No spot-slope results available", ha="center", va="center", transform=axis.transAxes)
+            axis.text(0.5, 0.43, "slope_ci_unavailable", ha="center", va="center", color=visual.muted_text, transform=axis.transAxes)
+        for axis, residual_axis, stats_axis, slope in zip(axes[::3].flat, axes[1::3].flat, axes[2::3].flat, slopes):
+            points = _globally_fitted_center_points(region_result, slope)
+            diagnostic = diagnostics.get(slope.identity)
+            residual_axis.set_axis_off()
+            stats_axis.set_axis_off()
+            if points:
+                voltage, center = np.asarray(points, dtype=float).T
+                if diagnostic is not None:
+                    if len(points) > len(diagnostic["voltages"]):
+                        axis.scatter(voltage, center, s=16, alpha=0.35, color=visual.muted_text, label="individual fitted centers")
+                    voltage, center = diagnostic["voltages"], diagnostic["centers"]
+                axis.plot(
+                    voltage,
+                    center,
+                    marker="o" if slope.status == "slope_included" else "X",
+                    linestyle="None",
+                    color=visual.accent if slope.status == "slope_included" else visual.warning,
+                    markeredgecolor=visual.text,
+                    lw=visual.line_width,
+                    label="globally fitted center" if slope.status == "slope_included" else "descriptive center trend",
+                )
+                if diagnostic is not None:
+                    errors = diagnostic["center_standard_errors"]
+                    if errors is not None:
+                        axis.errorbar(voltage, center, yerr=errors, fmt="none", color=visual.accent, capsize=3, label="center uncertainty (±1 SE)")
+                    grid = np.linspace(float(np.min(voltage)), float(np.max(voltage)), 100)
+                    axis.plot(grid, diagnostic["intercept"] + diagnostic["slope"] * grid, linestyle="--", color=visual.accent_alt, label="GLS trend" if diagnostic["method"] == "correlated_gls" else "descriptive OLS trend")
+                    residual_axis.set_axis_on()
+                    residual_axis.axhline(0.0, color=visual.muted_text, lw=0.8)
+                    residual_axis.plot(voltage, diagnostic["residuals"], marker="o", linestyle="None", color=visual.accent)
+                    residual_axis.set_xlabel("Voltage (V)")
+                    residual_axis.set_ylabel(f"Center residual ({CM_INV})", fontsize=8)
+                    residual_axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            else:
+                axis.text(0.5, 0.55, "No matched globally fitted centers", ha="center", va="center", transform=axis.transAxes)
+            axis.axvline(0.0, color=visual.text, linestyle="--", lw=0.9, label="0 V reference")
+            axis.set_xlabel("Voltage (V)")
+            axis.set_ylabel(f"Raman center ({CM_INV})")
+            peak_label = _slope_peak_label(region_result, slope.candidate_id, slope.component_id)
+            axis.set_title(f"Spot {slope.spot_id}\n{peak_label}", fontsize=visual.subtitle_size)
+            axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+            slope_text = "unavailable" if slope.slope is None else f"{slope.slope:.4g} {CM_INV}/V"
+            if slope.standard_error is not None:
+                uncertainty = f"±1 SE: {slope.standard_error:.4g} {CM_INV}/V (local-linear covariance)"
+            else:
+                uncertainty = f"uncertainty unavailable: {slope.uncertainty_unavailable_reason}"
+            diagnostic_text = ""
+            if diagnostic is not None:
+                r2 = diagnostic["r2"]
+                diagnostic_text = f"\ncenter residual RMSE: {diagnostic['rmse']:.3g} {CM_INV}"
+                diagnostic_text += "\nunweighted R²: " + ("undefined" if r2 is None else f"{r2:.3f}")
+                if diagnostic["trend_q_per_dof"] is not None:
+                    diagnostic_text += f" · trend Q/dof: {diagnostic['trend_q_per_dof']:.3g}"
+                diagnostic_text += " (descriptive)"
+            stats_axis.text(
+                0.02,
+                0.98,
+                f"slope: {slope_text}\nvalid voltages: {slope.voltage_count} · method: {slope.method}\n{uncertainty}{diagnostic_text}",
+                transform=stats_axis.transAxes,
+                va="top",
+                fontsize=7.2,
+                color=visual.text,
+                bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background, "edgecolor": visual.edge, "alpha": 0.92},
+            )
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            axis.margins(y=0.08)
+            _legend_unique(axis, fontsize=visual.legend_fontsize)
+        for axis, residual_axis, stats_axis in list(zip(axes[::3].flat, axes[1::3].flat, axes[2::3].flat))[len(slopes) :]:
+            axis.set_axis_off()
+            residual_axis.set_axis_off()
+            stats_axis.set_axis_off()
+        shared_legend = {}
+        for axis in axes[::3].flat:
+            handles, labels = axis.get_legend_handles_labels()
+            for handle, label in zip(handles, labels):
+                shared_legend.setdefault(label, handle)
+            if axis.get_legend() is not None:
+                axis.get_legend().remove()
+        if shared_legend:
+            figure.legend(shared_legend.values(), shared_legend.keys(), loc="outside lower center", ncol=min(4, len(shared_legend)), fontsize=8, frameon=False)
+        figure.suptitle(
+            "Peak center trends and spot slopes",
+            fontsize=visual.title_size,
+            color=visual.text,
+            weight="semibold",
+        )
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def build_aggregate_slope_forest_figure(
+    region_result: RegionAnalysisResult,
+    *,
+    style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    aggregates = tuple(
+        sorted(
+            region_result.aggregate_slopes,
+            key=lambda item: (item.candidate_id, item.component_id),
+        )
+    )
+    columns = min(2, max(1, len(aggregates)))
+    rows = max(1, int(np.ceil(len(aggregates) / columns)))
+    figure, axes = _subplots(
+        rows,
+        columns,
+        figsize=(6.3 * columns, 5.2 * rows),
+        squeeze=False,
+        constrained_layout=True,
+    )
+    try:
+        if not aggregates:
+            axis = axes[0, 0]
+            axis.set_axis_off()
+            axis.text(0.5, 0.55, "Aggregate slope unavailable", ha="center", va="center", transform=axis.transAxes)
+            axis.text(0.5, 0.43, "no_valid_spot_slopes", ha="center", va="center", color=visual.muted_text, transform=axis.transAxes)
+        for axis, aggregate in zip(axes.flat, aggregates):
+            spots = tuple(
+                item
+                for item in sorted(region_result.spot_slopes, key=lambda value: value.spot_id)
+                if item.candidate_id == aggregate.candidate_id
+                and item.component_id == aggregate.component_id
+            )
+            y_positions = np.arange(len(spots), 0, -1, dtype=float)
+            for y_value, spot in zip(y_positions, spots):
+                if spot.slope is None:
+                    axis.text(0.01, y_value, spot.uncertainty_unavailable_reason or "estimate unavailable", va="center", transform=axis.get_yaxis_transform(), fontsize=7, color=visual.error)
+                    continue
+                if spot.standard_error is not None:
+                    axis.errorbar(
+                        [spot.slope],
+                        [y_value],
+                        xerr=spot.standard_error,
+                        fmt="o",
+                        color=visual.accent,
+                        ecolor=visual.accent,
+                        markeredgecolor=visual.text,
+                        capsize=3,
+                        lw=1.2,
+                    )
+                else:
+                    axis.plot(
+                        [spot.slope],
+                        [y_value],
+                        marker="X",
+                        linestyle="None",
+                        color=visual.warning,
+                        markeredgecolor=visual.text,
+                    )
+                    axis.annotate(
+                        spot.uncertainty_unavailable_reason or "uncertainty unavailable",
+                        (spot.slope, y_value),
+                        xytext=(7, 0),
+                        textcoords="offset points",
+                        va="center",
+                        fontsize=7,
+                        color=visual.muted_text,
+                    )
+            aggregate_y = 0.0
+            if aggregate.mean_slope is not None:
+                if aggregate.standard_error is not None:
+                    lower = aggregate.mean_slope - aggregate.standard_error
+                    upper = aggregate.mean_slope + aggregate.standard_error
+                    axis.axvspan(lower, upper, color=visual.success, alpha=visual.fill_alpha, zorder=0)
+                    axis.hlines(aggregate_y, lower, upper, color=visual.success, lw=2.0)
+                    aggregate_label = "covariance-weighted mean ±1 SE"
+                else:
+                    aggregate_label = "descriptive aggregate · uncertainty unavailable"
+                axis.plot(
+                    [aggregate.mean_slope],
+                    [aggregate_y],
+                    marker="D",
+                    linestyle="None",
+                    markersize=8,
+                    color=visual.success if aggregate.standard_error is not None else visual.warning,
+                    markeredgecolor=visual.text,
+                    label=aggregate_label,
+                )
+            y_labels = [f"spot {spot.spot_id}" for spot in spots] + ["aggregate"]
+            axis.set_yticks(list(y_positions) + [aggregate_y], y_labels)
+            axis.axvline(0.0, color=visual.text, linestyle="--", lw=0.9, label="zero slope reference")
+            axis.set_xlabel(f"Slope ({CM_INV} / V)")
+            axis.set_title(
+                _slope_peak_label(region_result, aggregate.candidate_id, aggregate.component_id),
+                fontsize=visual.subtitle_size,
+            )
+            sd_text = "unavailable" if aggregate.between_spot_sd is None else f"{aggregate.between_spot_sd:.4g} {CM_INV}/V"
+            axis.text(
+                0.02,
+                0.98,
+                f"valid/total: {aggregate.valid_spot_count}/{aggregate.total_spot_count}\n"
+                f"method: {aggregate.method}\nbetween-spot SD (observed): {sd_text}\n"
+                f"status: {aggregate.status}"
+                + (
+                    "\nbars: ±1 SE, local-linear correlated covariance\nmean SE excludes between-spot variability"
+                    if aggregate.standard_error is not None
+                    else ""
+                )
+                + (f"\n{aggregate.uncertainty_unavailable_reason}" if aggregate.uncertainty_unavailable_reason else ""),
+                transform=axis.transAxes,
+                va="top",
+                fontsize=7.5,
+                color=visual.text,
+                bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background, "edgecolor": visual.edge, "alpha": 0.92},
+            )
+            axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            _legend_unique(axis, fontsize=visual.legend_fontsize)
+            legend = axis.get_legend()
+            if legend is not None:
+                legend.set_loc("upper center")
+                legend.set_bbox_to_anchor((0.5, -0.13))
+        for axis in axes.flat[len(aggregates) :]:
+            axis.set_axis_off()
+        figure.suptitle(
+            "Spot slopes and covariance-weighted mean (±1 SE)",
+            fontsize=visual.title_size,
+            color=visual.text,
+            weight="semibold",
+        )
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def build_representative_fit_residual_figure(
+    region_result: RegionAnalysisResult,
+    fit: FitResult | None,
+    *,
+    style: VisualStyle | None = None,
+    intensity_units: str | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    figure, (fit_axis, residual_axis) = _subplots(
+        2,
+        1,
+        figsize=(8.4, 6.1),
+        gridspec_kw={"height_ratios": (3.0, 1.15)},
+        sharex=True,
+        constrained_layout=True,
+    )
+    try:
+        curve = None if fit is None else _fit_curve_xy(fit)
+        if fit is None or not fit.success or curve is None:
+            fit_axis.set_axis_off()
+            residual_axis.set_axis_off()
+            fit_axis.text(0.5, 0.5, "No eligible representative fit", ha="center", va="center", transform=fit_axis.transAxes)
+        else:
+            x_values, observed, fitted = curve
+            residual = observed - fitted
+            fit_axis.plot(x_values, observed, color=visual.text, lw=1.0, marker=".", markevery=max(1, len(x_values) // 30), label="observed")
+            fit_axis.plot(x_values, fitted, color=visual.accent, lw=visual.line_width, label="total fit")
+            for component_index, component in enumerate(fit.components):
+                fit_axis.plot(x_values, component_curve(fit, component, x_values),
+                              lw=1.15, **component_style(component_index))
+            rmse = float(np.sqrt(np.mean(residual ** 2)))
+            errors = [_center_standard_error(component) for component in fit.components]
+            uncertainty = ("center SE available" if all(value is not None for value in errors)
+                           else "center SE unavailable for one or more peaks")
+            fit_axis.set_title(
+                f"Spot {_fit_spot_identity(fit)} · {fit.voltage:g} V · RMSE {rmse:.3g}\n"
+                f"Converged · {uncertainty}", fontsize=9, loc="left",
+            )
+            residual_axis.plot(x_values, residual, color=visual.accent_alt, lw=1.1, marker=".", markevery=max(1, len(x_values) // 30), label="residual")
+            residual_axis.axhline(0.0, color=visual.text, linestyle="--", lw=0.9, label="zero residual")
+            fit_axis.set_ylabel(_with_intensity_units("Intensity", intensity_units))
+            residual_axis.set_ylabel(_with_intensity_units("Residual", intensity_units))
+            residual_axis.set_xlabel(f"Raman shift ({CM_INV})")
+            for axis in (fit_axis, residual_axis):
+                axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+                _legend_unique(axis, fontsize=visual.legend_fontsize)
+            details = []
+            for index, (component, error) in enumerate(zip(fit.components, errors)):
+                uncertainty_text = "SE unavailable" if error is None else f"±{error:.3g} (1 SE)"
+                details.append(f"P{index + 1}: {component.center_cm1:.2f} {uncertainty_text}; "
+                               f"FWHM {component.fwhm_cm1:.2f} {CM_INV}")
+            detail_lines = ["   |   ".join(details[index:index + 2])
+                            for index in range(0, len(details), 2)]
+            if fit.fit_strategy == "global_voltage_set":
+                detail_lines.append("Shared shape across voltage; centers fitted independently; trends use GLS when eligible.")
+            detail_lines.append("Peak height is not area. SE is a local-linear approximation; unavailable SE is not zero.")
+            if fit.model_family == "asymmetric_pseudo_voigt":
+                detail_lines.append("Asymmetric pseudo-Voigt is an empirical shape model.")
+            footer_height = min(0.30, 0.027 * len(detail_lines) + 0.025)
+            figure.get_layout_engine().set(rect=(0, footer_height, 1, 1 - footer_height))
+            figure.text(0.09, 0.018, "\n".join(detail_lines), fontsize=7.2, color=visual.muted_text)
+        figure.suptitle(f"{_compact_display_label(region_result.region.region_id, 48)} · fit quality", fontsize=visual.title_size, color=visual.text, weight="semibold")
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+def _gallery_region_results(result: AnalysisResult) -> tuple[RegionAnalysisResult, ...]:
+    by_id = {region.region.region_id: region for region in result.region_results}
+    if result.plan is None:
+        return tuple(sorted(by_id.values(), key=lambda item: item.region.region_id))
+    ordered = tuple(
+        by_id.pop(selected.region_id)
+        for selected in result.plan.selected_regions
+        if selected.region_id in by_id
+    )
+    return ordered + tuple(sorted(by_id.values(), key=lambda item: item.region.region_id))
+
+
+def _gallery_choice_id(region_result: RegionAnalysisResult) -> str:
+    choice = region_result.final_decision.choice
+    return f"{choice.family}_{choice.component_count}"
+
+
+def _gallery_representative_rows(
+    region_result: RegionAnalysisResult,
+) -> tuple[tuple[str, int, float, str, str, FitResult], ...]:
+    expected_choice_id = _gallery_choice_id(region_result)
+    recommendation = region_result.recommendation
+    assessment_hash = recommendation.assessment_input_sha256
+    final_provenances = region_result.final_fit_provenance
+    if final_provenances:
+        final_hashes = {item.assessment_input_sha256 for item in final_provenances}
+        if len(final_hashes) != 1:
+            return ()
+        assessment_hash = next(iter(final_hashes))
+    assessment = next(
+        (
+            item
+            for item in recommendation.assessments
+            if item.choice == region_result.final_decision.choice
+            and item.eligible
+            and item.fit_status == "fit_success"
+        ),
+        None,
+    )
+    if assessment is None or assessment_hash is None:
+        return ()
+
+    matrices = {
+        matrix.matrix_id: matrix
+        for matrix in region_result.voltage_matrices
+        if matrix.status == "global_eligible"
+    }
+    rows: list[tuple[str, int, float, str, str, FitResult]] = []
+    fits_by_record: dict[tuple[str, str], list[FitResult]] = defaultdict(list)
+    for fit in region_result.fits:
+        fits_by_record[(fit.global_fit_id, fit.filepath)].append(fit)
+    for provenance in final_provenances or assessment.matrix_fit_provenance:
+        if (
+            provenance.choice_id != expected_choice_id
+            or provenance.fit_status != "fit_success"
+            or not provenance.used_all_active_native_points
+            or provenance.assessment_input_sha256 != assessment_hash
+        ):
+            continue
+        matrix = matrices.get(provenance.matrix_id)
+        if matrix is None:
+            continue
+        if final_provenances and provenance.matrix_input_sha256 != matrix.matrix_input_sha256:
+            continue
+        matrix_rows = {
+            row.record_id: (index, row)
+            for index, row in enumerate(matrix.rows)
+        }
+        for _matrix_id, _spot_id, voltage_hex, record_id in provenance.objective_row_ids:
+            row_data = matrix_rows.get(record_id)
+            if row_data is None:
+                continue
+            row_index, matrix_row = row_data
+            active_count = int(np.count_nonzero(matrix.active_mask[row_index]))
+            if active_count < 1:
+                continue
+            matching = tuple(
+                fit
+                for fit in fits_by_record[(provenance.matrix_id, record_id)]
+                if fit.success
+                and fit.fit_strategy == "global_voltage_set"
+                and fit.global_fit_id == provenance.matrix_id
+                and fit.filepath == record_id
+                and fit.is_voltage_applied
+                and np.isfinite(fit.voltage)
+                and float(np.float64(fit.voltage)).hex() == voltage_hex
+                and _fit_curve_xy(fit) is not None
+            )
+            if len(matching) != 1:
+                continue
+            rows.append(
+                (
+                    provenance.matrix_id,
+                    active_count,
+                    float.fromhex(voltage_hex),
+                    matrix_row.canonical_filepath,
+                    matrix_row.record_id,
+                    matching[0],
+                )
+            )
+    if not rows:
+        return ()
+
+    return tuple(rows)
+
+
+def _select_representative_rows(rows, *, spot_id=None, voltage=None, mode="default") -> FitResult | None:
+    if mode not in ("default", "worst_residual"):
+        raise ValueError("Representative mode must be default or worst_residual.")
+    rows = [row for row in rows if (spot_id is None or _fit_spot_identity(row[-1]) == spot_id)
+            and (voltage is None or row[2] == voltage)]
+    if not rows:
+        return None
+    if mode == "worst_residual":
+        return max(rows, key=lambda row: (
+            float(np.sqrt(np.mean((_fit_curve_xy(row[-1])[1] - _fit_curve_xy(row[-1])[2]) ** 2))),
+            row[3], row[4],
+        ))[-1]
+    active_by_matrix: dict[str, int] = defaultdict(int)
+    for matrix_id, active_count, _voltage, _path, _record_id, _fit in rows:
+        active_by_matrix[matrix_id] += active_count
+    selected_matrix_id = min(
+        active_by_matrix,
+        key=lambda matrix_id: (-active_by_matrix[matrix_id], matrix_id),
+    )
+    candidates = [row for row in rows if row[0] == selected_matrix_id]
+    distinct_voltages = sorted({row[2] for row in candidates})
+    median_voltage = float(np.median(np.asarray(distinct_voltages, dtype=float)))
+    selected = min(
+        candidates,
+        key=lambda row: (abs(row[2] - median_voltage), row[2], row[3], row[4]),
+    )
+    return selected[-1]
+
+
+
+def _gallery_representative_fit(region_result: RegionAnalysisResult) -> tuple[FitResult | None, str | None]:
+    fit = _select_representative_rows(_gallery_representative_rows(region_result))
+    return fit, None if fit is not None else "no_eligible_representative_fit"
+
+
+
+def _display_representative_rows(region: RegionAnalysisResult):
+    rows = _gallery_representative_rows(region)
+    if rows or region.voltage_matrices or region.final_fit_provenance:
+        return rows
+    fits = [fit for fit in region.fits if fit.success and _fit_curve_xy(fit) is not None]
+    if not fits or any(fit.fit_strategy != "individual" for fit in fits):
+        return ()
+    return tuple((region.region.region_id, len(_fit_curve_xy(fit)[0]), float(fit.voltage),
+                  fit.filepath, fit.filepath, fit) for fit in fits if np.isfinite(fit.voltage))
+
+def representative_fit(result: AnalysisResult, *, region_id: str | None = None,
+                       spot_id: str | None = None, voltage: float | None = None,
+                       mode: str = "default") -> FitResult | None:
+    """Share final-fit eligibility and explicit legacy individual-fit selection across UIs."""
+    for region in _gallery_region_results(result):
+        if region_id is not None and region.region.region_id != region_id:
+            continue
+        selected = _select_representative_rows(_display_representative_rows(region),
+                                              spot_id=spot_id, voltage=voltage, mode=mode)
+        if selected is not None:
+            return selected
+    return None
+
+
+def _joint_component_indices(result: AnalysisResult) -> Mapping[tuple[str, str], int]:
+    """Keep colors stable across filtering, fit order and regional ID collisions."""
+    identities = sorted({(region.region.region_id, component.component_id)
+                         for region in result.region_results for fit in region.fits
+                         for component in fit.components})
+    return {identity: index for index, identity in enumerate(identities)}
+
+
+def _joint_eligible_fits(result: AnalysisResult) -> Mapping[str, tuple[FitResult, ...]]:
+    """Use existing provenance gates, including the explicit legacy fallback."""
+    return {
+        region.region.region_id: tuple(row[-1] for row in _display_representative_rows(region))
+        if region.recommendation.status != "no_eligible_model" else ()
+        for region in _gallery_region_results(result)
+    }
+
+
+def _available_joint_figure_names(result: AnalysisResult) -> tuple[str, ...]:
+    eligible = _joint_eligible_fits(result)
+    if len(eligible) < 2:
+        return ()
+    names = []
+    common = set.intersection(*({fit.filepath for fit in fits} for fits in eligible.values()))
+    if any(all(sum(fit.filepath == path for fit in fits) == 1
+               for fits in eligible.values()) for path in common):
+        names.append("joint-component-overlay")
+    if sum(any(fit.is_voltage_applied and np.isfinite(fit.voltage)
+               and any(np.isfinite(component.center_cm1) for component in fit.components)
+               for fit in fits) for fits in eligible.values()) >= 2:
+        names.append("joint-center-voltage")
+    return tuple(names)
+
+
+@_serialized_matplotlib
+def build_joint_component_overlay_figure(
+    result: AnalysisResult, *, spot_id: str | None = None,
+    voltage: float | None = None, style: VisualStyle | None = None,
+) -> Figure:
+    """Compose stored regional alternatives for one common record, never sum them."""
+    eligible = {
+        region_id: tuple(fit for fit in fits
+                         if (spot_id is None or _fit_spot_identity(fit) == spot_id)
+                         and (voltage is None or fit.voltage == voltage))
+        for region_id, fits in _joint_eligible_fits(result).items()
+    }
+    common = set.intersection(*({fit.filepath for fit in fits} for fits in eligible.values())) if eligible else set()
+    # Ambiguous duplicate fits are not a license to choose different regional records.
+    common = {path for path in common
+              if all(sum(fit.filepath == path for fit in fits) == 1 for fits in eligible.values())}
+    figure, axis = _subplots(figsize=(9.0, 5.0))
+    visual = _scientific_style(style)
+    if not common:
+        figure.set_gid("unavailable:no_common_eligible_record")
+        axis.set_axis_off()
+        axis.text(0.5, 0.5, "Joint overlay unavailable: no common eligible record\n"
+                  "after spot and voltage filtering.", ha="center", va="center",
+                  transform=axis.transAxes, color=visual.text)
+        _style_scientific_figure(figure, visual)
+        return figure
+    rows = tuple(row for region in _gallery_region_results(result)
+                 for row in _display_representative_rows(region) if row[-1].filepath in common)
+    selected = _select_representative_rows(rows, spot_id=spot_id, voltage=voltage)
+    assert selected is not None  # The common set contains eligible rows after these filters.
+    figure.set_gid(selected.filepath)
+    indices = _joint_component_indices(result)
+    for region_id, fits in eligible.items():
+        fit = next(fit for fit in fits if fit.filepath == selected.filepath)
+        aligned = _fit_curve_xy(fit)
+        assert aligned is not None  # Eligibility requires native aligned arrays.
+        x, observed, total = aligned
+        # Each regional artist terminates at NaN, including overlapping alternatives.
+        segmented_x = np.append(x, np.nan)
+        axis.plot(segmented_x, np.append(observed, np.nan), color=visual.text,
+                  linewidth=1, label=f"{region_id}/observed", gid=f"{region_id}/observed")
+        axis.plot(segmented_x, np.append(total, np.nan), color=visual.error,
+                  linewidth=visual.line_width, label=f"{region_id}/total", gid=f"{region_id}/total")
+        for component in fit.components:
+            index = indices[(region_id, component.component_id)]
+            identity = f"{region_id}/{component.component_id}"
+            axis.plot(x, component_curve(fit, component, x), label=identity, gid=identity,
+                      color=COMPONENT_COLORS[index % len(COMPONENT_COLORS)],
+                      linestyle=COMPONENT_LINESTYLES[index % len(COMPONENT_LINESTYLES)])
+    axis.set(xlabel=f"Raman shift ({CM_INV})", ylabel=intensity_axis_label(result),
+             title=f"{Path(selected.filepath).name} · fitted regions only\n"
+             "Regional predictions are alternatives, not additive")
+    _legend_unique(axis, fontsize=visual.legend_fontsize)
+    _style_scientific_figure(figure, visual)
+    figure.tight_layout()
+    return figure
+
+
+@_serialized_matplotlib
+def build_joint_center_voltage_figure(
+    result: AnalysisResult, *, spot_id: str | None = None, style: VisualStyle | None = None,
+) -> Figure:
+    """Compare absolute native centers with available SE; replicate points stay unjoined."""
+    indices = _joint_component_indices(result)
+    series: dict[tuple[str, str], list[tuple[float, float, float | None]]] = defaultdict(list)
+    for region_id, fits in _joint_eligible_fits(result).items():
+        for fit in fits:
+            if not fit.is_voltage_applied or not np.isfinite(fit.voltage):
+                continue
+            if spot_id is not None and _fit_spot_identity(fit) != spot_id:
+                continue
+            for component in fit.components:
+                if np.isfinite(component.center_cm1):
+                    series[(region_id, component.component_id)].append(
+                        (fit.voltage, component.center_cm1, _center_standard_error(component)))
+    figure, axis = _subplots(figsize=(9.0, 5.0))
+    visual = _scientific_style(style)
+    for key, observations in sorted(series.items()):
+        voltages, centers, errors = zip(*observations)
+        color = COMPONENT_COLORS[indices[key] % len(COMPONENT_COLORS)]
+        identity = "/".join(key)
+        axis.plot(voltages, centers, marker="o", linestyle="None", color=color,
+                  label=identity, gid=identity)
+        _errorbar_available(axis, np.asarray(voltages), np.asarray(centers), errors, color=color)
+    axis.set(xlabel="Voltage (V)", ylabel=f"Peak center ({CM_INV})")
+    if not series:
+        figure.set_gid("unavailable:no_eligible_centers")
+        axis.text(0.5, 0.5, "No eligible applied-voltage centers", ha="center",
+                  transform=axis.transAxes, color=visual.text)
+    _legend_unique(axis, fontsize=visual.legend_fontsize)
+    _style_scientific_figure(figure, visual)
+    figure.tight_layout()
+    return figure
+
+
+def _close_gallery_figures(*collections: dict[object, Figure]) -> None:
+    closed: set[int] = set()
+    for collection in collections:
+        for figure in collection.values():
+            if id(figure) not in closed:
+                plt.close(figure)
+                closed.add(id(figure))
+
+
+def _draw_no_eligible_status_panel(axis: Axes) -> None:
+    axis.set_axis_off()
+    axis.set_title("No eligible model")
+    axis.text(
+        0.5,
+        0.5,
+        "STATUS PANEL\nRevise peak boundaries and assess again.",
+        transform=axis.transAxes,
+        ha="center",
+        va="center",
+        color="#334155",
+    )
+
+
+def _build_no_eligible_status_figure() -> Figure:
+    figure, axis = _subplots(figsize=(7.2, 3.6))
+    try:
+        _draw_no_eligible_status_panel(axis)
+        figure.subplots_adjust(left=0.06, right=0.94, top=0.82, bottom=0.16)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+def _build_empty_gallery_status_figure(figure_name: str) -> Figure:
+    figure, axis = _subplots(figsize=(7.2, 3.6))
+    try:
+        axis.set_axis_off()
+        axis.set_title(figure_name.replace("-", " ").title())
+        axis.text(
+            0.5,
+            0.5,
+            "No selected regions are available.\nSelect compatible peak candidates before global fitting.",
+            transform=axis.transAxes,
+            ha="center",
+            va="center",
+            color="#334155",
+        )
+        figure.subplots_adjust(left=0.06, right=0.94, top=0.82, bottom=0.16)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def build_analysis_gallery_result(
+    result: AnalysisResult,
+    *,
+    max_fit_figures: int | None = None,
+    cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None,
+) -> GalleryBuildResult:
+    if max_fit_figures is not None:
+        max_fit_figures = int(max_fit_figures)
+        if max_fit_figures < 0:
+            raise ValueError("max_fit_figures must be non-negative or None.")
+    if max_figures is not None:
+        max_figures = int(max_figures)
+    figures: dict[tuple[str, str], Figure] = {}
+    manifest: list[GalleryManifestEntry] = []
+    omissions: list[GalleryOmission] = []
+    try:
+        regions = _gallery_region_results(result)
+        joint_names = _available_joint_figure_names(result)
+        if not regions:
+            region_id = "gallery"
+            for figure_name in MANDATORY_GALLERY_FIGURE_NAMES:
+                _cancel(cancel_check)
+                figures[(region_id, figure_name)] = _build_empty_gallery_status_figure(figure_name)
+                manifest.append(GalleryManifestEntry(region_id, figure_name, True, True))
+                _cancel(cancel_check)
+            for figure_name in OPTIONAL_GALLERY_FIGURE_NAMES:
+                if figure_name in JOINT_GALLERY_FIGURE_NAMES:
+                    continue
+                owner = region_id
+                manifest.append(GalleryManifestEntry(owner, figure_name, False, False))
+                omissions.append(GalleryOmission(owner, figure_name, "no_selected_regions", False))
+            return GalleryBuildResult(
+                status="empty",
+                figures=figures,
+                ordered_manifest=tuple(manifest),
+                omissions=tuple(omissions),
+            )
+        required = len(MANDATORY_GALLERY_FIGURE_NAMES) * len(regions)
+        if max_figures is not None and max_figures < required:
+            for region in regions:
+                for figure_name in MANDATORY_GALLERY_FIGURE_NAMES + OPTIONAL_GALLERY_FIGURE_NAMES:
+                    if figure_name in JOINT_GALLERY_FIGURE_NAMES:
+                        continue
+                    mandatory = figure_name in MANDATORY_GALLERY_FIGURE_NAMES
+                    manifest.append(GalleryManifestEntry(region.region.region_id, figure_name, mandatory, False))
+                    omissions.append(GalleryOmission(region.region.region_id, figure_name, "gallery_budget_insufficient", mandatory))
+            for name in joint_names:
+                manifest.append(GalleryManifestEntry("all-regions", name, False, False))
+                omissions.append(GalleryOmission("all-regions", name, "gallery_budget_insufficient", False))
+            return GalleryBuildResult("gallery_budget_insufficient", {}, tuple(manifest), tuple(omissions))
+
+        mandatory: dict[tuple[str, str], Figure] = {}
+        for region in regions:
+            for figure_name, builder in (
+                ("voltage-matrix-qc", build_voltage_matrix_qc_figure),
+                ("global-model-evidence", build_global_model_evidence_figure),
+                ("spot-slope-small-multiples", build_spot_slope_small_multiples_figure),
+                ("aggregate-slope-forest", build_aggregate_slope_forest_figure),
+            ):
+                _cancel(cancel_check)
+                mandatory[(region.region.region_id, figure_name)] = (
+                    _build_no_eligible_status_figure()
+                    if region.recommendation.status == "no_eligible_model"
+                    else builder(region)
+                )
+                _cancel(cancel_check)
+
+        remaining = None if max_figures is None else max_figures - required
+        representatives: dict[str, Figure] = {}
+        overviews: dict[str, Figure] = {}
+        representative_omissions: dict[str, str] = {}
+        voltage_groups = group_voltage_fits(result, global_only=True, cancel_check=cancel_check)
+        for region in regions:
+            if region.recommendation.status == "no_eligible_model":
+                representative_omissions[region.region.region_id] = "no_eligible_model"
+                continue
+            fit, reason = _gallery_representative_fit(region)
+            if fit is None:
+                representative_omissions[region.region.region_id] = reason or "no_eligible_representative_fit"
+                continue
+            if remaining is not None and remaining <= 0:
+                representative_omissions[region.region.region_id] = "gallery_figure_budget_exhausted"
+                continue
+            if max_fit_figures is not None and len(representatives) >= max_fit_figures:
+                representative_omissions[region.region.region_id] = "max_fit_figures_reached"
+                continue
+            _cancel(cancel_check)
+            representatives[region.region.region_id] = build_representative_fit_residual_figure(
+                region, fit, intensity_units=_result_intensity_units(result),
+            )
+            _cancel(cancel_check)
+            if remaining is not None:
+                remaining -= 1
+
+        for region in regions:
+            if region.recommendation.status == "no_eligible_model":
+                continue
+            if remaining is not None and remaining <= 0:
+                break
+            region_id = region.region.region_id
+            _cancel(cancel_check)
+            overview_candidates = build_staged_global_fit_voltage_figures(
+                result,
+                cancel_check=cancel_check,
+                max_figures=1,
+                region_ids=(region_id,),
+                _grouped_fits=voltage_groups,
+            )
+            matching_keys = sorted(
+                key for key in overview_candidates if key[0] == region_id and key[1].startswith("global-fit-voltage-set")
+            )
+            if not matching_keys:
+                _close_gallery_figures(overview_candidates)
+                continue
+            key = matching_keys[0]
+            overviews[region_id] = overview_candidates.pop(key)
+            _close_gallery_figures(overview_candidates)
+            _cancel(cancel_check)
+            if remaining is not None:
+                remaining -= 1
+
+        overview_omissions: dict[str, str] = {}
+        for region in regions:
+            region_id = region.region.region_id
+            if region_id not in overviews:
+                overview_omissions[region_id] = (
+                    "no_eligible_model"
+                    if region.recommendation.status == "no_eligible_model"
+                    else "gallery_figure_budget_exhausted"
+                    if remaining is not None and remaining <= 0
+                    else "no_eligible_global_fit_voltage_set"
+                )
+
+        for region in regions:
+            region_id = region.region.region_id
+            for figure_name in MANDATORY_GALLERY_FIGURE_NAMES:
+                key = (region_id, figure_name)
+                figures[key] = mandatory.pop(key)
+                manifest.append(GalleryManifestEntry(region_id, figure_name, True, True))
+            representative = representatives.get(region_id)
+            if representative is None:
+                manifest.append(GalleryManifestEntry(region_id, "representative-fit-residual", False, False))
+                omissions.append(GalleryOmission(region_id, "representative-fit-residual", representative_omissions[region_id], False))
+            else:
+                figures[(region_id, "representative-fit-residual")] = representative
+                manifest.append(GalleryManifestEntry(region_id, "representative-fit-residual", False, True))
+            overview = overviews.pop(region_id, None)
+            if overview is not None:
+                figures[(region_id, "global-fit-voltage-set")] = overview
+                manifest.append(GalleryManifestEntry(region_id, "global-fit-voltage-set", False, True))
+            else:
+                manifest.append(GalleryManifestEntry(region_id, "global-fit-voltage-set", False, False))
+                omissions.append(GalleryOmission(region_id, "global-fit-voltage-set", overview_omissions[region_id], False))
+        for name, builder in (
+            ("joint-component-overlay", build_joint_component_overlay_figure),
+            ("joint-center-voltage", build_joint_center_voltage_figure),
+        ):
+            if name not in joint_names:
+                continue
+            available = remaining is None or remaining > 0
+            fit_budget = name != "joint-component-overlay" or max_fit_figures is None or len(representatives) < max_fit_figures
+            rendered = available and fit_budget
+            manifest.append(GalleryManifestEntry("all-regions", name, False, rendered))
+            if rendered:
+                _cancel(cancel_check)
+                figures[("all-regions", name)] = builder(result)
+                _cancel(cancel_check)
+                if remaining is not None:
+                    remaining -= 1
+            else:
+                reason = "gallery_figure_budget_exhausted" if not available else "max_fit_figures_reached"
+                omissions.append(GalleryOmission("all-regions", name, reason, False))
+        _close_gallery_figures(mandatory, overviews)
+        return GalleryBuildResult("complete", figures, tuple(manifest), tuple(omissions))
+    except BaseException as exc:
+        _close_gallery_figures(
+            figures,
+            locals().get("mandatory", {}),
+            locals().get("representatives", {}),
+            locals().get("overviews", {}),
+        )
+        status = (
+            "cancelled"
+            if isinstance(exc, CancelledError)
+            or isinstance(exc, RuntimeError) and "cancelled" in str(exc).lower()
+            else "failed"
+        )
+        return GalleryBuildResult(status, {}, (), ())
+
+
+@_serialized_matplotlib_iterator
+def iter_analysis_gallery_figures(
+    result: AnalysisResult,
+    *,
+    existing_figures: Mapping[tuple[str, str], Figure] | None = None,
+    cancel_check: Callable[[], object] | None = None,
+):
+    _require_resolved_result(result)
+    existing = {} if existing_figures is None else existing_figures
+    produced = set()
+    regions = _gallery_region_results(result)
+    voltage_groups = group_voltage_fits(result, global_only=True, cancel_check=cancel_check)
+
+    def selected_figure(key, builder):
+        _cancel(cancel_check)
+        produced.add(key)
+        if key in existing:
+            return existing[key]
+        with MATPLOTLIB_LOCK, headless_figures():
+            return builder()
+
+    if not regions:
+        for name in MANDATORY_GALLERY_FIGURE_NAMES:
+            key = ("gallery", name)
+            yield key, selected_figure(key, lambda: _build_empty_gallery_status_figure(name))
+    for region in regions:
+        region_id = region.region.region_id
+        no_eligible = region.recommendation.status == "no_eligible_model"
+        for name, builder in (
+            ("voltage-matrix-qc", build_voltage_matrix_qc_figure),
+            ("global-model-evidence", build_global_model_evidence_figure),
+            ("spot-slope-small-multiples", build_spot_slope_small_multiples_figure),
+            ("aggregate-slope-forest", build_aggregate_slope_forest_figure),
+        ):
+            key = (region_id, name)
+            yield key, selected_figure(key, lambda: (
+                _build_no_eligible_status_figure() if no_eligible else builder(region)))
+        representative, _reason = _gallery_representative_fit(region)
+        representative_key = (region_id, "representative-fit-residual")
+        if representative_key in existing or representative is not None and not no_eligible:
+            yield representative_key, selected_figure(representative_key, lambda: (
+                build_representative_fit_residual_figure(
+                    region, representative, intensity_units=_result_intensity_units(result))))
+        overview_key = (region_id, "global-fit-voltage-set")
+        if overview_key in existing:
+            yield overview_key, selected_figure(overview_key, lambda: None)
+        elif representative is not None and not no_eligible:
+            _cancel(cancel_check)
+            with MATPLOTLIB_LOCK, headless_figures():
+                overview = build_staged_global_fit_voltage_figures(
+                    result, cancel_check=cancel_check, max_figures=1,
+                    region_ids=(region_id,), _grouped_fits=voltage_groups,
+                )
+            if overview:
+                produced.add(overview_key)
+                figure = next(iter(overview.values()))
+                overview.clear()
+                yield overview_key, figure
+                del figure
+    joint_names = _available_joint_figure_names(result)
+    if joint_names:
+        for name, builder in (
+            ("joint-component-overlay", build_joint_component_overlay_figure),
+            ("joint-center-voltage", build_joint_center_voltage_figure),
+        ):
+            if name not in joint_names:
+                continue
+            key = ("all-regions", name)
+            yield key, selected_figure(key, lambda: builder(result))
+    for key in sorted(set(existing) - produced):
+        if key[0] == "all-regions" and key[1] in JOINT_GALLERY_FIGURE_NAMES and key[1] not in joint_names:
+            continue
+        _cancel(cancel_check)
+        yield key, existing[key]
+
+
+@_serialized_matplotlib
+def build_region_scientific_figures(
+    region_result: RegionAnalysisResult,
+    *,
+    style: VisualStyle | None = None,
+    cancel_check: Callable[[], object] | None = None,
+) -> dict[tuple[str, str], Figure]:
+    region_id = region_result.region.region_id
+    figures: dict[tuple[str, str], Figure] = {}
+    builders = (
+        ("voltage-matrix-qc", build_voltage_matrix_qc_figure),
+        ("global-model-evidence", build_global_model_evidence_figure),
+        ("spot-slope-small-multiples", build_spot_slope_small_multiples_figure),
+        ("aggregate-slope-forest", build_aggregate_slope_forest_figure),
+    )
+    try:
+        for figure_name, builder in builders:
+            _cancel(cancel_check)
+            figure = (
+                _build_no_eligible_status_figure()
+                if region_result.recommendation.status == "no_eligible_model"
+                else builder(region_result, style=style)
+            )
+            figures[(region_id, figure_name)] = figure
+            _cancel(cancel_check)
+        return figures
+    except BaseException:
+        for figure in figures.values():
+            plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def plot_raw_spectra_summary(
+    records: list[SpectralRecord],
+    *,
+    title: str = "Raw spectra",
+) -> Figure:
+    figure, axis = _subplots(figsize=(8.0, 4.5))
+    for record in records:
+        axis.plot(record.wavenumbers, record.intensities, alpha=0.5, lw=0.8)
+    axis.set_title(title)
+    axis.set_xlabel(f"Raman shift ({CM_INV})")
+    axis.set_ylabel("Intensity")
+    figure.tight_layout()
+    return figure
+
+
+@_serialized_matplotlib
+def build_analysis_gallery_figures(
+    result: AnalysisResult,
+    *,
+    max_fit_figures: int | None = None,
+    cancel_check: Callable[[], object] | None = None,
+    max_figures: int | None = None,
+) -> dict[object, Figure]:
+    return dict(
+        build_analysis_gallery_result(
+            result,
+            max_fit_figures=max_fit_figures,
+            cancel_check=cancel_check,
+            max_figures=max_figures,
+        ).figures
+    )
+
+
+def plot_analysis_dashboard(result: AnalysisResult, **_: object) -> dict[object, Figure]:
+    return build_analysis_gallery_figures(result)

@@ -1,0 +1,1416 @@
+"""Tk widgets and visual system for the staged SERS desktop workflow."""
+
+from __future__ import annotations
+
+import tkinter as tk
+from dataclasses import dataclass
+from tkinter import ttk
+from typing import Any, Callable
+
+from .state import (
+    NOT_RECORDED_TEXT,
+    SOURCE_CONDITION_FIELDS,
+    GuiState,
+)
+
+
+COLORS = {
+    "canvas": "#F2F0E9",
+    "surface": "#FBFAF6",
+    "surface_alt": "#E9EEE9",
+    "ink": "#173034",
+    "muted": "#647477",
+    "border": "#C8D0C8",
+    "header": "#123638",
+    "header_muted": "#B9CECB",
+    "accent": "#087F78",
+    "accent_dark": "#075F5B",
+    "accent_soft": "#D6EAE6",
+    "signal": "#E4A13A",
+    "danger": "#A9473F",
+    "danger_soft": "#F4DEDA",
+    "danger_hover": "#E9C7C1",
+    "white": "#FFFFFF",
+    "disabled": "#A6AFAC",
+    "header_accent": "#7ED7CF",
+    "trace_grid": "#2B5556",
+    "trace_grid_dark": "#20494A",
+    "trace_line": "#65D7CE",
+    "trace_muted": "#8BB2AF",
+}
+
+
+def _is_compact_width(width: int) -> bool:
+    return width < 820
+
+
+def reveal_focused_widget(widget: tk.Misc, viewport: tk.Canvas, content: tk.Misc) -> None:
+    if widget.focus_get() is not widget:
+        return
+    ancestor = widget
+    while ancestor is not None and ancestor is not content:
+        ancestor = getattr(ancestor, "master", None)
+    if ancestor is None:
+        return
+    top = widget.winfo_rooty() - viewport.winfo_rooty()
+    bottom = top + widget.winfo_height()
+    height = viewport.winfo_height()
+    if top >= 0 and bottom <= height:
+        return
+    content_height = max(content.winfo_height(), 1)
+    delta = top if top < 0 else bottom - height
+    viewport.yview_moveto((viewport.canvasy(0) + delta) / content_height)
+
+
+def _listbox_control_key(event: tk.Event[tk.Listbox], direction: int = 0) -> str | None:
+    if event.state & 0x0001:
+        return None
+    listbox = event.widget
+    if str(listbox.cget("state")) == "disabled" or not listbox.size():
+        return "break"
+    active = listbox.index(tk.ACTIVE)
+    if direction:
+        active = min(max(active + direction, 0), listbox.size() - 1)
+        listbox.activate(active)
+        listbox.see(active)
+    else:
+        listbox.tk.call("tk::ListboxBeginToggle", listbox._w, active)
+    return "break"
+
+
+@dataclass(slots=True)
+class HeaderWidgets:
+    frame: tk.Frame
+    status_label: tk.Label
+
+
+@dataclass(slots=True)
+class StageWidgets:
+    frame: tk.Frame
+    number_label: tk.Label
+    title_label: tk.Label
+    state_label: tk.Label
+
+
+@dataclass(slots=True)
+class WorkflowWidgets:
+    frame: tk.Frame
+    stages: tuple[StageWidgets, ...]
+    hint_label: tk.Label
+
+
+@dataclass(slots=True)
+class PathWidgets:
+    frame: ttk.LabelFrame
+    source_entry: ttk.Entry
+    browse_button: ttk.Button
+
+
+@dataclass(slots=True)
+class ControlsWidgets:
+    frame: ttk.Frame
+    candidate_buttons: ttk.Frame
+    candidate_listbox: tk.Listbox
+    candidate_hint_label: ttk.Label
+    merged_label: ttk.Label
+    merged_listbox: tk.Listbox
+    action_hint_label: ttk.Label
+    select_candidate_button: ttk.Button
+    deselect_candidate_button: ttk.Button
+    merge_candidate_button: ttk.Button
+    clear_merge_button: ttk.Button
+    discover_button: ttk.Button
+    select_button: ttk.Button
+    assess_button: ttk.Button
+    widen_button: ttk.Button
+    decide_button: ttk.Button
+    run_button: ttk.Button
+    export_button: ttk.Button
+    cancel_button: ttk.Button
+    advanced_frame: ttk.Frame
+    advanced_apply_button: ttk.Button
+    advanced_focus_controls: tuple[tk.Misc, ...] = ()
+
+
+@dataclass(slots=True)
+class OptionsWidgets:
+    frame: ttk.Frame
+    analysis_host: ttk.Frame
+    controls_host: ttk.Frame
+    setup_canvas: tk.Canvas
+    workspace_notebook: ttk.Notebook
+    analysis_type_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
+    mode_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
+    decision_region_combo: ttk.Combobox
+    decision_choice_check_frame: ttk.Frame
+    intake_frame: ttk.Frame
+    profile_import_button: ttk.Button
+    plan_import_button: ttk.Button
+    loaded_plan_chip: ttk.Label
+    source_qc_host: ttk.Frame
+    source_admission_listbox: tk.Listbox
+    source_admission_xscroll: ttk.Scrollbar
+    source_condition_labels: dict[str, ttk.Label]
+    source_conflict_label: ttk.Label
+    source_missing_label: ttk.Label
+    spot_cohort_combo: ttk.Combobox
+    spot_listbox: tk.Listbox
+    spot_controls: tuple[tk.Misc, ...]
+    setup_focus_controls: tuple[tk.Misc, ...] = ()
+
+
+@dataclass(slots=True)
+class FooterWidgets:
+    frame: ttk.Frame
+    status_dot: ttk.Label
+    error_label: ttk.Label
+
+
+def configure_app_style(root: tk.Misc) -> ttk.Style:
+    """Apply the local scientific-console visual system."""
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+
+    root.configure(background=COLORS["canvas"])
+    root.option_add("*Font", ("Bahnschrift", 10))
+    root.option_add("*TCombobox*Listbox.font", ("Bahnschrift", 10))
+
+    style.configure(".", font=("Bahnschrift", 10))
+    style.configure("Canvas.TFrame", background=COLORS["canvas"])
+    style.configure("Card.TFrame", background=COLORS["surface"])
+    style.configure(
+        "Card.TLabelframe",
+        background=COLORS["surface"],
+        bordercolor=COLORS["border"],
+        borderwidth=1,
+        relief="solid",
+        padding=(10, 8),
+    )
+    style.configure(
+        "Card.TLabelframe.Label",
+        background=COLORS["surface"],
+        foreground=COLORS["accent_dark"],
+        font=("Bahnschrift SemiCondensed", 9, "bold"),
+    )
+    style.configure(
+        "Title.TLabel",
+        background=COLORS["surface"],
+        foreground=COLORS["ink"],
+        font=("Georgia", 14, "bold"),
+    )
+    style.configure(
+        "Label.TLabel",
+        background=COLORS["surface"],
+        foreground=COLORS["ink"],
+        font=("Bahnschrift", 9, "bold"),
+    )
+    style.configure(
+        "Body.TLabel",
+        background=COLORS["surface"],
+        foreground=COLORS["ink"],
+    )
+    style.configure(
+        "Muted.TLabel",
+        background=COLORS["surface"],
+        foreground=COLORS["muted"],
+        font=("Bahnschrift", 9),
+    )
+    style.configure(
+        "CanvasMuted.TLabel",
+        background=COLORS["canvas"],
+        foreground=COLORS["muted"],
+        font=("Bahnschrift", 9),
+    )
+    style.configure(
+        "Chip.TLabel",
+        background=COLORS["accent_soft"],
+        foreground=COLORS["accent_dark"],
+        font=("Cascadia Mono", 8, "bold"),
+        padding=(8, 4),
+    )
+    style.configure(
+        "Evidence.TLabel",
+        background=COLORS["surface_alt"],
+        foreground=COLORS["ink"],
+        font=("Cascadia Mono", 8),
+        padding=(12, 10),
+    )
+    style.configure(
+        "Evidence.TNotebook",
+        background=COLORS["canvas"],
+        borderwidth=0,
+        tabmargins=(0, 0, 0, 0),
+    )
+    style.configure(
+        "Evidence.TNotebook.Tab",
+        background=COLORS["surface_alt"],
+        foreground=COLORS["muted"],
+        font=("Bahnschrift", 9, "bold"),
+        padding=(14, 7),
+    )
+    style.map(
+        "Evidence.TNotebook.Tab",
+        background=[
+            ("selected", COLORS["surface"]),
+            ("active", COLORS["accent_soft"]),
+        ],
+        foreground=[
+            ("selected", COLORS["accent_dark"]),
+            ("active", COLORS["ink"]),
+        ],
+    )
+    style.configure(
+        "Footer.TFrame",
+        background=COLORS["header"],
+    )
+    style.configure(
+        "Footer.TLabel",
+        background=COLORS["header"],
+        foreground=COLORS["white"],
+        font=("Bahnschrift", 9, "bold"),
+    )
+    style.configure(
+        "FooterMuted.TLabel",
+        background=COLORS["header"],
+        foreground=COLORS["header_muted"],
+        font=("Bahnschrift", 8),
+    )
+    style.configure(
+        "TEntry",
+        fieldbackground=COLORS["white"],
+        foreground=COLORS["ink"],
+        bordercolor=COLORS["border"],
+        lightcolor=COLORS["border"],
+        darkcolor=COLORS["border"],
+        padding=(9, 7),
+    )
+    style.map(
+        "TEntry",
+        bordercolor=[("focus", COLORS["accent"])],
+        lightcolor=[("focus", COLORS["accent"])],
+        darkcolor=[("focus", COLORS["accent"])],
+    )
+    style.configure(
+        "TCombobox",
+        fieldbackground=COLORS["white"],
+        background=COLORS["white"],
+        foreground=COLORS["ink"],
+        arrowcolor=COLORS["accent_dark"],
+        bordercolor=COLORS["border"],
+        padding=(8, 6),
+    )
+    style.map(
+        "TCombobox",
+        bordercolor=[("focus", COLORS["accent"])],
+        fieldbackground=[("readonly", COLORS["white"]), ("disabled", COLORS["surface_alt"])],
+        foreground=[("disabled", COLORS["disabled"])],
+    )
+    style.configure(
+        "Choice.TRadiobutton",
+        background=COLORS["surface"],
+        foreground=COLORS["ink"],
+        padding=(0, 4),
+    )
+    style.map(
+        "Choice.TRadiobutton",
+        foreground=[("selected", COLORS["accent_dark"]), ("focus", COLORS["accent_dark"])],
+        indicatorcolor=[("selected", COLORS["accent"]), ("!selected", COLORS["white"])],
+        background=[("active", COLORS["surface"])],
+    )
+
+    button_base = {
+        "font": ("Bahnschrift", 9, "bold"),
+        "borderwidth": 1,
+        "focuscolor": COLORS["signal"],
+    }
+    style.configure(
+        "Secondary.TButton",
+        **button_base,
+        background=COLORS["surface"],
+        foreground=COLORS["ink"],
+        bordercolor=COLORS["border"],
+        padding=(9, 5),
+    )
+    style.map(
+        "Secondary.TButton",
+        background=[("active", COLORS["surface_alt"]), ("disabled", COLORS["surface_alt"])],
+        foreground=[("disabled", COLORS["disabled"])],
+    )
+    style.configure(
+        "Quiet.TButton",
+        **button_base,
+        background=COLORS["surface_alt"],
+        foreground=COLORS["ink"],
+        bordercolor=COLORS["surface_alt"],
+        padding=(9, 6),
+    )
+    style.map(
+        "Quiet.TButton",
+        background=[("active", COLORS["accent_soft"]), ("disabled", COLORS["surface_alt"])],
+        foreground=[("disabled", COLORS["disabled"])],
+    )
+    style.configure(
+        "Primary.TButton",
+        **button_base,
+        background=COLORS["accent"],
+        foreground=COLORS["white"],
+        bordercolor=COLORS["accent"],
+        padding=(10, 6),
+    )
+    style.map(
+        "Primary.TButton",
+        background=[("active", COLORS["accent_dark"]), ("disabled", COLORS["surface_alt"])],
+        foreground=[("disabled", COLORS["disabled"])],
+        bordercolor=[("focus", COLORS["signal"]), ("disabled", COLORS["border"])],
+    )
+    style.configure(
+        "Danger.TButton",
+        **button_base,
+        background=COLORS["danger_soft"],
+        foreground=COLORS["danger"],
+        bordercolor=COLORS["danger_soft"],
+        padding=(9, 5),
+    )
+    style.map(
+        "Danger.TButton",
+        background=[
+            ("active", COLORS["danger_hover"]),
+            ("disabled", COLORS["surface_alt"]),
+        ],
+        foreground=[("disabled", COLORS["disabled"])],
+    )
+    return style
+
+
+def build_header(parent: ttk.Frame, state: GuiState) -> HeaderWidgets:
+    frame = tk.Frame(parent, background=COLORS["header"], height=48)
+    frame.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+    frame.grid_propagate(False)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(0, weight=1)
+    title = tk.Label(
+        frame, text="SERS Lab Console", background=COLORS["header"],
+        foreground=COLORS["white"], font=("Georgia", 17, "bold"), anchor="w",
+    )
+    title.grid(row=0, column=0, sticky="ew", padx=12, pady=7)
+    status_label = tk.Label(
+        frame, textvariable=state.status_var, background=COLORS["accent"],
+        foreground=COLORS["white"], font=("Bahnschrift", 9, "bold"),
+        padx=8, pady=4, wraplength=460,
+    )
+    status_label.grid(row=0, column=1, sticky="e", padx=(4, 12))
+    frame.bind(
+        "<Configure>",
+        lambda event: status_label.configure(wraplength=max(130, event.width // 2)),
+        add="+",
+    )
+    return HeaderWidgets(frame=frame, status_label=status_label)
+
+
+def build_workflow_frame(parent: ttk.Frame) -> WorkflowWidgets:
+    frame = tk.Frame(
+        parent,
+        background=COLORS["surface"],
+        highlightbackground=COLORS["border"],
+        highlightthickness=1,
+    )
+    frame.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+    frame.columnconfigure(0, weight=1)
+
+    rail = tk.Frame(frame, background=COLORS["surface"])
+    rail.grid(row=0, column=0, sticky="ew", padx=8, pady=(5, 4))
+    stage_specs = (
+        ("01", "DISCOVER"),
+        ("02", "SELECT"),
+        ("03", "ASSESS"),
+        ("04", "DECIDE"),
+        ("05", "RUN"),
+    )
+    stages: list[StageWidgets] = []
+    stage_text_frames: list[tk.Frame] = []
+    for column, (number, title) in enumerate(stage_specs):
+        rail.columnconfigure(column, weight=1)
+        stage = tk.Frame(rail, background=COLORS["surface"])
+        stage.grid(row=0, column=column, sticky="ew", padx=5)
+        number_label = tk.Label(
+            stage,
+            text=number,
+            width=4,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["muted"],
+            font=("Cascadia Mono", 8, "bold"),
+            padx=3,
+            pady=4,
+            relief="solid",
+            borderwidth=1,
+        )
+        number_label.pack(side="left")
+        text = tk.Frame(stage, background=COLORS["surface"])
+        text.pack(side="left", padx=(8, 0))
+        title_label = tk.Label(
+            text,
+            text=title,
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Bahnschrift SemiCondensed", 9, "bold"),
+        )
+        title_label.pack(anchor="w")
+        state_label = tk.Label(
+            text,
+            text="LOCKED",
+            background=COLORS["surface"],
+            foreground=COLORS["disabled"],
+            font=("Cascadia Mono", 7, "bold"),
+        )
+        state_label.pack(anchor="w")
+        stages.append(StageWidgets(stage, number_label, title_label, state_label))
+        stage_text_frames.append(text)
+
+    hint_label = tk.Label(
+        frame,
+        text="Choose a spectra folder to begin.",
+        background=COLORS["surface_alt"],
+        foreground=COLORS["ink"],
+        font=("Bahnschrift", 9),
+        anchor="w",
+        padx=18,
+        pady=3,
+    )
+    hint_label.grid(row=1, column=0, sticky="ew")
+
+    responsive_workflow = {"compact": False}
+
+    def layout_workflow(event: tk.Event[tk.Frame]) -> None:
+        compact = _is_compact_width(event.width)
+        hint_label.configure(wraplength=max(220, event.width - 36))
+        if responsive_workflow["compact"] == compact:
+            return
+        responsive_workflow["compact"] = compact
+        rail.grid_configure(
+            padx=4 if compact else 8,
+            pady=(4, 3),
+        )
+        for stage, text in zip(stages, stage_text_frames, strict=True):
+            stage.frame.grid_configure(padx=1 if compact else 5)
+            stage.number_label.pack_forget()
+            text.pack_forget()
+            if compact:
+                stage.number_label.configure(width=3, padx=1, pady=2)
+                stage.number_label.pack(side="left")
+                text.pack(side="left", padx=(3, 0))
+                stage.title_label.configure(font=("Bahnschrift SemiCondensed", 7, "bold"))
+                stage.state_label.configure(font=("Cascadia Mono", 6, "bold"))
+            else:
+                stage.number_label.configure(width=4, padx=3, pady=4)
+                stage.number_label.pack(side="left")
+                text.pack(side="left", padx=(8, 0))
+                stage.title_label.configure(font=("Bahnschrift SemiCondensed", 9, "bold"))
+                stage.state_label.configure(font=("Cascadia Mono", 7, "bold"))
+
+    frame.bind("<Configure>", layout_workflow, add="+")
+    return WorkflowWidgets(frame=frame, stages=tuple(stages), hint_label=hint_label)
+
+
+def build_paths_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> PathWidgets:
+    frame = ttk.LabelFrame(parent, text="  SOURCE DATA  ", style="Card.TLabelframe")
+    frame.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+    frame.columnconfigure(1, weight=1)
+    folder_label = ttk.Label(frame, text="Spectra folder", style="Label.TLabel")
+    folder_label.grid(
+        row=0, column=0, sticky="w", padx=(0, 12)
+    )
+    source_entry = ttk.Entry(frame, textvariable=state.base_dir_var)
+    source_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+    browse_button = ttk.Button(
+        frame,
+        text="Choose folder…",
+        command=handlers.browse_source,
+        style="Secondary.TButton",
+    )
+    browse_button.grid(row=0, column=2, sticky="e")
+    source_hint = ttk.Label(
+        frame,
+        text="Use one folder per analysis session. Changing it invalidates unpublished results safely.",
+        style="Muted.TLabel",
+    )
+    source_hint.grid_remove()
+
+    responsive_paths = {"compact": False}
+
+    def layout_paths(event: tk.Event[ttk.LabelFrame]) -> None:
+        compact = _is_compact_width(event.width)
+        source_hint.configure(wraplength=max(220, event.width - 28))
+        if responsive_paths["compact"] == compact:
+            return
+        responsive_paths["compact"] = compact
+        folder_label.grid_forget()
+        source_entry.grid_forget()
+        browse_button.grid_forget()
+        source_hint.grid_forget()
+        if compact:
+            frame.columnconfigure(0, weight=1)
+            frame.columnconfigure(1, weight=0)
+            frame.columnconfigure(2, weight=0)
+            folder_label.grid(row=0, column=0, columnspan=2, sticky="w")
+            source_entry.grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=(3, 0))
+            browse_button.grid(row=1, column=1, sticky="e", pady=(3, 0))
+            source_hint.grid_remove()
+        else:
+            frame.columnconfigure(0, weight=0)
+            frame.columnconfigure(1, weight=1)
+            folder_label.grid(row=0, column=0, sticky="w", padx=(0, 12))
+            source_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+            browse_button.grid(row=0, column=2, sticky="e")
+            source_hint.grid_remove()
+
+    frame.bind("<Configure>", layout_paths, add="+")
+    return PathWidgets(
+        frame=frame,
+        source_entry=source_entry,
+        browse_button=browse_button,
+    )
+
+
+def build_options_frame(
+    parent: ttk.Frame,
+    state: GuiState,
+    handlers: Any,
+) -> OptionsWidgets:
+    frame = ttk.Frame(parent, style="Canvas.TFrame")
+    frame.grid(row=3, column=0, sticky="nsew", pady=(0, 8))
+    frame.columnconfigure(0, weight=7, uniform="workspace")
+    frame.columnconfigure(1, weight=13, uniform="workspace")
+    frame.rowconfigure(0, weight=1)
+
+    setup_shell = ttk.Frame(frame, style="Card.TFrame")
+    setup_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+    setup_shell.columnconfigure(0, weight=1)
+    setup_shell.rowconfigure(0, weight=1)
+    setup_canvas = tk.Canvas(
+        setup_shell, background=COLORS["surface"], highlightthickness=0,
+        width=1, height=280, takefocus=False,
+    )
+    setup_canvas.grid(row=0, column=0, sticky="nsew")
+    setup_scrollbar = ttk.Scrollbar(setup_shell, command=setup_canvas.yview)
+    setup_scrollbar.grid(row=0, column=1, sticky="ns")
+    setup_canvas.configure(yscrollcommand=setup_scrollbar.set)
+    setup_content = ttk.Frame(setup_canvas, style="Card.TFrame")
+    setup_content.columnconfigure(0, weight=1)
+    setup_window = setup_canvas.create_window((0, 0), window=setup_content, anchor="nw")
+    setup = ttk.LabelFrame(setup_content, text="  ANALYSIS SETUP  ", style="Card.TLabelframe")
+    setup.grid(row=0, column=0, sticky="ew")
+    setup.columnconfigure(0, weight=1)
+    setup.columnconfigure(1, weight=1)
+    controls_host = ttk.Frame(setup_content, style="Card.TFrame")
+    controls_host.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+    controls_host.columnconfigure(0, weight=1)
+    setup_content.bind(
+        "<Configure>",
+        lambda _event: setup_canvas.configure(scrollregion=setup_canvas.bbox("all")),
+        add="+",
+    )
+    setup_canvas.bind(
+        "<Configure>",
+        lambda event: setup_canvas.itemconfigure(setup_window, width=max(1, event.width)),
+        add="+",
+    )
+
+    def in_setup(widget: tk.Misc) -> bool:
+        while widget is not None:
+            if widget is setup_content:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def scroll_setup(event: tk.Event[tk.Misc]) -> str | None:
+        if not in_setup(event.widget):
+            return None
+        setup_canvas.yview_scroll(-int(event.delta / 120), "units")
+        return "break"
+
+    def reveal_setup_focus(event: tk.Event[tk.Misc]) -> None:
+        reveal_focused_widget(event.widget, setup_canvas, setup_content)
+
+    frame.winfo_toplevel().bind("<MouseWheel>", scroll_setup, add="+")
+    frame.winfo_toplevel().bind("<FocusIn>", reveal_setup_focus, add="+")
+
+    ttk.Label(setup, text="Analysis path", style="Label.TLabel").grid(
+        row=0, column=0, columnspan=2, sticky="w"
+    )
+    nir_button = ttk.Radiobutton(
+        setup,
+        text="NIR / Raman",
+        variable=state.analysis_type_var,
+        value="nir",
+        style="Choice.TRadiobutton",
+    )
+    nir_button.grid(row=1, column=0, sticky="w", pady=(2, 8))
+    uvvis_button = ttk.Radiobutton(
+        setup,
+        text="UV–Vis review",
+        variable=state.analysis_type_var,
+        value="uvvis",
+        style="Choice.TRadiobutton",
+    )
+    uvvis_button.grid(row=1, column=1, sticky="w", pady=(2, 8))
+
+    ttk.Label(setup, text="Control level", style="Label.TLabel").grid(
+        row=2, column=0, columnspan=2, sticky="w"
+    )
+    guided_button = ttk.Radiobutton(
+        setup,
+        text="Guided",
+        variable=state.ui_mode_var,
+        value="basic",
+        style="Choice.TRadiobutton",
+    )
+    guided_button.grid(row=3, column=0, sticky="w", pady=(2, 8))
+    advanced_button = ttk.Radiobutton(
+        setup,
+        text="Advanced",
+        variable=state.ui_mode_var,
+        value="advanced",
+        style="Choice.TRadiobutton",
+    )
+    advanced_button.grid(row=3, column=1, sticky="w", pady=(2, 8))
+
+    chips = ttk.Frame(setup, style="Card.TFrame")
+    chips.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+    profile_chip = ttk.Label(
+        chips,
+        textvariable=state.workflow.profile_display_var,
+        style="Chip.TLabel",
+    )
+    profile_chip.pack(side="left", padx=(0, 6))
+    draft_chip = ttk.Label(
+        chips,
+        textvariable=state.workflow.draft_status_var,
+        style="Chip.TLabel",
+    )
+    draft_chip.pack(side="left")
+
+    intake_frame = ttk.Frame(setup, style="Card.TFrame")
+    intake_frame.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+    intake_frame.columnconfigure(0, weight=1)
+    intake_frame.columnconfigure(1, weight=1)
+    profile_import_button = ttk.Button(
+        intake_frame,
+        text="Load profile…",
+        command=handlers.load_acquisition_profile,
+        style="Quiet.TButton",
+    )
+    profile_import_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+    plan_import_button = ttk.Button(
+        intake_frame,
+        text="Load plan…",
+        command=handlers.load_analysis_plan,
+        style="Quiet.TButton",
+    )
+    plan_import_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+    loaded_plan_chip = ttk.Label(
+        intake_frame,
+        textvariable=state.workflow.loaded_plan_var,
+        style="Chip.TLabel",
+        anchor="w",
+    )
+    loaded_plan_chip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+
+    manual_bounds_label = ttk.Label(
+        setup,
+        text="Manual region override (cm⁻¹) · optional · e.g. 2210, 2250",
+        style="Label.TLabel",
+        justify="left",
+    )
+    manual_bounds_label.grid(row=6, column=0, columnspan=2, sticky="w")
+    manual_bounds_entry = ttk.Entry(setup, textvariable=state.workflow.manual_bounds_var)
+    manual_bounds_entry.grid(
+        row=7, column=0, columnspan=2, sticky="ew", pady=(3, 3)
+    )
+
+    responsive_setup = {"stacked": False}
+
+    def layout_setup_details(event: tk.Event[ttk.LabelFrame]) -> None:
+        available = max(180, event.width - 24)
+        manual_bounds_label.configure(wraplength=available)
+        stacked = event.width < 360
+        if responsive_setup["stacked"] == stacked:
+            return
+        responsive_setup["stacked"] = stacked
+        profile_chip.pack_forget()
+        draft_chip.pack_forget()
+        if stacked:
+            profile_chip.pack(anchor="w", padx=(0, 6), pady=(0, 3))
+            draft_chip.pack(anchor="w")
+        else:
+            profile_chip.pack(side="left", padx=(0, 6))
+            draft_chip.pack(side="left")
+
+    setup.bind("<Configure>", layout_setup_details, add="+")
+
+    workspace_notebook = ttk.Notebook(frame, style="Evidence.TNotebook")
+    workspace_notebook.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+    analysis_host = ttk.Frame(workspace_notebook, style="Card.TFrame")
+    analysis_host.columnconfigure(0, weight=1)
+    analysis_host.rowconfigure(0, weight=1)
+    decision_host = ttk.Frame(workspace_notebook, style="Card.TFrame")
+    decision_host.columnconfigure(0, weight=1)
+    decision_host.rowconfigure(0, weight=1)
+    source_qc_host = ttk.Frame(workspace_notebook, style="Card.TFrame")
+    source_qc_host.columnconfigure(0, weight=1)
+    source_qc_host.rowconfigure(0, weight=1)
+    workspace_notebook.add(analysis_host, text="Analysis evidence")
+    workspace_notebook.add(decision_host, text="Decision record")
+    workspace_notebook.add(source_qc_host, text="Source & QC")
+
+    source_qc = ttk.LabelFrame(
+        source_qc_host,
+        text="  05 / SOURCE & QC  ",
+        style="Card.TLabelframe",
+    )
+    source_qc.grid(row=0, column=0, sticky="nsew")
+    source_qc.columnconfigure(0, weight=1)
+    source_qc.columnconfigure(1, weight=2)
+    source_qc.rowconfigure(2, weight=1)
+    ttk.Label(
+        source_qc,
+        textvariable=state.workflow.source_qc_summary_var,
+        style="Muted.TLabel",
+        wraplength=620,
+        justify="left",
+    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+    ttk.Label(source_qc, text="ADMITTED SOURCES", style="Label.TLabel").grid(
+        row=1, column=0, columnspan=2, sticky="w"
+    )
+    admission_frame = tk.Frame(
+        source_qc,
+        background=COLORS["border"],
+        padx=1,
+        pady=1,
+    )
+    admission_frame.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(3, 8))
+    admission_frame.columnconfigure(0, weight=1)
+    admission_frame.rowconfigure(0, weight=1)
+    source_admission_listbox = tk.Listbox(
+        admission_frame,
+        selectmode=tk.SINGLE,
+        exportselection=False,
+        height=5,
+        background=COLORS["white"],
+        foreground=COLORS["ink"],
+        selectbackground=COLORS["accent"],
+        selectforeground=COLORS["white"],
+        disabledforeground=COLORS["disabled"],
+        font=("Cascadia Mono", 8),
+        borderwidth=0,
+        highlightthickness=0,
+        activestyle="dotbox",
+        takefocus=True,
+    )
+    source_admission_listbox.grid(row=0, column=0, sticky="nsew")
+    admission_scrollbar = ttk.Scrollbar(
+        admission_frame,
+        orient="vertical",
+        command=source_admission_listbox.yview,
+    )
+    admission_scrollbar.grid(row=0, column=1, sticky="ns")
+    admission_xscrollbar = ttk.Scrollbar(
+        admission_frame,
+        orient="horizontal",
+        command=source_admission_listbox.xview,
+    )
+    admission_xscrollbar.grid(row=1, column=0, sticky="ew")
+    source_admission_listbox.configure(
+        yscrollcommand=admission_scrollbar.set,
+        xscrollcommand=admission_xscrollbar.set,
+    )
+
+    ttk.Label(source_qc, text="ACQUISITION CONDITIONS", style="Label.TLabel").grid(
+        row=3, column=0, columnspan=2, sticky="w", pady=(0, 3)
+    )
+    source_condition_labels: dict[str, ttk.Label] = {}
+    for index, (field, label_text) in enumerate(SOURCE_CONDITION_FIELDS):
+        ttk.Label(source_qc, text=label_text, style="Body.TLabel").grid(
+            row=4 + index, column=0, sticky="w", pady=1
+        )
+        value_label = ttk.Label(
+            source_qc,
+            text=NOT_RECORDED_TEXT,
+            style="Evidence.TLabel",
+            anchor="w",
+            padding=(8, 2),
+        )
+        value_label.grid(row=4 + index, column=1, sticky="ew", pady=1)
+        source_condition_labels[field] = value_label
+    conditions_end = 4 + len(SOURCE_CONDITION_FIELDS)
+    source_conflict_label = ttk.Label(
+        source_qc,
+        text="",
+        style="Muted.TLabel",
+        wraplength=620,
+        justify="left",
+    )
+    source_conflict_label.grid(
+        row=conditions_end, column=0, columnspan=2, sticky="w", pady=(8, 0)
+    )
+    source_missing_label = ttk.Label(
+        source_qc,
+        text="",
+        style="Muted.TLabel",
+        wraplength=620,
+        justify="left",
+    )
+    source_missing_label.grid(
+        row=conditions_end + 1, column=0, columnspan=2, sticky="w", pady=(2, 0)
+    )
+    source_qc.bind(
+        "<Configure>",
+        lambda event: [
+            widget.configure(wraplength=max(200, event.width - 28))
+            for widget in (source_conflict_label, source_missing_label)
+        ],
+        add="+",
+    )
+
+    spots = ttk.LabelFrame(setup_content, text="  RAW SPOT COMBINATION  ", style="Card.TLabelframe")
+    spots.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+    spots.columnconfigure(0, weight=1)
+    load_spots_button = ttk.Button(spots, text="Load spots", command=handlers.load_spots)
+    load_spots_button.grid(row=0, column=0, sticky="ew")
+    ttk.Label(spots, text="Cohort / parent folder (one experiment)", style="Muted.TLabel").grid(row=1, column=0, sticky="w")
+    spot_cohort_combo = ttk.Combobox(spots, textvariable=state.workflow.spot_cohort_var, state="readonly")
+    spot_cohort_combo.grid(row=2, column=0, sticky="ew")
+    spot_cohort_combo.bind("<<ComboboxSelected>>", handlers._refresh_spot_list)
+    spot_listbox = tk.Listbox(spots, selectmode=tk.EXTENDED, exportselection=False, height=5)
+    spot_listbox.grid(row=3, column=0, sticky="ew")
+    spot_listbox.bind("<<ListboxSelect>>", handlers._on_spot_selection)
+    spot_listbox.bind("<Control-Up>", lambda event: _listbox_control_key(event, -1))
+    spot_listbox.bind("<Control-Down>", lambda event: _listbox_control_key(event, 1))
+    spot_listbox.bind("<Control-space>", _listbox_control_key)
+    spot_xscroll = ttk.Scrollbar(spots, orient="horizontal", command=spot_listbox.xview)
+    spot_xscroll.grid(row=4, column=0, sticky="ew")
+    spot_listbox.configure(xscrollcommand=spot_xscroll.set)
+    spot_modes = ttk.Frame(spots)
+    spot_modes.grid(row=5, column=0, sticky="ew")
+    spot_controls = [load_spots_button, spot_listbox]
+    for mode in ("sum", "mean"):
+        radio = ttk.Radiobutton(spot_modes, text=mode.title(), variable=state.workflow.spot_mode_var, value=mode)
+        radio.pack(side="left")
+        spot_controls.append(radio)
+    for index, (label, callback) in enumerate((
+        ("Combine", handlers.combine_selected_spots),
+        ("Clear", handlers.clear_spot_combination),
+        ("Preview selected combination", handlers.preview_spot_combination),
+        ("Preview raw full-total sum", handlers.preview_total_spot_sum),
+        ("Export raw full-total sum...", handlers.save_total_spot_sum),
+    )):
+        button = ttk.Button(spots, text=label, command=callback)
+        button.grid(row=6 + index, column=0, sticky="ew", pady=2)
+        spot_controls.append(button)
+    ttk.Label(spots, textvariable=state.workflow.spot_status_var, wraplength=320, style="Muted.TLabel").grid(row=11, column=0, sticky="ew")
+
+    decision = ttk.LabelFrame(
+        decision_host,
+        text="  04 / DECISION RECORD  ",
+        style="Card.TLabelframe",
+    )
+    decision.grid(row=0, column=0, sticky="nsew")
+    decision.columnconfigure(0, weight=2)
+    decision.columnconfigure(1, weight=3)
+
+    ttk.Label(decision, text="Region", style="Label.TLabel").grid(
+        row=0, column=0, sticky="w", padx=(0, 8)
+    )
+    ttk.Label(decision, text="Selected model", style="Label.TLabel").grid(
+        row=0, column=1, sticky="w"
+    )
+    decision_region_combo = ttk.Combobox(
+        decision,
+        textvariable=state.workflow.decision_region_var,
+        state="readonly",
+        width=20,
+    )
+    decision_region_combo.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(3, 8))
+    ttk.Label(
+        decision,
+        textvariable=state.workflow.decision_choice_var,
+        style="Chip.TLabel",
+        anchor="w",
+    ).grid(row=1, column=1, sticky="ew", pady=(3, 8))
+    ttk.Label(
+        decision,
+        text="Fitting model",
+        style="Label.TLabel",
+    ).grid(
+        row=2, column=0, columnspan=2, sticky="w"
+    )
+    decision_choice_check_frame = ttk.Frame(decision, style="Surface.TFrame")
+    decision_choice_check_frame.grid(
+        row=3, column=0, columnspan=2, sticky="ew", pady=(3, 8)
+    )
+    ttk.Label(decision, text="MODEL EVIDENCE", style="Label.TLabel").grid(
+        row=4, column=0, columnspan=2, sticky="w"
+    )
+    ttk.Label(
+        decision,
+        textvariable=state.workflow.decision_evidence_var,
+        style="Body.TLabel",
+        padding=(8, 4),
+        wraplength=650,
+        justify="left",
+        anchor="nw",
+    ).grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(4, 0))
+    decision.rowconfigure(5, weight=1)
+
+    responsive_options = {"compact": False}
+
+    def layout_options(event: tk.Event[ttk.Frame]) -> None:
+        compact = _is_compact_width(event.width)
+        if responsive_options["compact"] == compact:
+            return
+        responsive_options["compact"] = compact
+        setup_shell.grid_forget()
+        workspace_notebook.grid_forget()
+        if compact:
+            frame.columnconfigure(0, weight=1, uniform="")
+            frame.columnconfigure(1, weight=0, uniform="")
+            frame.rowconfigure(0, weight=0)
+            frame.rowconfigure(1, weight=1)
+            setup_shell.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+            workspace_notebook.grid(row=1, column=0, sticky="nsew")
+        else:
+            frame.columnconfigure(0, weight=7, uniform="workspace")
+            frame.columnconfigure(1, weight=13, uniform="workspace")
+            frame.rowconfigure(0, weight=1)
+            frame.rowconfigure(1, weight=0)
+            setup_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+            workspace_notebook.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+
+    frame.bind("<Configure>", layout_options, add="+")
+    return OptionsWidgets(
+        frame=frame,
+        analysis_host=analysis_host,
+        controls_host=controls_host,
+        setup_canvas=setup_canvas,
+        workspace_notebook=workspace_notebook,
+        analysis_type_buttons=(nir_button, uvvis_button),
+        mode_buttons=(guided_button, advanced_button),
+        decision_region_combo=decision_region_combo,
+        decision_choice_check_frame=decision_choice_check_frame,
+        intake_frame=intake_frame,
+        profile_import_button=profile_import_button,
+        plan_import_button=plan_import_button,
+        loaded_plan_chip=loaded_plan_chip,
+        source_qc_host=source_qc_host,
+        source_admission_listbox=source_admission_listbox,
+        source_admission_xscroll=admission_xscrollbar,
+        source_condition_labels=source_condition_labels,
+        source_conflict_label=source_conflict_label,
+        source_missing_label=source_missing_label,
+        spot_cohort_combo=spot_cohort_combo,
+        spot_listbox=spot_listbox,
+        spot_controls=tuple(spot_controls),
+        setup_focus_controls=(
+            profile_import_button,
+            plan_import_button,
+            manual_bounds_entry,
+            spot_cohort_combo,
+            *spot_controls,
+        ),
+    )
+
+
+def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> ControlsWidgets:
+    frame = ttk.Frame(parent, style="Canvas.TFrame")
+    frame.grid(row=4, column=0, sticky="nsew", pady=(0, 8))
+    frame.columnconfigure(0, weight=4, uniform="actions")
+    frame.columnconfigure(1, weight=6, uniform="actions")
+
+    advanced_frame = ttk.LabelFrame(
+        frame,
+        text="  ADVANCED PROFILE OVERRIDES  ",
+        style="Card.TLabelframe",
+    )
+    advanced_frame.grid(
+        row=0,
+        column=0,
+        columnspan=2,
+        sticky="ew",
+        pady=(0, 8),
+    )
+    advanced_frame.columnconfigure(0, weight=1)
+    advanced_entry = ttk.Entry(
+        advanced_frame,
+        textvariable=state.workflow.advanced_overrides_var,
+    )
+    advanced_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+    advanced_apply_button = ttk.Button(
+        advanced_frame,
+        text="Apply JSON profile",
+        command=handlers.apply_advanced_overrides,
+        style="Secondary.TButton",
+    )
+    advanced_apply_button.grid(row=0, column=1, sticky="e")
+    ttk.Label(
+        advanced_frame,
+        text="Only acquisition-profile fields are accepted. Applying changes invalidates the current draft.",
+        style="Muted.TLabel",
+    ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+    candidates = ttk.LabelFrame(
+        frame,
+        text="  02 / CANDIDATE REGIONS  ",
+        style="Card.TLabelframe",
+    )
+    candidates.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
+    candidates.columnconfigure(0, weight=1)
+    candidates.rowconfigure(1, weight=1)
+    ttk.Label(
+        candidates,
+        text="Review before including",
+        style="Title.TLabel",
+    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 7))
+
+    list_frame = tk.Frame(
+        candidates,
+        background=COLORS["border"],
+        padx=1,
+        pady=1,
+    )
+    list_frame.grid(row=1, column=0, columnspan=2, sticky="nsew")
+    list_frame.columnconfigure(0, weight=1)
+    list_frame.rowconfigure(0, weight=1)
+    candidate_listbox = tk.Listbox(
+        list_frame,
+        selectmode=tk.EXTENDED,
+        exportselection=False,
+        height=3,
+        background=COLORS["white"],
+        foreground=COLORS["ink"],
+        selectbackground=COLORS["accent"],
+        selectforeground=COLORS["white"],
+        disabledforeground=COLORS["disabled"],
+        font=("Cascadia Mono", 9),
+        borderwidth=0,
+        highlightthickness=0,
+        activestyle="dotbox",
+    )
+    candidate_listbox.grid(row=0, column=0, sticky="nsew")
+    candidate_listbox.bind("<Control-Up>", lambda event: _listbox_control_key(event, -1))
+    candidate_listbox.bind("<Control-Down>", lambda event: _listbox_control_key(event, 1))
+    candidate_listbox.bind("<Control-space>", _listbox_control_key)
+    scrollbar = ttk.Scrollbar(
+        list_frame,
+        orient="vertical",
+        command=candidate_listbox.yview,
+    )
+    scrollbar.grid(row=0, column=1, sticky="ns")
+    candidate_listbox.configure(yscrollcommand=scrollbar.set)
+
+    candidate_hint_label = ttk.Label(
+        candidates,
+        text="No candidates yet — use Discover spectra.",
+        style="Muted.TLabel",
+        wraplength=380,
+    )
+    candidate_hint_label.grid(
+        row=2,
+        column=0,
+        columnspan=2,
+        sticky="w",
+        pady=(6, 5),
+    )
+    candidates.bind(
+        "<Configure>",
+        lambda event: candidate_hint_label.configure(
+            wraplength=max(160, event.width - 28)
+        ),
+        add="+",
+    )
+    merged_label = ttk.Label(
+        candidates,
+        text="MULTI-PEAK GROUPS · select one to undo",
+        style="Label.TLabel",
+    )
+    merged_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(1, 3))
+    merged_listbox = tk.Listbox(
+        candidates,
+        selectmode=tk.SINGLE,
+        exportselection=False,
+        height=2,
+        background=COLORS["accent_soft"],
+        foreground=COLORS["ink"],
+        selectbackground=COLORS["accent_dark"],
+        selectforeground=COLORS["white"],
+        font=("Cascadia Mono", 8),
+        borderwidth=0,
+        highlightthickness=1,
+        highlightbackground=COLORS["border"],
+        activestyle="none",
+    )
+    merged_listbox.grid(
+        row=4,
+        column=0,
+        columnspan=2,
+        sticky="ew",
+        pady=(0, 5),
+    )
+    candidate_buttons = ttk.Frame(candidates, style="Card.TFrame")
+    candidate_buttons.grid(row=5, column=0, columnspan=2, sticky="ew")
+    for column in range(4):
+        candidate_buttons.columnconfigure(column, weight=1)
+    select_candidate_button = ttk.Button(
+        candidate_buttons,
+        text="Include",
+        command=lambda: handlers.select_candidates(candidate_listbox),
+        style="Quiet.TButton",
+    )
+    select_candidate_button.grid(row=0, column=0, sticky="ew", padx=(0, 2))
+    deselect_candidate_button = ttk.Button(
+        candidate_buttons,
+        text="Exclude",
+        command=lambda: handlers.deselect_candidates(candidate_listbox),
+        style="Quiet.TButton",
+    )
+    deselect_candidate_button.grid(row=0, column=1, sticky="ew", padx=2)
+    merge_candidate_button = ttk.Button(
+        candidate_buttons,
+        text="Group peaks",
+        command=lambda: handlers.merge_selected_candidates(candidate_listbox),
+        style="Quiet.TButton",
+    )
+    merge_candidate_button.grid(row=0, column=2, sticky="ew", padx=2)
+    clear_merge_button = ttk.Button(
+        candidate_buttons,
+        text="Unmerge",
+        command=lambda: handlers.unmerge_candidates(merged_listbox),
+        style="Quiet.TButton",
+    )
+    clear_merge_button.grid(row=0, column=3, sticky="ew", padx=(2, 0))
+
+    responsive_candidate_buttons = {"compact": False}
+
+    def layout_candidate_buttons(event: tk.Event[ttk.Frame]) -> None:
+        compact = event.width < 480
+        if responsive_candidate_buttons["compact"] == compact:
+            return
+        responsive_candidate_buttons["compact"] = compact
+        candidate_controls = (
+            select_candidate_button,
+            deselect_candidate_button,
+            merge_candidate_button,
+            clear_merge_button,
+        )
+        for button in candidate_controls:
+            button.grid_forget()
+        for index, button in enumerate(candidate_controls):
+            column = index % (2 if compact else 4)
+            button.grid(
+                row=index // (2 if compact else 4),
+                column=column,
+                sticky="ew",
+                padx=(0 if column == 0 else 3, 0),
+                pady=(0, 3) if compact else 0,
+            )
+
+    candidate_buttons.bind("<Configure>", layout_candidate_buttons, add="+")
+
+    actions = ttk.LabelFrame(
+        frame,
+        text="  GUIDED ACTIONS  ",
+        style="Card.TLabelframe",
+    )
+    actions.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
+    for column in range(3):
+        actions.columnconfigure(column, weight=1)
+    ttk.Label(actions, text="Continue from the highlighted step", style="Title.TLabel").grid(
+        row=0, column=0, columnspan=3, sticky="w"
+    )
+    action_hint_label = ttk.Label(
+        actions,
+        text="Discover candidate regions from the selected spectra folder.",
+        style="Muted.TLabel",
+        wraplength=620,
+    )
+    action_hint_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 9))
+
+    action_specs: tuple[tuple[str, Callable[[], Any]], ...] = (
+        ("1  Discover spectra", handlers.discover),
+        ("2  Confirm regions", handlers.select_regions),
+        ("3  Assess global models", handlers.assess),
+        ("Widen range & reassess", handlers.widen_and_reassess),
+        ("4  Save decision", handlers.save_decision),
+        ("5  Run final analysis", handlers.run_final),
+        ("Save resolved result…", handlers.save_export),
+    )
+    buttons: list[ttk.Button] = []
+    for index, (label, callback) in enumerate(action_specs):
+        button = ttk.Button(
+            actions,
+            text=label,
+            command=callback,
+            style="Secondary.TButton",
+        )
+        button.grid(
+            row=2 + index // 3,
+            column=index % 3,
+            sticky="ew",
+            padx=(0 if index % 3 == 0 else 4, 0),
+            pady=(0, 6),
+        )
+        buttons.append(button)
+    cancel_button = ttk.Button(
+        actions,
+        text="Cancel operation",
+        command=handlers.cancel,
+        style="Danger.TButton",
+    )
+
+    action_buttons = (*buttons, cancel_button)
+    responsive_columns = {"count": 0}
+
+    def layout_action_buttons(column_count: int) -> None:
+        if responsive_columns["count"] == column_count:
+            return
+        responsive_columns["count"] = column_count
+        for button in action_buttons:
+            button.grid_forget()
+        if column_count in {1, 2}:
+            if column_count == 1:
+                positions = tuple((2 + index, 0, 1) for index in range(8))
+            else:
+                positions = (
+                    (2, 0, 1),
+                    (2, 1, 1),
+                    (3, 0, 2),
+                    (4, 0, 1),
+                    (4, 1, 1),
+                    (5, 0, 2),
+                    (6, 0, 2),
+                    (7, 0, 2),
+                )
+            for button, (row, column, columnspan) in zip(
+                action_buttons, positions, strict=True
+            ):
+                button.grid(
+                    row=row,
+                    column=column,
+                    columnspan=columnspan,
+                    sticky="ew",
+                    padx=(0 if column == 0 else 4, 0),
+                    pady=(0, 5),
+                )
+            return
+        for index, button in enumerate(action_buttons):
+            column = index % column_count
+            button.grid(
+                row=2 + index // column_count,
+                column=column,
+                columnspan=1,
+                sticky="ew",
+                padx=(0 if column == 0 else 4, 0),
+                pady=(0, 6),
+            )
+
+    layout_action_buttons(3)
+    actions.bind(
+        "<Configure>",
+        lambda event: (
+            layout_action_buttons(
+                1 if event.width < 285 else 2 if event.width < 760 else 3
+            ),
+            action_hint_label.configure(wraplength=max(200, event.width - 28)),
+        ),
+        add="+",
+    )
+
+    responsive_controls = {"compact": False}
+
+    def layout_controls(event: tk.Event[ttk.Frame]) -> None:
+        compact = _is_compact_width(event.width)
+        if responsive_controls["compact"] == compact:
+            return
+        responsive_controls["compact"] = compact
+        candidates.grid_forget()
+        actions.grid_forget()
+        if compact:
+            frame.columnconfigure(0, weight=1, uniform="")
+            frame.columnconfigure(1, weight=0, uniform="")
+            candidates.grid(row=1, column=0, sticky="nsew", pady=(0, 5))
+            actions.grid(row=2, column=0, sticky="nsew")
+            candidate_listbox.configure(height=4)
+        else:
+            frame.columnconfigure(0, weight=4, uniform="actions")
+            frame.columnconfigure(1, weight=6, uniform="actions")
+            candidates.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
+            actions.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
+            candidate_listbox.configure(height=4)
+
+    frame.bind("<Configure>", layout_controls, add="+")
+
+    return ControlsWidgets(
+        frame=frame,
+        candidate_buttons=candidate_buttons,
+        candidate_listbox=candidate_listbox,
+        merged_label=merged_label,
+        merged_listbox=merged_listbox,
+        candidate_hint_label=candidate_hint_label,
+        action_hint_label=action_hint_label,
+        select_candidate_button=select_candidate_button,
+        deselect_candidate_button=deselect_candidate_button,
+        merge_candidate_button=merge_candidate_button,
+        clear_merge_button=clear_merge_button,
+        discover_button=buttons[0],
+        select_button=buttons[1],
+        assess_button=buttons[2],
+        widen_button=buttons[3],
+        decide_button=buttons[4],
+        run_button=buttons[5],
+        export_button=buttons[6],
+        cancel_button=cancel_button,
+        advanced_frame=advanced_frame,
+        advanced_apply_button=advanced_apply_button,
+        advanced_focus_controls=(advanced_entry, advanced_apply_button),
+    )
+
+
+def build_footer(parent: ttk.Frame, state: GuiState) -> FooterWidgets:
+    frame = ttk.Frame(parent, style="Footer.TFrame", padding=(14, 4))
+    frame.grid(row=5, column=0, sticky="ew")
+    frame.columnconfigure(2, weight=1)
+    status_dot = ttk.Label(frame, text="●", style="Footer.TLabel")
+    status_dot.grid(row=0, column=0, sticky="w", padx=(0, 6))
+    ttk.Label(frame, textvariable=state.status_var, style="Footer.TLabel").grid(
+        row=0, column=1, sticky="w"
+    )
+    error_label = ttk.Label(
+        frame,
+        textvariable=state.last_error_var,
+        style="FooterMuted.TLabel",
+    )
+    error_label.grid(row=0, column=2, sticky="e", padx=(14, 0))
+    footer_tagline = ttk.Label(
+        frame,
+        text="STAGED  /  REPRODUCIBLE  /  REVIEWABLE",
+        style="FooterMuted.TLabel",
+    )
+    footer_tagline.grid(row=0, column=3, sticky="e", padx=(14, 0))
+
+    responsive_footer = {"compact": False}
+
+    def layout_footer(event: tk.Event[ttk.Frame]) -> None:
+        compact = _is_compact_width(event.width)
+        if responsive_footer["compact"] == compact:
+            return
+        responsive_footer["compact"] = compact
+        if compact:
+            footer_tagline.grid_remove()
+            error_label.grid_remove()
+        else:
+            error_label.grid(row=0, column=2, sticky="e", padx=(14, 0))
+            footer_tagline.grid(row=0, column=3, sticky="e", padx=(14, 0))
+
+    frame.bind("<Configure>", layout_footer, add="+")
+    return FooterWidgets(frame=frame, status_dot=status_dot, error_label=error_label)

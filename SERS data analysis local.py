@@ -1,0 +1,1904 @@
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import CancelledError
+import importlib
+import json
+import os
+import shutil
+import sys
+import time
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
+
+import matplotlib
+import numpy as np
+from sers_core.run_spec import normalize_analysis_modality
+from sers_core.types import CancelCheck
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_DATA_ROOT = Path(
+    os.environ.get("SERS_DATA_ROOT", "G:/\ub0b4 \ub4dc\ub77c\uc774\ube0c/KAIST/_CCM/SERS/NIR")
+)
+DEFAULT_NIR_DATA_ROOT = DEFAULT_DATA_ROOT
+DEFAULT_UVVIS_DATA_ROOT = Path(
+    os.environ.get("SERS_UVVIS_DATA_ROOT", str(DEFAULT_NIR_DATA_ROOT.parent / "UV Vis"))
+)
+UVVIS_FILE_EXTENSIONS = (".asc", ".csv", ".tsv", ".txt")
+@dataclass(frozen=True, slots=True)
+class NIRSpeedProfile:
+    fit_attempts: int
+    refinement_iterations: int
+    optimization_iterations: int
+    baseline_method: str
+    arpls_max_iter: int
+
+
+NIR_SPEED_PROFILES: Mapping[str, NIRSpeedProfile] = MappingProxyType(
+    {
+        "accurate": NIRSpeedProfile(6, 3, 2, "arpls", 50),
+        "balanced": NIRSpeedProfile(4, 2, 1, "arpls", 30),
+        "fast": NIRSpeedProfile(2, 1, 1, "endpoint", 15),
+    }
+)
+
+
+class CLIUsageError(ValueError):
+    """Invalid CLI/profile/plan input (exit status 2)."""
+
+
+class MissingProviderError(RuntimeError):
+    """A selected baseline provider is unavailable (exit status 5)."""
+
+
+@dataclass(frozen=True, slots=True)
+class CLIOutcome:
+    exit_code: int
+    result: Any
+    config: Any
+    run_spec: Any | None
+    analysis_plan: Any | None
+
+
+@dataclass(slots=True)
+class UVVisRunConfig:
+    """UV/Vis CLI config; normalize affects plots only and summaries remain raw."""
+
+    source_paths: list[str]
+    wavelength_range: tuple[float, float]
+    normalize: bool = False
+    plot_scope: str = "dashboard"
+    analysis_type: str = "uvvis"
+
+
+@dataclass(slots=True)
+class UVVisRunResult:
+    records: list[Any]
+    summaries: list[Any]
+    diagnostics: dict[str, Any]
+
+
+def ensure_project_on_path() -> None:
+    if not (PROJECT_DIR / "sers_core").is_dir():
+        raise FileNotFoundError(
+            f"Could not find sers_core next to this script: {PROJECT_DIR}"
+        )
+    project_dir_text = str(PROJECT_DIR)
+    if project_dir_text not in sys.path:
+        sys.path.insert(0, project_dir_text)
+
+
+def find_first_asc_parent(root: Path, max_scan: int = 20000) -> Path | None:
+    """Return the first ASC parent while bounding all inspected files."""
+    if not root.exists() or max_scan <= 0:
+        return None
+    pending = [root]
+    scanned = 0
+    while pending:
+        directory = pending.pop(0)
+        try:
+            entries = sorted(os.scandir(directory), key=lambda item: item.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(Path(entry.path))
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            scanned += 1
+            if entry.name.lower().endswith(".asc"):
+                return Path(entry.path).parent
+            if scanned >= max_scan:
+                return None
+    return None
+
+
+def resolve_base_dir(base_dir: str | None, data_root: Path) -> Path:
+    if base_dir:
+        return Path(base_dir).expanduser().resolve()
+    detected = find_first_asc_parent(data_root)
+    if detected is not None:
+        return detected.resolve()
+    return data_root.resolve()
+
+
+def json_safe(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        return [json_safe(item) for item in value.tolist()]
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _staged_json_object(value: object, field_name: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise CLIUsageError(f"{field_name} must be a JSON object.")
+    return value
+
+
+def _staged_closed_object(
+    value: object,
+    field_name: str,
+    allowed_keys: set[str],
+) -> Mapping[str, object]:
+    data = _staged_json_object(value, field_name)
+    unknown = sorted(set(data) - allowed_keys)
+    if unknown:
+        raise CLIUsageError(
+            f"{field_name} contains unknown fields: {', '.join(unknown)}."
+        )
+    return data
+
+
+def _staged_required(data: Mapping[str, object], key: str, field_name: str) -> object:
+    if key not in data:
+        raise CLIUsageError(f"{field_name} is missing required field {key!r}.")
+    return data[key]
+
+
+def _staged_sequence(value: object, field_name: str) -> Sequence[object]:
+    if not isinstance(value, (list, tuple)):
+        raise CLIUsageError(f"{field_name} must be a JSON array.")
+    return value
+
+
+def _staged_number(value: object, field_name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not np.isfinite(value)
+    ):
+        raise CLIUsageError(f"{field_name} must be a finite real number.")
+    return float(value)
+
+
+def _staged_integer(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CLIUsageError(f"{field_name} must be an integer.")
+    return value
+
+
+def _staged_string(value: object, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise CLIUsageError(f"{field_name} must be a string.")
+    return value
+
+
+def _staged_boolean(value: object, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise CLIUsageError(f"{field_name} must be boolean.")
+    return value
+
+
+def _staged_optional_number(value: object, field_name: str) -> float | None:
+    return None if value is None else _staged_number(value, field_name)
+
+
+def _staged_pair(value: object, field_name: str) -> tuple[float, float]:
+    items = _staged_sequence(value, field_name)
+    if len(items) != 2:
+        raise CLIUsageError(f"{field_name} must contain exactly two values.")
+    return (
+        _staged_number(items[0], f"{field_name}[0]"),
+        _staged_number(items[1], f"{field_name}[1]"),
+    )
+
+
+def _profile_from_staged_json(value: object):
+    from sers_core.config import validate_acquisition_profile
+    from sers_core.types import (
+        AcquisitionProfile,
+        BaselineChallengeSpec,
+        BaselineSpec,
+        CandidateDiscoveryConfig,
+        RegionSearchConfig,
+        freeze_json_mapping,
+    )
+
+    profile_data = _staged_closed_object(
+        value,
+        "acquisition profile",
+        {"schema_version", "profile_id", "region_search", "discovery"},
+    )
+    search_data = _staged_closed_object(
+        _staged_required(profile_data, "region_search", "acquisition profile"),
+        "region_search",
+        {
+            "search_range_cm1", "fallback_region_cm1", "suggested_region_width_cm1",
+            "step_cm1", "minimum_region_points", "optimization_iterations",
+            "minimum_points_for_score", "selection_policy",
+        },
+    )
+    discovery_data = _staged_closed_object(
+        _staged_required(profile_data, "discovery", "acquisition profile"),
+        "discovery",
+        {
+            "minimum_prominence_noise_ratio", "minimum_relative_prominence",
+            "minimum_separation_cm1",
+            "minimum_width_cm1", "maximum_width_cm1", "maximum_candidates",
+            "baseline", "challengers", "smoothing_window_cm1",
+            "aggregation_tolerance_cm1", "minimum_support_fraction",
+            "minimum_support_records", "maximum_spacing_ratio",
+            "plateau_minimum_samples", "saturation_relative_tolerance",
+            "instrument_ceiling_fraction",
+        },
+    )
+    baseline_data = _staged_closed_object(
+        _staged_required(discovery_data, "baseline", "discovery"),
+        "baseline",
+        {
+            "method", "parameters", "context_pad_cm1", "provider",
+            "provider_version", "irregular_grid_policy",
+        },
+    )
+    challenger_data = _staged_closed_object(
+        _staged_required(discovery_data, "challengers", "discovery"),
+        "challengers",
+        {
+            "enabled", "methods", "center_drift_cm1", "width_relative_drift",
+            "count_mismatch_is_sensitive",
+        },
+    )
+    parameters = _staged_json_object(
+        _staged_required(baseline_data, "parameters", "baseline"),
+        "baseline.parameters",
+    )
+    challenger_methods = tuple(
+        _staged_string(item, f"challengers.methods[{index}]")
+        for index, item in enumerate(
+            _staged_sequence(
+                _staged_required(challenger_data, "methods", "challengers"),
+                "challengers.methods",
+            )
+        )
+    )
+    try:
+        profile = AcquisitionProfile(
+            schema_version=_staged_integer(
+                _staged_required(profile_data, "schema_version", "acquisition profile"),
+                "acquisition_profile.schema_version",
+            ),
+            profile_id=_staged_string(
+                _staged_required(profile_data, "profile_id", "acquisition profile"),
+                "acquisition_profile.profile_id",
+            ),
+            region_search=RegionSearchConfig(
+                search_range_cm1=_staged_pair(
+                    _staged_required(search_data, "search_range_cm1", "region_search"),
+                    "region_search.search_range_cm1",
+                ),
+                fallback_region_cm1=_staged_pair(
+                    _staged_required(search_data, "fallback_region_cm1", "region_search"),
+                    "region_search.fallback_region_cm1",
+                ),
+                suggested_region_width_cm1=_staged_number(
+                    _staged_required(search_data, "suggested_region_width_cm1", "region_search"),
+                    "region_search.suggested_region_width_cm1",
+                ),
+                step_cm1=_staged_number(
+                    _staged_required(search_data, "step_cm1", "region_search"),
+                    "region_search.step_cm1",
+                ),
+                minimum_region_points=_staged_integer(
+                    _staged_required(search_data, "minimum_region_points", "region_search"),
+                    "region_search.minimum_region_points",
+                ),
+                optimization_iterations=_staged_integer(
+                    _staged_required(search_data, "optimization_iterations", "region_search"),
+                    "region_search.optimization_iterations",
+                ),
+                minimum_points_for_score=_staged_integer(
+                    _staged_required(search_data, "minimum_points_for_score", "region_search"),
+                    "region_search.minimum_points_for_score",
+                ),
+                selection_policy=_staged_string(
+                    _staged_required(search_data, "selection_policy", "region_search"),
+                    "region_search.selection_policy",
+                ),
+            ),
+            discovery=CandidateDiscoveryConfig(
+                minimum_prominence_noise_ratio=_staged_number(
+                    _staged_required(discovery_data, "minimum_prominence_noise_ratio", "discovery"),
+                    "discovery.minimum_prominence_noise_ratio",
+                ),
+                minimum_relative_prominence=_staged_number(
+                    _staged_required(discovery_data, "minimum_relative_prominence", "discovery"),
+                    "discovery.minimum_relative_prominence",
+                ),
+                minimum_separation_cm1=_staged_number(
+                    _staged_required(discovery_data, "minimum_separation_cm1", "discovery"),
+                    "discovery.minimum_separation_cm1",
+                ),
+                minimum_width_cm1=_staged_number(
+                    _staged_required(discovery_data, "minimum_width_cm1", "discovery"),
+                    "discovery.minimum_width_cm1",
+                ),
+                maximum_width_cm1=_staged_optional_number(
+                    _staged_required(discovery_data, "maximum_width_cm1", "discovery"),
+                    "discovery.maximum_width_cm1",
+                ),
+                maximum_candidates=_staged_integer(
+                    _staged_required(discovery_data, "maximum_candidates", "discovery"),
+                    "discovery.maximum_candidates",
+                ),
+                baseline=BaselineSpec(
+                    method=_staged_string(_staged_required(baseline_data, "method", "baseline"), "baseline.method"),
+                    parameters=freeze_json_mapping(parameters),
+                    context_pad_cm1=_staged_number(_staged_required(baseline_data, "context_pad_cm1", "baseline"), "baseline.context_pad_cm1"),
+                    provider=_staged_string(_staged_required(baseline_data, "provider", "baseline"), "baseline.provider"),
+                    provider_version=_staged_string(_staged_required(baseline_data, "provider_version", "baseline"), "baseline.provider_version"),
+                    irregular_grid_policy=_staged_string(_staged_required(baseline_data, "irregular_grid_policy", "baseline"), "baseline.irregular_grid_policy"),
+                ),
+                challengers=BaselineChallengeSpec(
+                    enabled=_staged_boolean(_staged_required(challenger_data, "enabled", "challengers"), "challengers.enabled"),
+                    methods=challenger_methods,
+                    center_drift_cm1=_staged_number(_staged_required(challenger_data, "center_drift_cm1", "challengers"), "challengers.center_drift_cm1"),
+                    width_relative_drift=_staged_number(_staged_required(challenger_data, "width_relative_drift", "challengers"), "challengers.width_relative_drift"),
+                    count_mismatch_is_sensitive=_staged_boolean(_staged_required(challenger_data, "count_mismatch_is_sensitive", "challengers"), "challengers.count_mismatch_is_sensitive"),
+                ),
+                smoothing_window_cm1=_staged_optional_number(
+                    _staged_required(discovery_data, "smoothing_window_cm1", "discovery"),
+                    "discovery.smoothing_window_cm1",
+                ),
+                aggregation_tolerance_cm1=_staged_number(_staged_required(discovery_data, "aggregation_tolerance_cm1", "discovery"), "discovery.aggregation_tolerance_cm1"),
+                minimum_support_fraction=_staged_number(_staged_required(discovery_data, "minimum_support_fraction", "discovery"), "discovery.minimum_support_fraction"),
+                minimum_support_records=_staged_integer(_staged_required(discovery_data, "minimum_support_records", "discovery"), "discovery.minimum_support_records"),
+                maximum_spacing_ratio=_staged_number(_staged_required(discovery_data, "maximum_spacing_ratio", "discovery"), "discovery.maximum_spacing_ratio"),
+                plateau_minimum_samples=_staged_integer(_staged_required(discovery_data, "plateau_minimum_samples", "discovery"), "discovery.plateau_minimum_samples"),
+                saturation_relative_tolerance=_staged_number(_staged_required(discovery_data, "saturation_relative_tolerance", "discovery"), "discovery.saturation_relative_tolerance"),
+                instrument_ceiling_fraction=_staged_number(_staged_required(discovery_data, "instrument_ceiling_fraction", "discovery"), "discovery.instrument_ceiling_fraction"),
+            ),
+        )
+        return validate_acquisition_profile(profile)
+    except CLIUsageError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise CLIUsageError(f"Invalid acquisition profile: {exc}") from exc
+
+
+def _load_staged_acquisition_profile(source: str):
+    from sers_core.config import (
+        BUILT_IN_ACQUISITION_PROFILE_ID,
+        built_in_acquisition_profile,
+    )
+
+    source_text = str(source).strip()
+    if source_text == BUILT_IN_ACQUISITION_PROFILE_ID:
+        return built_in_acquisition_profile(source_text), "built_in"
+    path = Path(source_text).expanduser()
+    if not path.is_file():
+        raise CLIUsageError(
+            f"Unknown acquisition profile ID or JSON path: {source_text!r}."
+        )
+
+    def reject_duplicate_keys(items: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, item in items:
+            if key in result:
+                raise CLIUsageError(
+                    f"Acquisition profile JSON contains duplicate key {key!r}."
+                )
+            result[key] = item
+        return result
+
+    try:
+        payload = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=reject_duplicate_keys,
+        )
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CLIUsageError(
+            f"Could not read acquisition profile JSON {path}: {exc}"
+        ) from exc
+    data = _staged_json_object(payload, "acquisition profile")
+    if "artifact_type" in data:
+        if data["artifact_type"] != "acquisition_profile":
+            raise CLIUsageError(
+                f"Unsupported acquisition profile artifact_type: {data['artifact_type']!r}."
+            )
+        data = {key: item for key, item in data.items() if key != "artifact_type"}
+    return _profile_from_staged_json(data), "file"
+
+
+def load_staged_acquisition_profile(source: str | Path):
+    """Return the validated acquisition profile named by an ID or JSON path.
+
+    The desktop console calls this on its injected core module so profile
+    parsing is never duplicated.  It preserves the parser's own error detail and
+    reports it as ``ValueError`` for GUI use.
+    """
+    try:
+        profile, _source_kind = _load_staged_acquisition_profile(str(source))
+    except CLIUsageError as exc:
+        raise ValueError(str(exc)) from exc
+    return profile
+
+
+def _thaw_staged_json(value: object) -> object:
+    if isinstance(value, tuple):
+        if all(
+            isinstance(item, tuple)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            for item in value
+        ):
+            return {item[0]: _thaw_staged_json(item[1]) for item in value}
+        return [_thaw_staged_json(item) for item in value]
+    return value
+
+
+def _staged_arpls_baseline(template, max_iter: int):
+    from sers_core.config import built_in_acquisition_profile
+    from sers_core.types import BaselineSpec, freeze_json_mapping
+
+    active = (
+        template
+        if template.method == "arpls"
+        else built_in_acquisition_profile().discovery.baseline
+    )
+    parameters = _thaw_staged_json(active.parameters)
+    if not isinstance(parameters, dict):
+        raise CLIUsageError("arPLS baseline parameters are invalid.")
+    parameters["max_iter"] = int(max_iter)
+    return BaselineSpec(
+        method="arpls",
+        parameters=freeze_json_mapping(parameters),
+        context_pad_cm1=active.context_pad_cm1,
+        provider="pybaselines",
+        provider_version="1.2.1",
+        irregular_grid_policy="uniform_baseline_interpolation",
+    )
+
+
+def _staged_baseline_for_method(template, method: str, arpls_max_iter: int):
+    from sers_core.types import BaselineSpec, freeze_json_mapping
+
+    if method == "arpls":
+        return _staged_arpls_baseline(template, arpls_max_iter)
+    if method == "endpoint":
+        return BaselineSpec(
+            method="endpoint",
+            parameters=freeze_json_mapping({}),
+            context_pad_cm1=template.context_pad_cm1,
+            provider="project_endpoint",
+            provider_version="project-endpoint/v1",
+            irregular_grid_policy="uniform_baseline_interpolation",
+        )
+    raise CLIUsageError("CLI baseline method must be arpls or endpoint.")
+
+
+def _parse_staged_challengers(value: str | None, current):
+    from sers_core.types import BaselineChallengeSpec
+
+    if value is None:
+        return current
+    requested = tuple(
+        item.strip().lower() for item in str(value).split(",") if item.strip()
+    )
+    allowed_order = ("iarpls", "rolling_ball", "snip")
+    unknown = sorted(set(requested) - set(allowed_order))
+    if unknown:
+        raise CLIUsageError(
+            f"Unsupported baseline challengers: {', '.join(unknown)}."
+        )
+    if len(requested) != len(set(requested)):
+        raise CLIUsageError("Baseline challengers must be unique.")
+    methods = tuple(method for method in allowed_order if method in requested)
+    return BaselineChallengeSpec(
+        enabled=bool(methods),
+        methods=methods,
+        center_drift_cm1=current.center_drift_cm1,
+        width_relative_drift=current.width_relative_drift,
+        count_mismatch_is_sensitive=current.count_mismatch_is_sensitive,
+    )
+
+
+def _resolve_new_staged_profile(args: argparse.Namespace):
+    from sers_core.config import (
+        acquisition_profile_sha256,
+        derive_acquisition_profile,
+        validate_acquisition_profile,
+    )
+
+    base, base_source_kind = _load_staged_acquisition_profile(
+        args.acquisition_profile
+    )
+    if base.discovery.baseline.method == "asls":
+        raise CLIUsageError(
+            "Migration-only AsLS profiles must be loaded through --analysis-plan."
+        )
+    base_id = base.profile_id.split("@", 1)[0]
+    speed = NIR_SPEED_PROFILES[args.speed_profile]
+    search = replace(
+        base.region_search,
+        optimization_iterations=speed.optimization_iterations,
+    )
+    discovery = replace(
+        base.discovery,
+        baseline=_staged_baseline_for_method(
+            base.discovery.baseline,
+            speed.baseline_method,
+            speed.arpls_max_iter,
+        ),
+    )
+
+    search_overrides = {
+        "search_range_cm1": (
+            None
+            if args.search_range is None
+            else tuple(float(item) for item in args.search_range)
+        ),
+        "fallback_region_cm1": (
+            None
+            if args.fallback_region is None
+            else tuple(float(item) for item in args.fallback_region)
+        ),
+        "suggested_region_width_cm1": args.region_width,
+        "step_cm1": args.roi_step,
+    }
+    discovery_overrides = {
+        "minimum_separation_cm1": args.minimum_separation_cm1,
+        "minimum_width_cm1": args.minimum_width_cm1,
+        "maximum_width_cm1": args.maximum_width_cm1,
+        "aggregation_tolerance_cm1": args.aggregation_tolerance_cm1,
+        "minimum_support_fraction": args.minimum_support_fraction,
+        "minimum_support_records": args.minimum_support_records,
+        "smoothing_window_cm1": args.smoothing_window_cm1,
+    }
+    search = replace(
+        search,
+        **{
+            key: item
+            for key, item in search_overrides.items()
+            if item is not None
+        },
+    )
+    discovery = replace(
+        discovery,
+        **{
+            key: item
+            for key, item in discovery_overrides.items()
+            if item is not None
+        },
+    )
+    if args.baseline_method is not None:
+        discovery = replace(
+            discovery,
+            baseline=_staged_baseline_for_method(
+                discovery.baseline,
+                args.baseline_method,
+                speed.arpls_max_iter,
+            ),
+        )
+    discovery = replace(
+        discovery,
+        challengers=_parse_staged_challengers(
+            args.baseline_challengers,
+            discovery.challengers,
+        ),
+    )
+    provisional = replace(
+        base,
+        profile_id=base_id,
+        region_search=search,
+        discovery=discovery,
+    )
+    try:
+        validate_acquisition_profile(provisional)
+    except (TypeError, ValueError) as exc:
+        raise CLIUsageError(f"Invalid staged profile overrides: {exc}") from exc
+    if acquisition_profile_sha256(provisional) == acquisition_profile_sha256(base):
+        return base, base_source_kind, base_id
+    derived = derive_acquisition_profile(
+        base,
+        region_search=search,
+        discovery=discovery,
+    )
+    return derived, "cli_override", base_id
+
+
+def _staged_plan_provenance(plan) -> dict[str, object]:
+    provenance = _thaw_staged_json(plan.preprocessing_provenance)
+    if not isinstance(provenance, dict):
+        raise CLIUsageError("Analysis plan provenance is invalid.")
+    return provenance
+
+
+def _staged_plan_runtime_settings(plan) -> dict[str, object]:
+    provenance = _staged_plan_provenance(plan)
+    required = {
+        "profile_source_kind",
+        "profile_base_id",
+        "speed_profile",
+        "normalization",
+        "despike",
+        "endpoint_leveling",
+        "fitting",
+    }
+    missing = sorted(required - set(provenance))
+    if missing:
+        raise CLIUsageError(
+            "Analysis plan is missing frozen runtime provenance: "
+            + ", ".join(missing)
+            + "."
+        )
+    despike = _staged_json_object(provenance["despike"], "plan despike")
+    endpoint_leveling = _staged_json_object(
+        provenance["endpoint_leveling"], "plan endpoint_leveling"
+    )
+    fitting = _staged_json_object(provenance["fitting"], "plan fitting")
+    refinement_iterations = provenance.get(
+        "refinement_iterations",
+        fitting.get("refinement_iterations"),
+    )
+    if refinement_iterations is None:
+        raise CLIUsageError(
+            "Analysis plan is missing frozen refinement_iterations."
+        )
+    return {
+        "profile_source_kind": provenance["profile_source_kind"],
+        "profile_base_id": provenance["profile_base_id"],
+        "speed_profile": provenance["speed_profile"],
+        "fit_maxfev": fitting.get("fit_maxfev"),
+        "fit_attempts": fitting.get("fit_attempts"),
+        "refinement_iterations": refinement_iterations,
+        "random_seed": fitting.get("random_seed"),
+        "normalization": provenance["normalization"],
+        "despike_enabled": despike.get("enabled"),
+        "despike_threshold": despike.get("threshold"),
+        "despike_max_passes": despike.get("max_passes"),
+        "despike_max_width_cm1": despike.get("max_width_cm1"),
+        "endpoint_leveling_enabled": endpoint_leveling.get("enabled"),
+        "endpoint_leveling_fraction": endpoint_leveling.get("fraction"),
+    }
+
+def _staged_plan_fitting_value(
+    plan,
+    field: str,
+    default: int,
+) -> object:
+    provenance = _staged_plan_provenance(plan)
+    fitting = provenance.get("fitting")
+    if not isinstance(fitting, Mapping):
+        return default
+    value = fitting.get(field)
+    return default if value is None else value
+
+
+def _build_staged_spec(
+    args: argparse.Namespace,
+    source_paths: Sequence[str],
+    profile,
+    *,
+    profile_source_kind: str,
+    profile_base_id: str,
+    speed_profile: str,
+    fit_maxfev: int,
+    fit_attempts: int,
+    refinement_iterations: int,
+    random_seed: int,
+    normalization: str,
+    despike_enabled: bool,
+    despike_threshold: float,
+    despike_max_passes: int,
+    despike_max_width_cm1: float,
+    endpoint_leveling_enabled: bool,
+    endpoint_leveling_fraction: float,
+):
+    from sers_core.run_spec import (
+        NIRRunInputs,
+        RunSpecValidationError,
+        build_run_spec,
+    )
+
+    try:
+        return build_run_spec("nir",
+            NIRRunInputs(
+                source_paths=tuple(str(item) for item in source_paths),
+                profile_id=profile.profile_id,
+                acquisition_profile=profile,
+                profile_source_kind=profile_source_kind,
+                profile_base_id=profile_base_id,
+                speed_profile=speed_profile,
+                fit_maxfev=fit_maxfev,
+                fit_attempts=fit_attempts,
+                refinement_iterations=refinement_iterations,
+                random_seed=random_seed,
+                normalization=normalization,
+                io_workers=args.io_workers,
+                plot_scope=args.plot_scope,
+                despike_enabled=despike_enabled,
+                despike_threshold=despike_threshold,
+                despike_max_passes=despike_max_passes,
+                despike_max_width_cm1=despike_max_width_cm1,
+                endpoint_leveling_enabled=endpoint_leveling_enabled,
+                endpoint_leveling_fraction=endpoint_leveling_fraction,
+            )
+        )
+    except RunSpecValidationError as exc:
+        raise CLIUsageError(str(exc)) from exc
+
+
+def _staged_provenance_for_spec(spec) -> dict[str, object]:
+    from sers_core.pipeline import _staged_preprocessing_provenance
+    from sers_core.run_spec import nir_run_spec_to_analysis_config
+
+    return {
+        **_staged_preprocessing_provenance(nir_run_spec_to_analysis_config(spec)),
+        "speed_profile": spec.speed_profile,
+        "refinement_iterations": spec.refinement_iterations,
+    }
+
+
+def resolve_staged_nir_request(
+    args: argparse.Namespace,
+    *,
+    source_paths: Sequence[str],
+):
+    from sers_core.config import (
+        build_analysis_plan_draft,
+        replace_migration_baseline,
+    )
+    from sers_core.scenarios import load_analysis_plan
+
+    try:
+        plan = load_analysis_plan(args.analysis_plan) if args.analysis_plan else None
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise CLIUsageError(f"Invalid analysis plan: {exc}") from exc
+
+    if plan is not None and getattr(plan, "lifecycle", None) == "needs_baseline_review":
+        speed = NIR_SPEED_PROFILES[args.speed_profile]
+        if args.baseline_method is None:
+            spec = _build_staged_spec(
+                args,
+                source_paths,
+                plan.acquisition_profile,
+                profile_source_kind="workspace",
+                profile_base_id=plan.acquisition_profile.profile_id.split("@", 1)[0],
+                speed_profile=args.speed_profile,
+                fit_maxfev=_staged_plan_fitting_value(
+                    plan,
+                    "fit_maxfev",
+                    6000,
+                ),
+                fit_attempts=(
+                    speed.fit_attempts
+                    if args.fit_attempts is None
+                    else args.fit_attempts
+                ),
+                refinement_iterations=(
+                    speed.refinement_iterations
+                    if args.refinement_iterations is None
+                    else args.refinement_iterations
+                ),
+                random_seed=_staged_plan_fitting_value(
+                    plan,
+                    "random_seed",
+                    0,
+                ),
+                normalization=args.normalization,
+                despike_enabled=args.despike_enabled,
+                despike_threshold=args.despike_threshold,
+                despike_max_passes=args.despike_max_passes,
+                despike_max_width_cm1=args.despike_max_width_cm1,
+                endpoint_leveling_enabled=args.endpoint_leveling_enabled,
+                endpoint_leveling_fraction=args.endpoint_leveling_fraction,
+            )
+            return spec, plan
+        challengers = _parse_staged_challengers(
+            args.baseline_challengers,
+            plan.acquisition_profile.discovery.challengers,
+        )
+        baseline = _staged_baseline_for_method(
+            plan.acquisition_profile.discovery.baseline,
+            args.baseline_method,
+            speed.arpls_max_iter,
+        )
+        try:
+            replacement = replace_migration_baseline(
+                plan,
+                baseline,
+                challengers=challengers,
+            )
+        except ValueError as exc:
+            raise CLIUsageError(f"Invalid baseline review: {exc}") from exc
+        spec = _build_staged_spec(
+            args,
+            source_paths,
+            replacement.acquisition_profile,
+            profile_source_kind="cli_override",
+            profile_base_id=replacement.acquisition_profile.profile_id.split("@", 1)[0],
+            speed_profile=args.speed_profile,
+            fit_attempts=(
+                speed.fit_attempts
+                if args.fit_attempts is None
+                else args.fit_attempts
+            ),
+            fit_maxfev=_staged_plan_fitting_value(
+                plan,
+                "fit_maxfev",
+                6000,
+            ),
+            refinement_iterations=(
+                speed.refinement_iterations
+                if args.refinement_iterations is None
+                else args.refinement_iterations
+            ),
+            random_seed=_staged_plan_fitting_value(
+                plan,
+                "random_seed",
+                0,
+            ),
+            normalization=args.normalization,
+            despike_enabled=args.despike_enabled,
+            despike_threshold=args.despike_threshold,
+            despike_max_passes=args.despike_max_passes,
+            despike_max_width_cm1=args.despike_max_width_cm1,
+            endpoint_leveling_enabled=args.endpoint_leveling_enabled,
+            endpoint_leveling_fraction=args.endpoint_leveling_fraction,
+        )
+        provenance = _staged_plan_provenance(replacement)
+        provenance.update(_staged_provenance_for_spec(spec))
+        replacement = build_analysis_plan_draft(
+            lifecycle="needs_discovery",
+            acquisition_profile=replacement.acquisition_profile,
+            preprocessing_provenance=provenance,
+        )
+        return spec, replacement
+
+    if plan is not None:
+        if args.discover_only and not hasattr(plan, "lifecycle"):
+            raise CLIUsageError(
+                "--discover-only cannot be combined with a resolved analysis plan."
+            )
+        settings = _staged_plan_runtime_settings(plan)
+        spec = _build_staged_spec(
+            args,
+            source_paths,
+            plan.acquisition_profile,
+            profile_source_kind=str(settings["profile_source_kind"]),
+            profile_base_id=str(settings["profile_base_id"]),
+            speed_profile=str(settings["speed_profile"]),
+            fit_maxfev=settings["fit_maxfev"],
+            fit_attempts=settings["fit_attempts"],
+            refinement_iterations=settings["refinement_iterations"],
+            random_seed=settings["random_seed"],
+            normalization=str(settings["normalization"]),
+            despike_enabled=settings["despike_enabled"],
+            despike_threshold=settings["despike_threshold"],
+            despike_max_passes=settings["despike_max_passes"],
+            despike_max_width_cm1=settings["despike_max_width_cm1"],
+            endpoint_leveling_enabled=settings["endpoint_leveling_enabled"],
+            endpoint_leveling_fraction=settings["endpoint_leveling_fraction"],
+        )
+        return spec, plan
+
+    profile, source_kind, base_id = _resolve_new_staged_profile(args)
+    speed = NIR_SPEED_PROFILES[args.speed_profile]
+    spec = _build_staged_spec(
+        args,
+        source_paths,
+        profile,
+        profile_source_kind=source_kind,
+        profile_base_id=base_id,
+        speed_profile=args.speed_profile,
+        fit_maxfev=(
+            6000 if args.fit_maxfev is None else args.fit_maxfev
+        ),
+        fit_attempts=(
+            speed.fit_attempts
+            if args.fit_attempts is None
+            else args.fit_attempts
+        ),
+        refinement_iterations=(
+            speed.refinement_iterations
+            if args.refinement_iterations is None
+            else args.refinement_iterations
+        ),
+        random_seed=(
+            0 if args.random_seed is None else args.random_seed
+        ),
+        normalization=args.normalization,
+        despike_enabled=args.despike_enabled,
+        despike_threshold=args.despike_threshold,
+        despike_max_passes=args.despike_max_passes,
+        despike_max_width_cm1=args.despike_max_width_cm1,
+        endpoint_leveling_enabled=args.endpoint_leveling_enabled,
+        endpoint_leveling_fraction=args.endpoint_leveling_fraction,
+    )
+    return spec, None
+
+
+def normalize_dir_path(path_text: str) -> str:
+    return str(Path(path_text).expanduser().resolve())
+
+
+def make_dir_label(path_text: str) -> str:
+    path = Path(path_text)
+    parent = path.parent.name
+    return f"{path.name} [{parent}]" if parent else path.name
+
+
+def normalize_analysis_type(value: str | None) -> str:
+    """Compatibility name for the shared modality alias normalization."""
+    return normalize_analysis_modality(value)
+
+
+def dedupe_paths(paths: list[Path]) -> list[Path]:
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in paths:
+        key = str(path).casefold()
+        if key not in seen:
+            unique.append(path)
+            seen.add(key)
+    return unique
+
+
+def selected_base_dirs(args: argparse.Namespace) -> list[Path]:
+    return [
+        Path(path_text).expanduser().resolve()
+        for path_text in getattr(args, "base_dirs", []) or []
+        if str(path_text).strip()
+    ]
+
+
+def resolve_analysis_dirs(args: argparse.Namespace, data_root: Path) -> list[Path]:
+    selected = selected_base_dirs(args)
+    if not selected:
+        selected = [resolve_base_dir(getattr(args, "base_dir", None), data_root)]
+    return dedupe_paths(selected)
+
+
+def resolve_analysis_paths(args: argparse.Namespace, data_root: Path) -> list[Path]:
+    selected = selected_base_dirs(args)
+    if not selected and getattr(args, "base_dir", None):
+        selected = [Path(args.base_dir).expanduser().resolve()]
+    if not selected:
+        selected = [data_root.resolve()]
+    return dedupe_paths(selected)
+
+
+def load_records_from_dirs(
+    directories: list[Path],
+    max_workers: int,
+    *,
+    cancel_check: CancelCheck | None = None,
+) -> tuple[list[Any], dict[str, int]]:
+    from sers_core.io import load_spectral_data
+
+    if cancel_check is not None:
+        cancel_check()
+    records_by_path: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+    for directory in directories:
+        if cancel_check is not None:
+            cancel_check()
+        if not directory.exists():
+            counts[str(directory)] = 0
+            continue
+        admission = load_spectral_data(
+            str(directory),
+            max_workers=max_workers,
+            cancel_check=cancel_check,
+        ).require_complete()
+        loaded = admission.records
+        if cancel_check is not None:
+            cancel_check()
+        counts[str(directory)] = len(loaded)
+        for record in loaded:
+            if cancel_check is not None:
+                cancel_check()
+            records_by_path[record.filepath] = record
+    records = sorted(
+        records_by_path.values(),
+        key=lambda record: (record.voltage, record.suffix, record.filepath),
+    )
+    if cancel_check is not None:
+        cancel_check()
+    return records, counts
+
+
+def is_uvvis_file(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    return suffix in UVVIS_FILE_EXTENSIONS
+
+
+def load_uvvis_records_from_paths(
+    paths: list[Path],
+    *,
+    cancel_check: CancelCheck | None = None,
+) -> tuple[list[Any], dict[str, int], list[str]]:
+    from sers_core.uvvis import iter_uvvis_filepaths, load_uvvis_record
+
+    if cancel_check is not None:
+        cancel_check()
+    records_by_path: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+    warnings: list[str] = []
+    for source in paths:
+        if cancel_check is not None:
+            cancel_check()
+        candidates: list[str] = []
+        if source.is_file() and is_uvvis_file(source):
+            candidates = [str(source)]
+        elif source.is_dir():
+            candidates = list(
+                iter_uvvis_filepaths(
+                    str(source),
+                    cancel_check=cancel_check,
+                )
+            )
+        if cancel_check is not None:
+            cancel_check()
+
+        loaded_count = 0
+        for candidate in candidates:
+            if cancel_check is not None:
+                cancel_check()
+            try:
+                record = load_uvvis_record(candidate)
+            except CancelledError:
+                raise
+            except Exception as exc:
+                if cancel_check is not None:
+                    cancel_check()
+                warnings.append(f"{candidate}: {exc}")
+                continue
+            if cancel_check is not None:
+                cancel_check()
+            key = str(Path(record.filepath).expanduser().resolve()).casefold()
+            if key not in records_by_path:
+                loaded_count += 1
+            records_by_path[key] = record
+        counts[str(source)] = loaded_count
+
+    records = sorted(
+        records_by_path.values(),
+        key=lambda record: (
+            str(record.metadata.get("sample_name", "")).lower(),
+            str(record.filepath).lower(),
+        ),
+    )
+    if cancel_check is not None:
+        cancel_check()
+    return records, counts, warnings
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run staged SERS NIR or isolated UV/Vis analysis."
+    )
+    parser.add_argument("--base-dir", default=None)
+    parser.add_argument("--data-root", default=str(DEFAULT_DATA_ROOT))
+    parser.add_argument(
+        "--analysis-type",
+        choices=("nir", "sers", "uvvis", "uv-vis", "uv/vis"),
+        default="nir",
+    )
+    parser.add_argument("--analysis-plan", default=None)
+    parser.add_argument("--write-analysis-plan", default=None)
+    parser.add_argument(
+        "--report-output", default=None, metavar="DIRECTORY",
+        help="Write an independent fallback, all-regions-no-eligible, or resolved report.",
+    )
+    parser.add_argument(
+        "--publication-phase",
+        choices=("diagnose", "freeze", "prepare-validation"),
+        default=None,
+        help="Run publication diagnosis, freeze a protocol, or prepare its validation corpus.",
+    )
+    parser.add_argument(
+        "--publication-output",
+        default=None,
+        metavar="DIRECTORY",
+    )
+    parser.add_argument("--protocol-input", default=None, metavar="JSON")
+    parser.add_argument("--frozen-protocol", default=None, metavar="JSON")
+    parser.add_argument("--discover-only", action="store_true")
+    parser.add_argument(
+        "--region",
+        nargs=2,
+        type=float,
+        action="append",
+        metavar=("START_CM1", "END_CM1"),
+        default=[],
+    )
+    parser.add_argument(
+        "--acquisition-profile",
+        default="nir-cn-v1",
+        metavar="ID_OR_JSON",
+    )
+    parser.add_argument(
+        "--search-range",
+        nargs=2,
+        type=float,
+        metavar=("START_CM1", "END_CM1"),
+        default=None,
+    )
+    parser.add_argument(
+        "--fallback-region",
+        nargs=2,
+        type=float,
+        metavar=("START_CM1", "END_CM1"),
+        default=None,
+    )
+    parser.add_argument("--region-width", type=float, default=None)
+    parser.add_argument("--roi-step", type=float, default=None)
+    parser.add_argument("--minimum-separation-cm1", type=float, default=None)
+    parser.add_argument("--minimum-width-cm1", type=float, default=None)
+    parser.add_argument("--maximum-width-cm1", type=float, default=None)
+    parser.add_argument("--aggregation-tolerance-cm1", type=float, default=None)
+    parser.add_argument("--minimum-support-fraction", type=float, default=None)
+    parser.add_argument("--minimum-support-records", type=int, default=None)
+    parser.add_argument("--smoothing-window-cm1", type=float, default=None)
+    parser.add_argument(
+        "--baseline-method",
+        choices=("arpls", "endpoint"),
+        default=None,
+    )
+    parser.add_argument(
+        "--baseline-challengers",
+        default=None,
+        metavar="METHODS",
+        help="Comma-separated subset of iarpls,rolling_ball,snip.",
+    )
+    parser.add_argument(
+        "--speed-profile",
+        choices=tuple(NIR_SPEED_PROFILES),
+        default="balanced",
+    )
+    parser.add_argument("--fit-attempts", type=int, default=None)
+    parser.add_argument("--fit-maxfev", type=int, default=None)
+    parser.add_argument("--random-seed", type=int, default=None)
+    parser.add_argument("--refinement-iterations", type=int, default=None)
+    parser.add_argument(
+        "--normalization",
+        choices=("none", "minmax", "background_match"),
+        default="none",
+        help="Intensity processing: none preserves native detector counts (default).",
+    )
+    parser.add_argument("--io-workers", type=int, default=4)
+    parser.add_argument(
+        "--despike",
+        dest="despike_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Remove isolated spikes before baseline correction (default: on).",
+    )
+    parser.add_argument("--despike-threshold", type=float, default=8.0)
+    parser.add_argument("--despike-max-passes", type=int, default=3)
+    parser.add_argument("--despike-max-width-cm1", type=float, default=2.0)
+    parser.add_argument(
+        "--endpoint-leveling",
+        dest="endpoint_leveling_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Level full-range edge tilt after despiking (default: on).",
+    )
+    parser.add_argument(
+        "--endpoint-leveling-fraction",
+        type=float,
+        default=0.02,
+        help="Fraction of samples at each full-range edge; > 0 and <= 0.25 (default: 0.02).",
+    )
+    parser.add_argument(
+        "--uvvis-wavelength-range",
+        nargs=2,
+        type=float,
+        metavar=("START_NM", "END_NM"),
+        default=(300.0, 900.0),
+    )
+    parser.add_argument(
+        "--uvvis-normalize",
+        action="store_true",
+        help=(
+            "Normalize UV/Vis plot traces only; summaries and diagnostics metrics "
+            "remain on the raw input scale."
+        ),
+    )
+    parser.add_argument(
+        "--plot-scope",
+        choices=("dashboard", "core", "extended", "none"),
+        default="none",
+    )
+    parser.add_argument("--save-diagnostics", default=None)
+    parser.add_argument("--matplotlib-backend", default=None)
+    parser.add_argument("--gui", action="store_true")
+    return parser
+
+
+def run_uvvis_from_args(
+    args: argparse.Namespace,
+    *,
+    run_plots: bool = True,
+    cancel_check: CancelCheck | None = None,
+) -> tuple[UVVisRunResult, UVVisRunConfig]:
+    if cancel_check is not None:
+        cancel_check()
+    ensure_project_on_path()
+
+    from sers_core.uvvis import plot_uvvis_summary, summarize_uvvis_records
+
+    data_root = Path(args.data_root).expanduser().resolve()
+    analysis_paths = resolve_analysis_paths(args, data_root)
+    wavelength_range = tuple(float(value) for value in args.uvvis_wavelength_range)
+    if wavelength_range[0] >= wavelength_range[1]:
+        raise ValueError("UV/Vis wavelength range must be (start, end) with start < end.")
+
+    load_started = time.perf_counter()
+    records, path_counts, load_warnings = load_uvvis_records_from_paths(
+        analysis_paths,
+        cancel_check=cancel_check,
+    )
+    if cancel_check is not None:
+        cancel_check()
+    load_elapsed = time.perf_counter() - load_started
+
+    print(f"PROJECT_DIR: {PROJECT_DIR}")
+    print("ANALYSIS_TYPE: UV/Vis")
+    print(f"DATA_ROOT: {data_root} | exists: {data_root.exists()}")
+    print(
+        f"UVVIS_SOURCES: {len(analysis_paths)} | loaded records: {len(records)} "
+        f"| load: {load_elapsed:.2f}s"
+    )
+    for source, count in path_counts.items():
+        if cancel_check is not None:
+            cancel_check()
+        print(f"  - {source}: {count} UV/Vis records")
+    for warning in load_warnings:
+        if cancel_check is not None:
+            cancel_check()
+        print(f"UVVIS_LOAD_WARNING: {warning}")
+
+    if not records:
+        raise FileNotFoundError(
+            "No readable UV/Vis ASC/CSV/TSV/TXT files found under selected paths. "
+            "Choose a UV/Vis file/folder, or pass --base-dir."
+        )
+
+    summaries = summarize_uvvis_records(
+        records,
+        wavelength_range=wavelength_range,
+        cancel_check=cancel_check,
+    )
+    if cancel_check is not None:
+        cancel_check()
+    config = UVVisRunConfig(
+        source_paths=[str(path) for path in analysis_paths],
+        wavelength_range=wavelength_range,
+        normalize=bool(args.uvvis_normalize),
+        plot_scope=args.plot_scope,
+    )
+    plot_normalized = config.normalize
+    diagnostics = {
+        "analysis_type": "uvvis",
+        "source_paths": [str(path) for path in analysis_paths],
+        "path_counts": path_counts,
+        "record_count": len(records),
+        "wavelength_range": wavelength_range,
+        "normalize": config.normalize,
+        "plot_normalized": plot_normalized,
+        "normalization_scope": "plot_only" if plot_normalized else "none",
+        "summary_metrics_scope": "raw",
+        "load_warnings": load_warnings,
+        "summaries": [asdict(summary) for summary in summaries],
+    }
+    result = UVVisRunResult(records=records, summaries=summaries, diagnostics=diagnostics)
+
+    print("UVVIS_SUMMARY:")
+    for summary in summaries:
+        if cancel_check is not None:
+            cancel_check()
+        fwhm_text = "n/a" if summary.fwhm is None else f"{summary.fwhm:.2f}"
+        print(
+            f"  - {summary.sample_name}: peak={summary.peak_wavelength:.2f} nm, "
+            f"intensity={summary.peak_absorbance:.5g}, baseline={summary.baseline_absorbance:.5g}, "
+            f"area={summary.area:.5g}, fwhm={fwhm_text}, points={summary.point_count}"
+        )
+
+    cancellation_open = True
+
+    def check_open_cancellation() -> None:
+        if cancellation_open and cancel_check is not None:
+            cancel_check()
+
+    if args.save_diagnostics:
+        output_path = Path(args.save_diagnostics).expanduser().resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        serialized_diagnostics = json.dumps(
+            json_safe(diagnostics),
+            ensure_ascii=False,
+            indent=2,
+        )
+        check_open_cancellation()
+        output_path.write_text(serialized_diagnostics, encoding="utf-8")
+        cancellation_open = False
+        print(f"Saved diagnostics: {output_path}")
+
+    if run_plots and args.plot_scope != "none":
+        check_open_cancellation()
+        plot_uvvis_summary(
+            records,
+            wavelength_range=wavelength_range,
+            normalize=bool(args.uvvis_normalize),
+            title="UV/Vis intensity",
+        )
+        check_open_cancellation()
+        import matplotlib.pyplot as plt
+
+        plt.show()
+        check_open_cancellation()
+
+    check_open_cancellation()
+
+    return result, config
+
+
+def _staged_profile_requires_pybaselines(profile) -> bool:
+    discovery = profile.discovery
+    return (
+        discovery.baseline.provider == "pybaselines"
+        or discovery.baseline.method == "asls"
+        or discovery.challengers.enabled
+    )
+
+
+def _require_staged_profile_provider(profile) -> None:
+    if not _staged_profile_requires_pybaselines(profile):
+        return
+    try:
+        provider = importlib.import_module("pybaselines")
+    except ModuleNotFoundError as exc:
+        raise MissingProviderError("missing_pybaselines") from exc
+    if getattr(provider, "__version__", None) != "1.2.1":
+        raise MissingProviderError(
+            "missing_pybaselines: staged NIR requires pybaselines==1.2.1"
+        )
+
+
+def _staged_candidate_source_paths(
+    args: argparse.Namespace,
+    data_root: Path,
+) -> tuple[str, ...]:
+    selected = selected_base_dirs(args)
+    if selected:
+        return tuple(str(path) for path in selected)
+    if args.base_dir:
+        return (str(Path(args.base_dir).expanduser().resolve()),)
+    return (str(data_root),)
+
+
+def _staged_selected_regions(draft, requested_regions: Sequence[Sequence[float]]):
+    from sers_core.config import build_analysis_plan_draft
+    from sers_core.types import SelectedRegion, canonical_sha256
+
+    if draft.candidates is None:
+        raise CLIUsageError(
+            "Region selection requires discovered candidate evidence."
+        )
+    if requested_regions:
+        selected = []
+        for index, values in enumerate(requested_regions, start=1):
+            low, high = float(values[0]), float(values[1])
+            if not np.isfinite(low) or not np.isfinite(high) or low >= high:
+                raise CLIUsageError(
+                    f"--region #{index} must be a finite increasing pair."
+                )
+            candidate_ids = tuple(
+                candidate.candidate_id
+                for candidate in draft.candidates.candidates
+                if low <= candidate.center_cm1 <= high
+            )
+            region_id = "region-" + canonical_sha256(
+                {
+                    "bounds_cm1": (low, high),
+                    "candidate_ids": candidate_ids,
+                    "selection_origin": "cli_plan",
+                }
+            )[:12]
+            selected.append(
+                SelectedRegion(
+                    region_id=region_id,
+                    bounds_cm1=(low, high),
+                    candidate_ids=candidate_ids,
+                    selection_origin="cli_plan",
+                    rationale=f"Explicit CLI region #{index}.",
+                )
+            )
+        selected_regions = tuple(selected)
+        suggested_regions = draft.suggested_regions
+    else:
+        selected_regions = tuple(draft.suggested_regions)
+        suggested_regions = ()
+    if not selected_regions:
+        return None
+    return build_analysis_plan_draft(
+        lifecycle="regions_selected",
+        acquisition_profile=draft.acquisition_profile,
+        candidates=draft.candidates,
+        suggested_regions=suggested_regions,
+        selected_regions=selected_regions,
+        preprocessing_provenance=draft.preprocessing_provenance,
+    )
+
+
+def _staged_outcome_exit_code(
+    result,
+    analysis_plan,
+    *,
+    discover_only: bool,
+) -> int:
+    if result is None:
+        return (
+            3
+            if getattr(analysis_plan, "lifecycle", None)
+            == "needs_baseline_review"
+            else 0
+        )
+    if result.draft is None:
+        return 0
+    draft = result.draft
+    if discover_only and draft.lifecycle == "discovered":
+        return 0
+    if draft.lifecycle in {"needs_baseline_review", "awaiting_decisions"}:
+        return 3
+    if draft.lifecycle == "assessed":
+        if any(
+            recommendation.status == "no_eligible_model"
+            for recommendation in draft.recommendations
+        ):
+            return 4
+        return 3
+    if draft.lifecycle == "discovered":
+        return 4
+    return 3
+
+
+def _serialize_staged_outputs(
+    args: argparse.Namespace,
+    outcome: CLIOutcome,
+    *,
+    cancel_check: CancelCheck | None,
+) -> None:
+    from sers_core.scenarios import analysis_plan_to_dict
+
+    serialized: list[tuple[Path, str]] = []
+    if args.write_analysis_plan:
+        if outcome.analysis_plan is None:
+            raise CLIUsageError(
+                "--write-analysis-plan requested but no analysis plan was produced."
+            )
+        path = Path(args.write_analysis_plan).expanduser().resolve()
+        text = json.dumps(
+            analysis_plan_to_dict(outcome.analysis_plan),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
+        )
+        serialized.append((path, text))
+    if args.save_diagnostics:
+        diagnostics = (
+            {}
+            if outcome.result is None
+            else dict(getattr(outcome.result, "diagnostics", {}))
+        )
+        payload = {
+            "analysis_type": "nir",
+            "exit_code": outcome.exit_code,
+            "run_spec": (
+                None
+                if outcome.run_spec is None
+                else json_safe(asdict(outcome.run_spec))
+            ),
+            "analysis_plan_sha256": getattr(
+                outcome.analysis_plan,
+                "content_sha256",
+                None,
+            ),
+            "diagnostics": json_safe(diagnostics),
+        }
+        text = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
+        )
+        serialized.append(
+            (Path(args.save_diagnostics).expanduser().resolve(), text)
+        )
+    if not serialized:
+        return
+    target_keys = [os.path.normcase(str(path)) for path, _ in serialized]
+    if len(target_keys) != len(set(target_keys)):
+        raise CLIUsageError(
+            "Analysis plan and diagnostics targets must be distinct paths."
+        )
+    if cancel_check is not None:
+        cancel_check()
+
+    temporary_paths: dict[Path, Path] = {}
+    backup_paths: dict[Path, Path] = {}
+    originally_existed: set[Path] = set()
+    published: list[Path] = []
+    try:
+        for index, (path, text) in enumerate(serialized):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f".{path.name}.staged.tmp")
+            backup = path.with_name(f".{path.name}.staged.{index}.bak")
+            temporary.write_text(text, encoding="utf-8")
+            temporary_paths[path] = temporary
+            backup_paths[path] = backup
+        for path, _ in serialized:
+            if path.exists():
+                originally_existed.add(path)
+                shutil.copy2(path, backup_paths[path])
+        for path, _ in serialized:
+            temporary_paths[path].replace(path)
+            published.append(path)
+    except BaseException:
+        rollback_error: OSError | None = None
+        for path in reversed(published):
+            try:
+                if path in originally_existed:
+                    backup_paths[path].replace(path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                rollback_error = rollback_error or exc
+        for artifact in (*temporary_paths.values(), *backup_paths.values()):
+            try:
+                artifact.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if rollback_error is not None:
+            raise RuntimeError(
+                "Analysis publication failed and rollback was incomplete."
+            ) from rollback_error
+        raise
+    for artifact in (*temporary_paths.values(), *backup_paths.values()):
+        artifact.unlink(missing_ok=True)
+
+
+def _complete_staged_outcome(
+    args: argparse.Namespace,
+    *,
+    result: Any,
+    config: Any,
+    run_spec: Any,
+    analysis_plan: Any,
+    discover_only: bool,
+    cancel_check: CancelCheck | None,
+) -> CLIOutcome:
+    outcome = CLIOutcome(
+        exit_code=_staged_outcome_exit_code(
+            result,
+            analysis_plan,
+            discover_only=discover_only,
+        ),
+        result=result,
+        config=config,
+        run_spec=run_spec,
+        analysis_plan=analysis_plan,
+    )
+    destination = getattr(args, "report_output", None)
+    independent = getattr(result, "voltage_independent_results", ())
+    report_kind = None
+    if destination:
+        if result is None:
+            raise CLIUsageError("--report-output requires a completed assessment or final result.")
+        if independent:
+            report_kind = "independent"
+        elif result.plan is not None:
+            report_kind = "resolved"
+        else:
+            from sers_core.assessment_reporting import _require_no_eligible_result
+
+            try:
+                _require_no_eligible_result(result)
+            except ValueError as error:
+                raise CLIUsageError(
+                    "--report-output requires independent fallback results, no eligible global "
+                    "model in every region, or a resolved final result."
+                ) from error
+            report_kind = "no_eligible"
+
+    _serialize_staged_outputs(args, outcome, cancel_check=cancel_check)
+    if independent:
+        print(
+            f"VOLTAGE_INDEPENDENT_ANALYSIS: completed | regions: {len(independent)} | "
+            f"spectrum fits: {sum(len(item.records) for item in independent)} | "
+            f"record errors: {sum(len(item.record_errors) for item in independent)} | "
+            "native per-spectrum models, not a joint/global fit; "
+            "global decision remains unresolved. Use --report-output DIRECTORY to inspect/export."
+        )
+        for item in independent:
+            print(
+                f"  {item.region.region_id}: {len(item.records)} spectrum fits, "
+                f"{len(item.record_errors)} record errors; global rejection: "
+                f"{', '.join(item.global_rejection_reasons)}"
+            )
+    if report_kind == "independent":
+        from sers_core.voltage_independent_reporting import write_voltage_independent_report
+
+        report_path = write_voltage_independent_report(result, destination, cancel_check=cancel_check)
+        print(f"VOLTAGE_INDEPENDENT_REPORT: {report_path} | global decision remains unresolved")
+    elif report_kind == "resolved":
+        from sers_core.reporting import write_report_manifest
+
+        write_report_manifest(result, destination)
+        print(f"RESOLVED_REPORT: {Path(destination) / 'summary_manifest.json'}")
+    elif report_kind == "no_eligible":
+        from sers_core.assessment_reporting import write_assessment_report
+
+        publication = write_assessment_report(result, destination, cancel_check=cancel_check)
+        print(f"ASSESSMENT_REPORT: {publication.output_dir}")
+    return outcome
+
+
+def run_from_args(
+    args: argparse.Namespace,
+    *,
+    run_plots: bool = True,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_check: CancelCheck | None = None,
+) -> CLIOutcome:
+    if cancel_check is not None:
+        cancel_check()
+    ensure_project_on_path()
+    if getattr(args, "publication_phase", None) == "prepare-validation":
+        if normalize_analysis_type(getattr(args, "analysis_type", "nir")) != "nir":
+            raise CLIUsageError(
+                "--publication-phase prepare-validation requires NIR analysis."
+            )
+        if not getattr(args, "publication_output", None):
+            raise CLIUsageError(
+                "--publication-phase prepare-validation requires "
+                "--publication-output DIRECTORY."
+            )
+        if not getattr(args, "frozen_protocol", None):
+            raise CLIUsageError(
+                "--publication-phase prepare-validation requires "
+                "--frozen-protocol JSON."
+            )
+        from sers_core.nir_publication_corpus import (
+            PublicationCorpusError,
+            prepare_validation_corpus,
+        )
+
+        try:
+            result = prepare_validation_corpus(
+                Path(args.publication_output),
+                Path(args.frozen_protocol),
+            )
+        except PublicationCorpusError as exc:
+            raise CLIUsageError(str(exc)) from exc
+        print(f"VALIDATION_CORPUS: {result.output_path}")
+        return CLIOutcome(0, result, None, None, None)
+    if getattr(args, "publication_phase", None) == "freeze":
+        if normalize_analysis_type(getattr(args, "analysis_type", "nir")) != "nir":
+            raise CLIUsageError("--publication-phase freeze requires NIR analysis.")
+        if not getattr(args, "publication_output", None):
+            raise CLIUsageError("--publication-phase freeze requires --publication-output DIRECTORY.")
+        if not getattr(args, "protocol_input", None):
+            raise CLIUsageError("--publication-phase freeze requires --protocol-input JSON.")
+        from sers_core.nir_publication_protocol import PublicationProtocolError, freeze_publication_protocol
+
+        try:
+            result = freeze_publication_protocol(Path(args.publication_output), Path(args.protocol_input))
+        except PublicationProtocolError as exc:
+            raise CLIUsageError(str(exc)) from exc
+        print(f"FROZEN_PUBLICATION_PROTOCOL: {result.output_path}")
+        return CLIOutcome(0, result, None, None, None)
+    if getattr(args, "publication_phase", None) == "diagnose":
+        if normalize_analysis_type(getattr(args, "analysis_type", "nir")) != "nir":
+            raise CLIUsageError("--publication-phase diagnose requires NIR analysis.")
+        if not getattr(args, "publication_output", None):
+            raise CLIUsageError(
+                "--publication-phase diagnose requires --publication-output DIRECTORY."
+            )
+        from sers_core.nir_publication_diagnostics import run_publication_diagnosis
+        from sers_core.run_spec import nir_run_spec_to_analysis_config
+
+        data_root = Path(args.data_root).expanduser().resolve()
+        source_paths = _staged_candidate_source_paths(args, data_root)
+        if len(source_paths) != 1:
+            raise CLIUsageError(
+                "--publication-phase diagnose currently requires exactly one source root."
+            )
+        run_spec, _ = resolve_staged_nir_request(args, source_paths=source_paths)
+        _require_staged_profile_provider(run_spec.acquisition_profile)
+        config = nir_run_spec_to_analysis_config(run_spec, base_dir=source_paths[0])
+        result = run_publication_diagnosis(
+            Path(source_paths[0]),
+            Path(args.publication_output),
+            config,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+        )
+        print(f"PUBLICATION_DIAGNOSTIC: {result.output_path}")
+        return CLIOutcome(0, result, config, run_spec, None)
+    if normalize_analysis_type(getattr(args, "analysis_type", "nir")) == "uvvis":
+        result, config = run_uvvis_from_args(
+            args,
+            run_plots=run_plots,
+            cancel_check=cancel_check,
+        )
+        return CLIOutcome(0, result, config, None, None)
+
+    from sers_core.config import build_analysis_plan_draft
+    from sers_core.pipeline import run_analysis_on_records
+    from sers_core.run_spec import nir_run_spec_to_analysis_config
+
+    data_root = Path(args.data_root).expanduser().resolve()
+    candidate_sources = _staged_candidate_source_paths(args, data_root)
+    run_spec, requested_plan = resolve_staged_nir_request(
+        args,
+        source_paths=candidate_sources,
+    )
+    config = nir_run_spec_to_analysis_config(
+        run_spec,
+        base_dir=candidate_sources[0],
+    )
+    if (
+        requested_plan is not None
+        and getattr(requested_plan, "lifecycle", None) == "needs_baseline_review"
+    ):
+        return _complete_staged_outcome(
+            args,
+            result=None,
+            config=config,
+            run_spec=run_spec,
+            analysis_plan=requested_plan,
+            discover_only=False,
+            cancel_check=cancel_check,
+        )
+
+    _require_staged_profile_provider(run_spec.acquisition_profile)
+    if cancel_check is not None:
+        cancel_check()
+    analysis_dirs = resolve_analysis_dirs(args, data_root)
+    actual_sources = tuple(str(path) for path in analysis_dirs)
+    if actual_sources != candidate_sources:
+        run_spec, requested_plan = resolve_staged_nir_request(
+            args,
+            source_paths=actual_sources,
+        )
+        config = nir_run_spec_to_analysis_config(
+            run_spec,
+            base_dir=actual_sources[0],
+        )
+    records, dir_counts = load_records_from_dirs(
+        analysis_dirs,
+        max_workers=run_spec.io_workers,
+        cancel_check=cancel_check,
+    )
+    if cancel_check is not None:
+        cancel_check()
+    if not records:
+        raise FileNotFoundError(
+            "No readable .asc files found under selected staged NIR paths."
+        )
+    print(
+        f"STAGED_NIR_SOURCES: {len(analysis_dirs)} | "
+        f"loaded records: {len(records)} | counts: {dir_counts}"
+    )
+
+    active_plan = requested_plan
+    if active_plan is None:
+        active_plan = build_analysis_plan_draft(
+            lifecycle="needs_discovery",
+            acquisition_profile=run_spec.acquisition_profile,
+            preprocessing_provenance=_staged_provenance_for_spec(run_spec),
+        )
+    result = run_analysis_on_records(
+        records,
+        config,
+        active_plan,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+    if cancel_check is not None:
+        cancel_check()
+
+    if args.discover_only:
+        if result.draft is None or result.draft.lifecycle != "discovered":
+            raise CLIUsageError(
+                "--discover-only requires a discovered draft result."
+            )
+    elif result.draft is not None and result.draft.lifecycle == "discovered":
+        selected = _staged_selected_regions(result.draft, args.region)
+        if selected is not None:
+            result = run_analysis_on_records(
+                records,
+                config,
+                selected,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+            )
+            if cancel_check is not None:
+                cancel_check()
+
+    output_plan = result.plan if result.plan is not None else result.draft
+    outcome = _complete_staged_outcome(
+        args,
+        result=result,
+        config=config,
+        run_spec=run_spec,
+        analysis_plan=output_plan,
+        discover_only=args.discover_only,
+        cancel_check=cancel_check,
+    )
+    print(
+        "STAGED_DIAGNOSTICS: "
+        + json.dumps(
+            json_safe(getattr(result, "diagnostics", {})),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+    return outcome
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.gui:
+        return run_gui()
+    if args.matplotlib_backend:
+        matplotlib.use(args.matplotlib_backend)
+    elif args.plot_scope == "none":
+        matplotlib.use("Agg")
+    try:
+        outcome = run_from_args(args)
+    except MissingProviderError as exc:
+        sys.stdout.flush()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 5
+    except (FileNotFoundError, OSError, CLIUsageError, ValueError) as exc:
+        sys.stdout.flush()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return outcome.exit_code
+
+
+def run_gui() -> int:
+    ensure_project_on_path()
+    from sers_local_gui import run_gui as run_gui_impl
+
+    return run_gui_impl(sys.modules[__name__])
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_gui() if len(sys.argv) == 1 else main())

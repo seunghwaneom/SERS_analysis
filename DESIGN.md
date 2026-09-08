@@ -1,0 +1,288 @@
+# SERS Lab Console Design System
+
+## 1. Atmosphere & Identity
+
+The console is a calm scientific workbench: warm paper-like surfaces keep long
+review sessions comfortable, deep teal frames the analytical context, and amber
+signals the single next action. Its signature is **evidence in place** — each
+workflow stage keeps the governing spectra, regions, or model comparison beside
+the controls that act on it.
+
+## 2. Color
+
+### Palette
+
+| Role | Token | Value | Usage |
+|---|---|---:|---|
+| Canvas | `canvas` | `#F2F0E9` | Window background |
+| Surface | `surface` | `#FBFAF6` | Primary cards and plot background |
+| Surface alternate | `surface_alt` | `#E9EEE9` | Evidence wells, disabled controls |
+| Ink | `ink` | `#173034` | Primary text and plot labels |
+| Muted | `muted` | `#647477` | Secondary text and inactive stages |
+| Border | `border` | `#C8D0C8` | Card, field, and plot boundaries |
+| Header | `header` | `#123638` | Header and footer bands |
+| Header muted | `header_muted` | `#B9CECB` | Supporting text on dark bands |
+| Accent | `accent` | `#087F78` | Primary actions, selected evidence |
+| Accent dark | `accent_dark` | `#075F5B` | Active text and hover state |
+| Accent soft | `accent_soft` | `#D6EAE6` | Selected rows and region bands |
+| Signal | `signal` | `#E4A13A` | Current stage and recommendation |
+| Danger | `danger` | `#A9473F` | Errors and destructive actions |
+| Danger soft | `danger_soft` | `#F4DEDA` | Destructive control surface |
+| Danger hover | `danger_hover` | `#E9C7C1` | Active destructive control |
+| White | `white` | `#FFFFFF` | Input fields and maximum contrast |
+| Disabled | `disabled` | `#A6AFAC` | Locked or unavailable controls |
+| Header accent | `header_accent` | `#7ED7CF` | Header overline |
+| Trace grid | `trace_grid` | `#2B5556` | Header spectrum baseline |
+| Trace grid dark | `trace_grid_dark` | `#20494A` | Header spectrum guide |
+| Trace line | `trace_line` | `#65D7CE` | Header spectrum trace |
+| Trace muted | `trace_muted` | `#8BB2AF` | Header trace metadata |
+
+### Rules
+
+- Teal communicates selection, progress, or an actionable primary control.
+- Amber is reserved for the current workflow step and recommended model.
+- Danger colors never decorate neutral content.
+- Charts use the same semantic palette; they do not introduce a second visual
+  language.
+- Add a color to this table before using it in reusable UI code.
+
+## 3. Typography
+
+### Scale
+
+| Level | Tk specification | Usage |
+|---|---|---|
+| Display | Georgia 23 bold | Product title |
+| Section title | Georgia 14 bold | Analysis canvas and card titles |
+| Body | Bahnschrift 10 regular | Controls and explanatory copy |
+| Label | Bahnschrift 9 bold | Field and section labels |
+| Supporting | Bahnschrift 9 regular | Hints and empty states |
+| Data | Cascadia Mono 8–9 | Status, values, model names, axis annotations |
+| Micro | Cascadia Mono 7 bold | Stage states and compact metadata |
+
+### Font Stack
+
+- Display: `Georgia`, falling back to Tk's serif default.
+- UI: `Bahnschrift`, falling back to Tk's sans-serif default.
+- Data: `Cascadia Mono`, falling back to Tk's monospace default.
+
+Three families are retained because the existing console assigns distinct jobs
+to editorial identity, operational controls, and tabular scientific evidence.
+Plot labels follow the UI/data roles rather than Matplotlib defaults.
+
+## 4. Spacing & Layout
+
+### Base Unit
+
+All spacing derives from 4 px.
+
+| Token | Value | Usage |
+|---|---:|---|
+| `space-1` | 4 px | Tight inline separation |
+| `space-2` | 8 px | Control groups and compact rows |
+| `space-3` | 12 px | Card-to-card gaps |
+| `space-4` | 16 px | Window inset and standard card padding |
+| `space-5` | 20 px | Comfortable panel padding |
+| `space-6` | 24 px | Major workspace separation |
+
+### Desktop Grid
+
+- Minimum supported window: 1040 × 900 px.
+- Default window: 1160 × 900 px.
+- Header, workflow rail, source selector, and footer remain full width.
+- The analysis workspace uses a compact control column and a wider evidence
+  column. The evidence column owns plot growth.
+- Long evidence belongs inside its own bounded region; it must not push the
+  footer out of view.
+- Tk grid weights, not fixed pixel widths, determine resize behavior.
+
+## 5. Components
+
+### Workflow Rail
+
+- **Structure**: five numbered stages plus a full-width contextual hint.
+- **States**: completed (teal), current (amber), busy (amber + running), locked
+  (muted), failed (danger in global status).
+- **Accessibility**: stage number, title, and state remain visible text; color is
+  never the only indicator.
+- **Motion**: none; workflow changes are immediate and deterministic.
+- **Layout**: full-width cluster above the workspace.
+
+### Card
+
+- **Structure**: `ttk.LabelFrame` with a concise overline label and grouped
+  contents.
+- **Variants**: setup, candidates, decision, guided actions, analysis canvas.
+- **States**: normal, disabled children, empty content, inline error.
+- **Accessibility**: section names are visible; tab order follows task order.
+- **Motion**: none.
+
+### Button
+
+- **Variants**: primary, secondary, quiet, danger.
+- **States**: default, active, focus, disabled.
+- **Accessibility**: visible focus color, explicit verb labels, no icon-only
+  actions.
+- **Motion**: native Tk pressed state only.
+
+### Evidence List
+
+- **Structure**: scrollable list with monospace values and adjacent action hint.
+- **States**: empty, available, selected, included, excluded, merged, disabled.
+- **Accessibility**: selection is encoded by text (`[IN]`) in addition to color.
+- **Layout**: list owns its vertical scroll.
+
+### Intake Controls
+
+- **Structure**: a `Quiet.TButton` pair (`Load profile…`, `Load plan…`) beside the
+  profile chip, plus a `Chip.TLabel` that names the loaded plan.
+- **Variants**: profile import and analysis-plan import.
+- **States**:
+  - hidden — Guided control level hides both buttons through `grid_remove`;
+    every entered value and the loaded-plan chip survive the switch;
+  - available — Advanced control level, no operation running;
+  - disabled — an analysis operation is running;
+  - loaded — the plan chip shows `Plan <first 12 hash characters> · <file name>`;
+  - none — the plan chip reads `Plan: none loaded`.
+- **Accessibility**: explicit verb labels, keyboard order directly after the
+  control-level radio group, and file identity carried as visible text.
+- **Semantics**: a profile import invalidates the draft and clears stale results;
+  a plan import restores the saved lifecycle, regions, assessments, decisions and
+  preprocessing provenance instead of resetting them. A rejected file changes no
+  state and reports the parser's own reason in the footer error text.
+- **Motion**: none.
+
+### Numeric Preprocessing Fields
+
+- **Structure**: `space-2` label/entry rows inside the existing
+  `Before peak search and fitting` card, below the two retained checkboxes.
+- **Fields**: spike threshold, spike passes, spike max width `cm⁻¹`, and endpoint
+  fraction.
+- **States**: hidden (Guided), editable (Advanced), rejected (inline error plus
+  restoration of the last accepted value), and committed (draft invalidated once).
+- **Defaults**: both checkboxes stay on; the entries show the current effective
+  values and never silently disagree with the recorded provenance.
+- **Accessibility**: each entry keeps a visible label with its unit; commits are
+  bound to `Return` and focus loss so no value is applied without the analyst
+  leaving the field.
+- **Motion**: none; a committed value clears stale evidence immediately.
+
+### Source & QC
+
+- **Structure**: a third `Evidence.TNotebook` tab holding a retained admission
+  ledger, the seven acquisition-condition fields, and conflicting/missing rows.
+- **States**:
+  - empty — no admission has been attempted; the panel names Discover as the
+    next action;
+  - retained — every discovered file is listed once with `[ADMITTED]` or
+    `[SKIPPED]`, its short source digest, and, when excluded, the exact loader
+    reason. The ledger survives the excluded-source acknowledgement modal;
+  - digest unavailable — a discovered file whose bytes could not be read shows
+    `digest unavailable`; a digest is never invented;
+  - not recorded — a condition field with no evidence shows `not recorded` in
+    `muted`; no instrument value is inferred;
+  - conflicting — a field with disagreeing evidence shows every distinct value in
+    `danger` and is repeated in the conflicting row;
+  - stale-cleared — source, profile, preprocessing, and restart changes clear the
+    panel before the next operation begins.
+- **Accessibility**: admission state is carried by the `[ADMITTED]`/`[SKIPPED]`
+  text prefix as well as color; every condition keeps its field label and unit;
+  the ledger owns its vertical and horizontal scroll and is keyboard focusable.
+- **Layout**: the ledger owns list scrolling on both axes, so a long exclusion
+  reason stays readable at the smallest supported width instead of being clipped;
+  condition rows stay in a two-column grid so long reasons never push the footer
+  out of view.
+- **Motion**: none; the panel is redrawn only after main-thread state publication.
+
+### Analysis Canvas
+
+- **Structure**: title, stage summary, Matplotlib canvas, compact legend/evidence
+  footer.
+- **Variants**:
+  - empty guidance;
+  - discovered spectra with candidate markers;
+  - selected spectra with region bands;
+  - assessed model comparison using AICc as the primary complexity-aware
+    signal, requiring a meaningful margin and BIC agreement; reduced
+    chi-square remains descriptive adequacy evidence only;
+  - final observed/fit/residual evidence.
+- **States**: empty, loading, populated, error, stale-cleared, closed.
+- **Accessibility**: every chart has a visible title and plain-language summary;
+  model eligibility and recommendation use labels and color; toolbar-free
+  keyboard operation does not trap focus.
+- **Motion**: no animated transitions. Redraws occur only after published state
+  changes.
+- **Layout**: the evidence column owns canvas expansion. Plot labels remain
+  inside their axes at the default window size.
+
+### Status Footer
+
+- **Structure**: text status, semantic color dot, error text, provenance phrase.
+- **States**: ready, busy, cancelling, cancelled, failed.
+- **Accessibility**: text duplicates every color state.
+
+### Publication Review
+
+- **Structure**: a resizable retained-evidence list beside five exact figure
+  groups, with a fixed header and export/status footer.
+- **Viewports**: 1180 x 820 px by default; 1040 x 700 px minimum for this review
+  window, independently of the main analysis window.
+- **Layout**: the evidence pane starts at 320 px and can be resized. Its list
+  owns row scrolling; each figure canvas owns preview scrolling.
+- **Evidence**: Identity and Publication stay visible in the compact list.
+  A bounded, read-only detail area below it shows the selected identity, level,
+  publication state, and every recorded reason. Details wrap and own their
+  vertical scroll so long identifiers never hide scientific status.
+- **Preview**: fit the complete image width to the available canvas, preserving
+  aspect ratio. Tall figures use vertical scrolling. Turning off "Fit preview
+  width" restores original pixels for close inspection. Resizing never changes
+  scientific figures or exported assets.
+- **States**: loading, fitted preview, original-size preview, unavailable,
+  source failure, exporting, and closed. A failure clears all healthy images.
+- **Reference**: adapt the list/detail and aspect-ratio containment principles
+  from [StyleGallery list-detail](https://github.com/changeroa/StyleGallery/blob/main/patterns/split-sidebar/list-detail.md)
+  and [frame](https://github.com/changeroa/StyleGallery/blob/main/patterns/media-fit/frame.md).
+  Scientific images are contained, never cropped to fill a decorative frame.
+
+## 6. Motion & Interaction
+
+- The desktop tool uses no decorative animation.
+- Selection, stage, and analysis updates redraw immediately after main-thread
+  state publication.
+- Busy work preserves the last published view and labels it through status; a
+  partial worker result is never rendered.
+- Source, modality, control-level, profile, and restart changes clear stale
+  evidence before another operation begins.
+- Keyboard order follows the analysis task: source → mode → candidate actions →
+  guided actions → decision controls.
+
+## 7. Depth & Surface
+
+### Strategy: borders plus tonal shift
+
+- Canvas, primary cards, evidence wells, and dark bands form four tonal levels.
+- Cards use a single 1 px `border` outline; reusable cards do not add shadows.
+- Selected regions use `accent_soft`; disabled wells use `surface_alt`.
+- The analysis canvas uses a `surface` figure face and subtle gridlines derived
+  from `border`, keeping data marks visually dominant.
+
+## 8. Accessibility Constraints & Accepted Debt
+
+### Constraints
+
+- Target WCAG 2.2 AA contrast: 4.5:1 for body text and 3:1 for large text and
+  non-text controls.
+- Every interactive control has a visible focus state and reachable tab order.
+- Color is never the sole carrier of stage, selection, recommendation,
+  eligibility, error, or completion.
+- Scientific values retain readable units and full model-family names.
+- Empty, loading, error, and no-candidate states provide a concrete next action.
+- Plot labels must remain legible at 1040 × 900 and 1160 × 900.
+
+### Accepted Debt
+
+| Item | Location | Why accepted | Owner / Exit |
+|---|---|---|---|
+| Platform font metrics vary | Tk and Matplotlib text | Bahnschrift and Cascadia Mono may fall back on non-Windows hosts | Recheck captures when another desktop platform becomes supported |
+| Native Tk accessibility tree is shallow on Windows | Whole desktop surface | Current provider exposes panes more reliably than control names | Keep visible labels complete; revisit if Tk/UIA support improves |
+| No small-screen/mobile layout | Desktop app | Scientific review requires a desktop canvas and keyboard workflow | Reassess only if a compact desktop mode is requested |

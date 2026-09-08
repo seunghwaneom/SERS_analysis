@@ -1,0 +1,52 @@
+# Python environments and generated caches
+__pycache__/
+*.py[cod]
+/.venv*/
+/.numba-cache/
+/.pytest*/
+/.tmp*/
+/.ruff_cache/
+.ipynb_checkpoints/
+
+# Local agent state and tooling
+/.claude/
+/.codegraph/
+/.gjc/
+/.omc/
+/.omo/
+/.omx/
+/AGENTS.md
+/CLAUDE.md
+/.debug-journal*
+
+# Local measurements, generated reports, and review evidence
+/Data/
+/data_pics/
+/artifacts/
+/output/
+/runs/
+/final-gates/
+/20260908/
+/config/workspace_states/
+/diagnostic-*.png
+/task-5/
+/task-5-*.png
+/task12-*/
+
+# Backups, lock remnants, and recovered scratch files
+*.orig
+*.bak
+*.bak-*
+/tmp_bak_cells/
+/sers_core/*.lock*
+/nul
+/nul.recovered-*.txt
+/0
+/self.calibrated_truth_snr_range\[1\]
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key

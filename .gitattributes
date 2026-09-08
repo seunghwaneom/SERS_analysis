@@ -1,0 +1,2 @@
+# Preserve source and fixture bytes across platforms for provenance hashes.
+* -text

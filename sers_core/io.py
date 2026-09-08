@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import os
+import re
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable, Optional, Tuple
+
+import numpy as np
+
+from .constants import DATE_DIR_RE as _DATE_DIR_RE, METAL_DIR_RE as _METAL_DIR_RE
+from .types import CancelCheck, SpectralRecord
+
+_DATE_TIME_RE = re.compile(r"Date and Time:\s+(.*)")
+_SPOT_LETTER_RE = re.compile(r"SPOT\s*([A-Z])(?:\d+)?", re.IGNORECASE)
+_VOLTAGE_RE = re.compile(r"(?P<sign>[+-]?)(?P<int>\d+)(?:[._](?P<dec>\d+))?\s*V(?P<suffix>\d*)", re.IGNORECASE)
+_OCV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])OCV(?![A-Za-z0-9])", re.IGNORECASE)
+_VOLTAGE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([+-]?\d+(?:[._]\d+)?\s*V\d*)(?![A-Za-z0-9])", re.IGNORECASE)
+_SUFFIX_TAG_RE = re.compile(r"(?i)[ _-]+(sig|bgd)$")
+_INSTRUMENT_HINT_RE = re.compile(r"(\d+nm|\d+mw|xlense|\d+um|grating\d+|\d+sx\d+|plate|cell)", re.IGNORECASE)
+_WAVENUMBER_HINT_RE = re.compile(r"(?<!\d)(\d{3,4})(?:[_-]\d+)?(?!\d)")
+
+_TIME_FORMATS = (
+    "%a %b %d %H:%M:%S.%f %Y",
+    "%a %b %d %H:%M:%S %Y",
+)
+
+#: Fewest finite (wavenumber, intensity) pairs a usable spectrum must carry.
+MIN_SPECTRAL_POINTS = 2
+
+
+class MalformedSpectrumError(ValueError):
+    """An ``.asc`` file has too few usable points or non-unique wavenumbers."""
+
+
+class InputAdmissionError(RuntimeError):
+    """A cohort contains excluded source files that require acknowledgement."""
+
+
+class NoReadableSpectraError(InputAdmissionError):
+    """No discovered source file produced a usable spectrum."""
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionEntry:
+    """One discovered source file and its admission outcome."""
+
+    filepath: str
+    record: SpectralRecord | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionResult:
+    """Machine-readable source admission ledger.
+
+    Callers must explicitly select ``records`` after requiring a readable,
+    complete, or acknowledged-partial cohort.  It intentionally is not a
+    sequence, so excluded sources cannot be silently discarded.
+    """
+
+    discovered: tuple[str, ...]
+    loaded: tuple[AdmissionEntry, ...]
+    skipped: tuple[AdmissionEntry, ...]
+
+    def __post_init__(self) -> None:
+        discovered = set(self.discovered)
+        entries = (*self.loaded, *self.skipped)
+        entry_paths = [entry.filepath for entry in entries]
+        if len(entry_paths) != len(set(entry_paths)) or set(entry_paths) != discovered:
+            raise ValueError("Admission ledger entries must partition discovered files.")
+        if any(entry.record is None or entry.reason is not None for entry in self.loaded):
+            raise ValueError("Loaded admission entries require a record and no rejection reason.")
+        if any(entry.record is not None or not entry.reason for entry in self.skipped):
+            raise ValueError("Skipped admission entries require a rejection reason and no record.")
+
+    @property
+    def records(self) -> tuple[SpectralRecord, ...]:
+        return tuple(entry.record for entry in self.loaded if entry.record is not None)
+
+    @property
+    def has_skipped(self) -> bool:
+        return bool(self.skipped)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.loaded
+
+    def require_readable(self) -> "AdmissionResult":
+        if self.is_empty:
+            raise NoReadableSpectraError(
+                f"No readable .asc spectra were admitted from {len(self.discovered)} discovered file(s)."
+            )
+        return self
+
+    def require_complete(self, *, acknowledged: bool = False) -> "AdmissionResult":
+        self.require_readable()
+        if self.has_skipped and not acknowledged:
+            raise InputAdmissionError(
+                f"{len(self.skipped)} of {len(self.discovered)} discovered .asc file(s) were excluded; "
+                "set acknowledged=True only after reviewing AdmissionResult.skipped."
+            )
+        return self
+
+@dataclass(frozen=True)
+class AscParseCounts:
+    """Row tally behind a parsed ``.asc`` body, used for actionable errors."""
+
+    data_rows: int
+    valid_points: int
+    malformed_rows: int
+    non_finite_rows: int
+
+
+def parse_voltage(voltage_text: str) -> Tuple[float, int]:
+    token = (voltage_text or "").strip().upper()
+    if not token:
+        return 0.0, 0
+    if "OCV" in token:
+        return 0.0, 0
+
+    match = _VOLTAGE_RE.search(token)
+    if not match:
+        return 0.0, 0
+
+    sign = -1.0 if match.group("sign") == "-" else 1.0
+    integer = float(match.group("int"))
+    decimal_raw = match.group("dec")
+    decimal = float(f"0.{decimal_raw}") if decimal_raw else 0.0
+    value = sign * (integer + decimal)
+    suffix_raw = match.group("suffix")
+    suffix = int(suffix_raw) if suffix_raw else 0
+    return value, suffix
+
+
+def extract_voltage_info(filename: str) -> Tuple[float, int, str, str, bool]:
+    stem = Path(filename).stem
+    if _OCV_TOKEN_RE.search(stem):
+        return 0.0, 0, "ocv", "OCV", False
+
+    match = _VOLTAGE_TOKEN_RE.search(stem)
+    if match:
+        token = match.group(1)
+        value, suffix = parse_voltage(token)
+        return value, suffix, "applied", f"{value:.2f}V", True
+
+    return 0.0, 0, "none", "OCV", False
+
+
+def read_asc_text(filepath: str, encodings: Sequence[str] = ("utf-8", "cp949", "latin-1")) -> Tuple[str, str]:
+    last_error: Optional[Exception] = None
+    for encoding in encodings:
+        try:
+            with open(filepath, "r", encoding=encoding) as file:
+                return file.read(), encoding
+        except UnicodeDecodeError as error:
+            last_error = error
+            continue
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"Failed to read file: {filepath}")
+
+
+def parse_datetime(content: str) -> Optional[datetime]:
+    match = _DATE_TIME_RE.search(content)
+    if not match:
+        return None
+
+    raw = match.group(1).strip()
+    for fmt in _TIME_FORMATS:
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def extract_spot_letter(spot_folder: str, filename: str) -> Optional[str]:
+    folder_match = _SPOT_LETTER_RE.search(spot_folder or "")
+    if folder_match:
+        return folder_match.group(1).upper()
+
+    file_match = _SPOT_LETTER_RE.search(filename or "")
+    if file_match:
+        return file_match.group(1).upper()
+    return None
+
+
+def _extract_um_value(filename: str) -> str:
+    match = re.search(r"(\d+)um", filename.lower())
+    return f"{match.group(1)}um" if match else "None"
+
+
+def _extract_metal_from_path(filepath: str) -> str:
+    for part in reversed(Path(filepath).parts):
+        if _METAL_DIR_RE.fullmatch(part):
+            return part
+    return "Unknown"
+
+
+def _extract_date_from_path(filepath: str) -> str:
+    for part in reversed(Path(filepath).parts):
+        if _DATE_DIR_RE.fullmatch(part):
+            return part
+    return "Unknown"
+
+
+def _normalize_stem(filename: str) -> str:
+    stem = Path(filename).stem
+    return _SUFFIX_TAG_RE.sub("", stem).strip()
+
+
+def _extract_reference_wavenumber(stem: str) -> Optional[int]:
+    candidates: list[tuple[int, int]] = []
+    for match in _WAVENUMBER_HINT_RE.finditer(stem):
+        value = int(match.group(1))
+        if 900 <= value <= 3500:
+            candidates.append((match.start(), value))
+    if not candidates:
+        return None
+    return candidates[-1][1]
+
+
+def _extract_compound_name(stem: str) -> str:
+    cleaned = stem.replace("_", " ")
+    tokens = cleaned.split()
+    while tokens and tokens[0].isdigit():
+        tokens.pop(0)
+
+    compound_tokens = []
+    for token in tokens:
+        if _INSTRUMENT_HINT_RE.search(token):
+            break
+        compound_tokens.append(token)
+
+    if not compound_tokens and tokens:
+        compound_tokens = [tokens[0]]
+
+    if not compound_tokens:
+        return "Unknown"
+
+    compound = " ".join(compound_tokens).strip()
+    parts = compound.split()
+    if any(part.lower() == "irsac" for part in parts):
+        others = [part for part in parts if part.lower() != "irsac"]
+        if others:
+            return f"IrSAc ({' '.join(others)})"
+        return "IrSAc"
+    return compound
+
+
+def parse_metadata(
+    filepath: str,
+    filename: str,
+    voltage_kind: str,
+    voltage_label: str,
+    is_voltage_applied: bool,
+) -> dict:
+    lowered = filename.lower()
+    nm_match = re.search(r"(\d+)nm", lowered)
+    stem = _normalize_stem(filename)
+    return {
+        "metal_group_path": _extract_metal_from_path(filepath),
+        "date_dir": _extract_date_from_path(filepath),
+        "nm_value": nm_match.group(1) if nm_match else "None",
+        "um_value": _extract_um_value(filename),
+        "method": "plate" if "plate" in lowered else ("cell" if "cell" in lowered else "other"),
+        "voltage_kind": voltage_kind,
+        "voltage_label": voltage_label,
+        "voltage_type": "V" if is_voltage_applied else "OCV",
+        "is_voltage_applied": is_voltage_applied,
+        "reference_wavenumber_cm1": _extract_reference_wavenumber(stem),
+        "sam_compound": _extract_compound_name(stem),
+        "filename_stem": stem,
+    }
+
+
+def parse_wavenumber_intensity_with_counts(
+    content: str,
+) -> Tuple[np.ndarray, np.ndarray, AscParseCounts]:
+    """Parse spectral rows and tally why the rejected ones were rejected.
+
+    A line counts as a data row only once its first token parses as a number,
+    so instrument header text is ignored rather than reported as malformed.
+    """
+    wavenumbers = []
+    intensities = []
+    data_rows = 0
+    malformed_rows = 0
+    non_finite_rows = 0
+    for line in content.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        try:
+            wavenumber = float(parts[0])
+        except ValueError:
+            continue
+        data_rows += 1
+        if len(parts) < 2:
+            malformed_rows += 1
+            continue
+        try:
+            intensity = float(parts[1])
+        except ValueError:
+            malformed_rows += 1
+            continue
+        if not np.isfinite(wavenumber) or not np.isfinite(intensity):
+            non_finite_rows += 1
+            continue
+        wavenumbers.append(wavenumber)
+        intensities.append(intensity)
+
+    counts = AscParseCounts(
+        data_rows=data_rows,
+        valid_points=len(wavenumbers),
+        malformed_rows=malformed_rows,
+        non_finite_rows=non_finite_rows,
+    )
+    return np.asarray(wavenumbers, dtype=float), np.asarray(intensities, dtype=float), counts
+
+
+def parse_wavenumber_intensity(content: str) -> Tuple[np.ndarray, np.ndarray]:
+    wavenumbers, intensities, _ = parse_wavenumber_intensity_with_counts(content)
+    return wavenumbers, intensities
+
+
+def _unusable_spectrum_message(filepath: str, counts: AscParseCounts) -> str:
+    return (
+        f"Unusable .asc spectrum: {filepath} "
+        f"(usable points: {counts.valid_points}, required: {MIN_SPECTRAL_POINTS}; "
+        f"data rows: {counts.data_rows}, malformed rows: {counts.malformed_rows}, "
+        f"non-finite rows: {counts.non_finite_rows})"
+    )
+
+
+def load_spectral_record(filepath: str) -> SpectralRecord:
+    if Path(filepath).suffix.lower() != ".asc":
+        raise ValueError(f"Unsupported spectral file extension; expected .asc: {filepath}")
+    filename = os.path.basename(filepath)
+    spot_folder = os.path.basename(os.path.dirname(filepath))
+    content, encoding = read_asc_text(filepath)
+    timestamp = parse_datetime(content)
+    voltage, suffix, voltage_kind, voltage_label, is_voltage_applied = extract_voltage_info(filename)
+    spot_letter = extract_spot_letter(spot_folder, filename)
+    wavenumbers, intensities, counts = parse_wavenumber_intensity_with_counts(content)
+    if counts.valid_points < MIN_SPECTRAL_POINTS:
+        raise MalformedSpectrumError(_unusable_spectrum_message(filepath, counts))
+    if np.unique(wavenumbers).size != wavenumbers.size:
+        raise MalformedSpectrumError(
+            f"Unusable spectrum {filepath!r}: duplicate wavenumbers are not supported."
+        )
+
+    metadata = parse_metadata(
+        filepath=filepath,
+        filename=filename,
+        voltage_kind=voltage_kind,
+        voltage_label=voltage_label,
+        is_voltage_applied=is_voltage_applied,
+    )
+    metadata["encoding"] = encoding
+
+    return SpectralRecord(
+        filepath=filepath,
+        datetime=timestamp,
+        voltage=voltage,
+        suffix=suffix,
+        spot_folder=spot_folder,
+        spot_letter=spot_letter,
+        wavenumbers=wavenumbers,
+        intensities=intensities,
+        metadata=metadata,
+    )
+
+
+def iter_asc_filepaths(base_dir: str) -> Iterable[str]:
+    for root, _, files in os.walk(base_dir):
+        for name in files:
+            if Path(name).suffix.lower() == ".asc":
+                yield os.path.join(root, name)
+
+
+def _load_spectral_record_result(
+    path: str,
+    *,
+    cancel_check: CancelCheck | None = None,
+) -> tuple[str, Optional[SpectralRecord], Optional[Exception]]:
+    if cancel_check is not None:
+        cancel_check()
+    try:
+        record = load_spectral_record(path)
+    except CancelledError:
+        raise
+    except Exception as exc:
+        if cancel_check is not None:
+            cancel_check()
+        return path, None, exc
+    if cancel_check is not None:
+        cancel_check()
+    return path, record, None
+
+
+def load_spectral_data(
+    base_dir: str,
+    max_workers: int = 1,
+    *,
+    cancel_check: CancelCheck | None = None,
+) -> AdmissionResult:
+    if cancel_check is not None:
+        cancel_check()
+    filepaths: list[str] = []
+    for path in iter_asc_filepaths(base_dir):
+        if cancel_check is not None:
+            cancel_check()
+        filepaths.append(path)
+    filepaths.sort()
+
+    loaded: list[AdmissionEntry] = []
+    skipped: list[AdmissionEntry] = []
+    worker_count = max(1, int(max_workers))
+    if worker_count == 1 or len(filepaths) < 2:
+        for path in filepaths:
+            if cancel_check is not None:
+                cancel_check()
+            _, record, error = _load_spectral_record_result(
+                path,
+                cancel_check=cancel_check,
+            )
+            if cancel_check is not None:
+                cancel_check()
+            if error is not None:
+                skipped.append(AdmissionEntry(filepath=path, reason=str(error)))
+            elif record is not None:
+                loaded.append(AdmissionEntry(filepath=path, record=record))
+        return AdmissionResult(tuple(filepaths), tuple(loaded), tuple(skipped))
+
+    executor = ThreadPoolExecutor(max_workers=worker_count)
+    futures = []
+    try:
+        for path in filepaths:
+            if cancel_check is not None:
+                cancel_check()
+            futures.append(
+                executor.submit(
+                    _load_spectral_record_result,
+                    path,
+                    cancel_check=cancel_check,
+                )
+            )
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    try:
+        for future in futures:
+            if cancel_check is not None:
+                cancel_check()
+            path, record, error = future.result()
+            if cancel_check is not None:
+                cancel_check()
+            if error is not None:
+                skipped.append(AdmissionEntry(filepath=path, reason=str(error)))
+            elif record is not None:
+                loaded.append(AdmissionEntry(filepath=path, record=record))
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+    return AdmissionResult(tuple(filepaths), tuple(loaded), tuple(skipped))

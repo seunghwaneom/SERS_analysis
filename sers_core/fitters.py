@@ -1,0 +1,4338 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
+from itertools import combinations
+from concurrent.futures import CancelledError
+import json
+import os
+from pathlib import Path
+from time import perf_counter
+import struct
+from typing import Callable, Final, Iterable, Literal, Mapping, Optional, assert_never
+import unicodedata
+
+import numpy as np
+from scipy.optimize import OptimizeResult, brentq, curve_fit, least_squares, linear_sum_assignment
+from scipy.signal import find_peaks, peak_widths, savgol_filter
+from scipy.sparse import csr_matrix, issparse
+
+from .config import acquisition_profile_sha256
+from .models import (
+    _pseudo_voigt_value_and_jacobian,
+    asymmetric_pseudo_voigt,
+    component_parameter_names,
+    composite_pseudo_voigt,
+    pseudo_voigt,
+)
+from .preprocess import (
+    extract_roi,
+    first_difference_mad_sigma,
+    prepare_full_range_spectrum,
+    remove_background_roi_with_context,
+    sort_spectrum,
+)
+from .types import (
+    AcquisitionProfile,
+    CancelCheck,
+    CenterCovariance,
+    CenterCovarianceOrderEntry,
+    ComponentRecommendation,
+    FitResult,
+    FrozenJsonMap,
+    ModelAssessment,
+    ModelChoice,
+    MatrixFitProvenance,
+    ParameterUncertainty,
+    PeakCandidate,
+    PeakComponentFit,
+    ResidualDiagnostics,
+    SelectedRegion,
+    SpectralRecord,
+    VoltageMatrixExclusion,
+    VoltageMatrixInputError,
+    VoltageMatrixQCCell,
+    VoltageMatrixRow,
+    VoltageSetMatrix,
+    freeze_json_mapping,
+)
+
+
+def _compute_fit_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    sigma: Optional[np.ndarray] = None,
+    n_params: int = 0,
+) -> tuple[float, float, float, float, float]:
+    """Compute RMSE, R²-like, reduced chi-square, AIC, and BIC.
+
+    Uses Poisson sigma if provided; falls back to residual-based sigma.
+    """
+    residual = y_true - y_pred
+    rmse = float(np.sqrt(np.mean(residual**2)))
+    denom = float(np.sum((y_true - np.mean(y_true)) ** 2))
+    if denom <= 0:
+        r2_like = 1.0 if rmse <= 1e-12 else 0.0
+    else:
+        r2_like = 1.0 - float(np.sum(residual**2) / denom)
+    # Reduced chi-square
+    if sigma is not None and sigma.size == residual.size:
+        chi2 = float(np.sum((residual / sigma) ** 2))
+    else:
+        s = float(np.std(residual))
+        chi2 = float(np.sum((residual / s) ** 2)) if s > 0 else 0.0
+    dof = max(residual.size - n_params, 1)
+    reduced_chi2 = chi2 / dof
+    rss = max(float(np.sum(residual**2)), 1e-12)
+    n_obs = max(int(residual.size), 1)
+    aic = float(n_obs * np.log(rss / n_obs) + 2.0 * max(n_params, 1))
+    bic = float(n_obs * np.log(rss / n_obs) + np.log(n_obs) * max(n_params, 1))
+    return rmse, r2_like, reduced_chi2, aic, bic
+
+
+def _background_quality_score(y_corrected: np.ndarray) -> float:
+    """Estimate how well the local baseline was removed.
+
+    Higher is better and the practical range is ~0..1 for normal inputs.
+    """
+    if y_corrected.size < 6:
+        return 0.0
+    edge_count = max(2, int(round(y_corrected.size * 0.1)))
+    edges = np.concatenate([y_corrected[:edge_count], y_corrected[-edge_count:]])
+    peak_span = max(float(np.max(y_corrected) - np.min(y_corrected)), 1e-6)
+    edge_median = abs(float(np.median(edges)))
+    negative_fraction = float(np.mean(y_corrected < 0))
+    penalty = (edge_median / peak_span) + 0.5 * negative_fraction
+    return float(max(0.0, 1.0 - penalty))
+
+
+def _clip_to_bounds(values: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    return np.minimum(np.maximum(values, lower), upper)
+
+
+def _roi_union_mask(x: np.ndarray, rois: tuple[tuple[float, float], ...] | None) -> np.ndarray:
+    if not rois:
+        return np.ones(x.size, dtype=bool)
+    mask = np.zeros(x.size, dtype=bool)
+    for low, high in rois:
+        mask |= (x >= float(low)) & (x <= float(high))
+    return mask
+
+
+# Legacy unselected-region choices; selected candidate pools search all counts.
+STAGED_MODEL_CHOICES = (
+    ModelChoice("pseudo_voigt", 1),
+    ModelChoice("asymmetric_pseudo_voigt", 1),
+    ModelChoice("pseudo_voigt", 2),
+    ModelChoice("asymmetric_pseudo_voigt", 2),
+)
+
+
+def assessment_policy_for_selected_peaks(
+    region: SelectedRegion,
+    *,
+    legacy_component_count: int | None = None,
+) -> tuple[str, tuple[ModelChoice, ...], str]:
+    selected_count = len(region.candidate_ids)
+    if selected_count == 0:
+        return (
+            "peak_selection_required",
+            (),
+            "Select one or more peak candidates before assessing model families.",
+        )
+    if (
+        legacy_component_count is not None
+        and not 1 <= legacy_component_count <= selected_count
+    ):
+        return (
+            "unsupported_selection",
+            (),
+            "Legacy requested component count "
+            f"{legacy_component_count} is outside the selected candidate pool "
+            f"range 1..{selected_count}.",
+        )
+    counts = (
+        (legacy_component_count,)
+        if legacy_component_count is not None
+        else range(1, selected_count + 1)
+    )
+    return (
+        "ready",
+        tuple(
+            ModelChoice(family, count)
+            for count in counts
+            for family in ("pseudo_voigt", "asymmetric_pseudo_voigt")
+        ),
+        "Compare both model families across every supported count in the selected "
+        "candidate pool."
+        if legacy_component_count is None
+        else "Compare both model families at the explicitly requested legacy count.",
+    )
+
+
+_ELIGIBILITY_PROMINENCE_RATIO_FACTOR = 0.5
+# Sufficient resolved-pair exception; configured broad-pair acceptance is retained.
+RESOLVED_COMPONENT_SEPARATION_FWHM_FACTOR: Final = 2.0
+GLOBAL_VOLTAGE_FIT_MAX_POINTS_PER_RECORD = 601
+GLOBAL_VOLTAGE_LSMR_TOLERANCE = 1e-12
+GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT = 48
+GLOBAL_VOLTAGE_COMMON_BASIN_DELTA_CHI2 = 1.0
+GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS = 3
+
+
+def _canonical_voltage_path(value: str | Path) -> str:
+    resolved = str(Path(value).resolve(strict=False))
+    normalized = os.path.normcase(os.path.normpath(unicodedata.normalize("NFC", resolved)))
+    rendered = normalized.replace("\\", "/")
+    if len(rendered) > 1 and rendered.endswith("/") and not Path(rendered).anchor == rendered:
+        rendered = rendered.rstrip("/")
+    return rendered
+
+
+def _normalized_voltage(value: float) -> np.float64:
+    normalized = np.float64(value)
+    return np.float64(0.0) if normalized == 0.0 else normalized
+
+
+def _canonical_json_bytes(value: object) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _binary_frame(tag: str, payload: bytes) -> bytes:
+    encoded = tag.encode("ascii")
+    return struct.pack("<H", len(encoded)) + encoded + struct.pack("<Q", len(payload)) + payload
+
+
+def _voltage_matrix_input_digest(
+    canonical: bytes,
+    x: np.ndarray,
+    y: np.ndarray,
+    sigma: np.ndarray,
+    active_mask: np.ndarray,
+) -> str:
+    input_bytes = b"sers-voltage-input/v1\0" + _binary_frame("matrix-json", canonical)
+    input_bytes += _binary_frame("shape", struct.pack("<QQ", *x.shape))
+    for row_index in range(x.shape[0]):
+        mask = active_mask[row_index]
+        input_bytes += _binary_frame("row-index", struct.pack("<Q", row_index))
+        input_bytes += _binary_frame("active-mask", mask.astype(np.uint8).tobytes(order="C"))
+        for tag, values in (
+            ("x-active", x[row_index]),
+            ("y-active", y[row_index]),
+            ("sigma-active", sigma[row_index]),
+        ):
+            input_bytes += _binary_frame(
+                tag,
+                np.asarray(values[mask], dtype="<f8").tobytes(order="C"),
+            )
+    return sha256(input_bytes).hexdigest()
+
+
+def _assessment_json_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {
+            str(key): _assessment_json_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        if type(value).__name__ == "_FrozenJsonObject" or (
+            type(value) is tuple
+            and bool(value)
+            and all(
+                isinstance(item, tuple)
+                and len(item) == 2
+                and isinstance(item[0], str)
+                for item in value
+            )
+        ):
+            return {
+                item[0]: _assessment_json_value(item[1])
+                for item in value
+            }
+        return [_assessment_json_value(item) for item in value]
+    if isinstance(value, list):
+        return [_assessment_json_value(item) for item in value]
+    if isinstance(value, (float, np.floating)):
+        normalized = float(np.float64(value))
+        if not np.isfinite(normalized):
+            raise ValueError("assessment input requires finite nested floats")
+        return normalized.hex()
+    return value
+
+
+def _region_assessment_input_digest(
+    region: SelectedRegion,
+    inputs: RegionModelInput,
+    profile: AcquisitionProfile,
+    matrices: tuple[VoltageSetMatrix, ...],
+    *,
+    random_seed: int,
+    fit_attempts: int,
+    fit_tolerance: float,
+    fit_maxfev: int,
+) -> str:
+    selected_candidate_ids = list(region.candidate_ids)
+    _, choices, _ = assessment_policy_for_selected_peaks(region)
+    payload = {
+        "schema": "sers-region-assessment/v1",
+        "region_id": region.region_id,
+        "region_bounds_hex": [
+            float(np.float64(value)).hex() for value in region.bounds_cm1
+        ],
+        "selected_candidate_ids": selected_candidate_ids,
+        "matrix_refs": [
+            {
+                "matrix_id": matrix.matrix_id,
+                "matrix_input_sha256": matrix.matrix_input_sha256,
+            }
+            for matrix in sorted(
+                matrices,
+                key=lambda item: (item.canonical_parent, item.matrix_id),
+            )
+        ],
+        "choices": [
+            {
+                "choice_id": f"{choice.family}_{choice.component_count}",
+                "family": choice.family,
+                "component_count": choice.component_count,
+                "selected_candidate_ids": selected_candidate_ids,
+            }
+            for choice in choices
+        ],
+        "model_search_policy": "selected_candidate_pool_counts_1_through_n/v1",
+        "provenance": {
+            "acquisition_profile_sha256": acquisition_profile_sha256(profile),
+            "baseline_provenance": _assessment_json_value(
+                inputs.baseline_provenance
+            ),
+            "likelihood": inputs.likelihood,
+        },
+        "optimizer": {
+            "center_constraint_policy": "region_bounds_with_postfit_identity_and_separation/v1",
+            "component_separation_policy": "configured_spacing_or_resolved_fwhm_pair/v1",
+            "resolved_component_separation_fwhm_factor_hex": float(
+                RESOLVED_COMPONENT_SEPARATION_FWHM_FACTOR
+            ).hex(),
+            "start_component_alignment": "matrix_median_center/v1",
+            "candidate_pool_start_policy": "bounded_lexicographic_subsets_then_jitter/v1",
+            "common_basin_delta_chi2_hex": float(GLOBAL_VOLTAGE_COMMON_BASIN_DELTA_CHI2).hex(),
+            "seed": random_seed,
+            "attempt_count": fit_attempts,
+            "ftol_hex": float(np.float64(fit_tolerance)).hex(),
+            "xtol_hex": float(np.float64(fit_tolerance)).hex(),
+            "gtol_hex": float(np.float64(fit_tolerance)).hex(),
+            "max_nfev": fit_maxfev,
+            "x_scale": "jac",
+            "jacobian_policy": "analytic_csr/v1",
+            "same_grid_warm_reuse_policy": "finite_final_gradient/v1",
+            "warm_start_continuation_policy": "finite_budget_limited_iterate/v1",
+            "assessment_reoptimization_policy": "scientific_gates_retained_independent_starts/v2",
+            "assessment_max_rounds": GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+            "round_total_start_count": "requested_attempt_count_times_round",
+            "round_max_nfev": "requested_max_nfev_times_round",
+            "round_continuation_policy": "best_finite_native_iterate_per_independent_start/v1",
+            "tr_solver": "lsmr",
+            "lsmr_atol_hex": float(GLOBAL_VOLTAGE_LSMR_TOLERANCE).hex(),
+            "lsmr_btol_hex": float(GLOBAL_VOLTAGE_LSMR_TOLERANCE).hex(),
+            "warm_start_max_points_per_record": (
+                GLOBAL_VOLTAGE_FIT_MAX_POINTS_PER_RECORD
+            ),
+            "final_grid": "all_active_native_points",
+        },
+    }
+    return sha256(
+        b"sers-region-assessment/v1\0" + _canonical_json_bytes(payload)
+    ).hexdigest()
+
+
+def build_region_assessment_scope(
+    region: SelectedRegion,
+    inputs: RegionModelInput,
+    profile: AcquisitionProfile,
+    records_by_id: Mapping[str, SpectralRecord],
+    *,
+    random_seed: int,
+    fit_attempts: int,
+    fit_tolerance: float,
+    fit_maxfev: int,
+) -> tuple[tuple[VoltageSetMatrix, ...], tuple[VoltageSetMatrix, ...], str]:
+    matrices = build_voltage_matrices(region, inputs, records_by_id)
+    assessment_input_sha256 = _region_assessment_input_digest(
+        region,
+        inputs,
+        profile,
+        matrices,
+        random_seed=random_seed,
+        fit_attempts=fit_attempts,
+        fit_tolerance=fit_tolerance,
+        fit_maxfev=fit_maxfev,
+    )
+    eligible = tuple(
+        matrix for matrix in matrices if matrix.status == "global_eligible"
+    )
+    return matrices, eligible, assessment_input_sha256
+
+
+@dataclass(slots=True)
+class _VoltageSourceRow:
+    index: int
+    record_id: str
+    canonical_filepath: str
+    canonical_parent: str
+    spot_id: str
+    voltage: np.float64
+    applied: bool
+    row_status: str = "included_global"
+
+
+def _matrix_payload(
+    region: SelectedRegion,
+    canonical_parent: str,
+    sources: Iterable[_VoltageSourceRow],
+) -> dict[str, object]:
+    return {
+        "schema": "sers-voltage-matrix/v1",
+        "region_id": region.region_id,
+        "region_bounds_hex": [float(np.float64(value)).hex() for value in region.bounds_cm1],
+        "canonical_parent": canonical_parent,
+        "selected_candidate_ids": list(region.candidate_ids),
+        "rows": [
+            {
+                "spot_id": source.spot_id,
+                "voltage_hex": float(source.voltage).hex(),
+                "record_id": source.record_id,
+                "canonical_filepath": source.canonical_filepath,
+                "row_status": source.row_status,
+            }
+            for source in sources
+        ],
+    }
+
+
+def _invalid_voltage_matrix(
+    *,
+    matrix_id: str,
+    region: SelectedRegion,
+    canonical_parent: str,
+    rows: tuple[VoltageMatrixRow, ...],
+    exclusions: tuple[VoltageMatrixExclusion, ...],
+    errors: tuple[VoltageMatrixInputError, ...],
+) -> VoltageSetMatrix:
+    matrix = object.__new__(VoltageSetMatrix)
+    values = {
+        "matrix_id": matrix_id,
+        "matrix_input_sha256": None,
+        "region_id": region.region_id,
+        "region_bounds_cm1": tuple(region.bounds_cm1),
+        "canonical_parent": canonical_parent,
+        "selected_candidate_ids": tuple(region.candidate_ids),
+        "rows": rows,
+        "exclusions": exclusions,
+        "qc_cells": (),
+        "status": "input_integrity_error",
+        "input_errors": errors,
+        "x": np.empty((0, 0), dtype=np.float64),
+        "y": np.empty((0, 0), dtype=np.float64),
+        "sigma": np.empty((0, 0), dtype=np.float64),
+        "active_mask": np.empty((0, 0), dtype=np.bool_),
+    }
+    for name, value in values.items():
+        if isinstance(value, np.ndarray):
+            value.flags.writeable = False
+        object.__setattr__(matrix, name, value)
+    return matrix
+
+
+def build_voltage_matrices(
+    region: SelectedRegion,
+    inputs: RegionModelInput,
+    records_by_id: Mapping[str, SpectralRecord],
+    *,
+    exclusions: Iterable[VoltageMatrixExclusion] = (),
+) -> tuple[VoltageSetMatrix, ...]:
+    supplied_exclusions = tuple(exclusions)
+    sources_by_parent: dict[str, list[_VoltageSourceRow]] = {}
+    generated_exclusions: list[VoltageMatrixExclusion] = []
+    count = len(inputs.record_ids)
+    for index in range(count):
+        record_id = str(inputs.record_ids[index])
+        filepath = str(inputs.filepaths[index]) if index < len(inputs.filepaths) else record_id
+        canonical_filepath = _canonical_voltage_path(filepath)
+        canonical_parent = _canonical_voltage_path(Path(canonical_filepath).parent)
+        record = records_by_id.get(record_id)
+        if record is None:
+            generated_exclusions.append(
+                VoltageMatrixExclusion(
+                    region.region_id,
+                    canonical_parent,
+                    record_id,
+                    "excluded_missing_record",
+                    "Source record metadata is unavailable.",
+                )
+            )
+            continue
+        record_path = _canonical_voltage_path(record.filepath)
+        canonical_filepath = _canonical_voltage_path(filepath or record_path)
+        canonical_parent = _canonical_voltage_path(Path(canonical_filepath).parent)
+        spot_value = next(
+            (
+                str(value).strip()
+                for value in (record.spot_letter, record.spot_folder, Path(canonical_parent).name)
+                if value is not None and str(value).strip()
+            ),
+            Path(canonical_parent).name,
+        )
+        source = _VoltageSourceRow(
+            index=index,
+            record_id=record_id,
+            canonical_filepath=canonical_filepath,
+            canonical_parent=canonical_parent,
+            spot_id=unicodedata.normalize("NFC", spot_value),
+            voltage=_normalized_voltage(record.voltage),
+            applied=bool(record.metadata.get("is_voltage_applied", True)),
+        )
+        sources_by_parent.setdefault(canonical_parent, []).append(source)
+
+    all_sources = tuple(source for values in sources_by_parent.values() for source in values)
+    region_voltages = sorted(
+        {
+            float(source.voltage)
+            for source in all_sources
+            if source.applied and np.isfinite(source.voltage)
+        }
+    )
+    matrices: list[VoltageSetMatrix] = []
+    all_exclusions = supplied_exclusions + tuple(generated_exclusions)
+    for canonical_parent, unordered_sources in sources_by_parent.items():
+        integrity_errors: list[VoltageMatrixInputError] = []
+        seen_ids: set[str] = set()
+        seen_paths: set[str] = set()
+        for source in unordered_sources:
+            if source.record_id in seen_ids:
+                integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, "record_id", "duplicate_within_matrix"))
+            else:
+                seen_ids.add(source.record_id)
+            if source.canonical_filepath in seen_paths:
+                integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, "canonical_filepath", "duplicate_within_matrix"))
+            else:
+                seen_paths.add(source.canonical_filepath)
+
+        applied_groups: dict[tuple[str, str], list[_VoltageSourceRow]] = {}
+        for source in unordered_sources:
+            if not np.isfinite(source.voltage):
+                source.row_status = "individual_only_nonfinite_voltage"
+            elif not source.applied:
+                source.row_status = "individual_only_non_applied"
+            else:
+                applied_groups.setdefault((source.spot_id, float(source.voltage).hex()), []).append(source)
+        for members in applied_groups.values():
+            members.sort(key=lambda item: (item.canonical_filepath, item.record_id))
+            for offset, source in enumerate(members):
+                source.row_status = "included_global" if offset == 0 else "duplicate_replicate"
+        sources = tuple(
+            sorted(
+                unordered_sources,
+                key=lambda item: (
+                    2 if not np.isfinite(item.voltage) else (1 if not item.applied else 0),
+                    float(item.voltage) if np.isfinite(item.voltage) else 0.0,
+                    item.canonical_filepath,
+                    item.record_id,
+                ),
+            )
+        )
+        payload = _matrix_payload(region, canonical_parent, sources)
+        canonical = _canonical_json_bytes(payload)
+        matrix_id = sha256(b"sers-voltage-matrix/v1\0" + canonical).hexdigest()
+        rows = tuple(
+            VoltageMatrixRow(
+                matrix_id,
+                source.spot_id,
+                float(source.voltage),
+                source.record_id,
+                source.canonical_filepath,
+                source.row_status,  # type: ignore[arg-type]
+            )
+            for source in sources
+        )
+        matrix_exclusions = tuple(
+            item for item in all_exclusions
+            if item.region_id == region.region_id and item.canonical_parent == canonical_parent
+        )
+
+        bounds = tuple(region.bounds_cm1)
+        if len(bounds) != 2 or not all(np.isfinite(value) for value in bounds) or not bounds[0] < bounds[1]:
+            integrity_errors.append(VoltageMatrixInputError(canonical_parent, region.region_id, "region_bounds_cm1", "finite_increasing_bounds_required"))
+        validated: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for source in sources:
+            fields: dict[str, np.ndarray] = {}
+            for name, collection, dtype in (
+                ("x", inputs.x_values, float),
+                ("y", inputs.corrected_y_values, float),
+                ("active_mask", inputs.fit_masks, None),
+                ("sigma", inputs.sigma_values, float),
+            ):
+                try:
+                    value = np.asarray(collection[source.index], dtype=dtype)
+                except (IndexError, TypeError, ValueError):
+                    integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, name, "unreadable_array"))
+                    continue
+                fields[name] = value
+                if value.ndim != 1:
+                    integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, name, "one_dimensional_required"))
+                elif value.size == 0:
+                    integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, name, "nonempty_required"))
+            if len(fields) != 4 or any(value.ndim != 1 for value in fields.values()):
+                continue
+            lengths = {value.size for value in fields.values()}
+            if len(lengths) != 1:
+                integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, "shape", "equal_lengths_required"))
+                continue
+            raw_mask = fields["active_mask"]
+            if raw_mask.dtype != np.bool_:
+                integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, "active_mask", "boolean_dtype_required"))
+                continue
+            mask = np.asarray(raw_mask, dtype=bool)
+            if not np.any(mask):
+                integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, "active_mask", "active_point_required"))
+                continue
+            invalid_active = False
+            for name in ("x", "y", "sigma"):
+                if not np.all(np.isfinite(fields[name][mask])):
+                    integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, name, "finite_active_values_required"))
+                    invalid_active = True
+            if np.any(fields["sigma"][mask] <= 0.0):
+                integrity_errors.append(VoltageMatrixInputError(canonical_parent, source.record_id, "sigma", "positive_active_values_required"))
+                invalid_active = True
+            if not invalid_active:
+                validated[source.index] = (fields["x"], fields["y"], fields["sigma"], mask)
+
+        if integrity_errors:
+            matrices.append(
+                _invalid_voltage_matrix(
+                    matrix_id=matrix_id,
+                    region=region,
+                    canonical_parent=canonical_parent,
+                    rows=rows,
+                    exclusions=matrix_exclusions,
+                    errors=tuple(integrity_errors),
+                )
+            )
+            continue
+        max_points = max(validated[source.index][0].size for source in sources)
+        x = np.full((len(sources), max_points), np.nan, dtype=np.float64)
+        y = np.full_like(x, np.nan)
+        sigma = np.full_like(x, np.nan)
+        active_mask = np.zeros(x.shape, dtype=bool)
+        for row_index, source in enumerate(sources):
+            source_x, source_y, source_sigma, source_mask = validated[source.index]
+            length = source_x.size
+            active_mask[row_index, :length] = source_mask
+            x[row_index, :length][source_mask] = source_x[source_mask]
+            y[row_index, :length][source_mask] = source_y[source_mask]
+            sigma[row_index, :length][source_mask] = source_sigma[source_mask]
+        input_digest = _voltage_matrix_input_digest(
+            canonical,
+            x,
+            y,
+            sigma,
+            active_mask,
+        )
+        qc_cells: list[VoltageMatrixQCCell] = []
+        for spot_id in sorted({source.spot_id for source in sources}):
+            for voltage in region_voltages:
+                members = sorted(
+                    (
+                        source for source in sources
+                        if source.spot_id == spot_id and source.applied and np.isfinite(source.voltage) and float(source.voltage) == voltage
+                    ),
+                    key=lambda item: (item.canonical_filepath, item.record_id),
+                )
+                status = "missing_expected_voltage" if not members else ("observed" if len(members) == 1 else "duplicate_replicate")
+                qc_cells.append(VoltageMatrixQCCell(matrix_id, spot_id, voltage, status, tuple(item.record_id for item in members)))  # type: ignore[arg-type]
+        objective = [row for row in rows if row.row_status in ("included_global", "duplicate_replicate")]
+        distinct_voltages = {row.voltage_hex for row in objective}
+        status = "global_eligible" if len(objective) >= 2 and len(distinct_voltages) >= 2 else "global_ineligible_insufficient_voltage"
+        matrices.append(
+            VoltageSetMatrix(
+                matrix_id, input_digest, region.region_id, tuple(region.bounds_cm1), canonical_parent,
+                tuple(region.candidate_ids), rows, matrix_exclusions, tuple(qc_cells), status, (),
+                x, y, sigma, active_mask,
+            )
+        )
+    return tuple(sorted(matrices, key=lambda item: (item.canonical_parent, item.matrix_id)))
+
+
+def _validated_voltage_matrix_input_indices(
+    matrix: VoltageSetMatrix,
+    region: SelectedRegion,
+    inputs: RegionModelInput,
+) -> tuple[int, ...]:
+    def fail(reason: str) -> None:
+        raise ValueError(f"matrix input integrity mismatch: {reason}")
+
+    if matrix.region_id != region.region_id:
+        fail("region identity")
+    if tuple(matrix.region_bounds_cm1) != tuple(region.bounds_cm1):
+        fail("region bounds")
+    if tuple(matrix.selected_candidate_ids) != tuple(region.candidate_ids):
+        fail("selected candidate ids")
+    input_candidate_ids = tuple(item.candidate_id for item in inputs.selected_candidates)
+    if input_candidate_ids != tuple(matrix.selected_candidate_ids):
+        fail("companion candidate ids")
+
+    payload = {
+        "schema": "sers-voltage-matrix/v1",
+        "region_id": matrix.region_id,
+        "region_bounds_hex": [
+            float(np.float64(value)).hex() for value in matrix.region_bounds_cm1
+        ],
+        "canonical_parent": matrix.canonical_parent,
+        "selected_candidate_ids": list(matrix.selected_candidate_ids),
+        "rows": [
+            {
+                "spot_id": row.spot_id,
+                "voltage_hex": row.voltage_hex,
+                "record_id": row.record_id,
+                "canonical_filepath": row.canonical_filepath,
+                "row_status": row.row_status,
+            }
+            for row in matrix.rows
+        ],
+    }
+    canonical = _canonical_json_bytes(payload)
+    if sha256(b"sers-voltage-matrix/v1\0" + canonical).hexdigest() != matrix.matrix_id:
+        fail("matrix scalar digest")
+
+    matrix_arrays = (
+        np.asarray(matrix.x),
+        np.asarray(matrix.y),
+        np.asarray(matrix.sigma),
+        np.asarray(matrix.active_mask),
+    )
+    if (
+        any(value.ndim != 2 for value in matrix_arrays)
+        or len({value.shape for value in matrix_arrays}) != 1
+        or matrix.x.shape[0] != len(matrix.rows)
+        or matrix.active_mask.dtype != np.bool_
+    ):
+        fail("matrix array shape")
+    if _voltage_matrix_input_digest(canonical, *matrix_arrays) != matrix.matrix_input_sha256:
+        fail("matrix numerical digest")
+
+    identity_to_index: dict[tuple[str, str], int] = {}
+    for index, (record_id, filepath) in enumerate(
+        zip(inputs.record_ids, inputs.filepaths, strict=True)
+    ):
+        identity = (record_id, _canonical_voltage_path(filepath))
+        if identity in identity_to_index:
+            fail("duplicate companion row identity")
+        identity_to_index[identity] = index
+
+    companion_x = np.full(matrix.x.shape, np.nan, dtype=np.float64)
+    companion_y = np.full(matrix.y.shape, np.nan, dtype=np.float64)
+    companion_sigma = np.full(matrix.sigma.shape, np.nan, dtype=np.float64)
+    companion_mask = np.zeros(matrix.active_mask.shape, dtype=np.bool_)
+    ordered_indices: list[int] = []
+    for row_index, row in enumerate(matrix.rows):
+        identity = (row.record_id, row.canonical_filepath)
+        if identity not in identity_to_index:
+            fail("missing companion row identity")
+        index = identity_to_index[identity]
+        ordered_indices.append(index)
+        values = (
+            np.asarray(inputs.x_values[index], dtype=np.float64),
+            np.asarray(inputs.corrected_y_values[index], dtype=np.float64),
+            np.asarray(inputs.sigma_values[index], dtype=np.float64),
+            np.asarray(inputs.fit_masks[index]),
+        )
+        if any(value.ndim != 1 for value in values):
+            fail("companion row dimensionality")
+        if len({value.size for value in values}) != 1 or values[0].size == 0:
+            fail("companion row shape")
+        if values[3].dtype != np.bool_ or values[0].size > matrix.x.shape[1]:
+            fail("companion active mask")
+        length = values[0].size
+        companion_mask[row_index, :length] = values[3]
+        for target, source in zip(
+            (companion_x, companion_y, companion_sigma),
+            values[:3],
+            strict=True,
+        ):
+            target[row_index, :length][values[3]] = source[values[3]]
+        if not np.array_equal(companion_mask[row_index], matrix.active_mask[row_index]):
+            fail("active mask drift")
+        active = matrix.active_mask[row_index]
+        for field, companion, stored in (
+            ("x", companion_x, matrix.x),
+            ("y", companion_y, matrix.y),
+            ("sigma", companion_sigma, matrix.sigma),
+        ):
+            if not np.array_equal(companion[row_index, active], stored[row_index, active]):
+                fail(f"{field} array drift")
+
+    companion_digest = _voltage_matrix_input_digest(
+        canonical,
+        companion_x,
+        companion_y,
+        companion_sigma,
+        companion_mask,
+    )
+    if companion_digest != matrix.matrix_input_sha256:
+        fail("companion numerical digest")
+    objective_statuses = {"included_global", "duplicate_replicate"}
+    return tuple(
+        index
+        for index, row in zip(ordered_indices, matrix.rows, strict=True)
+        if row.row_status in objective_statuses
+    )
+
+
+def _bounded_voltage_fit_grid(
+    x: np.ndarray,
+    y: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    max_points: int = GLOBAL_VOLTAGE_FIT_MAX_POINTS_PER_RECORD,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if x.size <= max_points:
+        return x, y, sigma
+    indices = np.unique(
+        np.linspace(0, x.size - 1, max_points, dtype=np.int64)
+    )
+    return x[indices], y[indices], sigma[indices]
+
+
+def _global_voltage_jacobian_sparsity(
+    residual_sizes: tuple[int, ...],
+    *,
+    local_size: int,
+    shared_size: int,
+) -> csr_matrix:
+    """Describe the independent-record/shared-shape Jacobian structure."""
+    record_count = len(residual_sizes)
+    local_parameter_count = record_count * local_size
+    total_parameters = local_parameter_count + shared_size
+    rows: list[np.ndarray] = []
+    columns: list[np.ndarray] = []
+    row_offset = 0
+    shared_columns = np.arange(local_parameter_count, total_parameters, dtype=int)
+    for record_offset, residual_size in enumerate(residual_sizes):
+        row_indices = np.arange(row_offset, row_offset + residual_size, dtype=int)
+        local_columns = np.arange(
+            record_offset * local_size,
+            (record_offset + 1) * local_size,
+            dtype=int,
+        )
+        rows.append(np.repeat(row_indices, local_size + shared_size))
+        columns.append(
+            np.tile(
+                np.concatenate((local_columns, shared_columns)),
+                residual_size,
+            )
+        )
+        row_offset += residual_size
+    if not rows:
+        return csr_matrix((0, total_parameters), dtype=bool)
+    return csr_matrix(
+        (
+            np.ones(sum(row.size for row in rows), dtype=bool),
+            (np.concatenate(rows), np.concatenate(columns)),
+        ),
+        shape=(row_offset, total_parameters),
+        dtype=bool,
+    )
+
+
+class _VoltageFitEvaluation:
+    def __init__(
+        self,
+        x_values: list[np.ndarray],
+        y_values: list[np.ndarray],
+        sigma_values: list[np.ndarray],
+        choice: ModelChoice,
+        *,
+        analytic: bool,
+        cancel_check: CancelCheck | None = None,
+    ) -> None:
+        self.choice = choice
+        self.analytic = analytic
+        self.cancel_check = cancel_check
+        self.record_count = len(x_values)
+        self.local_size = 2 * choice.component_count
+        self.block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
+        self.shared_size = (self.block_size - 2) * choice.component_count
+        sizes = tuple(values.size for values in x_values)
+        self.sparsity = _global_voltage_jacobian_sparsity(
+            sizes, local_size=self.local_size, shared_size=self.shared_size,
+        )
+        offsets = np.cumsum((0,) + sizes)
+        groups: dict[bytes, list[int]] = {}
+        for index, x in enumerate(x_values):
+            groups.setdefault(x.tobytes(), []).append(index)
+        self.batches: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for group in groups.values():
+            x = x_values[group[0]]
+            batch_size = max(1, 262_144 // max(1, x.size * choice.component_count))
+            for start in range(0, len(group), batch_size):
+                indices = np.asarray(group[start:start + batch_size], dtype=int)
+                rows = offsets[indices, None] + np.arange(x.size)[None, :]
+                self.batches.append((
+                    indices, x,
+                    np.stack([y_values[index] for index in indices]),
+                    np.stack([sigma_values[index] for index in indices]), rows,
+                ))
+        self._vector: np.ndarray | None = None
+        self._residual: np.ndarray | None = None
+        self._jacobian: csr_matrix | None = None
+        self.residual_calls = 0
+        self.jacobian_calls = 0
+        self.model_evaluations = 0
+        self.residual_seconds = 0.0
+        self.jacobian_seconds = 0.0
+
+    def _evaluate(self, vector: np.ndarray) -> None:
+        if self.cancel_check is not None:
+            self.cancel_check()
+        if self._vector is not None and np.array_equal(vector, self._vector):
+            return
+        count = self.choice.component_count
+        boundary = self.record_count * self.local_size
+        local = vector[:boundary].reshape(self.record_count, count, 2)
+        shared = vector[boundary:].reshape(count, self.block_size - 2)
+        residual = np.empty(self.sparsity.shape[0], dtype=float)
+        data = np.empty((residual.size, self.local_size + self.shared_size), dtype=float) if self.analytic else None
+        for indices, x, y, sigma, rows in self.batches:
+            if self.cancel_check is not None:
+                self.cancel_check()
+            parameters = np.empty((indices.size, count, 1, self.block_size))
+            parameters[:, :, 0, :2] = local[indices]
+            parameters[:, :, 0, 2:] = shared
+            if self.analytic:
+                assert data is not None
+                values, derivatives = _pseudo_voigt_value_and_jacobian(
+                    x[None, None, :], parameters, family=self.choice.family,
+                )
+                prediction = values.sum(axis=1)
+                weighted = derivatives.swapaxes(1, 2) / sigma[:, :, None, None]
+                data[rows, :self.local_size] = weighted[..., :2].reshape(indices.size, x.size, self.local_size)
+                data[rows, self.local_size:] = weighted[..., 2:].reshape(indices.size, x.size, self.shared_size)
+            else:
+                prediction = np.stack([
+                    composite_pseudo_voigt(x, row.reshape(-1), family=self.choice.family, component_count=count)
+                    for row in parameters[:, :, 0, :]
+                ])
+            residual[rows] = (prediction - y) / sigma
+        self._vector = np.asarray(vector, dtype=float).copy()
+        self._residual = residual
+        self._jacobian = (
+            csr_matrix((data.ravel(), self.sparsity.indices, self.sparsity.indptr), shape=self.sparsity.shape)
+            if data is not None else None
+        )
+        self.model_evaluations += 1
+
+    def residuals(self, vector: np.ndarray) -> np.ndarray:
+        started = perf_counter()
+        self.residual_calls += 1
+        self._evaluate(vector)
+        self.residual_seconds += perf_counter() - started
+        assert self._residual is not None
+        return self._residual
+
+    def jacobian(self, vector: np.ndarray) -> csr_matrix:
+        started = perf_counter()
+        self.jacobian_calls += 1
+        self._evaluate(vector)
+        self.jacobian_seconds += perf_counter() - started
+        assert self._jacobian is not None
+        return self._jacobian
+
+
+def _validated_covariance_matrix(covariance: np.ndarray) -> np.ndarray | None:
+    value = np.asarray(covariance, dtype=float)
+    if value.ndim != 2 or value.shape[0] != value.shape[1] or not np.all(np.isfinite(value)):
+        return None
+    value = (value + value.T) / 2.0
+    if np.any(np.diag(value) < 0.0):
+        return None
+    eigenvalues = np.linalg.eigvalsh(value)
+    tolerance = -1e-10 * max(1.0, float(np.max(np.abs(eigenvalues))))
+    if np.any(eigenvalues < tolerance):
+        return None
+    return value
+
+
+def _validated_covariance_from_normal(
+    normal: np.ndarray,
+) -> tuple[np.ndarray | None, float]:
+    value = np.asarray(normal, dtype=float)
+    if value.ndim != 2 or value.shape[0] != value.shape[1] or not np.all(np.isfinite(value)):
+        return None, float("inf")
+    try:
+        condition = float(np.linalg.cond(value))
+        if (
+            np.linalg.matrix_rank(value) != value.shape[0]
+            or not np.isfinite(condition)
+            or condition > 1e12
+        ):
+            return None, condition
+        return _validated_covariance_matrix(np.linalg.pinv(value)), condition
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+        return None, float("inf")
+
+
+@dataclass(frozen=True, slots=True)
+class _VoltageCovariance:
+    records: tuple[np.ndarray, ...]
+    centers: np.ndarray | None
+    method: str | None
+    condition: float
+    normal_rank: int | None
+
+
+def _global_voltage_covariance(
+    jacobian: np.ndarray | csr_matrix,
+    residual_sizes: tuple[int, ...],
+    *,
+    local_size: int,
+    shared_size: int,
+    component_count: int,
+    dense_parameter_limit: int = GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT,
+) -> _VoltageCovariance:
+    record_count = len(residual_sizes)
+    local_count = record_count * local_size
+    total_count = local_count + shared_size
+    result_size = local_size + shared_size
+    nan_records = tuple(np.full((result_size, result_size), np.nan) for _ in residual_sizes)
+    if jacobian.shape != (sum(residual_sizes), total_count):
+        return _VoltageCovariance(nan_records, None, None, float("inf"), None)
+    method = "dense" if total_count <= dense_parameter_limit else "schur"
+    condition = float("inf")
+    rank = 0
+    component_size = shared_size // component_count
+    source = np.asarray([
+        index for component in range(component_count)
+        for index in (component * 2, component * 2 + 1,
+                      *range(local_size + component * component_size,
+                             local_size + (component + 1) * component_size))
+    ], dtype=int)
+    center_source = np.arange(1, local_size, 2)
+    try:
+        if method == "dense":
+            normal = jacobian.T @ jacobian
+            normal = normal.toarray() if issparse(normal) else np.asarray(normal, dtype=float)
+            if not np.all(np.isfinite(normal)):
+                return _VoltageCovariance(nan_records, None, method, condition, rank)
+            rank = int(np.linalg.matrix_rank(normal))
+            covariance, condition = _validated_covariance_from_normal(normal)
+            if covariance is None:
+                return _VoltageCovariance(nan_records, None, method, condition, rank)
+            records = []
+            for offset in range(record_count):
+                joined_source = np.concatenate((
+                    np.arange(offset * local_size, (offset + 1) * local_size),
+                    np.arange(local_count, total_count),
+                ))[source]
+                records.append(covariance[np.ix_(joined_source, joined_source)])
+            center_indices = np.concatenate([
+                offset * local_size + center_source for offset in range(record_count)
+            ])
+            centers = covariance[np.ix_(center_indices, center_indices)]
+        else:
+            local_inverses = []
+            local_transfers = []
+            schur = np.zeros((shared_size, shared_size), dtype=float)
+            conditions = []
+            row_offset = 0
+            for offset, size in enumerate(residual_sizes):
+                start = offset * local_size
+                local = jacobian[row_offset:row_offset + size, start:start + local_size]
+                shared = jacobian[row_offset:row_offset + size, local_count:]
+                local = local.toarray() if issparse(local) else np.asarray(local, dtype=float)
+                shared = shared.toarray() if issparse(shared) else np.asarray(shared, dtype=float)
+                if not np.all(np.isfinite(local)) or not np.all(np.isfinite(shared)):
+                    return _VoltageCovariance(nan_records, None, method, float("inf"), None)
+                normal = local.T @ local
+                local_rank = int(np.linalg.matrix_rank(normal))
+                rank += local_rank
+                condition = float(np.linalg.cond(normal))
+                if local_rank != local_size or not np.isfinite(condition) or condition > 1e12:
+                    return _VoltageCovariance(nan_records, None, method, condition, None)
+                inverse = np.linalg.inv(normal)
+                cross = local.T @ shared
+                transfer = inverse @ cross
+                local_inverses.append(inverse)
+                local_transfers.append(transfer)
+                schur += shared.T @ shared - cross.T @ transfer
+                conditions.append(condition)
+                row_offset += size
+            schur = (schur + schur.T) / 2.0
+            schur_rank = int(np.linalg.matrix_rank(schur))
+            rank += schur_rank
+            condition = float(np.linalg.cond(schur))
+            if schur_rank != shared_size or not np.isfinite(condition) or condition > 1e12:
+                return _VoltageCovariance(nan_records, None, method, condition, rank)
+            shared_covariance = _validated_covariance_matrix(np.linalg.inv(schur))
+            if shared_covariance is None:
+                return _VoltageCovariance(nan_records, None, method, condition, rank)
+            condition = max(conditions + [condition])
+            records = []
+            for inverse, transfer in zip(local_inverses, local_transfers, strict=True):
+                cross = -transfer @ shared_covariance
+                local_covariance = inverse + transfer @ shared_covariance @ transfer.T
+                joined = _validated_covariance_matrix(np.block([
+                    [local_covariance, cross], [cross.T, shared_covariance],
+                ]))
+                if joined is None:
+                    return _VoltageCovariance(nan_records, None, method, condition, rank)
+                records.append(joined[np.ix_(source, source)])
+            center_transfer = np.concatenate([transfer[center_source] for transfer in local_transfers])
+            centers = center_transfer @ shared_covariance @ center_transfer.T
+            for offset, inverse in enumerate(local_inverses):
+                target = slice(offset * component_count, (offset + 1) * component_count)
+                centers[target, target] += inverse[np.ix_(center_source, center_source)]
+        centers = _validated_covariance_matrix(centers)
+        if centers is None:
+            return _VoltageCovariance(nan_records, None, method, condition, rank)
+        return _VoltageCovariance(tuple(records), centers, method, condition, rank)
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+        return _VoltageCovariance(nan_records, None, method, float("inf"), rank)
+
+
+def _global_voltage_record_covariances(
+    jacobian: np.ndarray | csr_matrix,
+    residual_sizes: tuple[int, ...],
+    *,
+    local_size: int,
+    shared_size: int,
+    component_count: int,
+) -> tuple[np.ndarray, ...]:
+    return _global_voltage_covariance(
+        jacobian, residual_sizes, local_size=local_size,
+        shared_size=shared_size, component_count=component_count,
+    ).records
+
+
+def _global_voltage_center_covariance_values(
+    jacobian: np.ndarray | csr_matrix,
+    residual_sizes: tuple[int, ...],
+    *,
+    local_size: int,
+    shared_size: int,
+    component_count: int,
+    dense_parameter_limit: int = GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT,
+) -> tuple[np.ndarray | None, str | None, float]:
+    result = _global_voltage_covariance(
+        jacobian, residual_sizes, local_size=local_size,
+        shared_size=shared_size, component_count=component_count,
+        dense_parameter_limit=dense_parameter_limit,
+    )
+    return result.centers, result.method, result.condition
+
+
+@dataclass(frozen=True, slots=True)
+class RegionModelInput:
+    record_ids: tuple[str, ...]
+    filepaths: tuple[str, ...]
+    x_values: tuple[np.ndarray, ...]
+    corrected_y_values: tuple[np.ndarray, ...]
+    fit_masks: tuple[np.ndarray, ...]
+    sigma_values: tuple[np.ndarray, ...]
+    baseline_values: tuple[np.ndarray, ...]
+    selected_candidates: tuple[PeakCandidate, ...]
+    baseline_provenance: FrozenJsonMap
+    likelihood: str = "estimated_noise_gaussian"
+
+    def __post_init__(self) -> None:
+        count = len(self.record_ids)
+        fields = (
+            ("filepaths", self.filepaths),
+            ("x_values", self.x_values),
+            ("corrected_y_values", self.corrected_y_values),
+            ("fit_masks", self.fit_masks),
+            ("sigma_values", self.sigma_values),
+            ("baseline_values", self.baseline_values),
+        )
+        for name, values in fields:
+            if len(values) != count:
+                raise ValueError(
+                    f"RegionModelInput.{name} must contain one value per record."
+                )
+        for index in range(count):
+            shape = np.asarray(self.x_values[index]).shape
+            if len(shape) != 1:
+                raise ValueError("RegionModelInput arrays must be one-dimensional.")
+            for name, values in fields[2:]:
+                if np.asarray(values[index]).shape != shape:
+                    raise ValueError(
+                        f"RegionModelInput.{name}[{index}] has an incompatible shape."
+                    )
+
+
+@dataclass(frozen=True, slots=True)
+class AlternativeFitEvidence:
+    choice: ModelChoice
+    record_count: int
+    n_points: int
+    n_parameters: int
+    neg2_log_likelihood: float
+    chi2: float | None
+    chi2_dof: int | None
+    all_fits_complete: bool
+    all_values_finite: bool
+    component_heights: tuple[float, ...]
+    component_noise_sigmas: tuple[float, ...]
+    component_centers: tuple[float, ...]
+    component_fwhm_cm1: tuple[float, ...]
+    robust_noise_sigma: float
+    covariance: np.ndarray | None
+    converged_start_count: int
+    center_spans_cm1: tuple[float, ...]
+    fwhm_relative_spans: tuple[float, ...]
+    residuals: tuple[ResidualDiagnostics, ...]
+    selected_candidate_flags: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class _ConvergedAttempt:
+    parameters: np.ndarray
+    covariance: np.ndarray
+    prediction: np.ndarray
+    neg2_log_likelihood: float
+    fwhm_cm1: tuple[float, ...]
+
+
+@dataclass(slots=True)
+class _RecordFitDetails:
+    result: FitResult
+    attempts: tuple[_ConvergedAttempt, ...]
+    robust_noise_sigma: float
+    residual: ResidualDiagnostics | None
+    center_spans_cm1: tuple[float, ...]
+    fwhm_relative_spans: tuple[float, ...]
+
+
+@dataclass(slots=True)
+class _VoltageOptimizationState:
+    round_number: int = 1
+    rng: np.random.Generator | None = None
+    attempts: dict[int, tuple[float, OptimizeResult]] = field(default_factory=dict)
+    iterates: dict[int, tuple[float, np.ndarray]] = field(default_factory=dict)
+    converged_solutions: list[tuple[float, np.ndarray]] = field(default_factory=list)
+
+
+def estimated_noise_information_criteria(
+    y: np.ndarray,
+    prediction: np.ndarray,
+    sigma: np.ndarray,
+    n_parameters: int,
+) -> tuple[float, float, float, float]:
+    observed = np.asarray(y, dtype=float)
+    fitted = np.asarray(prediction, dtype=float)
+    uncertainties = np.asarray(sigma, dtype=float)
+    if (
+        observed.shape != fitted.shape
+        or observed.shape != uncertainties.shape
+        or observed.ndim != 1
+        or observed.size == 0
+    ):
+        raise ValueError("Estimated-noise likelihood arrays must be non-empty and equal-shaped.")
+    if (
+        not np.all(np.isfinite(observed))
+        or not np.all(np.isfinite(fitted))
+        or not np.all(np.isfinite(uncertainties))
+        or np.any(uncertainties <= 0.0)
+    ):
+        raise ValueError("Estimated-noise likelihood requires finite values and positive sigma.")
+    if (
+        isinstance(n_parameters, bool)
+        or not isinstance(n_parameters, (int, np.integer))
+        or n_parameters < 0
+    ):
+        raise ValueError("n_parameters must be a non-negative integer.")
+
+    n_points = int(observed.size)
+    k = int(n_parameters)
+    standardized = (observed - fitted) / uncertainties
+    neg2_log_likelihood = float(
+        np.sum(
+            np.log(2.0 * np.pi) + 2.0 * np.log(uncertainties)
+            + standardized**2
+        )
+    )
+    aic = float(neg2_log_likelihood + 2.0 * k)
+    if n_points <= k + 1:
+        aicc = float("inf")
+    else:
+        aicc = float(aic + (2.0 * k * (k + 1)) / (n_points - k - 1))
+    bic = float(neg2_log_likelihood + k * np.log(n_points))
+    return neg2_log_likelihood, aic, aicc, bic
+
+
+def assert_comparable_region_inputs(
+    reference: RegionModelInput,
+    alternative: RegionModelInput,
+) -> None:
+    scalar_fields = (
+        "record_ids",
+        "filepaths",
+        "selected_candidates",
+        "baseline_provenance",
+        "likelihood",
+    )
+    for name in scalar_fields:
+        if getattr(reference, name) != getattr(alternative, name):
+            raise ValueError(
+                f"Region model inputs are not comparable: {name} differs."
+            )
+
+    array_fields = (
+        "x_values",
+        "corrected_y_values",
+        "fit_masks",
+        "sigma_values",
+        "baseline_values",
+    )
+    for name in array_fields:
+        left = getattr(reference, name)
+        right = getattr(alternative, name)
+        if len(left) != len(right) or any(
+            not np.array_equal(left_item, right_item)
+            for left_item, right_item in zip(left, right)
+        ):
+            raise ValueError(
+                f"Region model inputs are not comparable: {name} differs."
+            )
+
+
+def standardized_residual_diagnostics(
+    y: np.ndarray,
+    prediction: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    unresolved_peak_count: int = 0,
+) -> ResidualDiagnostics:
+    observed = np.asarray(y, dtype=float)
+    fitted = np.asarray(prediction, dtype=float)
+    uncertainties = np.asarray(sigma, dtype=float)
+    if (
+        observed.shape != fitted.shape
+        or observed.shape != uncertainties.shape
+        or observed.ndim != 1
+        or observed.size == 0
+        or not np.all(np.isfinite(observed))
+        or not np.all(np.isfinite(fitted))
+        or not np.all(np.isfinite(uncertainties))
+        or np.any(uncertainties <= 0.0)
+    ):
+        raise ValueError("Residual diagnostics require finite equal-shaped arrays.")
+
+    standardized = (observed - fitted) / uncertainties
+    mean = float(np.mean(standardized))
+    std = float(np.std(standardized))
+    maximum = float(np.max(np.abs(standardized)))
+    lag1: float | None = None
+    if standardized.size > 1:
+        centered = standardized - mean
+        denominator = float(np.sum(centered**2))
+        if denominator > 0.0:
+            lag1_value = float(
+                np.sum(centered[:-1] * centered[1:]) / denominator
+            )
+            if np.isfinite(lag1_value):
+                lag1 = lag1_value
+
+    flags: list[str] = []
+    if abs(mean) > 0.25:
+        flags.append("residual_mean")
+    if std < 0.5 or std > 2.0:
+        flags.append("residual_std")
+    if lag1 is not None and abs(lag1) > 0.30:
+        flags.append("residual_lag1_autocorrelation")
+    if maximum > 6.0:
+        flags.append("residual_max_abs")
+    return ResidualDiagnostics(
+        mean_standardized=mean,
+        std_standardized=std,
+        lag1_autocorrelation=lag1,
+        max_abs_standardized=maximum,
+        unresolved_peak_count=int(unresolved_peak_count),
+        flags=tuple(flags),
+    )
+
+
+def _information_criteria_from_evidence(
+    evidence: AlternativeFitEvidence,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    if not np.isfinite(evidence.neg2_log_likelihood) or evidence.n_points <= 0:
+        return None, None, None, None
+    neg2_log_likelihood = float(evidence.neg2_log_likelihood)
+    k = int(evidence.n_parameters)
+    n = int(evidence.n_points)
+    aic = float(neg2_log_likelihood + 2.0 * k)
+    aicc = (
+        float("inf")
+        if n <= k + 1
+        else float(aic + (2.0 * k * (k + 1)) / (n - k - 1))
+    )
+    bic = float(neg2_log_likelihood + k * np.log(n))
+    return neg2_log_likelihood, aic, aicc, bic
+
+
+def assess_model_eligibility(
+    evidence: AlternativeFitEvidence,
+    region: SelectedRegion,
+    profile: AcquisitionProfile,
+) -> ModelAssessment:
+    reasons: list[str] = []
+
+    def reject(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    neg2_log_likelihood, aic, aicc, bic = _information_criteria_from_evidence(
+        evidence
+    )
+    chi2_value = evidence.chi2
+    chi2_dof = evidence.chi2_dof
+    reduced_chi2: float | None = None
+    chi2_p_value: float | None = None
+    if (
+        chi2_value is None
+        or chi2_dof is None
+        or not np.isfinite(chi2_value)
+        or chi2_value < 0.0
+        or chi2_dof <= 0
+    ):
+        chi2_value = None
+        chi2_dof = None
+        reject("chi_square_undefined")
+    else:
+        chi2_value = float(chi2_value)
+        chi2_dof = int(chi2_dof)
+        reduced_chi2 = float(chi2_value / chi2_dof)
+        # Sigma is estimated from the same preprocessed ROI. Reduced chi-square
+        # remains useful as a descriptive lack-of-fit diagnostic, but its
+        # calibrated survival probability would overstate the evidence.
+        chi2_p_value = None
+    if evidence.n_points <= evidence.n_parameters + 1:
+        reject("aicc_undefined")
+    if not evidence.all_fits_complete or not evidence.all_values_finite:
+        reject("multi_start_no_common_basin")
+
+    if len(evidence.component_noise_sigmas) != len(evidence.component_heights):
+        reject("component_noise_alignment_invalid")
+    for height, noise in zip(
+        evidence.component_heights,
+        evidence.component_noise_sigmas,
+    ):
+        if not np.isfinite(height) or height <= 0.0:
+            reject("nonpositive_height")
+        elif not np.isfinite(noise) or noise <= 0.0:
+            reject("component_noise_invalid")
+        elif (
+            height / noise
+            < profile.discovery.minimum_prominence_noise_ratio
+            * _ELIGIBILITY_PROMINENCE_RATIO_FACTOR
+        ):
+            reject("below_minimum_prominence")
+
+    lower_bound, upper_bound = region.bounds_cm1
+    lower_epsilon = 1e-6 * max(1.0, abs(lower_bound))
+    upper_epsilon = 1e-6 * max(1.0, abs(upper_bound))
+    for center in evidence.component_centers:
+        if (
+            not np.isfinite(center)
+            or center <= lower_bound + lower_epsilon
+            or center >= upper_bound - upper_epsilon
+        ):
+            reject("center_at_or_outside_bound")
+
+    minimum_width = profile.discovery.minimum_width_cm1
+    maximum_width = profile.discovery.maximum_width_cm1
+    for width in evidence.component_fwhm_cm1:
+        if (
+            not np.isfinite(width)
+            or width < minimum_width
+            or (maximum_width is not None and width > maximum_width)
+        ):
+            reject("width_out_of_bounds")
+
+    count = evidence.choice.component_count
+    if count > 1:
+        for offset in range(0, len(evidence.component_centers), count):
+            centers = evidence.component_centers[offset : offset + count]
+            if (
+                len(centers) == count
+                and any(
+                    right - left < _component_separation_threshold_cm1(
+                        evidence.component_fwhm_cm1[offset + index],
+                        evidence.component_fwhm_cm1[offset + index + 1],
+                        profile.discovery.minimum_separation_cm1,
+                    )
+                    for index, (left, right) in enumerate(zip(centers, centers[1:]))
+                )
+            ):
+                reject("insufficient_component_separation")
+
+    covariance_condition: float | None = None
+    covariance = evidence.covariance
+    if (
+        covariance is None
+        or covariance.ndim != 2
+        or covariance.shape[0] != covariance.shape[1]
+        or covariance.size == 0
+        or not np.all(np.isfinite(covariance))
+    ):
+        reject("ill_conditioned_covariance")
+    else:
+        covariance_condition = float(np.linalg.cond(covariance))
+        if (
+            not np.isfinite(covariance_condition)
+            or np.linalg.matrix_rank(covariance) != covariance.shape[0]
+            or covariance_condition > 1e12
+        ):
+            reject("ill_conditioned_covariance")
+
+    if evidence.converged_start_count < 2:
+        reject("multi_start_no_common_basin")
+    center_span_limit = min(
+        2.0,
+        0.5 * profile.discovery.minimum_separation_cm1,
+    )
+    if any(
+        not np.isfinite(span) or span > center_span_limit
+        for span in evidence.center_spans_cm1
+    ):
+        reject("multi_start_excess_center_spread")
+    if any(
+        not np.isfinite(span) or span > 0.25
+        for span in evidence.fwhm_relative_spans
+    ):
+        reject("multi_start_excess_fwhm_spread")
+    if "possible_saturation" in evidence.selected_candidate_flags:
+        reject("possible_saturation")
+
+    if neg2_log_likelihood is None or not np.isfinite(neg2_log_likelihood):
+        neg2_log_likelihood = None
+        reject("nonfinite_information_criterion")
+    if aic is None or not np.isfinite(aic):
+        aic = None
+        reject("nonfinite_information_criterion")
+    if aicc is None or not np.isfinite(aicc):
+        aicc = None
+        reject("aicc_undefined")
+    if bic is None or not np.isfinite(bic):
+        bic = None
+        reject("nonfinite_information_criterion")
+    if covariance_condition is not None and not np.isfinite(covariance_condition):
+        covariance_condition = None
+        reject("ill_conditioned_covariance")
+
+
+    return ModelAssessment(
+        choice=evidence.choice,
+        record_count=evidence.record_count,
+        n_points=evidence.n_points,
+        n_parameters=evidence.n_parameters,
+        neg2_log_likelihood=neg2_log_likelihood,
+        aic=aic,
+        aicc=aicc,
+        bic=bic,
+        chi2=chi2_value,
+        chi2_dof=chi2_dof,
+        reduced_chi2=reduced_chi2,
+        chi2_p_value=chi2_p_value,
+        covariance_condition=covariance_condition,
+        eligible=not reasons,
+        rejection_reasons=tuple(reasons),
+        residuals=evidence.residuals,
+    )
+
+
+def recommend_region_model(
+    region_id: str,
+    assessments: tuple[ModelAssessment, ...],
+    *,
+    baseline_sensitive: bool = False,
+    component_identity_ambiguous: bool = False,
+    near_crossing_warning: bool = False,
+    warning_policy: Literal["ranked_winner", "all_eligible"] = "ranked_winner",
+) -> ComponentRecommendation:
+    assessments = tuple(assessments)
+    eligible = tuple(item for item in assessments if item.eligible)
+    if not eligible:
+        return ComponentRecommendation(
+            region_id=region_id,
+            status="no_eligible_model",
+            recommendation=None,
+            assessments=assessments,
+            rationale="No alternative passed all hard eligibility gates.",
+        )
+
+    ranking_status: str = "recommended"
+    ranking_winner: ModelAssessment | None = None
+    ranking_rationale: str
+    if len(eligible) == 1:
+        ranking_winner = eligible[0]
+        ranking_rationale = "Exactly one alternative passed all eligibility gates."
+    elif any(
+        item.aicc is None
+        or item.bic is None
+        or not np.isfinite(float(item.aicc))
+        or not np.isfinite(float(item.bic))
+        for item in eligible
+    ):
+        ranking_status = "ambiguous"
+        ranking_rationale = (
+            "AICc/BIC model-selection evidence is unavailable for at least one "
+            "eligible alternative."
+        )
+    else:
+        ranked_aicc = sorted(
+            eligible,
+            key=lambda item: (
+                float(item.aicc),
+                item.n_parameters,
+                item.choice.family,
+                item.choice.component_count,
+            ),
+        )
+        ranked_bic = sorted(
+            eligible,
+            key=lambda item: (
+                float(item.bic),
+                item.n_parameters,
+                item.choice.family,
+                item.choice.component_count,
+            ),
+        )
+        ranking_winner = ranked_aicc[0]
+        aicc_margin = float(ranked_aicc[1].aicc) - float(ranking_winner.aicc)
+        bic_margin = float(ranked_bic[1].bic) - float(ranked_bic[0].bic)
+        if ranked_bic[0].choice != ranking_winner.choice:
+            ranking_status = "ambiguous"
+            ranking_winner = None
+            ranking_rationale = (
+                "AICc and BIC select different eligible alternatives."
+            )
+        elif aicc_margin < 2.0 or bic_margin < 2.0:
+            ranking_status = "ambiguous"
+            ranking_rationale = (
+                "The complexity-aware evidence margin is below 2.0 "
+                f"(AICc={aicc_margin:.6g}, BIC={bic_margin:.6g})."
+            )
+        else:
+            ranking_rationale = (
+                "AICc and BIC agree on the complexity-aware winner with "
+                f"margins {aicc_margin:.6g} and {bic_margin:.6g}; reduced "
+                "chi-square is retained only as a descriptive adequacy diagnostic."
+            )
+
+    recommended_choice = (
+        ranking_winner.choice if ranking_winner is not None else None
+    )
+    match warning_policy:
+        case "ranked_winner":
+            warning_assessments = (
+                (ranking_winner,)
+                if ranking_status == "recommended" and ranking_winner is not None
+                else eligible
+            )
+        case "all_eligible":
+            # Preserve the frozen ORIGINAL comparator without hiding any evidence.
+            warning_assessments = eligible
+        case unreachable:
+            assert_never(unreachable)
+    has_residual_warning = any(
+        diagnostic.flags
+        for assessment in warning_assessments
+        for diagnostic in assessment.residuals
+    )
+    has_chi_square_lack_of_fit = any(
+        assessment.chi2_p_value is not None
+        and np.isfinite(float(assessment.chi2_p_value))
+        and float(assessment.chi2_p_value) < 0.05
+        for assessment in warning_assessments
+    )
+    has_unresolved_residual_peaks = any(
+        diagnostic.unresolved_peak_count > 0
+        for assessment in warning_assessments
+        for diagnostic in assessment.residuals
+    )
+    if baseline_sensitive:
+        return ComponentRecommendation(
+            region_id=region_id,
+            status="ambiguous",
+            recommendation=recommended_choice,
+            assessments=assessments,
+            rationale="Primary candidate evidence is baseline-sensitive.",
+        )
+    soft_warning_rationale: str | None = None
+    if has_chi_square_lack_of_fit:
+        soft_warning_rationale = (
+            "At least one eligible alternative has pooled chi-square "
+            "lack-of-fit evidence (p < 0.05)."
+        )
+    elif has_unresolved_residual_peaks:
+        soft_warning_rationale = (
+            "At least one eligible alternative has unresolved residual peaks."
+        )
+    elif component_identity_ambiguous:
+        soft_warning_rationale = "Component identity is ambiguous across records."
+    elif near_crossing_warning:
+        soft_warning_rationale = (
+            "At least one eligible alternative has a near-crossing component warning."
+        )
+    elif has_residual_warning:
+        soft_warning_rationale = (
+            "At least one eligible alternative has residual warnings."
+        )
+    if soft_warning_rationale is not None:
+        return ComponentRecommendation(
+            region_id=region_id,
+            status="ambiguous",
+            recommendation=recommended_choice,
+            assessments=assessments,
+            rationale=soft_warning_rationale,
+        )
+    return ComponentRecommendation(
+        region_id=region_id,
+        status="ambiguous" if ranking_status == "ambiguous" else "recommended",
+        recommendation=recommended_choice,
+        assessments=assessments,
+        rationale=ranking_rationale,
+    )
+
+
+def _component_fwhm_cm1(
+    sigma_cm1: float,
+    eta: float,
+    asymmetry: float | None,
+) -> float:
+    sigma = float(sigma_cm1)
+    mixture = float(np.clip(eta, 0.0, 1.0))
+    asym = 0.0 if asymmetry is None else float(np.clip(asymmetry, -0.95, 0.95))
+    if not np.isfinite(sigma) or sigma <= 0.0:
+        return float("nan")
+
+    def half_height(distance: float) -> float:
+        local_width = 1.0 + asym * np.tanh(distance)
+        local_width = max(local_width, np.finfo(np.float64).eps)
+        squared = local_width**2
+        return (
+            mixture * squared / (distance**2 + squared)
+            + (1.0 - mixture)
+            * np.exp(-(distance**2) / (2.0 * squared))
+            - 0.5
+        )
+
+    left = brentq(half_height, -20.0, -np.finfo(np.float64).eps)
+    right = brentq(half_height, np.finfo(np.float64).eps, 20.0)
+    return float((right - left) * sigma)
+
+
+def _count_unresolved_residual_peaks(
+    x: np.ndarray,
+    residual: np.ndarray,
+    profile: AcquisitionProfile,
+) -> int:
+    if x.size < 3:
+        return 0
+    noise = first_difference_mad_sigma(residual)
+    indices, properties = find_peaks(residual, prominence=0.0)
+    if indices.size == 0:
+        return 0
+    widths, _, left_ips, right_ips = peak_widths(
+        residual,
+        indices,
+        rel_height=0.5,
+    )
+    coordinates = np.arange(x.size, dtype=float)
+    retained: list[tuple[float, float]] = []
+    for item_index, peak_index in enumerate(indices):
+        prominence = float(properties["prominences"][item_index])
+        if (
+            not np.isfinite(prominence)
+            or prominence <= 0.0
+            or prominence / noise
+            < profile.discovery.minimum_prominence_noise_ratio
+        ):
+            continue
+        width = float("nan")
+        if np.isfinite(widths[item_index]) and widths[item_index] > 0.0:
+            left = float(np.interp(left_ips[item_index], coordinates, x))
+            right = float(np.interp(right_ips[item_index], coordinates, x))
+            width = right - left
+        if (
+            not np.isfinite(width)
+            or width < profile.discovery.minimum_width_cm1
+            or (
+                profile.discovery.maximum_width_cm1 is not None
+                and width > profile.discovery.maximum_width_cm1
+            )
+        ):
+            continue
+        retained.append((float(x[peak_index]), prominence))
+
+    selected: list[tuple[float, float]] = []
+    for center, prominence in sorted(
+        retained,
+        key=lambda item: (-item[1], item[0]),
+    ):
+        if all(
+            abs(center - other_center)
+            >= profile.discovery.minimum_separation_cm1
+            for other_center, _ in selected
+        ):
+            selected.append((center, prominence))
+    return len(selected)
+
+
+def _ordered_flags(candidates: tuple[PeakCandidate, ...]) -> tuple[str, ...]:
+    flags: list[str] = []
+    for candidate in candidates:
+        for flag in candidate.flags:
+            if flag not in flags:
+                flags.append(flag)
+    return tuple(flags)
+
+
+def _component_separation_threshold_cm1(
+    left_fwhm_cm1: float,
+    right_fwhm_cm1: float,
+    minimum_separation_cm1: float,
+) -> float:
+    """Admit resolved narrow pairs without tightening existing broad-pair spacing."""
+    if (
+        not np.isfinite(left_fwhm_cm1)
+        or not np.isfinite(right_fwhm_cm1)
+        or left_fwhm_cm1 <= 0.0
+        or right_fwhm_cm1 <= 0.0
+    ):
+        return minimum_separation_cm1
+    return min(
+        minimum_separation_cm1,
+        RESOLVED_COMPONENT_SEPARATION_FWHM_FACTOR * max(left_fwhm_cm1, right_fwhm_cm1),
+    )
+
+
+def _component_separation_flags(
+    fitted: tuple[FitResult, ...],
+    choice: ModelChoice,
+    minimum_separation_cm1: float,
+) -> tuple[bool, bool]:
+    if choice.component_count < 2:
+        return False, False
+    hard_failure = False
+    near_crossing = False
+    for result in fitted:
+        if len(result.components) != choice.component_count:
+            hard_failure = True
+            continue
+        for left, right in zip(result.components, result.components[1:]):
+            gap = right.center_cm1 - left.center_cm1
+            threshold = _component_separation_threshold_cm1(
+                left.fwhm_cm1, right.fwhm_cm1, minimum_separation_cm1,
+            )
+            if not np.isfinite(gap) or gap < threshold:
+                hard_failure = True
+                continue
+            center_errors = tuple(
+                float(
+                    next(
+                        (
+                            item.standard_error
+                            for item in component.standard_errors
+                            if item.name.endswith(".center_cm1")
+                        ),
+                        float("nan"),
+                    )
+                )
+                for component in (left, right)
+            )
+            if all(np.isfinite(center_errors)):
+                near_crossing = near_crossing or (
+                    gap - threshold
+                    <= 2.0 * float(np.hypot(*center_errors))
+                )
+            else:
+                near_crossing = near_crossing or (
+                    gap < 1.25 * threshold
+                )
+    return hard_failure, near_crossing
+
+
+class StagedRegionFitter:
+    def __init__(
+        self,
+        region: SelectedRegion,
+        profile: AcquisitionProfile,
+        *,
+        fit_attempts: int = 6,
+        fit_maxfev: int = 6000,
+        fit_tolerance: float = 1e-12,
+        random_seed: int = 0,
+    ) -> None:
+        if fit_attempts <= 0 or fit_maxfev <= 0:
+            raise ValueError("fit_attempts and fit_maxfev must be positive.")
+        if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
+            raise ValueError("fit_tolerance must be finite and positive.")
+        self.region = region
+        self.profile = profile
+        self.fit_attempts = int(fit_attempts)
+        self.fit_maxfev = int(fit_maxfev)
+        self.fit_tolerance = float(fit_tolerance)
+        self.random_seed = int(random_seed)
+        self._voltage_jacobian_mode = "analytic"
+        self.last_voltage_matrices: tuple[VoltageSetMatrix, ...] = ()
+        self.last_matrix_fit_provenance: tuple[MatrixFitProvenance, ...] = ()
+
+    def fit(
+        self,
+        inputs: RegionModelInput,
+        choice: ModelChoice,
+        *,
+        cancel_check: CancelCheck | None = None,
+    ) -> tuple[FitResult, ...]:
+        results, _ = self._fit_choice(inputs, choice, cancel_check=cancel_check)
+        return results
+
+    def fit_voltage_sets(
+        self,
+        inputs: RegionModelInput,
+        choice: ModelChoice,
+        records_by_id: Mapping[str, SpectralRecord],
+        *,
+        assessment: ModelAssessment | None = None,
+        assessment_input_sha256: str | None = None,
+        decision_status: Literal["recommended", "ambiguous", "no_eligible_model"] = "ambiguous",
+        cancel_check: CancelCheck | None = None,
+    ) -> tuple[FitResult, ...]:
+        self.last_voltage_matrices = ()
+        self.last_matrix_fit_provenance = ()
+        self._validate_inputs(inputs, choice)
+        matrices = build_voltage_matrices(self.region, inputs, records_by_id)
+        completed_provenance: list[MatrixFitProvenance] = []
+        expected_choice_id = f"{choice.family}_{choice.component_count}"
+        assessment_provenance: dict[str, MatrixFitProvenance] = {}
+        if assessment is not None:
+            eligible_matrices = tuple(
+                matrix for matrix in matrices if matrix.status == "global_eligible"
+            )
+            if (
+                assessment.choice != choice
+                or not assessment.eligible
+                or assessment_input_sha256 is None
+                or assessment.fit_status != "fit_success"
+            ):
+                raise ValueError("assessment reuse mismatch: selected choice is not eligible")
+            assessment_provenance = {
+                provenance.matrix_id: provenance
+                for provenance in assessment.matrix_fit_provenance
+            }
+            if len(assessment_provenance) != len(assessment.matrix_fit_provenance):
+                raise ValueError("assessment reuse mismatch: duplicate matrix provenance")
+            expected_refs = {
+                matrix.matrix_id: matrix.matrix_input_sha256
+                for matrix in eligible_matrices
+            }
+            observed_refs = {
+                matrix_id: provenance.matrix_input_sha256
+                for matrix_id, provenance in assessment_provenance.items()
+            }
+            if observed_refs != expected_refs:
+                raise ValueError("assessment reuse mismatch: matrix scope changed")
+            for matrix in eligible_matrices:
+                provenance = assessment_provenance[matrix.matrix_id]
+                objective_rows = tuple(
+                    row.identity
+                    for row in matrix.rows
+                    if row.row_status in ("included_global", "duplicate_replicate")
+                )
+                if (
+                    provenance.assessment_input_sha256 != assessment_input_sha256
+                    or provenance.choice_id != expected_choice_id
+                    or provenance.fit_status != "fit_success"
+                    or provenance.objective_row_ids != objective_rows
+                ):
+                    raise ValueError("assessment reuse mismatch: fitted bundle changed")
+        by_index: dict[int, FitResult] = {}
+        index_by_identity = {
+            (record_id, _canonical_voltage_path(filepath)): index
+            for index, (record_id, filepath) in enumerate(zip(inputs.record_ids, inputs.filepaths, strict=True))
+        }
+        for matrix in matrices:
+            if cancel_check is not None:
+                cancel_check()
+            objective_results: dict[tuple[str, str], FitResult] = {}
+            if matrix.status == "global_eligible":
+                fitted, provenance = self.fit_voltage_matrix(
+                    matrix,
+                    inputs,
+                    choice,
+                    assessment_input_sha256=(
+                        assessment_input_sha256 if assessment is not None else None
+                    ),
+                    expected_selected_choice_id=(
+                        expected_choice_id if assessment is not None else None
+                    ),
+                    assessment_matrices=matrices,
+                    decision_status=decision_status,
+                    cancel_check=cancel_check,
+                )
+                completed_provenance.append(provenance)
+                objective_rows = tuple(
+                    row for row in matrix.rows
+                    if row.row_status in ("included_global", "duplicate_replicate")
+                )
+                objective_results = {
+                    (row.record_id, row.canonical_filepath): result
+                    for row, result in zip(objective_rows, fitted, strict=True)
+                }
+            for row in matrix.rows:
+                index = index_by_identity[(row.record_id, row.canonical_filepath)]
+                result = objective_results.get((row.record_id, row.canonical_filepath))
+                if result is None:
+                    result = self._fit_record(inputs, index, choice, cancel_check=cancel_check).result
+                by_index[index] = result
+        for index in range(len(inputs.record_ids)):
+            if index not in by_index:
+                by_index[index] = self._fit_record(inputs, index, choice, cancel_check=cancel_check).result
+        self.last_voltage_matrices = matrices
+        self.last_matrix_fit_provenance = tuple(completed_provenance)
+        return tuple(by_index[index] for index in range(len(inputs.record_ids)))
+
+    def fit_voltage_matrix(
+        self,
+        matrix: VoltageSetMatrix,
+        inputs: RegionModelInput,
+        choice: ModelChoice,
+        *,
+        assessment_input_sha256: str | None = None,
+        expected_selected_choice_id: str | None = None,
+        assessment_matrices: Iterable[VoltageSetMatrix] | None = None,
+        decision_status: Literal["recommended", "ambiguous", "no_eligible_model"] = "ambiguous",
+        cancel_check: CancelCheck | None = None,
+    ) -> tuple[tuple[FitResult, ...], MatrixFitProvenance]:
+        self._validate_inputs(inputs, choice)
+        if matrix.status != "global_eligible" or matrix.matrix_input_sha256 is None:
+            raise ValueError("fit_voltage_matrix requires a globally eligible, integrity-valid matrix.")
+        scoped_matrices = (
+            tuple(assessment_matrices)
+            if assessment_matrices is not None
+            else (matrix,)
+        )
+        if not scoped_matrices or any(
+            not isinstance(item, VoltageSetMatrix)
+            or item.matrix_input_sha256 is None
+            for item in scoped_matrices
+        ):
+            raise ValueError(
+                "assessment input integrity mismatch: invalid matrix scope"
+            )
+        matrix_refs = tuple(
+            (item.matrix_id, item.matrix_input_sha256)
+            for item in scoped_matrices
+        )
+        current_ref = (matrix.matrix_id, matrix.matrix_input_sha256)
+        if (
+            len(set(matrix_refs)) != len(matrix_refs)
+            or matrix_refs.count(current_ref) != 1
+        ):
+            raise ValueError(
+                "assessment input integrity mismatch: matrix scope identity"
+            )
+        for scoped_matrix in scoped_matrices:
+            _validated_voltage_matrix_input_indices(
+                scoped_matrix,
+                self.region,
+                inputs,
+            )
+        assessment_digest = _region_assessment_input_digest(
+            self.region,
+            inputs,
+            self.profile,
+            scoped_matrices,
+            random_seed=self.random_seed,
+            fit_attempts=self.fit_attempts,
+            fit_tolerance=self.fit_tolerance,
+            fit_maxfev=self.fit_maxfev,
+        )
+        choice_id = f"{choice.family}_{choice.component_count}"
+        selected_choice_id = choice_id
+        if assessment_input_sha256 is not None:
+            if (
+                not isinstance(assessment_input_sha256, str)
+                or len(assessment_input_sha256) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in assessment_input_sha256
+                )
+                or assessment_input_sha256 != assessment_digest
+            ):
+                raise ValueError(
+                    "assessment input integrity mismatch: digest"
+                )
+            if (
+                not isinstance(expected_selected_choice_id, str)
+                or expected_selected_choice_id != choice_id
+            ):
+                raise ValueError(
+                    "assessment input integrity mismatch: selected choice"
+                )
+            selected_choice_id = expected_selected_choice_id
+        objective_rows = tuple(
+            row for row in matrix.rows
+            if row.row_status in ("included_global", "duplicate_replicate")
+        )
+        indices = _validated_voltage_matrix_input_indices(matrix, self.region, inputs)
+        optimization_state = _VoltageOptimizationState()
+        for round_number in range(1, GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS + 1):
+            if cancel_check is not None:
+                cancel_check()
+            optimization_state.round_number = round_number
+            fitted = tuple(
+                self._fit_voltage_set(
+                    inputs,
+                    choice,
+                    indices,
+                    matrix.matrix_id,
+                    cancel_check=cancel_check,
+                    optimization_state=optimization_state,
+                )
+            )
+            fitted, provenance = self._voltage_matrix_fit_bundle(
+                matrix, inputs, choice, objective_rows, fitted,
+                assessment_digest, selected_choice_id, decision_status,
+            )
+            diagnostics = self._last_voltage_fit_diagnostics
+            assessment, _ = _pooled_global_assessment(
+                inputs, self.region, self.profile, choice,
+                ((matrix, fitted, provenance, diagnostics),),
+            )
+            diagnostics["optimization_rounds"] = round_number
+            diagnostics["optimization_termination"] = (
+                "eligible" if assessment.eligible else "round_limit"
+            )
+            diagnostics["optimization_rejection_reasons"] = assessment.rejection_reasons
+            if cancel_check is not None:
+                cancel_check()
+            if assessment.eligible:
+                break
+        return fitted, provenance
+
+    def _voltage_matrix_fit_bundle(
+        self,
+        matrix: VoltageSetMatrix,
+        inputs: RegionModelInput,
+        choice: ModelChoice,
+        objective_rows: tuple[VoltageMatrixRow, ...],
+        fitted: tuple[FitResult, ...],
+        assessment_digest: str,
+        selected_choice_id: str,
+        decision_status: Literal["recommended", "ambiguous", "no_eligible_model"],
+    ) -> tuple[tuple[FitResult, ...], MatrixFitProvenance]:
+        for result in fitted:
+            result.global_fit_id = matrix.matrix_id
+        successful = bool(fitted) and all(result.success for result in fitted)
+        covariance: CenterCovariance | None = None
+        diagnostics = self._last_voltage_fit_diagnostics
+        component_assignment = (
+            self._matrix_component_assignment(
+                inputs, objective_rows, fitted, choice
+            )
+            if successful
+            else None
+        )
+        if successful:
+            diagnostics["component_identity_ambiguous"] = (
+                component_assignment is None
+                or bool(diagnostics.get("component_order_inconsistent"))
+            )
+            for result in fitted:
+                for component_index, component in enumerate(result.components):
+                    candidate_id = (
+                        component_assignment[component_index]
+                        if component_assignment is not None else None
+                    )
+                    component.candidate_id = candidate_id
+                    component.component_id = (
+                        f"component-{component_index}-{candidate_id or 'unassigned'}"
+                    )
+            hard_separation_failure, near_crossing_warning = (
+                _component_separation_flags(
+                    fitted,
+                    choice,
+                    self.profile.discovery.minimum_separation_cm1,
+                )
+            )
+            diagnostics["hard_separation_failure"] = hard_separation_failure
+            diagnostics["near_crossing_warning"] = near_crossing_warning
+        center_values = diagnostics.get("center_covariance_values")
+        if isinstance(center_values, np.ndarray):
+            order: list[CenterCovarianceOrderEntry] = []
+            raw_parameters = np.asarray(diagnostics["parameters"], dtype=float)
+            covariance_permutation: list[int] = []
+            local_size = 2 * choice.component_count
+            for row_index, (row, result) in enumerate(zip(objective_rows, fitted, strict=True)):
+                raw_centers = np.asarray(
+                    [raw_parameters[row_index * local_size + component * 2 + 1] for component in range(choice.component_count)]
+                )
+                sorted_components = np.argsort(raw_centers, kind="stable")
+                covariance_permutation.extend(
+                    row_index * choice.component_count + int(component)
+                    for component in sorted_components
+                )
+                for component in result.components:
+                    order.append(
+                        CenterCovarianceOrderEntry(
+                            matrix.matrix_id,
+                            row.spot_id,
+                            row.voltage_hex,
+                            row.record_id,
+                            component.candidate_id or "unassigned",
+                            component.component_id,
+                        )
+                    )
+            permutation = np.asarray(covariance_permutation, dtype=int)
+            center_values = center_values[np.ix_(permutation, permutation)]
+            covariance = CenterCovariance(
+                center_values,
+                tuple(order),
+                "winning_full_native_grid_weighted_jacobian",
+                str(diagnostics["covariance_method"]),
+                float(diagnostics["covariance_condition"]),
+            )
+        provenance = MatrixFitProvenance(
+            matrix.matrix_id,
+            matrix.matrix_input_sha256,
+            assessment_digest,
+            selected_choice_id,
+            "fit_success" if successful else "fit_failed",
+            decision_status,
+            tuple(row.identity for row in objective_rows),
+            covariance,
+            covariance.method if covariance is not None else None,
+            covariance.source if covariance is not None else None,
+            successful,
+            covariance.scalar_identity if covariance is not None else (),
+        )
+        return fitted, provenance
+
+    def _validate_inputs(
+        self,
+        inputs: RegionModelInput,
+        choice: ModelChoice,
+    ) -> None:
+        component_parameter_names(choice.family, choice.component_count)
+        if inputs.likelihood != "estimated_noise_gaussian":
+            raise ValueError(
+                f"Unsupported analysis likelihood: {inputs.likelihood!r}."
+            )
+        selected_ids = {item.candidate_id for item in inputs.selected_candidates}
+        missing_ids = set(self.region.candidate_ids) - selected_ids
+        if missing_ids:
+            raise ValueError("Selected region references unavailable candidates.")
+        for index in range(len(inputs.record_ids)):
+            if np.asarray(inputs.fit_masks[index]).dtype != np.bool_:
+                raise ValueError("Region fitting requires boolean fit masks.")
+            x = np.asarray(inputs.x_values[index], dtype=float)
+            y = np.asarray(inputs.corrected_y_values[index], dtype=float)
+            sigma = np.asarray(inputs.sigma_values[index], dtype=float)
+            baseline = np.asarray(inputs.baseline_values[index], dtype=float)
+            if (
+                not np.all(np.isfinite(x))
+                or not np.all(np.isfinite(y))
+                or not np.all(np.isfinite(sigma))
+                or not np.all(np.isfinite(baseline))
+                or np.any(sigma <= 0.0)
+            ):
+                raise ValueError(
+                    "Region fitting requires finite arrays and positive sigma."
+                )
+
+    def _fit_choice(
+        self,
+        inputs: RegionModelInput,
+        choice: ModelChoice,
+        *,
+        cancel_check: CancelCheck | None,
+        progress_callback: Callable[[], None] | None = None,
+    ) -> tuple[tuple[FitResult, ...], tuple[_RecordFitDetails, ...]]:
+        if cancel_check is not None:
+            cancel_check()
+        self._validate_inputs(inputs, choice)
+        details: list[_RecordFitDetails] = []
+        for index in range(len(inputs.record_ids)):
+            if cancel_check is not None:
+                cancel_check()
+            details.append(
+                self._fit_record(
+                    inputs,
+                    index,
+                    choice,
+                    cancel_check=cancel_check,
+                )
+            )
+            if cancel_check is not None:
+                cancel_check()
+            if progress_callback is not None:
+                progress_callback()
+        if cancel_check is not None:
+            cancel_check()
+        return (
+            tuple(item.result for item in details),
+            tuple(details),
+        )
+
+    def _selected_candidates(
+        self,
+        inputs: RegionModelInput,
+    ) -> tuple[PeakCandidate, ...]:
+        by_id = {
+            candidate.candidate_id: candidate
+            for candidate in inputs.selected_candidates
+        }
+        return tuple(
+            sorted(
+                (
+                    by_id[candidate_id]
+                    for candidate_id in self.region.candidate_ids
+                    if candidate_id in by_id
+                ),
+                key=lambda item: (item.center_cm1, item.candidate_id),
+            )
+        )
+
+    @staticmethod
+    def _record_candidate_center(
+        candidate: PeakCandidate,
+        record_id: str,
+    ) -> float:
+        observation = next(
+            (
+                item
+                for item in candidate.observations
+                if item.record_id == record_id
+            ),
+            None,
+        )
+        return (
+            float(observation.center_cm1)
+            if observation is not None
+            else float(candidate.center_cm1)
+        )
+
+    def _matrix_component_assignment(
+        self,
+        inputs: RegionModelInput,
+        objective_rows: tuple[VoltageMatrixRow, ...],
+        fitted: tuple[FitResult, ...],
+        choice: ModelChoice,
+    ) -> tuple[str, ...] | None:
+        by_id = {
+            candidate.candidate_id: candidate
+            for candidate in inputs.selected_candidates
+        }
+        candidates = tuple(
+            by_id[candidate_id] for candidate_id in self.region.candidate_ids
+        )
+        if len(candidates) < choice.component_count or len(fitted) != len(objective_rows):
+            return None
+        costs = np.zeros((len(candidates), choice.component_count), dtype=float)
+        for row, result in zip(objective_rows, fitted, strict=True):
+            if len(result.components) != choice.component_count:
+                return None
+            candidate_centers = np.asarray([
+                self._record_candidate_center(candidate, row.record_id)
+                for candidate in candidates
+            ])
+            fitted_centers = np.asarray([
+                component.center_cm1 for component in result.components
+            ])
+            costs += np.abs(candidate_centers[:, None] - fitted_centers[None, :])
+        if not np.all(np.isfinite(costs)):
+            return None
+        candidate_indices, component_indices = linear_sum_assignment(costs)
+        best_score = float(costs[candidate_indices, component_indices].sum())
+        identity_tolerance = max(
+            1e-9,
+            1e-6 * max(1.0, self.profile.discovery.minimum_separation_cm1),
+        )
+        # Every alternative omits at least one winning edge. Check each omission
+        # to retain ambiguity detection without enumerating n! permutations.
+        if len(candidates) > 1:
+            for candidate_index, component_index in zip(candidate_indices, component_indices):
+                alternatives = costs.copy()
+                alternatives[candidate_index, component_index] = np.inf
+                other_rows, other_columns = linear_sum_assignment(alternatives)
+                other_score = float(alternatives[other_rows, other_columns].sum())
+                if other_score - best_score <= identity_tolerance:
+                    return None
+        component_candidate_ids = ["" for _ in range(choice.component_count)]
+        for candidate_index, component_index in zip(candidate_indices, component_indices):
+            component_candidate_ids[component_index] = candidates[candidate_index].candidate_id
+        return tuple(component_candidate_ids)
+
+    def _seed_components(
+        self,
+        inputs: RegionModelInput,
+        index: int,
+        choice: ModelChoice,
+        x: np.ndarray,
+        y: np.ndarray,
+    ) -> tuple[tuple[float, float | None], ...]:
+        candidates = self._selected_candidates(inputs)
+        ranked_candidates = sorted(
+            candidates,
+            key=lambda item: (
+                -item.prominence,
+                -item.support_fraction,
+                item.center_cm1,
+                item.candidate_id,
+            ),
+        )
+        count = choice.component_count
+        chosen: list[PeakCandidate] = []
+        if len(ranked_candidates) <= count:
+            chosen = list(ranked_candidates)
+        elif count == 1 and ranked_candidates:
+            chosen = [ranked_candidates[0]]
+        elif count == 2 and len(ranked_candidates) >= 2:
+            valid_pairs = [
+                pair
+                for pair in combinations(ranked_candidates, 2)
+                if abs(pair[1].center_cm1 - pair[0].center_cm1)
+                >= self.profile.discovery.minimum_separation_cm1
+            ]
+            pair = max(
+                valid_pairs or list(combinations(ranked_candidates, 2)),
+                key=lambda items: (
+                    items[0].prominence + items[1].prominence,
+                    abs(items[1].center_cm1 - items[0].center_cm1),
+                ),
+            )
+            chosen = list(pair)
+        else:
+            chosen = ranked_candidates[:count]
+
+        components: list[tuple[float, float | None]] = [
+            (
+                self._record_candidate_center(candidate, inputs.record_ids[index]),
+                candidate.width_cm1,
+            )
+            for candidate in chosen
+        ]
+        peak_indices, properties = find_peaks(y, prominence=0.0)
+        if peak_indices.size:
+            prominences = np.asarray(properties["prominences"], dtype=float)
+            for peak_index in peak_indices[np.argsort(prominences)[::-1]]:
+                center = float(x[int(peak_index)])
+                if all(
+                    abs(center - existing_center)
+                    >= self.profile.discovery.minimum_separation_cm1
+                    for existing_center, _ in components
+                ):
+                    components.append((center, None))
+                if len(components) >= count:
+                    break
+
+        if len(components) < count and x.size >= 7:
+            window = min(21, x.size if x.size % 2 else x.size - 1)
+            window = max(7, window)
+            spacing = max(
+                float(np.median(np.diff(x))),
+                np.finfo(np.float64).eps,
+            )
+            curvature = -savgol_filter(
+                y,
+                window_length=window,
+                polyorder=min(3, window - 1),
+                deriv=2,
+                delta=spacing,
+                mode="interp",
+            )
+            shoulder_indices, shoulder_properties = find_peaks(
+                curvature,
+                prominence=0.0,
+            )
+            if shoulder_indices.size:
+                shoulder_prominences = np.asarray(
+                    shoulder_properties["prominences"],
+                    dtype=float,
+                )
+                for shoulder_index in shoulder_indices[
+                    np.argsort(shoulder_prominences)[::-1]
+                ]:
+                    center = float(x[int(shoulder_index)])
+                    if all(
+                        abs(center - existing_center)
+                        >= self.profile.discovery.minimum_separation_cm1
+                        for existing_center, _ in components
+                    ):
+                        components.append((center, None))
+                    if len(components) >= count:
+                        break
+
+        lower, upper = self.region.bounds_cm1
+        separation = self.profile.discovery.minimum_separation_cm1
+        while len(components) < count:
+            if components:
+                direction = -1.0 if len(components) % 2 else 1.0
+                center = components[0][0] + direction * separation
+            else:
+                center = 0.5 * (lower + upper)
+            center = float(np.clip(center, lower + 1e-5, upper - 1e-5))
+            if any(
+                abs(center - existing_center) < separation
+                for existing_center, _ in components
+            ):
+                fraction = (len(components) + 1) / (count + 1)
+                center = lower + fraction * (upper - lower)
+            components.append((center, None))
+        return tuple(sorted(components[:count], key=lambda item: item[0]))
+
+    def _initial_parameters(
+        self,
+        inputs: RegionModelInput,
+        index: int,
+        choice: ModelChoice,
+        x: np.ndarray,
+        y: np.ndarray,
+    ) -> np.ndarray:
+        components = self._seed_components(inputs, index, choice, x, y)
+        minimum = float(np.min(y))
+        span = max(float(np.ptp(y)), 1e-6)
+        values: list[float] = []
+        for center, width in components:
+            height = max(float(np.interp(center, x, y)) - minimum, 0.1 * span)
+            sigma = (
+                max(float(width) / 2.1, 0.1)
+                if width is not None and np.isfinite(width) and width > 0.0
+                else max((self.region.bounds_cm1[1] - self.region.bounds_cm1[0]) / 20.0, 0.5)
+            )
+            values.extend((height, center, sigma, 0.5))
+            if choice.family == "asymmetric_pseudo_voigt":
+                values.append(0.0)
+        return np.asarray(values, dtype=float)
+
+    def _bounds(
+        self,
+        choice: ModelChoice,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        lower: list[float] = []
+        upper: list[float] = []
+        for _ in range(choice.component_count):
+            lower.extend((0.0, self.region.bounds_cm1[0], 1e-4, 0.0))
+            upper.extend((1e9, self.region.bounds_cm1[1], 80.0, 1.0))
+            if choice.family == "asymmetric_pseudo_voigt":
+                lower.append(-0.85)
+                upper.append(0.85)
+        return np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+
+    def _rng(
+        self,
+        inputs: RegionModelInput,
+        index: int,
+        choice: ModelChoice,
+    ) -> np.random.Generator:
+        payload = (
+            f"{self.random_seed}\0{self.region.region_id}\0"
+            f"{inputs.filepaths[index]}\0{choice.family}\0"
+            f"{choice.component_count}"
+        ).encode("utf-8")
+        seed = int.from_bytes(sha256(payload).digest()[:8], "little")
+        return np.random.default_rng(seed)
+
+    @staticmethod
+    def _sort_components(
+        parameters: np.ndarray,
+        covariance: np.ndarray,
+        choice: ModelChoice,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
+        if choice.component_count == 1:
+            return parameters, covariance
+        order = sorted(
+            range(choice.component_count),
+            key=lambda item: float(parameters[item * block_size + 1]),
+        )
+        permutation = np.asarray(
+            [
+                component * block_size + offset
+                for component in order
+                for offset in range(block_size)
+            ],
+            dtype=int,
+        )
+        return (
+            parameters[permutation],
+            covariance[np.ix_(permutation, permutation)],
+        )
+
+    @staticmethod
+    def _parameter_fwhm(
+        parameters: np.ndarray,
+        choice: ModelChoice,
+    ) -> tuple[float, ...]:
+        block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
+        values: list[float] = []
+        for component in range(choice.component_count):
+            offset = component * block_size
+            asymmetry = (
+                float(parameters[offset + 4])
+                if choice.family == "asymmetric_pseudo_voigt"
+                else None
+            )
+            values.append(
+                _component_fwhm_cm1(
+                    float(parameters[offset + 2]),
+                    float(parameters[offset + 3]),
+                    asymmetry,
+                )
+            )
+        return tuple(values)
+
+    def _attempt_parameters(
+        self,
+        initial: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        choice: ModelChoice,
+        rng: np.random.Generator,
+        attempt: int,
+    ) -> np.ndarray:
+        values = initial.copy()
+        if attempt:
+            block_size = (
+                5 if choice.family == "asymmetric_pseudo_voigt" else 4
+            )
+            for component in range(choice.component_count):
+                offset = component * block_size
+                values[offset] *= 1.0 + rng.normal(0.0, 0.10)
+                values[offset + 1] += rng.normal(
+                    0.0,
+                    max(
+                        0.15,
+                        0.08
+                        * self.profile.discovery.minimum_separation_cm1,
+                    ),
+                )
+                values[offset + 2] *= 1.0 + rng.normal(0.0, 0.10)
+                values[offset + 3] += rng.normal(0.0, 0.08)
+                if choice.family == "asymmetric_pseudo_voigt":
+                    values[offset + 4] += rng.normal(0.0, 0.12)
+        epsilon = np.maximum(
+            np.finfo(np.float64).eps,
+            np.abs(upper - lower) * 1e-12,
+        )
+        return np.minimum(
+            np.maximum(values, lower + epsilon),
+            upper - epsilon,
+        )
+
+    def _associate_candidates(
+        self,
+        centers: tuple[float, ...],
+        inputs: RegionModelInput,
+    ) -> tuple[str | None, ...]:
+        candidates = list(self._selected_candidates(inputs))
+        associations: list[str | None] = []
+        for center in centers:
+            if not candidates:
+                associations.append(None)
+                continue
+            nearest = min(
+                candidates,
+                key=lambda item: (
+                    abs(item.center_cm1 - center),
+                    item.center_cm1,
+                    item.candidate_id,
+                ),
+            )
+            associations.append(nearest.candidate_id)
+            candidates.remove(nearest)
+        return tuple(associations)
+
+    def _components(
+        self,
+        parameters: np.ndarray,
+        covariance: np.ndarray,
+        choice: ModelChoice,
+        inputs: RegionModelInput,
+    ) -> tuple[PeakComponentFit, ...]:
+        names = component_parameter_names(choice.family, choice.component_count)
+        block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
+        fwhm_values = self._parameter_fwhm(parameters, choice)
+        centers = tuple(
+            float(parameters[index * block_size + 1])
+            for index in range(choice.component_count)
+        )
+        candidate_ids = self._associate_candidates(centers, inputs)
+        diagonal = np.diag(covariance)
+        components: list[PeakComponentFit] = []
+        for index in range(choice.component_count):
+            offset = index * block_size
+            uncertainties: list[ParameterUncertainty] = []
+            for parameter_index in range(offset, offset + block_size):
+                variance = float(diagonal[parameter_index])
+                standard_error = (
+                    float(np.sqrt(variance))
+                    if np.isfinite(variance) and variance >= 0.0
+                    else float("nan")
+                )
+                uncertainties.append(
+                    ParameterUncertainty(
+                        name=names[parameter_index],
+                        standard_error=standard_error,
+                    )
+                )
+            components.append(
+                PeakComponentFit(
+                    component_id=(
+                        f"component-{index}-"
+                        f"{candidate_ids[index] or 'unassigned'}"
+                    ),
+                    candidate_id=candidate_ids[index],
+                    height=float(parameters[offset]),
+                    center_cm1=float(parameters[offset + 1]),
+                    sigma_cm1=float(parameters[offset + 2]),
+                    eta=float(parameters[offset + 3]),
+                    asymmetry=(
+                        float(parameters[offset + 4])
+                        if choice.family == "asymmetric_pseudo_voigt"
+                        else None
+                    ),
+                    fwhm_cm1=fwhm_values[index],
+                    standard_errors=tuple(uncertainties),
+                )
+            )
+        return tuple(components)
+
+    def _failure_result(
+        self,
+        inputs: RegionModelInput,
+        index: int,
+        choice: ModelChoice,
+        error: str,
+        *,
+        fit_strategy: Literal["individual", "global_voltage_set"] = "individual",
+        global_fit_id: str | None = None,
+    ) -> FitResult:
+        return FitResult(
+            filepath=inputs.filepaths[index],
+            region_id=self.region.region_id,
+            region_bounds_cm1=self.region.bounds_cm1,
+            model_family=choice.family,
+            components=(),
+            parameter_order=component_parameter_names(
+                choice.family,
+                choice.component_count,
+            ),
+            covariance=None,
+            success=False,
+            error=error,
+            baseline_provenance=inputs.baseline_provenance,
+            likelihood=inputs.likelihood,
+            x_corrected=np.asarray(inputs.x_values[index], dtype=float),
+            y_corrected=np.asarray(
+                inputs.corrected_y_values[index],
+                dtype=float,
+            ),
+            fit_mask=np.asarray(inputs.fit_masks[index], dtype=bool),
+            baseline=np.asarray(inputs.baseline_values[index], dtype=float),
+            fit_strategy=fit_strategy,
+            global_fit_id=global_fit_id,
+        )
+
+    def _fit_voltage_set(
+        self,
+        inputs: RegionModelInput,
+        choice: ModelChoice,
+        indices: tuple[int, ...],
+        set_key: str,
+        *,
+        cancel_check: CancelCheck | None,
+        optimization_state: _VoltageOptimizationState | None = None,
+    ) -> list[FitResult]:
+        self._last_voltage_fit_diagnostics = {}
+        state = optimization_state or _VoltageOptimizationState()
+        parameter_names = component_parameter_names(
+            choice.family,
+            choice.component_count,
+        )
+        block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
+        shared_size = block_size - 2
+        local_size = 2 * choice.component_count
+        x_fit: list[np.ndarray] = []
+        y_fit: list[np.ndarray] = []
+        sigma_fit: list[np.ndarray] = []
+        x_metric: list[np.ndarray] = []
+        y_metric: list[np.ndarray] = []
+        sigma_metric: list[np.ndarray] = []
+        initials: list[np.ndarray] = []
+        lower_local: list[float] = []
+        upper_local: list[float] = []
+        shape_values: list[list[float]] = [
+            [] for _ in range(choice.component_count * shared_size)
+        ]
+        global_fit_id = sha256(
+            (
+                f"{self.random_seed}\0{self.region.region_id}\0{set_key}\0"
+                f"{choice.family}\0{choice.component_count}\0"
+                + "\0".join(inputs.record_ids[index] for index in indices)
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+        for index in indices:
+            mask = np.asarray(inputs.fit_masks[index], dtype=bool)
+            x = np.asarray(inputs.x_values[index], dtype=float)[mask]
+            y = np.asarray(inputs.corrected_y_values[index], dtype=float)[mask]
+            sigma = np.asarray(inputs.sigma_values[index], dtype=float)[mask]
+            if x.size <= len(parameter_names):
+                return [
+                    self._failure_result(
+                        inputs,
+                        item,
+                        choice,
+                        "Not enough active points for the voltage-set global model.",
+                        fit_strategy="global_voltage_set",
+                        global_fit_id=global_fit_id,
+                    )
+                    for item in indices
+                ]
+            if float(np.ptp(y)) <= np.finfo(np.float64).eps * max(1.0, float(np.max(np.abs(y)))):
+                return [
+                    self._failure_result(
+                        inputs,
+                        item,
+                        choice,
+                        "No measurable signal in the voltage-set global model.",
+                        fit_strategy="global_voltage_set",
+                        global_fit_id=global_fit_id,
+                    )
+                    for item in indices
+                ]
+            initial = self._initial_parameters(inputs, index, choice, x, y)
+            x_optimizer, y_optimizer, sigma_optimizer = _bounded_voltage_fit_grid(
+                x,
+                y,
+                sigma,
+            )
+            initials.append(initial)
+            x_fit.append(x_optimizer)
+            y_fit.append(y_optimizer)
+            sigma_fit.append(sigma_optimizer)
+            x_metric.append(x)
+            y_metric.append(y)
+            sigma_metric.append(sigma)
+            for component in range(choice.component_count):
+                offset = component * block_size
+                # Maxima of overlapping bands are biased initial guesses, not
+                # physical bounds on the component centers. Check separation
+                # and matrix-wide identity on the fitted solution instead.
+                lower_local.extend((0.0, self.region.bounds_cm1[0]))
+                upper_local.extend((1e9, self.region.bounds_cm1[1]))
+                shape_offset = component * shared_size
+                shape_values[shape_offset].append(float(initial[offset + 2]))
+                shape_values[shape_offset + 1].append(float(initial[offset + 3]))
+                if choice.family == "asymmetric_pseudo_voigt":
+                    shape_values[shape_offset + 2].append(float(initial[offset + 4]))
+
+        shared_initial: list[float] = []
+        shared_lower: list[float] = []
+        shared_upper: list[float] = []
+        for component in range(choice.component_count):
+            shape_offset = component * shared_size
+            shared_initial.extend(
+                (
+                    float(np.median(shape_values[shape_offset])),
+                    float(np.median(shape_values[shape_offset + 1])),
+                )
+            )
+            shared_lower.extend((1e-4, 0.0))
+            shared_upper.extend((80.0, 1.0))
+            if choice.family == "asymmetric_pseudo_voigt":
+                shared_initial.append(float(np.median(shape_values[shape_offset + 2])))
+                shared_lower.append(-0.85)
+                shared_upper.append(0.85)
+
+        local_initial: list[float] = []
+        for initial in initials:
+            for component in range(choice.component_count):
+                offset = component * block_size
+                local_initial.extend((float(initial[offset]), float(initial[offset + 1])))
+
+        lower = np.asarray(lower_local + shared_lower, dtype=float)
+        upper = np.asarray(upper_local + shared_upper, dtype=float)
+        initial = _clip_to_bounds(np.asarray(local_initial + shared_initial, dtype=float), lower, upper)
+        if state.rng is None:
+            state.rng = np.random.default_rng(
+                int.from_bytes(bytes.fromhex(global_fit_id), "little")
+            )
+        rng = state.rng
+
+        def full_parameters(vector: np.ndarray, record_offset: int) -> np.ndarray:
+            shared = vector[len(indices) * local_size:]
+            values: list[float] = []
+            local_offset = record_offset * local_size
+            for component in range(choice.component_count):
+                values.extend(
+                    (
+                        float(vector[local_offset + component * 2]),
+                        float(vector[local_offset + component * 2 + 1]),
+                    )
+                )
+                shape_offset = component * shared_size
+                values.extend(
+                    (
+                        float(shared[shape_offset]),
+                        float(shared[shape_offset + 1]),
+                    )
+                )
+                if choice.family == "asymmetric_pseudo_voigt":
+                    values.append(float(shared[shape_offset + 2]))
+            return np.asarray(values, dtype=float)
+
+        if self._voltage_jacobian_mode not in {"analytic", "numerical"}:
+            raise ValueError("Unknown internal voltage Jacobian mode.")
+        analytic = self._voltage_jacobian_mode == "analytic"
+        same_objective = all(
+            np.array_equal(warm, full)
+            for warm_values, full_values in (
+                (x_fit, x_metric), (y_fit, y_metric), (sigma_fit, sigma_metric),
+            )
+            for warm, full in zip(warm_values, full_values, strict=True)
+        )
+        warm_evaluation = _VoltageFitEvaluation(
+            x_fit, y_fit, sigma_fit, choice, analytic=analytic, cancel_check=cancel_check,
+        )
+        full_evaluation = warm_evaluation if same_objective else _VoltageFitEvaluation(
+            x_metric, y_metric, sigma_metric, choice, analytic=analytic, cancel_check=cancel_check,
+        )
+        warm_residuals = warm_evaluation.residuals
+        full_residuals = full_evaluation.residuals
+        full_residual_sizes = tuple(values.size for values in x_metric)
+        warm_jacobian_sparsity = warm_evaluation.sparsity
+        full_jacobian_sparsity = full_evaluation.sparsity
+        optimizer_calls = 0
+        reused_warm_results = 0
+        optimization_started = perf_counter()
+
+        evaluation_budget = self.fit_maxfev * state.round_number
+        expected_failures: list[tuple[str, str]] = []
+        selected_candidates = self._selected_candidates(inputs)
+        candidate_subsets = (
+            iter(combinations(selected_candidates, choice.component_count))
+            if len(selected_candidates) > choice.component_count
+            else iter(())
+        )
+        for attempt_index in range(self.fit_attempts * state.round_number):
+            if cancel_check is not None:
+                cancel_check()
+            subset = next(candidate_subsets, None) if attempt_index else None
+            previous = state.iterates.get(attempt_index)
+            candidate = initial.copy() if previous is None else previous[1].copy()
+            if previous is None and subset is not None:
+                for component, peak in enumerate(subset):
+                    for row_index, input_index in enumerate(indices):
+                        center = self._record_candidate_center(
+                            peak, inputs.record_ids[input_index]
+                        )
+                        candidate[row_index * local_size + component * 2 + 1] = center
+                    if peak.width_cm1 is not None and peak.width_cm1 > 0.0:
+                        shape_offset = len(indices) * local_size + component * shared_size
+                        candidate[shape_offset] = max(peak.width_cm1 / 2.1, 0.1)
+            if previous is None and attempt_index:
+                local_boundary = len(indices) * local_size
+                candidate[:local_boundary:2] *= 1.0 + rng.normal(
+                    0.0,
+                    0.08,
+                    size=len(indices) * choice.component_count,
+                )
+                candidate[1:local_boundary:2] += rng.normal(
+                    0.0,
+                    max(0.15, 0.08 * self.profile.discovery.minimum_separation_cm1),
+                    size=len(indices) * choice.component_count,
+                )
+                for component in range(choice.component_count):
+                    shape_offset = local_boundary + component * shared_size
+                    candidate[shape_offset] *= 1.0 + rng.normal(0.0, 0.06)
+                    candidate[shape_offset + 1] += rng.normal(0.0, 0.06)
+                    if choice.family == "asymmetric_pseudo_voigt":
+                        candidate[shape_offset + 2] += rng.normal(0.0, 0.08)
+            epsilon = np.maximum(np.finfo(np.float64).eps, np.abs(upper - lower) * 1e-12)
+            candidate = np.minimum(np.maximum(candidate, lower + epsilon), upper - epsilon)
+            full_candidate = candidate
+            warmed = None
+            try:
+                optimizer_calls += 1
+                warmed = least_squares(
+                    warm_residuals,
+                    candidate,
+                    bounds=(lower, upper),
+                    max_nfev=evaluation_budget,
+                    ftol=self.fit_tolerance,
+                    xtol=self.fit_tolerance,
+                    gtol=self.fit_tolerance,
+                    jac=warm_evaluation.jacobian if analytic else "2-point",
+                    jac_sparsity=warm_jacobian_sparsity,
+                    x_scale="jac",
+                    tr_options={
+                        "atol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                        "btol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                    },
+                )
+                # A budget-limited solve still supplies a valid warm iterate.
+                # Restarting from the original seed repeats the same failure
+                # when the warm and native grids are identical.
+                if (
+                    (warmed.success or warmed.status == 0)
+                    and np.all(np.isfinite(warmed.x))
+                    and np.isfinite(warmed.cost)
+                ):
+                    full_candidate = np.asarray(warmed.x, dtype=float)
+            except (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                expected_failures.append(
+                    (
+                        f"WarmStart{type(exc).__name__}",
+                        " ".join(str(exc).split())[:240],
+                    )
+                )
+            if np.all(np.isfinite(full_candidate)):
+                native_residual = full_residuals(full_candidate)
+                native_cost = float(native_residual @ native_residual)
+                if np.isfinite(native_cost) and (
+                    previous is None or native_cost < previous[0]
+                ):
+                    state.iterates[attempt_index] = (native_cost, full_candidate.copy())
+                elif previous is not None:
+                    # A coarse-grid refinement must not replace a stronger
+                    # native-grid iterate retained from an earlier round.
+                    full_candidate = previous[1]
+            reusable = (
+                same_objective
+                and warmed is not None
+                and warmed.success
+                and np.all(np.isfinite(warmed.x))
+                and np.isfinite(warmed.cost)
+                and np.all(np.isfinite(warmed.jac.data if issparse(warmed.jac) else warmed.jac))
+                and np.all(np.isfinite(getattr(warmed, "fun", np.nan)))
+                and np.isfinite(getattr(warmed, "optimality", np.inf))
+                and warmed.optimality <= self.fit_tolerance
+            )
+            if reusable:
+                optimized = warmed
+                reused_warm_results += 1
+            else:
+                try:
+                    optimizer_calls += 1
+                    optimized = least_squares(
+                        full_residuals,
+                        full_candidate,
+                        bounds=(lower, upper),
+                        max_nfev=evaluation_budget,
+                        ftol=self.fit_tolerance,
+                        xtol=self.fit_tolerance,
+                        gtol=self.fit_tolerance,
+                        jac=full_evaluation.jacobian if analytic else "2-point",
+                        jac_sparsity=full_jacobian_sparsity,
+                        # Normalized heights and absolute Raman centers have very
+                        # different scales. Loose inner solves can trigger xtol
+                        # before centers reach the chi-square minimum.
+                        x_scale="jac",
+                        tr_options={
+                            "atol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                            "btol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                        },
+                    )
+                except (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                    expected_failures.append(
+                        (
+                            type(exc).__name__,
+                            " ".join(str(exc).split())[:240],
+                        )
+                    )
+                    continue
+            finite = np.all(np.isfinite(optimized.x)) and np.isfinite(optimized.cost)
+            if finite and (optimized.success or optimized.status == 0):
+                cost = float(2.0 * optimized.cost)
+                previous = state.iterates.get(attempt_index)
+                if previous is None or cost < previous[0]:
+                    state.iterates[attempt_index] = (cost, optimized.x.copy())
+            if optimized.success and finite:
+                # Polishing an independent start must not erase a different,
+                # still-competitive minimum found by that start in an earlier round.
+                state.converged_solutions.append((cost, optimized.x.copy()))
+                previous_attempt = state.attempts.get(attempt_index)
+                if previous_attempt is None or cost < previous_attempt[0]:
+                    state.attempts[attempt_index] = (cost, optimized)
+            else:
+                expected_failures.append(
+                    (
+                        "LeastSquares",
+                        " ".join(str(optimized.message).split())[:240],
+                    )
+                )
+        optimization_seconds = perf_counter() - optimization_started
+        attempts = tuple(state.attempts.values())
+        if not attempts:
+            self._last_voltage_fit_diagnostics = {
+                "best_finite_full_grid_chi2": min(
+                    (cost for cost, _ in state.iterates.values()), default=None
+                ),
+                "successful_full_grid_attempt_count": 0,
+                "common_basin_start_count": 0,
+                "optimizer_calls": optimizer_calls,
+                "optimization_seconds": optimization_seconds,
+            }
+            counts: dict[tuple[str, str], int] = {}
+            for failure in expected_failures:
+                counts[failure] = counts.get(failure, 0) + 1
+            failure_summary = "; ".join(
+                f"{name}({count}): {message or 'no detail'}"
+                for (name, message), count in list(counts.items())[:3]
+            )
+            error = "No finite voltage-set global fit converged."
+            if failure_summary:
+                error = f"{error} Attempt failures: {failure_summary}"
+            return [
+                self._failure_result(
+                    inputs,
+                    index,
+                    choice,
+                    error,
+                    fit_strategy="global_voltage_set",
+                    global_fit_id=global_fit_id,
+                )
+                for index in indices
+            ]
+
+        best_cost, best = min(attempts, key=lambda item: item[0])
+        best_finite_cost = min(
+            (cost for cost, _ in state.iterates.values()), default=best_cost
+        )
+        common_basin_attempts = tuple(
+            attempt for attempt in attempts
+            if attempt[0] <= best_cost + GLOBAL_VOLTAGE_COMMON_BASIN_DELTA_CHI2
+        )
+        state.converged_solutions = [
+            (cost, parameters) for cost, parameters in state.converged_solutions
+            if cost <= best_cost + GLOBAL_VOLTAGE_COMMON_BASIN_DELTA_CHI2
+        ]
+
+        def component_order(vector: np.ndarray) -> np.ndarray:
+            centers = vector[:len(indices) * local_size].reshape(
+                len(indices), choice.component_count, 2
+            )[:, :, 1]
+            return np.argsort(np.median(centers, axis=0), kind="stable")
+
+        # One permutation applies to all local rows and their shared shapes.
+        # Permuting equivalent component labels must not mimic an unstable fit.
+        solution_orders = tuple(
+            component_order(parameters) for _, parameters in state.converged_solutions
+        )
+        best_order = component_order(best.x)
+        component_order_inconsistent = any(
+            bool(np.any(
+                np.argsort(
+                    parameters[:len(indices) * local_size].reshape(
+                        len(indices), choice.component_count, 2
+                    )[:, :, 1],
+                    axis=1,
+                    kind="stable",
+                ) != order
+            ))
+            for (_, parameters), order in zip(
+                state.converged_solutions, solution_orders, strict=True
+            )
+        )
+        covariance_started = perf_counter()
+        covariance_bundle = _global_voltage_covariance(
+            best.jac,
+            full_residual_sizes,
+            local_size=local_size,
+            shared_size=len(shared_initial),
+            component_count=choice.component_count,
+        )
+        record_covariances = covariance_bundle.records
+        center_covariance_values = covariance_bundle.centers
+        covariance_method = covariance_bundle.method
+        covariance_condition = covariance_bundle.condition
+        covariance_seconds = perf_counter() - covariance_started
+        global_parameter_names = tuple(
+            f"row_{row_index}.component_{component_index}.{field}"
+            for row_index in range(len(indices))
+            for component_index in range(choice.component_count)
+            for field in ("height", "center_cm1")
+        ) + tuple(
+            f"shared.component_{component_index}.{field}"
+            for component_index in range(choice.component_count)
+            for field in (
+                ("sigma_cm1", "eta")
+                if choice.family == "pseudo_voigt"
+                else ("sigma_cm1", "eta", "asymmetry")
+            )
+        )
+        active_bounds: list[dict[str, object]] = []
+        bound_epsilon = np.maximum(np.finfo(np.float64).eps, np.abs(upper - lower) * 1e-12)
+        for parameter_index, value in enumerate(best.x):
+            if value <= lower[parameter_index] + bound_epsilon[parameter_index]:
+                active_bounds.append({"parameter_index": parameter_index, "parameter_name": global_parameter_names[parameter_index], "side": "lower", "value": float(value), "bound": float(lower[parameter_index])})
+            elif value >= upper[parameter_index] - bound_epsilon[parameter_index]:
+                active_bounds.append({"parameter_index": parameter_index, "parameter_name": global_parameter_names[parameter_index], "side": "upper", "value": float(value), "bound": float(upper[parameter_index])})
+        center_spans_cm1 = tuple(
+            max(
+                float(
+                    np.ptp(
+                        [
+                            parameters[row_index * local_size + int(order[component]) * 2 + 1]
+                            for (_, parameters), order in zip(state.converged_solutions, solution_orders, strict=True)
+                        ]
+                    )
+                )
+                for row_index in range(len(indices))
+            )
+            for component in range(choice.component_count)
+        )
+        fwhm_relative_spans: list[float] = []
+        for component in range(choice.component_count):
+            values = np.asarray(
+                [
+                    self._parameter_fwhm(
+                        full_parameters(parameters, 0), choice
+                    )[int(order[component])]
+                    for (_, parameters), order in zip(state.converged_solutions, solution_orders, strict=True)
+                ],
+                dtype=float,
+            )
+            denominator = max(
+                abs(float(np.median(values))), np.finfo(np.float64).eps
+            )
+            fwhm_relative_spans.append(float(np.ptp(values) / denominator))
+        self._last_voltage_fit_diagnostics = {
+            "parameters": np.asarray(best.x, dtype=float),
+            "center_covariance_values": center_covariance_values,
+            "covariance_method": covariance_method,
+            "covariance_condition": covariance_condition,
+            "normal_rank": covariance_bundle.normal_rank,
+            "jacobian_mode": self._voltage_jacobian_mode,
+            "optimizer_calls": optimizer_calls,
+            "reused_warm_result_count": reused_warm_results,
+            "optimization_seconds": optimization_seconds,
+            "covariance_seconds": covariance_seconds,
+            **{
+                name: sum(getattr(evaluation, name) for evaluation in
+                          ((warm_evaluation,) if same_objective else (warm_evaluation, full_evaluation)))
+                for name in ("residual_calls", "jacobian_calls", "model_evaluations",
+                             "residual_seconds", "jacobian_seconds")
+            },
+            "parameter_count": int(best.x.size),
+            "active_bounds": tuple(active_bounds),
+            "winning_full_grid_chi2": float(2.0 * best.cost),
+            "best_finite_full_grid_chi2": best_finite_cost,
+            "stronger_unconverged_start": (
+                best_finite_cost < best_cost - 1e-8 * max(1.0, abs(best_cost))
+            ),
+            "successful_full_grid_attempt_count": len(attempts),
+            "common_basin_start_count": len(common_basin_attempts),
+            "successful_full_grid_chi2": tuple(cost for cost, _ in attempts),
+            "full_residual_sizes": full_residual_sizes,
+            "used_all_active_native_points": True,
+            "center_spans_cm1": center_spans_cm1,
+            "fwhm_relative_spans": tuple(fwhm_relative_spans),
+            "component_order_inconsistent": component_order_inconsistent,
+        }
+
+        shared = best.x[len(indices) * local_size:]
+        shared_mapping: dict[str, float] = {}
+        for component in range(choice.component_count):
+            shape_offset = int(best_order[component]) * shared_size
+            shared_mapping[f"component_{component}_sigma_cm1"] = float(shared[shape_offset])
+            shared_mapping[f"component_{component}_eta"] = float(shared[shape_offset + 1])
+            if choice.family == "asymmetric_pseudo_voigt":
+                shared_mapping[f"component_{component}_asymmetry"] = float(shared[shape_offset + 2])
+
+        results: list[FitResult] = []
+        shared_parameter_count = choice.component_count * shared_size
+        local_parameter_count = len(indices) * local_size
+        total_parameter_count = local_parameter_count + shared_parameter_count
+        predictions = [
+            composite_pseudo_voigt(
+                x,
+                full_parameters(best.x, record_offset),
+                family=choice.family,
+                component_count=choice.component_count,
+            )
+            for record_offset, x in enumerate(x_metric)
+        ]
+        pooled_y = np.concatenate(y_metric)
+        pooled_prediction = np.concatenate(predictions)
+        pooled_sigma = np.concatenate(sigma_metric)
+        global_neg2_log_likelihood, global_aic, global_aicc, global_bic = (
+            estimated_noise_information_criteria(
+                pooled_y,
+                pooled_prediction,
+                pooled_sigma,
+                total_parameter_count,
+            )
+        )
+        global_degrees_of_freedom = pooled_y.size - total_parameter_count
+        global_reduced_chi2 = (
+            float(
+                np.sum(((pooled_y - pooled_prediction) / pooled_sigma) ** 2)
+                / global_degrees_of_freedom
+            )
+            if global_degrees_of_freedom > 0
+            else None
+        )
+        for record_offset, index in enumerate(indices):
+            if cancel_check is not None:
+                cancel_check()
+            x = x_metric[record_offset]
+            y = y_metric[record_offset]
+            sigma = sigma_metric[record_offset]
+            params = full_parameters(best.x, record_offset)
+            prediction = predictions[record_offset]
+            covariance = record_covariances[record_offset]
+            ordered_params, ordered_covariance = self._sort_components(params, covariance, choice)
+            rmse, r2_like, _, _, _ = _compute_fit_metrics(
+                y,
+                prediction,
+                sigma,
+                n_params=local_size,
+            )
+            results.append(
+                FitResult(
+                    filepath=inputs.filepaths[index],
+                    region_id=self.region.region_id,
+                    region_bounds_cm1=self.region.bounds_cm1,
+                    model_family=choice.family,
+                    components=self._components(ordered_params, ordered_covariance, choice, inputs),
+                    parameter_order=parameter_names,
+                    covariance=ordered_covariance,
+                    success=True,
+                    error=None,
+                    rmse=rmse,
+                    r2_like=r2_like,
+                    reduced_chi2=global_reduced_chi2,
+                    neg2_log_likelihood=global_neg2_log_likelihood,
+                    aic=global_aic,
+                    aicc=global_aicc,
+                    bic=global_bic,
+                    baseline_provenance=inputs.baseline_provenance,
+                    likelihood=inputs.likelihood,
+                    x_roi=x,
+                    y_roi=y,
+                    fitted_y=prediction,
+                    x_corrected=np.asarray(inputs.x_values[index], dtype=float),
+                    y_corrected=np.asarray(inputs.corrected_y_values[index], dtype=float),
+                    sigma=sigma,
+                    fit_mask=np.asarray(inputs.fit_masks[index], dtype=bool),
+                    baseline=np.asarray(inputs.baseline_values[index], dtype=float),
+                    fit_strategy="global_voltage_set",
+                    global_fit_id=global_fit_id,
+                    global_shared_parameters=freeze_json_mapping(shared_mapping),
+                )
+            )
+        return results
+
+    def _fit_record(
+        self,
+        inputs: RegionModelInput,
+        index: int,
+        choice: ModelChoice,
+        *,
+        cancel_check: CancelCheck | None,
+    ) -> _RecordFitDetails:
+        mask = np.asarray(inputs.fit_masks[index], dtype=bool)
+        x_full = np.asarray(inputs.x_values[index], dtype=float)
+        y_full = np.asarray(inputs.corrected_y_values[index], dtype=float)
+        sigma_full = np.asarray(inputs.sigma_values[index], dtype=float)
+        x = x_full[mask]
+        y = y_full[mask]
+        sigma = sigma_full[mask]
+        parameter_names = component_parameter_names(
+            choice.family,
+            choice.component_count,
+        )
+        if x.size <= len(parameter_names):
+            result = self._failure_result(
+                inputs,
+                index,
+                choice,
+                "Not enough active points for the analysis model.",
+            )
+            return _RecordFitDetails(result, (), first_difference_mad_sigma(y), None, (), ())
+        scale = max(1.0, float(np.max(np.abs(y))))
+        if float(np.ptp(y)) <= np.finfo(np.float64).eps * scale:
+            result = self._failure_result(
+                inputs,
+                index,
+                choice,
+                "No measurable signal in the selected region.",
+            )
+            return _RecordFitDetails(result, (), first_difference_mad_sigma(y), None, (), ())
+
+        initial = self._initial_parameters(inputs, index, choice, x, y)
+        lower, upper = self._bounds(choice)
+        rng = self._rng(inputs, index, choice)
+
+        def model(x_values: np.ndarray, *parameters: float) -> np.ndarray:
+            return composite_pseudo_voigt(
+                x_values,
+                np.asarray(parameters, dtype=float),
+                family=choice.family,
+                component_count=choice.component_count,
+            )
+
+        attempts: list[_ConvergedAttempt] = []
+        expected_failures: list[tuple[str, str]] = []
+        for attempt_index in range(self.fit_attempts):
+            if cancel_check is not None:
+                cancel_check()
+            attempt_parameters = self._attempt_parameters(
+                initial,
+                lower,
+                upper,
+                choice,
+                rng,
+                attempt_index,
+            )
+            try:
+                parameters, covariance = curve_fit(
+                    model,
+                    x,
+                    y,
+                    p0=attempt_parameters,
+                    bounds=(lower, upper),
+                    maxfev=self.fit_maxfev,
+                    sigma=sigma,
+                    absolute_sigma=True,
+                    ftol=self.fit_tolerance,
+                    xtol=self.fit_tolerance,
+                    gtol=self.fit_tolerance,
+                )
+                ordered_parameters, ordered_covariance = self._sort_components(
+                    np.asarray(parameters, dtype=float),
+                    np.asarray(covariance, dtype=float),
+                    choice,
+                )
+                prediction = composite_pseudo_voigt(
+                    x,
+                    ordered_parameters,
+                    family=choice.family,
+                    component_count=choice.component_count,
+                )
+                neg2_log_likelihood, _, _, _ = (
+                    estimated_noise_information_criteria(
+                        y,
+                        prediction,
+                        sigma,
+                        len(parameter_names),
+                    )
+                )
+                fwhm_values = self._parameter_fwhm(
+                    ordered_parameters,
+                    choice,
+                )
+                if (
+                    np.all(np.isfinite(ordered_parameters))
+                    and np.all(np.isfinite(prediction))
+                    and np.isfinite(neg2_log_likelihood)
+                    and all(np.isfinite(value) for value in fwhm_values)
+                ):
+                    attempts.append(
+                        _ConvergedAttempt(
+                            parameters=ordered_parameters,
+                            covariance=ordered_covariance,
+                            prediction=prediction,
+                            neg2_log_likelihood=neg2_log_likelihood,
+                            fwhm_cm1=fwhm_values,
+                        )
+                    )
+            except CancelledError:
+                raise
+            except (
+                RuntimeError,
+                ValueError,
+                FloatingPointError,
+                np.linalg.LinAlgError,
+            ) as exc:
+                expected_failures.append(
+                    (
+                        type(exc).__name__,
+                        " ".join(str(exc).split())[:240],
+                    )
+                )
+            if cancel_check is not None:
+                cancel_check()
+
+        if not attempts:
+            counts: dict[tuple[str, str], int] = {}
+            for failure in expected_failures:
+                counts[failure] = counts.get(failure, 0) + 1
+            failure_summary = "; ".join(
+                f"{name}({count}): {message or 'no detail'}"
+                for (name, message), count in list(counts.items())[:3]
+            )
+            error = "No finite multi-start fit converged."
+            if failure_summary:
+                error = f"{error} Attempt failures: {failure_summary}"
+            result = self._failure_result(
+                inputs,
+                index,
+                choice,
+                error,
+            )
+            return _RecordFitDetails(result, (), first_difference_mad_sigma(y), None, (), ())
+
+        best = min(attempts, key=lambda item: item.neg2_log_likelihood)
+        neg2_log_likelihood, aic, aicc, bic = (
+            estimated_noise_information_criteria(
+                y,
+                best.prediction,
+                sigma,
+                len(parameter_names),
+            )
+        )
+        residual_values = y - best.prediction
+        residual_detection_values = residual_values.copy()
+        roundoff_limit = (
+            64.0
+            * np.finfo(np.float64).eps
+            * max(
+                1.0,
+                float(np.max(np.abs(y))),
+                float(np.max(np.abs(best.prediction))),
+            )
+        )
+        residual_detection_values[
+            np.abs(residual_detection_values) <= roundoff_limit
+        ] = 0.0
+        if cancel_check is not None:
+            cancel_check()
+        unresolved_count = _count_unresolved_residual_peaks(
+            x,
+            residual_detection_values,
+            self.profile,
+        )
+        residual = standardized_residual_diagnostics(
+            y,
+            best.prediction,
+            sigma,
+            unresolved_peak_count=unresolved_count,
+        )
+        if cancel_check is not None:
+            cancel_check()
+
+        rmse = float(np.sqrt(np.mean(residual_values**2)))
+        denominator = float(np.sum((y - np.mean(y)) ** 2))
+        r2_like = (
+            1.0
+            if denominator <= 0.0 and rmse <= 1e-12
+            else (
+                0.0
+                if denominator <= 0.0
+                else 1.0
+                - float(np.sum(residual_values**2) / denominator)
+            )
+        )
+        dof = int(y.size - len(parameter_names))
+        reduced_chi2 = (
+            float(np.sum(((y - best.prediction) / sigma) ** 2) / dof)
+            if dof > 0
+            else None
+        )
+        result = FitResult(
+            filepath=inputs.filepaths[index],
+            region_id=self.region.region_id,
+            region_bounds_cm1=self.region.bounds_cm1,
+            model_family=choice.family,
+            components=self._components(
+                best.parameters,
+                best.covariance,
+                choice,
+                inputs,
+            ),
+            parameter_order=parameter_names,
+            covariance=best.covariance,
+            success=True,
+            error=None,
+            rmse=rmse,
+            r2_like=r2_like,
+            reduced_chi2=reduced_chi2,
+            neg2_log_likelihood=neg2_log_likelihood,
+            aic=aic,
+            aicc=aicc,
+            bic=bic,
+            baseline_provenance=inputs.baseline_provenance,
+            likelihood=inputs.likelihood,
+            x_roi=x,
+            y_roi=y,
+            fitted_y=best.prediction,
+            x_corrected=x_full,
+            y_corrected=y_full,
+            sigma=sigma,
+            fit_mask=mask,
+            baseline=np.asarray(inputs.baseline_values[index], dtype=float),
+        )
+
+        block_size = (
+            5 if choice.family == "asymmetric_pseudo_voigt" else 4
+        )
+        center_spans = tuple(
+            float(
+                np.ptp(
+                    [
+                        attempt.parameters[
+                            component * block_size + 1
+                        ]
+                        for attempt in attempts
+                    ]
+                )
+            )
+            for component in range(choice.component_count)
+        )
+        fwhm_relative_spans: list[float] = []
+        for component in range(choice.component_count):
+            values = np.asarray(
+                [
+                    attempt.fwhm_cm1[component]
+                    for attempt in attempts
+                ],
+                dtype=float,
+            )
+            denominator = max(
+                abs(float(np.median(values))),
+                np.finfo(np.float64).eps,
+            )
+            fwhm_relative_spans.append(float(np.ptp(values) / denominator))
+        return _RecordFitDetails(
+            result=result,
+            attempts=tuple(attempts),
+            robust_noise_sigma=first_difference_mad_sigma(y),
+            residual=residual,
+            center_spans_cm1=center_spans,
+            fwhm_relative_spans=tuple(fwhm_relative_spans),
+        )
+
+
+def _worst_covariance(
+    details: tuple[_RecordFitDetails, ...],
+) -> np.ndarray | None:
+    covariances = [
+        item.result.covariance
+        for item in details
+        if item.result.covariance is not None
+    ]
+    if len(covariances) != len(details) or not covariances:
+        return None
+
+    def condition(covariance: np.ndarray) -> float:
+        if (
+            covariance.ndim != 2
+            or covariance.shape[0] != covariance.shape[1]
+            or not np.all(np.isfinite(covariance))
+        ):
+            return float("inf")
+        try:
+            return float(np.linalg.cond(covariance))
+        except np.linalg.LinAlgError:
+            return float("inf")
+
+    return max(covariances, key=condition)
+
+
+def _alternative_evidence(
+    inputs: RegionModelInput,
+    choice: ModelChoice,
+    details: tuple[_RecordFitDetails, ...],
+) -> AlternativeFitEvidence:
+    results = tuple(item.result for item in details)
+    complete = len(results) == len(inputs.record_ids) and all(
+        item.success for item in results
+    )
+    finite = complete and all(
+        result.covariance is not None
+        and np.all(np.isfinite(result.covariance))
+        and result.fitted_y is not None
+        and np.all(np.isfinite(result.fitted_y))
+        and result.neg2_log_likelihood is not None
+        and np.isfinite(result.neg2_log_likelihood)
+        and all(
+            np.isfinite(value)
+            for component in result.components
+            for value in (
+                component.height,
+                component.center_cm1,
+                component.sigma_cm1,
+                component.eta,
+                component.fwhm_cm1,
+            )
+        )
+        for result in results
+    )
+    components = tuple(
+        component
+        for result in results
+        if result.success
+        for component in result.components
+    )
+    neg2_log_likelihood = (
+        float(
+            sum(
+                float(result.neg2_log_likelihood)
+                for result in results
+                if result.neg2_log_likelihood is not None
+            )
+        )
+        if complete
+        else float("nan")
+    )
+    count = choice.component_count
+    center_spans = tuple(
+        max(
+            (
+                item.center_spans_cm1[component]
+                for item in details
+                if len(item.center_spans_cm1) == count
+            ),
+            default=float("inf"),
+        )
+        for component in range(count)
+    )
+    fwhm_spans = tuple(
+        max(
+            (
+                item.fwhm_relative_spans[component]
+                for item in details
+                if len(item.fwhm_relative_spans) == count
+            ),
+            default=float("inf"),
+        )
+        for component in range(count)
+    )
+    residuals = tuple(
+        item.residual
+        for item in details
+        if item.residual is not None
+    )
+    n_points = sum(
+        int(np.count_nonzero(mask))
+        for mask in inputs.fit_masks
+    )
+    n_parameters = (
+        len(component_parameter_names(choice.family, count))
+        * len(inputs.record_ids)
+    )
+    chi2_value: float | None = None
+    chi2_dof: int | None = None
+    if complete:
+        pooled = 0.0
+        valid_operands = True
+        for result in results:
+            if (
+                result.y_roi is None
+                or result.fitted_y is None
+                or result.sigma is None
+            ):
+                valid_operands = False
+                break
+            observed = np.asarray(result.y_roi, dtype=float)
+            prediction = np.asarray(result.fitted_y, dtype=float)
+            sigma = np.asarray(result.sigma, dtype=float)
+            if (
+                observed.ndim != 1
+                or observed.shape != prediction.shape
+                or observed.shape != sigma.shape
+                or observed.size == 0
+                or not np.all(np.isfinite(observed))
+                or not np.all(np.isfinite(prediction))
+                or not np.all(np.isfinite(sigma))
+                or np.any(sigma <= 0.0)
+            ):
+                valid_operands = False
+                break
+            pooled += float(
+                np.sum(((observed - prediction) / sigma) ** 2)
+            )
+        degrees_of_freedom = n_points - n_parameters
+        if (
+            valid_operands
+            and np.isfinite(pooled)
+            and pooled >= 0.0
+            and degrees_of_freedom > 0
+        ):
+            chi2_value = pooled
+            chi2_dof = degrees_of_freedom
+
+    return AlternativeFitEvidence(
+        choice=choice,
+        record_count=len(inputs.record_ids),
+        n_points=n_points,
+        n_parameters=n_parameters,
+        neg2_log_likelihood=neg2_log_likelihood,
+        chi2=chi2_value,
+        chi2_dof=chi2_dof,
+        all_fits_complete=complete,
+        all_values_finite=finite,
+        component_heights=tuple(item.height for item in components),
+        component_noise_sigmas=tuple(
+            item.robust_noise_sigma
+            for item in details
+            if item.result.success
+            for _ in item.result.components
+        ),
+        component_centers=tuple(item.center_cm1 for item in components),
+        component_fwhm_cm1=tuple(item.fwhm_cm1 for item in components),
+        robust_noise_sigma=max(
+            (item.robust_noise_sigma for item in details),
+            default=float(np.finfo(np.float64).eps),
+        ),
+        covariance=_worst_covariance(details),
+        converged_start_count=min(
+            (len(item.attempts) for item in details),
+            default=0,
+        ),
+        center_spans_cm1=center_spans,
+        fwhm_relative_spans=fwhm_spans,
+        residuals=residuals,
+        selected_candidate_flags=_ordered_flags(
+            inputs.selected_candidates
+        ),
+    )
+
+
+def _block_diagonal_covariance(
+    values: tuple[np.ndarray, ...],
+) -> np.ndarray | None:
+    if not values:
+        return None
+    size = sum(value.shape[0] for value in values)
+    combined = np.zeros((size, size), dtype=float)
+    offset = 0
+    for value in values:
+        if value.ndim != 2 or value.shape[0] != value.shape[1]:
+            return None
+        stop = offset + value.shape[0]
+        combined[offset:stop, offset:stop] = value
+        offset = stop
+    return combined
+
+
+def _pooled_global_assessment(
+    inputs: RegionModelInput,
+    region: SelectedRegion,
+    profile: AcquisitionProfile,
+    choice: ModelChoice,
+    matrix_runs: tuple[
+        tuple[
+            VoltageSetMatrix,
+            tuple[FitResult, ...],
+            MatrixFitProvenance,
+            Mapping[str, object],
+        ],
+        ...,
+    ],
+) -> tuple[ModelAssessment, bool]:
+    objective_record_count = sum(
+        row.row_status in ("included_global", "duplicate_replicate")
+        for matrix, _, _, _ in matrix_runs
+        for row in matrix.rows
+    )
+    q_family = 2 if choice.family == "pseudo_voigt" else 3
+    parameter_count = sum(
+        2 * choice.component_count * sum(
+            row.row_status in ("included_global", "duplicate_replicate")
+            for row in matrix.rows
+        )
+        + q_family * choice.component_count
+        for matrix, _, _, _ in matrix_runs
+    )
+    complete = bool(matrix_runs) and all(
+        provenance.fit_status == "fit_success"
+        and len(results)
+        == sum(
+            row.row_status in ("included_global", "duplicate_replicate")
+            for row in matrix.rows
+        )
+        and all(result.success for result in results)
+        and all(
+            value is not None and np.isfinite(float(value))
+            for result in results
+            for value in (
+                result.neg2_log_likelihood,
+                result.aic,
+                result.aicc,
+                result.bic,
+            )
+        )
+        for matrix, results, provenance, _ in matrix_runs
+    )
+    observed_chunks: list[np.ndarray] = []
+    prediction_chunks: list[np.ndarray] = []
+    sigma_chunks: list[np.ndarray] = []
+    residuals: list[ResidualDiagnostics] = []
+    components: list[PeakComponentFit] = []
+    component_noise_sigmas: list[float] = []
+    if complete:
+        for matrix, results, _, _ in matrix_runs:
+            objective_row_indices = tuple(
+                index
+                for index, row in enumerate(matrix.rows)
+                if row.row_status in ("included_global", "duplicate_replicate")
+            )
+            for matrix_row_index, result in zip(
+                objective_row_indices, results, strict=True
+            ):
+                if result.y_roi is None or result.fitted_y is None or result.sigma is None:
+                    complete = False
+                    break
+                observed = np.asarray(result.y_roi, dtype=float)
+                prediction = np.asarray(result.fitted_y, dtype=float)
+                sigma = np.asarray(result.sigma, dtype=float)
+                if (
+                    observed.ndim != 1
+                    or observed.shape != prediction.shape
+                    or observed.shape != sigma.shape
+                    or observed.size == 0
+                    or not np.all(np.isfinite(observed))
+                    or not np.all(np.isfinite(prediction))
+                    or not np.all(np.isfinite(sigma))
+                    or np.any(sigma <= 0.0)
+                ):
+                    complete = False
+                    break
+                active = matrix.active_mask[matrix_row_index]
+                if (
+                    result.x_roi is None
+                    or not np.array_equal(
+                        np.asarray(result.x_roi, dtype=float),
+                        matrix.x[matrix_row_index, active],
+                    )
+                    or not np.array_equal(
+                        observed,
+                        matrix.y[matrix_row_index, active],
+                    )
+                    or not np.array_equal(
+                        sigma,
+                        matrix.sigma[matrix_row_index, active],
+                    )
+                ):
+                    complete = False
+                    break
+                observed_chunks.append(observed)
+                prediction_chunks.append(prediction)
+                sigma_chunks.append(sigma)
+                residuals.append(
+                    standardized_residual_diagnostics(
+                        observed, prediction, sigma
+                    )
+                )
+                noise = max(
+                    first_difference_mad_sigma(observed),
+                    float(np.finfo(np.float64).eps),
+                )
+                components.extend(result.components)
+                component_noise_sigmas.extend(
+                    noise for _ in result.components
+                )
+            if not complete:
+                break
+    n_points = sum(chunk.size for chunk in observed_chunks) if complete else 0
+    neg2_log_likelihood = float("nan")
+    chi2: float | None = None
+    chi2_dof: int | None = None
+    if complete and observed_chunks:
+        observed = np.concatenate(observed_chunks)
+        prediction = np.concatenate(prediction_chunks)
+        sigma = np.concatenate(sigma_chunks)
+        standardized = (observed - prediction) / sigma
+        chi2 = float(standardized @ standardized)
+        neg2_log_likelihood = float(
+            np.sum(
+                standardized**2
+                + 2.0 * np.log(sigma)
+                + np.log(2.0 * np.pi)
+            )
+        )
+        degrees_of_freedom = n_points - parameter_count
+        chi2_dof = degrees_of_freedom if degrees_of_freedom > 0 else None
+    covariance_values = tuple(
+        provenance.center_covariance.values
+        for _, _, provenance, _ in matrix_runs
+        if provenance.center_covariance is not None
+    )
+    covariance = (
+        _block_diagonal_covariance(covariance_values)
+        if len(covariance_values) == len(matrix_runs)
+        else None
+    )
+    successful_start_counts = tuple(
+        int(diagnostics.get(
+            "common_basin_start_count",
+            diagnostics.get("successful_full_grid_attempt_count", 0),
+        ))
+        for _, _, _, diagnostics in matrix_runs
+    )
+    center_spans = tuple(
+        max(
+            (
+                float(tuple(diagnostics.get("center_spans_cm1", ()))[component])
+                for _, _, _, diagnostics in matrix_runs
+                if len(tuple(diagnostics.get("center_spans_cm1", ())))
+                == choice.component_count
+            ),
+            default=float("inf"),
+        )
+        for component in range(choice.component_count)
+    )
+    fwhm_spans = tuple(
+        max(
+            (
+                float(tuple(diagnostics.get("fwhm_relative_spans", ()))[component])
+                for _, _, _, diagnostics in matrix_runs
+                if len(tuple(diagnostics.get("fwhm_relative_spans", ())))
+                == choice.component_count
+            ),
+            default=float("inf"),
+        )
+        for component in range(choice.component_count)
+    )
+    evidence = AlternativeFitEvidence(
+        choice=choice,
+        record_count=objective_record_count,
+        n_points=n_points,
+        n_parameters=parameter_count,
+        neg2_log_likelihood=neg2_log_likelihood,
+        chi2=chi2,
+        chi2_dof=chi2_dof,
+        all_fits_complete=complete,
+        all_values_finite=complete
+        and covariance is not None
+        and np.all(np.isfinite(covariance))
+        and all(
+            np.isfinite(value)
+            for component in components
+            for value in (
+                component.height,
+                component.center_cm1,
+                component.sigma_cm1,
+                component.eta,
+                component.fwhm_cm1,
+            )
+        ),
+        component_heights=tuple(component.height for component in components),
+        component_noise_sigmas=tuple(component_noise_sigmas),
+        component_centers=tuple(component.center_cm1 for component in components),
+        component_fwhm_cm1=tuple(component.fwhm_cm1 for component in components),
+        robust_noise_sigma=max(
+            component_noise_sigmas,
+            default=float(np.finfo(np.float64).eps),
+        ),
+        covariance=covariance,
+        converged_start_count=min(successful_start_counts, default=0),
+        center_spans_cm1=center_spans,
+        fwhm_relative_spans=fwhm_spans,
+        residuals=tuple(residuals),
+        selected_candidate_flags=_ordered_flags(inputs.selected_candidates),
+    )
+    assessment = assess_model_eligibility(evidence, region, profile)
+    additional_rejections: list[str] = []
+    if not complete:
+        additional_rejections.append("matrix_fit_failed")
+    if any(
+        any(
+            not str(bound.get("parameter_name", "")).endswith(".eta")
+            for bound in diagnostics.get("active_bounds", ())
+        )
+        for _, _, _, diagnostics in matrix_runs
+    ):
+        additional_rejections.append("active_parameter_bound")
+    if any(
+        bool(diagnostics.get("component_identity_ambiguous"))
+        for _, _, _, diagnostics in matrix_runs
+    ):
+        additional_rejections.append("component_identity_ambiguous")
+    if any(
+        bool(diagnostics.get("hard_separation_failure"))
+        for _, _, _, diagnostics in matrix_runs
+    ):
+        additional_rejections.append("insufficient_component_separation")
+    if any(
+        bool(diagnostics.get("stronger_unconverged_start"))
+        for _, _, _, diagnostics in matrix_runs
+    ):
+        additional_rejections.append("multi_start_no_common_basin")
+    if additional_rejections:
+        rejection_reasons = tuple(
+            dict.fromkeys(assessment.rejection_reasons + tuple(additional_rejections))
+        )
+        assessment = replace(
+            assessment,
+            eligible=False,
+            rejection_reasons=rejection_reasons,
+        )
+    assessment = replace(
+        assessment,
+        fit_status="fit_success" if complete else "fit_failed",
+        matrix_fit_provenance=tuple(
+            provenance for _, _, provenance, _ in matrix_runs
+        ),
+    )
+    near_crossing = assessment.eligible and any(
+        bool(diagnostics.get("near_crossing_warning"))
+        for _, _, _, diagnostics in matrix_runs
+    )
+    return assessment, near_crossing
+
+
+def _component_identity_is_ambiguous(
+    details: tuple[_RecordFitDetails, ...],
+    choice: ModelChoice,
+) -> bool:
+    orders = tuple(
+        tuple(component.candidate_id for component in item.result.components)
+        for item in details
+        if item.result.success
+    )
+    return bool(orders) and any(order != orders[0] for order in orders[1:])
+
+
+def _baseline_provenance_is_nonconverged(value: object) -> bool:
+    def thaw(item: object) -> object:
+        if isinstance(item, tuple):
+            if all(
+                isinstance(entry, tuple)
+                and len(entry) == 2
+                and isinstance(entry[0], str)
+                for entry in item
+            ):
+                return {entry[0]: thaw(entry[1]) for entry in item}
+            return [thaw(entry) for entry in item]
+        return item
+
+    provenance = thaw(value)
+    if not isinstance(provenance, dict):
+        return False
+    records = provenance.get("records")
+    if not isinstance(records, list):
+        return False
+    return any(
+        isinstance(record, dict)
+        and (
+            record.get("converged") is False
+            or record.get("termination") == "iteration_limit"
+        )
+        for record in records
+    )
+
+
+def assess_region_models(
+    inputs: RegionModelInput,
+    region: SelectedRegion,
+    profile: AcquisitionProfile,
+    *,
+    fit_attempts: int = 6,
+    fit_maxfev: int = 6000,
+    fit_tolerance: float = 1e-12,
+    random_seed: int = 0,
+    legacy_component_count: int | None = None,
+    records_by_id: Mapping[str, SpectralRecord] | None = None,
+    cancel_check: CancelCheck | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> ComponentRecommendation:
+    """Compare both families for counts 1..N in the selected candidate pool.
+
+    With ``records_by_id``, each voltage matrix uses at most
+    ``GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS`` scientific-gated optimization
+    rounds. Native inputs, eligibility thresholds, and accumulated competitive
+    minima remain unchanged by retrying. Every requested model is compared;
+    the first eligible model is not automatically the recommendation.
+    An explicit legacy count restricts this search to that count.
+    """
+    if cancel_check is not None:
+        cancel_check()
+    assessment_operation, choices, policy_rationale = (
+        assessment_policy_for_selected_peaks(
+            region,
+            legacy_component_count=legacy_component_count,
+        )
+    )
+    if assessment_operation != "ready":
+        return ComponentRecommendation(
+            region_id=region.region_id,
+            status="no_eligible_model",
+            recommendation=None,
+            assessments=(),
+            rationale=policy_rationale,
+            assessment_operation=assessment_operation,
+        )
+    fitter = StagedRegionFitter(
+        region,
+        profile,
+        fit_attempts=fit_attempts,
+        fit_maxfev=fit_maxfev,
+        fit_tolerance=fit_tolerance,
+        random_seed=random_seed,
+    )
+    assessments: list[ModelAssessment] = []
+    identity_ambiguous = False
+    completed = 0
+    total = len(inputs.record_ids) * len(choices)
+
+    def emit_progress() -> None:
+        nonlocal completed
+        completed += 1
+        if progress_callback is not None:
+            progress_callback(completed, total)
+
+    if records_by_id is not None:
+        matrices, eligible_matrices, assessment_input_sha256 = (
+            build_region_assessment_scope(
+                region,
+                inputs,
+                profile,
+                records_by_id,
+                random_seed=random_seed,
+                fit_attempts=fit_attempts,
+                fit_tolerance=fit_tolerance,
+                fit_maxfev=fit_maxfev,
+            )
+        )
+        pooled_assessments: list[ModelAssessment] = []
+        near_crossing_warning = False
+        has_integrity_error = any(
+            matrix.status == "input_integrity_error" for matrix in matrices
+        )
+        for choice in choices:
+            matrix_runs: list[
+                tuple[
+                    VoltageSetMatrix,
+                    tuple[FitResult, ...],
+                    MatrixFitProvenance,
+                    Mapping[str, object],
+                ]
+            ] = []
+            if not has_integrity_error:
+                for matrix in eligible_matrices:
+                    if cancel_check is not None:
+                        cancel_check()
+                    try:
+                        results, provenance = fitter.fit_voltage_matrix(
+                            matrix,
+                            inputs,
+                            choice,
+                            assessment_matrices=matrices,
+                            cancel_check=cancel_check,
+                        )
+                        diagnostics = dict(
+                            getattr(fitter, "_last_voltage_fit_diagnostics", {})
+                        )
+                    except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                        results = ()
+                        provenance = MatrixFitProvenance(
+                            matrix.matrix_id,
+                            matrix.matrix_input_sha256,
+                            assessment_input_sha256,
+                            f"{choice.family}_{choice.component_count}",
+                            "fit_failed",
+                            "ambiguous",
+                            tuple(
+                                row.identity
+                                for row in matrix.rows
+                                if row.row_status
+                                in ("included_global", "duplicate_replicate")
+                            ),
+                            None,
+                            None,
+                            None,
+                            False,
+                        )
+                        diagnostics = {
+                            "fit_exception": f"{type(exc).__name__}: {exc}"
+                        }
+                    matrix_runs.append(
+                        (
+                            matrix,
+                            results,
+                            provenance,
+                            diagnostics,
+                        )
+                    )
+            assessment, choice_near_crossing = _pooled_global_assessment(
+                inputs,
+                region,
+                profile,
+                choice,
+                tuple(matrix_runs),
+            )
+            if has_integrity_error:
+                assessment = replace(
+                    assessment,
+                    eligible=False,
+                    rejection_reasons=tuple(
+                        dict.fromkeys(
+                            assessment.rejection_reasons
+                            + ("matrix_input_integrity_error",)
+                        )
+                    ),
+                )
+            pooled_assessments.append(assessment)
+            near_crossing_warning = (
+                near_crossing_warning or choice_near_crossing
+            )
+            for _ in inputs.record_ids:
+                emit_progress()
+        recommendation = recommend_region_model(
+            region.region_id,
+            tuple(pooled_assessments),
+            baseline_sensitive=any(
+                "baseline_sensitive" in candidate.flags
+                for candidate in inputs.selected_candidates
+            )
+            or _baseline_provenance_is_nonconverged(inputs.baseline_provenance),
+            near_crossing_warning=near_crossing_warning,
+        )
+        return replace(
+            recommendation,
+            assessment_input_sha256=assessment_input_sha256,
+        )
+
+    for choice in choices:
+        if cancel_check is not None:
+            cancel_check()
+        _, details = fitter._fit_choice(
+            inputs,
+            choice,
+            cancel_check=cancel_check,
+            progress_callback=emit_progress,
+        )
+        evidence = _alternative_evidence(inputs, choice, details)
+        assessments.append(
+            assess_model_eligibility(evidence, region, profile)
+        )
+        identity_ambiguous = identity_ambiguous or (
+            _component_identity_is_ambiguous(details, choice)
+        )
+        if cancel_check is not None:
+            cancel_check()
+    if cancel_check is not None:
+        cancel_check()
+    return recommend_region_model(
+        region.region_id,
+        tuple(assessments),
+        baseline_sensitive=any(
+            "baseline_sensitive" in candidate.flags
+            for candidate in inputs.selected_candidates
+        )
+        or _baseline_provenance_is_nonconverged(inputs.baseline_provenance),
+        component_identity_ambiguous=identity_ambiguous,
+    )

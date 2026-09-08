@@ -1,0 +1,411 @@
+from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event, current_thread, main_thread
+from time import monotonic, sleep
+from unittest.mock import patch
+
+import matplotlib.pyplot as plt
+from matplotlib.container import ErrorbarContainer
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+import numpy as np
+import pytest
+
+from sers_core import plotting
+from sers_core.gallery_rendering import (
+    AnalysisGalleryRegistry, GalleryRenderWorker, GallerySelection, MATPLOTLIB_LOCK,
+)
+from sers_core.types import MANDATORY_GALLERY_FIGURE_NAMES, OPTIONAL_GALLERY_FIGURE_NAMES
+import test_visual_workflow as fixtures
+
+
+def scientific_result(*, correlated=True):
+    factory = fixtures.VisualWorkflowTests()
+    result = (factory._correlated_scientific_plot_result()[0] if correlated
+              else factory._scientific_plot_result())
+    for index, fit in enumerate(result.region_results[0].fits):
+        x = fit.x_roi
+        fit.fitted_y = sum(plotting.component_curve(fit, component, x) for component in fit.components)
+        fit.y_roi = fit.fitted_y + (index + 1) * 0.01 * np.cos(np.arange(len(x)))
+        fit.x_corrected = x
+        fit.y_corrected = fit.y_roi
+        fit.rmse = float(np.sqrt(np.mean((fit.y_roi - fit.fitted_y) ** 2)))
+    return result
+
+
+def wait_result(worker, timeout=5.0):
+    until = monotonic() + timeout
+    while monotonic() < until:
+        results = worker.poll()
+        if results:
+            return results
+        sleep(0.01)
+    raise AssertionError(f"Renderer timed out in state {worker.state}")
+
+
+def close_figure(figure):
+    with MATPLOTLIB_LOCK:
+        plt.close(figure)
+        figure.clear()
+
+
+def test_registry_is_lazy_and_retains_every_gallery_key():
+    result = scientific_result()
+    with patch.object(plotting, "_subplots", side_effect=AssertionError("eager figure")):
+        registry = AnalysisGalleryRegistry(result)
+        assert registry.region_ids == ("region-one",)
+        assert registry.spots("region-one") == ("A", "B")
+        assert registry.voltages("region-one", "B") == (-1.0, 0.0, 1.0)
+        assert "cm⁻¹" in registry.region_labels["region-one"]
+        assert registry.choices("quality", "region-one")[0][0] == "representative-fit-residual"
+    expected = set(MANDATORY_GALLERY_FIGURE_NAMES + OPTIONAL_GALLERY_FIGURE_NAMES)
+    assert {entry.figure_name for entry in registry.ordered_manifest} == expected
+    assert not any(entry.rendered for entry in registry.ordered_manifest)
+    assert {entry.figure_name for entry in registry.ordered_manifest if entry.mandatory} == set(MANDATORY_GALLERY_FIGURE_NAMES)
+
+
+def test_quality_selection_preserves_default_and_can_select_worst_residual():
+    result = scientific_result()
+    region = result.region_results[0]
+    expected, reason = plotting._gallery_representative_fit(region)
+    assert reason is None
+    assert plotting.representative_fit(result) is expected
+    assert plotting.representative_fit(result, mode="worst_residual") is region.fits[-1]
+    selected = plotting.representative_fit(result, spot_id="B", voltage=-1.0)
+    assert selected.spot_letter == "B" and selected.voltage == -1.0
+    assert plotting.representative_fit(result, spot_id="missing") is None
+    with pytest.raises(ValueError, match="Representative mode"):
+        plotting.representative_fit(result, mode="unknown")
+
+
+def test_quality_has_exact_native_curves_short_components_and_method_details():
+    result = scientific_result()
+    fit = plotting.representative_fit(result)
+    registry = AnalysisGalleryRegistry(result)
+    figure = registry.build(GallerySelection("region-one"))
+    try:
+        axis, residual = figure.axes
+        lines = {line.get_label(): line for line in axis.lines}
+        assert set(lines) == {"observed", "total fit", "P1", "P2"}
+        np.testing.assert_array_equal(lines["observed"].get_xdata(), fit.x_roi)
+        np.testing.assert_array_equal(lines["observed"].get_ydata(), fit.y_roi)
+        np.testing.assert_array_equal(lines["total fit"].get_ydata(), fit.fitted_y)
+        for index, component in enumerate(fit.components):
+            line = lines[f"P{index + 1}"]
+            np.testing.assert_array_equal(line.get_ydata(), plotting.component_curve(fit, component, fit.x_roi))
+            assert line.get_color() == plotting.component_style(index)["color"]
+            assert line.get_linestyle() == plotting.component_style(index)["ls"]
+        np.testing.assert_allclose(residual.lines[0].get_ydata(), fit.y_roi - fit.fitted_y)
+        details = "\n".join(text.get_text() for text in figure.texts)
+        assert "centers fitted independently" in details and "GLS" in details
+        assert "Peak height is not area" in details and "unavailable SE is not zero" in details
+        assert "Converged" in axis.get_title(loc="left") and "RMSE" in axis.get_title(loc="left")
+    finally:
+        close_figure(figure)
+
+
+def test_covariance_differences_include_cross_terms_and_reject_missing_scope():
+    result = scientific_result()
+    region = result.region_results[0]
+    left, right = region.fits[:2]
+    index = plotting.center_covariance_index(region)
+    covariance = next(iter(index.values()))[0]
+    expected = np.sqrt(covariance.values[0, 0] + covariance.values[2, 2] - 2 * covariance.values[0, 2])
+    actual = plotting.center_difference_standard_error(index, left, left.components[0], right, right.components[0])
+    assert actual == pytest.approx(expected, rel=1e-14)
+    assert actual != pytest.approx(np.sqrt(covariance.values[0, 0] + covariance.values[2, 2]), rel=1e-4)
+    assert plotting.center_difference_standard_error(index, left, left.components[0], left, left.components[0]) == 0.0
+    assert plotting.center_difference_standard_error({}, left, left.components[0], right, right.components[0]) is None
+    region.voltage_matrices = ()
+    assert plotting.center_covariance_index(region) == {}
+
+
+def test_voltage_summary_uses_spot_references_and_covariance_errorbars():
+    result = scientific_result()
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    try:
+        shift = next(axis for axis in figure.axes if axis.get_title().startswith("Relative peak shift"))
+        series = [line for line in shift.lines if line.get_label().startswith("P")]
+        assert len(series) == 4
+        for line in series:
+            assert line.get_ydata()[list(line.get_xdata()).index(0.0)] == 0.0
+        separation = next(axis for axis in figure.axes if axis.get_title().startswith("Adjacent peak separation"))
+        assert len([item for item in separation.containers if isinstance(item, ErrorbarContainer)]) == 2
+        first = next(item for item in separation.containers if isinstance(item, ErrorbarContainer))
+        widths = [(segment[1, 1] - segment[0, 1]) / 2 for segment in first.lines[2][0].get_segments()]
+        index = plotting.center_covariance_index(result.region_results[0])
+        fits = [fit for fit in result.region_results[0].fits if fit.spot_letter == "A"]
+        expected = [plotting.center_difference_standard_error(index, fit, fit.components[1], fit, fit.components[0]) for fit in fits]
+        np.testing.assert_allclose(widths, expected, rtol=1e-12, atol=1e-12)
+        stack = next(axis for axis in figure.axes if axis.get_title().startswith("Corrected stacked"))
+        assert [text.get_text() for text in stack.get_legend().get_texts()] == ["observed", "fit"]
+    finally:
+        close_figure(figure)
+
+
+def test_unavailable_covariance_is_named_and_not_drawn_as_zero():
+    result = scientific_result(correlated=False)
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    try:
+        for axis in figure.axes:
+            if "±1 SE" in axis.get_title():
+                assert not any(isinstance(item, ErrorbarContainer) for item in axis.containers)
+        assert any("SE unavailable" in text.get_text() for text in figure.texts)
+    finally:
+        close_figure(figure)
+
+
+def test_voltage_map_interpolates_distinct_native_grids():
+    result = scientific_result()
+    changed = result.region_results[0].fits[1]
+    changed.x_roi = changed.x_roi + 0.005
+    changed.x_corrected = changed.x_roi
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    try:
+        map_axis = next(axis for axis in figure.axes if axis.get_title() == "fitted intensity map")
+        ordered = sorted(result.region_results[0].fits, key=lambda fit: (fit.voltage, fit.filepath))
+        expected = np.interp(ordered[0].x_roi, changed.x_roi, changed.fitted_y)
+        row = next(index for index, fit in enumerate(ordered) if fit is changed)
+        np.testing.assert_array_equal(map_axis.images[0].get_array()[row], expected)
+        assert not np.array_equal(expected, changed.fitted_y)
+    finally:
+        close_figure(figure)
+
+
+@pytest.mark.parametrize("category", ["quality", "voltage", "evidence"])
+def test_selected_png_axis_labels_remain_inside_canvas(category):
+    figure = AnalysisGalleryRegistry(scientific_result()).build(GallerySelection("region-one", category))
+    try:
+        with MATPLOTLIB_LOCK:
+            canvas = FigureCanvasAgg(figure)
+            canvas.draw()
+            bounds = figure.bbox
+            title_box = figure._suptitle.get_window_extent(canvas.get_renderer())
+            for axis in figure.axes:
+                if axis.get_title():
+                    assert not title_box.overlaps(axis.title.get_window_extent(canvas.get_renderer()))
+                for label in (axis.xaxis.label, axis.yaxis.label):
+                    if label.get_text() and label.get_visible():
+                        box = label.get_window_extent(canvas.get_renderer())
+                        assert bounds.x0 <= box.x0 <= box.x1 <= bounds.x1
+                        assert bounds.y0 <= box.y0 <= box.y1 <= bounds.y1
+    finally:
+        close_figure(figure)
+
+
+@pytest.mark.parametrize("nonuniform", [False, True])
+def test_rmse_lines_never_join_spots_and_map_rows_keep_voltage_identity(nonuniform):
+    result = scientific_result()
+    if nonuniform:
+        for fit in result.region_results[0].fits:
+            fit.voltage = {-1.0: -0.8, 0.0: 0.1, 1.0: 0.5}[fit.voltage]
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    try:
+        axis = next(axis for axis in figure.axes if axis.get_title() == "Fit quality")
+        assert {line.get_label() for line in axis.lines} == {"Spot A", "Spot B"}
+        for line in axis.lines:
+            fits = [fit for fit in result.region_results[0].fits if fit.spot_letter == line.get_label()[-1]]
+            np.testing.assert_array_equal(line.get_xdata(), [fit.voltage for fit in fits])
+            np.testing.assert_array_equal(line.get_ydata(), [fit.rmse for fit in fits])
+        map_axis = next(axis for axis in figure.axes if axis.get_title() == "fitted intensity map")
+        ordered = sorted(result.region_results[0].fits, key=lambda fit: (fit.voltage, fit.filepath))
+        np.testing.assert_array_equal(map_axis.images[0].get_array(), np.vstack([fit.fitted_y for fit in ordered]))
+        assert map_axis.get_ylabel() == "Spectrum (spot · voltage)"
+        assert [tick.get_text() for tick in map_axis.get_yticklabels()] == [f"{fit.spot_letter} · {fit.voltage:g} V" for fit in ordered]
+        np.testing.assert_array_equal(map_axis.images[0].get_extent()[2:], (-0.5, 5.5))
+    finally:
+        close_figure(figure)
+
+
+def test_forest_bars_are_one_standard_error_and_unavailable_has_no_bar():
+    result = scientific_result(correlated=False)
+    region = result.region_results[0]
+    figure = plotting.build_aggregate_slope_forest_figure(region)
+    try:
+        axis = figure.axes[0]
+        errors = [item for item in axis.containers if isinstance(item, ErrorbarContainer)]
+        assert len(errors) == 2
+        for container, spot in zip(errors, region.spot_slopes[:2]):
+            segment = container.lines[2][0].get_segments()[0]
+            np.testing.assert_allclose(segment[:, 0], [spot.slope - spot.standard_error, spot.slope + spot.standard_error])
+        aggregate = region.aggregate_slopes[0]
+        span = axis.collections[-1].get_segments()[0]
+        np.testing.assert_allclose(span[:, 0], [aggregate.mean_slope - aggregate.standard_error, aggregate.mean_slope + aggregate.standard_error])
+        assert not figure.axes[1].containers
+        assert any("uncertainty unavailable" in item.get_text() for item in figure.axes[1].get_legend().get_texts())
+    finally:
+        close_figure(figure)
+
+
+def test_registry_spot_filter_can_skip_empty_voltage_sets():
+    registry = AnalysisGalleryRegistry(scientific_result())
+    figure = registry.build(GallerySelection("region-one", "voltage", spot_id="missing"))
+    try:
+        assert any("No eligible voltage overview" in text.get_text() for axis in figure.axes for text in axis.texts)
+    finally:
+        close_figure(figure)
+
+
+class TinyRegistry:
+    def __init__(self):
+        self.calls = []
+        self.figures = []
+        self.entered = Event()
+        self.release = Event()
+
+    def build(self, selection):
+        self.calls.append((selection, current_thread()))
+        if selection.figure_name == "blocked":
+            self.entered.set()
+            if not self.release.wait(5):
+                raise RuntimeError("test release timed out")
+        if selection.figure_name == "failed":
+            raise ValueError("Synthetic render failure")
+        figure, axis = plotting._subplots(figsize=(2, 1))
+        axis.plot([0, 1], [0, 1])
+        axis.set_title(selection.figure_name or "quality")
+        self.figures.append(figure)
+        return figure
+
+
+def test_worker_encodes_png_off_ui_thread_and_cache_is_bounded():
+    registry = TinyRegistry()
+    before = set(plt.get_fignums())
+    worker = GalleryRenderWorker(registry, max_cache_bytes=12_000)
+    selection = GallerySelection("region-one")
+    try:
+        with patch.object(plt, "figure", side_effect=AssertionError("GUI figure factory called")):
+            generation = worker.request(selection)
+            image, = wait_result(worker)
+            assert (image.generation, image.state) == (generation, "ready")
+            assert image.png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+            assert image.render_seconds > 0
+            assert registry.calls[0][1] is not main_thread()
+            assert worker.active_figures == 0 and not registry.figures[0].axes
+            worker.request(selection)
+            cached, = wait_result(worker)
+            assert cached.png_bytes == image.png_bytes
+            assert len(registry.calls) == 1
+            for index in range(5):
+                worker.request(replace(selection, figure_name=f"figure {index}"))
+                assert wait_result(worker)[0].state == "ready"
+                assert worker.cache_bytes <= 12_000
+            worker.request(selection)
+            assert wait_result(worker)[0].state == "ready"
+            assert len(registry.calls) == 7
+        assert set(plt.get_fignums()) == before
+    finally:
+        worker.close(wait=True)
+    assert not worker.alive and worker.state == "closed" and worker.cache_bytes == 0
+
+
+def test_worker_discards_late_selection_and_invalidated_results():
+    registry = TinyRegistry()
+    worker = GalleryRenderWorker(registry)
+    try:
+        worker.request(GallerySelection("region-one", figure_name="blocked"))
+        assert registry.entered.wait(2)
+        assert worker.active_figures == 1
+        selection = GallerySelection("region-one", figure_name="latest")
+        generation = worker.request(selection)
+        registry.release.set()
+        image, = wait_result(worker)
+        assert (image.generation, image.selection, image.state) == (generation, selection, "ready")
+        assert worker.poll() == ()
+        worker.invalidate()
+        assert worker.poll() == () and worker.state == "idle"
+        assert all(not figure.axes for figure in registry.figures)
+    finally:
+        registry.release.set()
+        worker.close(wait=True)
+
+
+def test_worker_error_and_nonblocking_close_do_not_publish_stale_output():
+    registry = TinyRegistry()
+    worker = GalleryRenderWorker(registry)
+    try:
+        worker.request(GallerySelection("region-one", figure_name="failed"))
+        failure, = wait_result(worker)
+        assert failure.state == "error" and "Synthetic render failure" in failure.error
+        assert failure.png_bytes == b"" and worker.active_figures == 0
+        worker.request(GallerySelection("region-one", figure_name="blocked"))
+        assert registry.entered.wait(2)
+        start = monotonic()
+        worker.close()
+        assert monotonic() - start < 0.2
+        assert worker.state == "closed" and worker.poll() == ()
+        registry.release.set()
+        worker.close(wait=True)
+        assert not worker.alive and worker.poll() == ()
+        assert all(not figure.axes for figure in registry.figures)
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.request(GallerySelection("region-one"))
+    finally:
+        registry.release.set()
+        worker.close(wait=True)
+
+
+def test_worker_lock_wait_does_not_block_requesting_ui_thread():
+    registry = TinyRegistry()
+    worker = GalleryRenderWorker(registry)
+    try:
+        with MATPLOTLIB_LOCK:
+            start = monotonic()
+            worker.request(GallerySelection("region-one"))
+            assert monotonic() - start < 0.2
+            assert worker.state == "pending" and worker.poll() == ()
+            assert not registry.calls
+        assert wait_result(worker)[0].state == "ready"
+    finally:
+        worker.close(wait=True)
+
+
+def test_streamed_export_releases_previous_figure_before_creating_next(tmp_path: Path):
+    result = scientific_result()
+    original = plotting.iter_staged_center_voltage_figures
+    produced = []
+
+    def tracked(*args, **kwargs):
+        for key, figure in original(*args, **kwargs):
+            assert all(not previous.axes for previous in produced)
+            produced.append(figure)
+            yield key, figure
+
+    with patch.object(plotting, "iter_staged_center_voltage_figures", tracked):
+        paths = plotting.export_staged_center_voltage_plots(result, tmp_path / "plots")
+    assert len(paths) == len(produced) == 2
+    assert all(not figure.axes for figure in produced)
+    assert all(path.read_bytes().startswith(b"\x89PNG") for path in paths.values())
+    assert (tmp_path / "plots" / plotting.CENTER_VOLTAGE_MANIFEST_FILENAME).is_file()
+
+
+def test_export_filesystem_callbacks_do_not_hold_matplotlib_lock(tmp_path: Path):
+    result = scientific_result()
+    destination = tmp_path / "plots"
+    destination.mkdir()
+    (destination / "keep.txt").write_text("keep", encoding="utf-8")
+    checked = []
+
+    def lock_available():
+        acquired = MATPLOTLIB_LOCK.acquire(blocking=False)
+        if acquired:
+            MATPLOTLIB_LOCK.release()
+        return acquired
+
+    with ThreadPoolExecutor(max_workers=1) as probe:
+        def checked_operation(name, function):
+            def invoke(*args, **kwargs):
+                assert probe.submit(lock_available).result(timeout=2), name
+                checked.append(name)
+                return function(*args, **kwargs)
+            return invoke
+
+        with (
+            patch.object(plotting.shutil, "copytree", checked_operation("copy", plotting.shutil.copytree)),
+            patch.object(plotting, "_sha256_file", checked_operation("hash", plotting._sha256_file)),
+            patch.object(plotting.os, "replace", checked_operation("promote", plotting.os.replace)),
+        ):
+            plotting.export_staged_center_voltage_plots(result, destination)
+    assert {"copy", "hash", "promote"} <= set(checked)
+    assert (destination / "keep.txt").read_text(encoding="utf-8") == "keep"
