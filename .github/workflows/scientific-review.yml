@@ -1,0 +1,48 @@
+name: Scientific review
+on:
+  push:
+    branches: ['review/scientific-spot-aggregation-20260909']
+  pull_request:
+    paths:
+      - 'sers_core/**'
+      - 'tests/**'
+      - 'SERS data analysis marimo.py'
+      - '.github/workflows/scientific-review.yml'
+permissions:
+  contents: read
+concurrency:
+  group: scientific-review-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Record reviewed source
+        run: |
+          mkdir -p review-evidence
+          git rev-parse HEAD > review-evidence/commit.txt
+          git archive --format=zip --output=review-evidence/source.zip HEAD
+      - name: Compile Python sources
+        run: python -m compileall -q sers_core 'SERS data analysis marimo.py'
+      - name: Install test dependencies
+        if: hashFiles('tests/test_scientific_spot_review.py') != ''
+        run: python -m pip install -r requirements.txt -r requirements-marimo.txt pytest
+      - name: Run focused scientific regression tests
+        if: hashFiles('tests/test_scientific_spot_review.py') != ''
+        env:
+          MPLBACKEND: Agg
+        run: |
+          python -m pytest -q tests/test_scientific_spot_review.py --junitxml=review-evidence/tests.xml
+          python -m pip freeze > review-evidence/environment.txt
+      - name: Save reproducibility evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scientific-review-${{ github.sha }}
+          path: review-evidence/
+          if-no-files-found: error
+          retention-days: 1
