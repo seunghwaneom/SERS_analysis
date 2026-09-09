@@ -16,9 +16,10 @@ from typing import Callable
 
 from .config import AnalysisConfig, build_analysis_plan_draft, built_in_acquisition_profile, derive_acquisition_profile
 from .explorer_redesign import StagedExplorerController, _analysis_config
+from .fit_window_review import padded_peak_region
 from .io import AdmissionEntry, AdmissionResult, InputAdmissionError, load_spectral_data, load_spectral_record
 from .pipeline import run_analysis_on_records
-from .types import AnalysisResult, BaselineSpec, ModelChoice, SpectralRecord, freeze_json_mapping
+from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SpectralRecord, freeze_json_mapping
 
 
 @dataclass
@@ -27,6 +28,7 @@ class _WorkflowState:
     controller: StagedExplorerController | None = None
     config: AnalysisConfig | None = None
     records: list[SpectralRecord] = field(default_factory=list)
+    full_candidates: CandidateSet | None = None
     warnings: tuple[str, ...] = ()
     result: AnalysisResult | None = None
     publication_package: object | None = None
@@ -116,7 +118,8 @@ class MarimoWorkflow:
         if hasattr(self._local, "state"):
             self._events.put((self._local.generation, "progress", f"{stage}: {current}/{total}"))
 
-    def configure(self, source: str, low: float, high: float, baseline: str = "arpls") -> None:
+    def configure(self, source: str, low: float, high: float, baseline: str = "arpls",
+                  endpoint_leveling: bool = False) -> None:
         self._guard()
         if not source.strip():
             raise ValueError("Provide a local ASC file or directory.")
@@ -125,6 +128,8 @@ class MarimoWorkflow:
             raise ValueError("Choose an ASC file or a directory containing ASC files.")
         if baseline not in {"arpls", "endpoint"}:
             raise ValueError("Choose arpls or endpoint baseline.")
+        if not isinstance(endpoint_leveling, bool):
+            raise ValueError("endpoint_leveling must be boolean.")
         profile = built_in_acquisition_profile()
         selected_baseline = profile.discovery.baseline
         if baseline == "endpoint":
@@ -144,6 +149,9 @@ class MarimoWorkflow:
             mode="advanced", acquisition_profile=profile, profile_source_kind="ui_override",
             discover_candidates=lambda _paths, _profile: self._discover_in_window(),
             assess_regions=lambda _paths, draft: self._run_pipeline(draft, assessment_only=True),
+        )
+        controller.invalidate_for_preprocessing_change(
+            despike_enabled=True, endpoint_leveling_enabled=endpoint_leveling,
         )
         state = _WorkflowState(source=str(source_path), controller=controller)
         state.config = _analysis_config(state.source, profile, source_kind="ui_override",
@@ -173,6 +181,7 @@ class MarimoWorkflow:
         if discovered is None or discovered.candidates is None:
             raise ValueError("Discovery did not return candidate evidence.")
         candidates = discovered.candidates
+        self._state.full_candidates = candidates
         low, high = discovered.acquisition_profile.region_search.search_range_cm1
         native_low, native_high = candidates.search_range_cm1
         if low < native_low or high > native_high:
@@ -236,6 +245,24 @@ class MarimoWorkflow:
         self._require_controller().select_regions(manual_bounds=((low, high),))
         self._invalidate_result()
         self._changed("Manual region selected; assess the eligible models next.")
+        return self.draft
+
+    def select_padded_candidates(self, ids: tuple[str, ...], padding_cm1: float = 200.0):
+        """Prepare a broad native region without averaging or scaling fit inputs."""
+        controller = self._require_controller()
+        candidates = self._state.full_candidates or self.draft.candidates
+        if candidates is None:
+            raise ValueError("Discover candidates before requesting a padded fit window.")
+        region, audit = padded_peak_region(candidates, ids, padding_cm1=padding_cm1)
+        provenance = dict(self.draft.preprocessing_provenance)
+        provenance["fit_window_review"] = audit
+        controller._publish(build_analysis_plan_draft(
+            lifecycle="regions_selected", acquisition_profile=self.draft.acquisition_profile,
+            candidates=candidates, selected_regions=(region,),
+            preprocessing_provenance=provenance,
+        ))
+        self._invalidate_result()
+        self._changed(f"Padded region {region.bounds_cm1}; assess models next.")
         return self.draft
 
     def assess(self):

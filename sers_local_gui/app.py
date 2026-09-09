@@ -1568,6 +1568,11 @@ class SersGuiApp:
         self.workflow_header = build_workflow_frame(main)
         self.paths = build_paths_frame(main, self.state, self)
         self.options = build_options_frame(main, self.state, self)
+        from .summary_workspace import install_summary_controls
+
+        summary_controls = install_summary_controls(self)
+        self.options.spot_controls += summary_controls
+        self.options.setup_focus_controls += summary_controls
         self.analysis_visualization = AnalysisVisualization(
             self.options.analysis_host,
             copy_image=self.output.copy_png_to_clipboard,
@@ -3442,6 +3447,35 @@ class SersGuiApp:
     def _close_spot_reviews(self) -> None:
         for review in tuple(getattr(self, "_spot_reviews", ())):
             review.close()
+
+    def open_spot_summary(self) -> None:
+        if self._is_busy():
+            return
+        try:
+            from .summary_workspace import SpotSummaryWindow
+
+            reviews = getattr(self, "_spot_reviews", None)
+            if reviews is None:
+                reviews = self._spot_reviews = []
+            reviews.append(SpotSummaryWindow(self, reviews))
+        except (ValueError, RuntimeError, ImportError) as exc:
+            self._report_import_failure("SPOT summary", str(exc))
+
+    def prepare_padded_selection(self) -> None:
+        try:
+            from .summary_workspace import apply_padded_selection
+
+            audit = apply_padded_selection(
+                self,
+                float(self.fit_padding_var.get()),
+            )
+            self.state.last_error_var.set("")
+            self.state.status_var.set(
+                f"Padded fit range: {audit['actual_bounds_cm1']}; "
+                "assessment reset"
+            )
+        except (ValueError, RuntimeError, ImportError) as exc:
+            self._report_import_failure("Padded fit range", str(exc))
 
     def preview_total_spot_sum(self) -> None:
         self._preview_spot_sum(selected=False)

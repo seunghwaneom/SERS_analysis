@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace
+from io import BytesIO
+import csv
+import json
+from pathlib import Path
+import zipfile
+
+import numpy as np
+import pytest
+
+from sers_core.types import BaselineSpec, SpectralRecord, freeze_json_mapping
+
+
+def _record(
+    spot: str,
+    voltage: float,
+    values: list[float] | np.ndarray,
+    *,
+    repeat: int = 0,
+    x: list[float] | np.ndarray = (0, 1, 2, 3, 4, 5, 6),
+    kind: str = "applied",
+    base: str = "C:/experiment",
+    metadata: dict | None = None,
+) -> SpectralRecord:
+    folder = Path(base) / f"Spot {spot}"
+    supplied = {
+        "voltage_kind": kind,
+        "is_voltage_applied": kind == "applied",
+        "experiment_id": "experiment-1",
+        "electrode_id": "electrode-1",
+        "compound": "analyte",
+        "excitation_wavelength_nm": 785,
+        "integration_time_s": 1.0,
+        "laser_power_mw": 2.0,
+        "intensity_units": "counts",
+    }
+    supplied.update(metadata or {})
+    return SpectralRecord(
+        str(folder / f"{spot}_{kind}_{voltage}_{repeat}.asc"),
+        None,
+        voltage,
+        repeat,
+        folder.name,
+        spot,
+        np.asarray(x, dtype=float),
+        np.asarray(values, dtype=float),
+        supplied,
+    )
+
+
+def _balanced_records() -> list[SpectralRecord]:
+    return [
+        _record("A", 0.0, [1, 2, 3, 4, 5, 6, 7]),
+        _record("A", 0.0, [3, 4, 5, 6, 7, 8, 9], repeat=1),
+        _record("B", 0.0, [10, 11, 12, 13, 14, 15, 16]),
+        _record("A", 1.0, [2, 3, 4, 5, 6, 7, 8]),
+        _record("B", 1.0, [6, 7, 8, 9, 10, 11, 12]),
+    ]
+
+
+def test_feature_seam_and_hierarchical_equal_spot_weighting() -> None:
+    from sers_core.spot_summary import summary_cohort_id, summarize_spots
+
+    records = _balanced_records()
+    before = deepcopy(records)
+    summary = summarize_spots(records)
+
+    assert len(summary.curves) == 2
+    zero = next(curve for curve in summary.curves if curve.condition == ("applied", True, 0.0))
+    np.testing.assert_array_equal(zero.spot_means[0], [2, 3, 4, 5, 6, 7, 8])
+    np.testing.assert_array_equal(zero.spot_means[1], [10, 11, 12, 13, 14, 15, 16])
+    np.testing.assert_array_equal(zero.mean, [6, 7, 8, 9, 10, 11, 12])
+    np.testing.assert_allclose(zero.sd, np.full(7, np.sqrt(32)))
+    assert zero.replicate_counts == (2, 1)
+    assert summary.provenance["averaging"] == "replicate_mean_within_spot_then_equal_spot_mean"
+    assert summary.provenance["cohort"] == summary_cohort_id(records[0])
+    for actual, original in zip(records, before, strict=True):
+        np.testing.assert_array_equal(actual.wavenumbers, original.wavenumbers)
+        np.testing.assert_array_equal(actual.intensities, original.intensities)
+        assert actual.metadata == original.metadata
+
+
+def test_single_spot_has_no_fabricated_sd_and_tracks_exclusions() -> None:
+    from sers_core.spot_combination import spot_record_id
+    from sers_core.spot_summary import summarize_spots
+
+    records = _balanced_records()
+    selected = spot_record_id(records[0])
+    summary = summarize_spots(records, [selected])
+
+    assert all(curve.sd is None for curve in summary.curves)
+    assert summary.provenance["selected_spot_ids"] == [selected]
+    assert len(summary.provenance["excluded_spot_ids"]) == 1
+    assert {member["selection"] for member in summary.provenance["members"]} == {"selected", "excluded"}
+
+
+def test_ocv_and_applied_zero_are_distinct_conditions_and_labels() -> None:
+    from sers_core.spot_summary import build_spot_mean_figure, summarize_spots
+
+    records = [
+        _record(spot, 0.0, np.arange(7) + offset, kind=kind, repeat=index)
+        for index, (kind, offset) in enumerate((("applied", 1), ("ocv", 10)))
+        for spot in ("A", "B")
+    ]
+    summary = summarize_spots(records)
+    assert {curve.condition for curve in summary.curves} == {
+        ("applied", True, 0.0), ("ocv", False, 0.0)
+    }
+    labels = {line.get_label() for line in build_spot_mean_figure(summary).axes[0].lines}
+    assert labels == {"0 V", "OCV (0 V)"}
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate-path", "mixed-cohort", "metadata", "synthetic"])
+def test_rejects_invalid_or_unbalanced_inputs(problem: str) -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    records = _balanced_records()
+    if problem == "missing":
+        records.pop()
+    elif problem == "duplicate-path":
+        records[1] = replace(records[1], filepath=records[0].filepath)
+    elif problem == "mixed-cohort":
+        records[0] = replace(records[0], filepath="C:/other/Spot A/a.asc")
+    elif problem == "metadata":
+        records[0].metadata["laser_power_mw"] = 99
+    elif problem == "synthetic":
+        records[0].metadata["spot_summary"] = {}
+
+    with pytest.raises(ValueError):
+        summarize_spots(records)
+
+
+def test_common_overlap_grid_is_coarsest_without_extrapolation() -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    records = [
+        _record("A", 0, [0, 1, 2, 3, 4], x=[0, 1, 2, 3, 4]),
+        _record("B", 0, [12, 14, 16], x=[1, 3, 5]),
+    ]
+    curve = summarize_spots(records).curves[0]
+    np.testing.assert_array_equal(curve.x, [1, 3])
+    np.testing.assert_array_equal(curve.spot_means, [[1, 3], [12, 14]])
+    assert curve.x[0] >= 1 and curve.x[-1] <= 4
+
+
+def test_descending_native_arrays_are_sorted_but_large_gaps_are_rejected() -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    records = [_record("A", 0, np.arange(7)[::-1], x=np.arange(7)[::-1])]
+    np.testing.assert_array_equal(summarize_spots(records).curves[0].mean, np.arange(7))
+    records[0] = replace(records[0], wavenumbers=np.array([0, 1, 2, 20], dtype=float),
+                         intensities=np.arange(4, dtype=float))
+    with pytest.raises(ValueError, match="gap"):
+        summarize_spots(records)
+
+
+def test_endpoint_matching_is_one_positive_display_scale() -> None:
+    from sers_core.spot_summary import match_endpoint_intensities
+
+    x = np.arange(7, dtype=float)
+    y = np.array([400, 400, 400, 300, 200, 200, 200], dtype=float)
+    scaled, audit = match_endpoint_intensities(x, y, (300, 150), window_cm1=2)
+    np.testing.assert_array_equal(scaled, y * 0.75)
+    assert audit["scale"] == pytest.approx(0.75)
+    assert audit["scale_fit_objective"] == "ordinary_least_squares_intensity_residuals_through_origin"
+    assert audit["axis_changed"] is False and audit["used_for_inference"] is False
+
+    near_y = np.array([100, 100, 100, 75, 50, 50, 50], dtype=float)
+    _, near_audit = match_endpoint_intensities(x, near_y, (102, 49), window_cm1=2)
+    assert near_audit["scale"] == pytest.approx((100 * 102 + 50 * 49) / (100**2 + 50**2))
+
+    with pytest.raises(ValueError, match="ratios disagree"):
+        match_endpoint_intensities(x, y, (300, 300), window_cm1=2)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"targets": (0, 1)}, {"targets": (1, 1, 1)}, {"window_cm1": -1},
+    {"window_cm1": 3}, {"relative_tolerance": 1}, {"bounds": (-1, 6)},
+])
+def test_endpoint_matching_rejects_invalid_boundaries(kwargs: dict) -> None:
+    from sers_core.spot_summary import match_endpoint_intensities
+
+    values = {"targets": (2, 2), **kwargs}
+    targets = values.pop("targets")
+    with pytest.raises(ValueError):
+        match_endpoint_intensities(np.arange(7.0), np.ones(7), targets, **values)
+
+
+def test_baseline_is_estimated_on_each_native_spectrum_before_averaging() -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    x = np.arange(7, dtype=float)
+    peak = np.array([0, 0, 1, 3, 1, 0, 0], dtype=float)
+    records = [
+        _record("A", 0, 100 + 2 * x + peak),
+        _record("A", 0, 200 + 4 * x + 3 * peak, repeat=1),
+    ]
+    spec = BaselineSpec(
+        method="endpoint", parameters=freeze_json_mapping({}), context_pad_cm1=0,
+        provider="project_endpoint", provider_version="project-endpoint/v1",
+        irregular_grid_policy="uniform_baseline_interpolation",
+    )
+    curve = summarize_spots(records, baseline=spec).curves[0]
+    np.testing.assert_allclose(curve.mean, 2 * peak, atol=1e-12)
+    with pytest.raises(ValueError, match="either"):
+        summarize_spots(records, baseline=spec, endpoint_targets=(1, 1))
+
+
+def test_curves_are_immutable_and_provenance_attests_native_inputs() -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    summary = summarize_spots(_balanced_records())
+    curve = summary.curves[0]
+    assert not curve.x.flags.writeable
+    assert not curve.mean.flags.writeable
+    assert not curve.spot_means.flags.writeable
+    with pytest.raises(ValueError):
+        curve.mean[0] = 0
+    member = summary.provenance["members"][0]
+    assert set(("native_x_sha256", "native_y_sha256", "native_xy_sha256", "metadata_sha256")) <= set(member)
+    assert member["native_sample_count"] == 7
+
+
+def test_figure_displays_exact_means_with_distinct_lines_and_sd_bands() -> None:
+    from sers_core.spot_summary import build_spot_mean_figure, summarize_spots
+
+    summary = summarize_spots(_balanced_records())
+    figure = build_spot_mean_figure(summary)
+    axis = figure.axes[0]
+    assert {line.get_linestyle() for line in axis.lines} == {"-", "--"}
+    assert len(axis.collections) == 2
+    for line, curve in zip(axis.lines, summary.curves, strict=True):
+        np.testing.assert_array_equal(line.get_xdata(), curve.x)
+        np.testing.assert_array_equal(line.get_ydata(), curve.mean)
+
+
+def test_exports_are_complete_exact_and_never_overwrite(tmp_path: Path) -> None:
+    from sers_core.spot_summary import export_spot_summary, spot_summary_zip, summarize_spots
+
+    summary = summarize_spots(_balanced_records())
+    destination = export_spot_summary(summary, tmp_path / "summary")
+    expected = {"spot_mean.png", "spot_mean.pdf", "spot_mean.svg", "spot_mean.csv", "provenance.json"}
+    assert {path.name for path in destination.iterdir()} == expected
+    assert (destination / "spot_mean.png").read_bytes().startswith(b"\x89PNG")
+    assert (destination / "spot_mean.pdf").read_bytes().startswith(b"%PDF")
+    assert b"<svg" in (destination / "spot_mean.svg").read_bytes()[:500]
+    with (destination / "spot_mean.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    expected_rows = sum(len(curve.x) for curve in summary.curves)
+    assert len(rows) == expected_rows
+    assert float(rows[0]["mean"]) == summary.curves[0].mean[0]
+    provenance = json.loads((destination / "provenance.json").read_text(encoding="utf-8"))
+    assert provenance["summary_sha256"] == summary.provenance["summary_sha256"]
+    with pytest.raises(FileExistsError):
+        export_spot_summary(summary, destination)
+    with zipfile.ZipFile(BytesIO(spot_summary_zip(summary))) as archive:
+        assert set(archive.namelist()) == expected
+
+
+def test_preview_api_returns_png() -> None:
+    from sers_core.spot_summary import summarize_spots
+    from sers_core.spot_summary_ui import summary_preview_png
+
+    image = summary_preview_png(summarize_spots(_balanced_records()))
+    assert image.startswith(b"\x89PNG")

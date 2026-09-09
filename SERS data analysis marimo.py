@@ -8,6 +8,7 @@ app = marimo.App(width="full", app_title="SERS · marimo")
 def _():
     import atexit
     import os
+    from html import escape
     from pathlib import Path
 
     import marimo as mo
@@ -22,6 +23,9 @@ def _():
     from sers_core.gallery_rendering import AnalysisGalleryRegistry, GallerySelection, GALLERY_CATEGORIES
     from sers_core.marimo_workflow import MarimoWorkflow
     from sers_core.marimo_views import raw_preview, gallery_preview
+    from sers_core.spot_combination import spot_record_id
+    from sers_core.spot_summary import summary_cohort_id, summarize_spots, spot_summary_zip
+    from sers_core.spot_summary_ui import summary_preview_png
 
     project = Path(__file__).resolve().parent
     workflow = MarimoWorkflow()
@@ -62,8 +66,9 @@ def _():
         build_staged_assessment_cards, build_staged_assessment_table_html,
         build_staged_candidate_cards, build_staged_decision_cards,
         can_accept_recommended_decisions, can_widen_no_eligible_region,
-        action_button, execute, gallery_preview, mo, notice, os, project, raw_preview,
+        action_button, escape, execute, gallery_preview, mo, notice, os, project, raw_preview,
         data_revision, revision, sync_revision, workflow,
+        spot_record_id, summary_cohort_id, summarize_spots, spot_summary_zip, summary_preview_png,
     )
 
 
@@ -117,13 +122,17 @@ def _(mo, os, project):
 
 {high}
 
-{baseline}"""), {
+{baseline}
+
+{endpoint_leveling}"""), {
         "source": mo.ui.text(value=os.environ.get("SERS_DATA_ROOT", str(project / "Data")),
                              label="ASC 파일 또는 폴더 경로", full_width=True),
         "low": mo.ui.number(value=2200, label="탐색 시작 (cm⁻¹)"),
         "high": mo.ui.number(value=2280, label="탐색 끝 (cm⁻¹)"),
         "baseline": mo.ui.dropdown({"arPLS (기본)": "arpls", "Endpoint": "endpoint"},
                                    value="arPLS (기본)", label="배경 보정"),
+        "endpoint_leveling": mo.ui.checkbox(
+            value=False, label="끝점 기반 선형 기울기 제거 (선택사항 · 강도 정규화 아님)"),
     }).form(submit_button_label="설정 적용", show_clear_button=False)
     mo.vstack([mo.md("## 1 · 자료와 분석 범위"), source_form])
     return (source_form,)
@@ -182,6 +191,94 @@ def _(mo, raw_preview, record_select, revision, workflow):
 
 
 @app.cell
+def _(data_revision, mo, summary_cohort_id, workflow):
+    data_revision()
+    _cohorts = sorted({summary_cohort_id(record) for record in workflow.records})
+    mean_cohort = mo.ui.dropdown(
+        {cohort: cohort for cohort in _cohorts},
+        value=_cohorts[0] if len(_cohorts) == 1 else None,
+        label="평균 그림: 동일 실험 폴더", full_width=True,
+    )
+    mo.vstack([
+        mo.md("## SPOT 종합 평균"),
+        mo.md("같은 전위에서 SPOT 내부 반복을 먼저 평균하고 SPOT마다 동일 가중을 줍니다. "
+              "음영은 SPOT 간 SD이며 SEM·95% CI가 아닙니다. 선택·정규화는 정량 피팅과 분리됩니다."),
+        mean_cohort,
+    ])
+    return (mean_cohort,)
+
+
+@app.cell
+def _(data_revision, mean_cohort, mo, spot_record_id, summary_cohort_id, workflow):
+    data_revision()
+    mean_records = tuple(record for record in workflow.records
+                         if summary_cohort_id(record) == mean_cohort.value)
+    _ids = sorted({spot_record_id(record) for record in mean_records})
+    mean_spots = mo.ui.table([
+        {"spot_id": key, "SPOT": key.rsplit("::", 1)[-1],
+         "원 스펙트럼 수": sum(spot_record_id(record) == key for record in mean_records)}
+        for key in _ids
+    ], selection="multi", initial_selection=list(range(len(_ids))),
+       hidden_columns=["spot_id"] if _ids else None, show_data_types=False,
+       label="평균할 SPOT 체크 (기본: 전체)")
+    mean_spots
+    return (mean_records, mean_spots)
+
+
+@app.cell
+def _(mo):
+    mean_display = mo.ui.dropdown(
+        {"원 강도": "raw", "개별 배경 제거 후 평균": "baseline",
+         "끝점 강도 비례 맞춤 (표시 전용)": "endpoint"},
+        value="원 강도", label="평균 그림 처리",
+    )
+    mean_low_target = mo.ui.number(value=300, label="낮은 파수 끝점 목표 강도")
+    mean_high_target = mo.ui.number(value=150, label="높은 파수 끝점 목표 강도")
+    mean_edge_width = mo.ui.number(value=5, start=0, label="끝점 창 폭 (cm⁻¹; 0=한 점)")
+    mean_build = mo.ui.run_button(label="선택한 SPOT 평균 그림 만들기")
+    mo.vstack([
+        mean_display,
+        mo.accordion({"끝점 표시 정규화": mo.vstack([
+            mean_low_target, mean_high_target, mean_edge_width,
+            mo.md("파수축은 바꾸지 않습니다. 양 끝을 하나의 양의 배율로 맞출 수 없으면 중단합니다."),
+        ])}),
+        mean_build,
+    ])
+    return (mean_build, mean_display, mean_edge_width, mean_high_target, mean_low_target)
+
+
+@app.cell
+def _(data_revision, escape, mean_build, mean_display, mean_edge_width, mean_high_target,
+      mean_low_target, mean_records, mean_spots, mo, revision, spot_summary_zip,
+      summarize_spots, summary_preview_png, workflow):
+    data_revision()
+    revision()
+    _content = mo.md("SPOT과 처리 방식을 선택한 뒤 평균 그림 만들기를 누르세요.")
+    if mean_build.value and not workflow.busy:
+        try:
+            _ids = tuple(row["spot_id"] for row in mean_spots.value)
+            _baseline = workflow.draft.acquisition_profile.discovery.baseline if mean_display.value == "baseline" else None
+            _targets = (mean_low_target.value, mean_high_target.value) if mean_display.value == "endpoint" else None
+            _summary = summarize_spots(
+                mean_records, _ids, baseline=_baseline, endpoint_targets=_targets,
+                endpoint_window_cm1=mean_edge_width.value,
+            )
+            _content = mo.vstack([
+                mo.image(summary_preview_png(_summary), alt="선택 SPOT 평균과 SPOT 간 SD", width="100%"),
+                mo.download(spot_summary_zip(_summary), filename="spot-mean-review.zip",
+                            label="PNG·PDF·SVG·CSV·처리 기록 저장"),
+                mo.md("미확인 측정 메타데이터: " + ", ".join(_summary.provenance["unverified_metadata"])).style(
+                    {"overflow-wrap": "anywhere"}),
+            ])
+        except (ValueError, RuntimeError, OSError, ImportError) as _error:
+            _content = mo.callout(mo.Html(
+                '<span style="white-space: pre-wrap; overflow-wrap: anywhere">'
+                + escape(str(_error)) + "</span>"), kind="warn")
+    _content
+    return
+
+
+@app.cell
 def _(build_staged_candidate_cards, data_revision, mo, workflow):
     data_revision()
     _cards = build_staged_candidate_cards(workflow.draft) if workflow.draft else ()
@@ -210,6 +307,34 @@ def _(action_button, candidate_table, execute, merge_candidates, mo, revision, w
          "끝 (cm⁻¹)": region.bounds_cm1[1], "후보 수": len(region.candidate_ids)}
         for region in _regions
     ], selection=None, label="현재 피팅 영역", show_data_types=False)])
+    return
+
+
+@app.cell
+def _(mo):
+    fit_padding = mo.ui.number(value=200, start=0, label="선택 피크 바깥 여유 (cm⁻¹)")
+    fit_padding
+    return (fit_padding,)
+
+
+@app.cell
+def _(action_button, candidate_table, execute, fit_padding, mo, revision, workflow):
+    revision()
+    _ids = tuple(row["candidate_id"] for row in candidate_table.value)
+    _padding = float(fit_padding.value)
+    _button = action_button(
+        label="선택 피크 + 여유 범위로 global fitting 영역 준비",
+        disabled=workflow.busy or not _ids,
+        on_click=lambda _, ids=_ids, padding=_padding: execute(
+            lambda: workflow.select_padded_candidates(ids, padding),
+            "넓은 피팅 영역 선택", background=False),
+    )
+    mo.vstack([
+        _button,
+        mo.md("관측된 FWHM 구간에 여유를 더하고 측정 범위에서 자릅니다. "
+              "들어온 이웃 피크도 함께 평가합니다. ±200 cm⁻¹는 시작 제안이며 "
+              "서로 다른 범위의 AICc를 직접 순위화하지 마세요."),
+    ])
     return
 
 

@@ -2,7 +2,6 @@ from concurrent.futures import CancelledError
 from dataclasses import replace
 from hashlib import sha256
 from threading import Event
-from time import monotonic, sleep
 
 import numpy as np
 import pytest
@@ -17,10 +16,11 @@ from tests.test_explorer_staged import _candidate_set, _recommendation
 
 
 def wait_until_idle(workflow):
-    deadline = monotonic() + 20
-    while workflow.busy and monotonic() < deadline:
-        workflow.poll()
-        sleep(0.005)
+    worker = workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+        assert not worker.is_alive(), workflow.status
+    workflow.poll()
     assert not workflow.busy, workflow.status
 
 

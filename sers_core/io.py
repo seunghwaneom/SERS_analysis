@@ -224,7 +224,9 @@ def _extract_reference_wavenumber(stem: str) -> Optional[int]:
 
 
 def _extract_compound_name(stem: str) -> str:
-    cleaned = stem.replace("_", " ")
+    # Strip recognized conditions before underscores split decimal voltage tokens.
+    conditionless = _VOLTAGE_TOKEN_RE.sub(" ", _OCV_TOKEN_RE.sub(" ", stem))
+    cleaned = conditionless.replace("_", " ")
     tokens = cleaned.split()
     while tokens and tokens[0].isdigit():
         tokens.pop(0)
