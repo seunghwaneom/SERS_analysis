@@ -33,8 +33,11 @@ from sers_core.config import (
     build_analysis_plan_draft,
     build_decision_reason,
     candidate_region_bounds,
+    can_iterative_refit_region,
     can_widen_no_eligible_region,
     derive_acquisition_profile,
+    iterative_refit_region,
+    iterative_refit_request,
     resolve_analysis_plan,
     widen_no_eligible_region,
 )
@@ -641,6 +644,11 @@ def _workflow_focus_order(
         controls.select_button,
         controls.assess_button,
         *(
+            (controls.refit_button,)
+            if hasattr(controls, "refit_button")
+            else ()
+        ),
+        *(
             (controls.widen_button,)
             if hasattr(controls, "widen_button")
             else ()
@@ -666,6 +674,9 @@ def _can_accept_remaining_assessed_choices(draft: AnalysisPlanDraft) -> bool:
     for region in draft.selected_regions:
         if region.region_id in decisions:
             continue
+        request = iterative_refit_request(draft, region.region_id)
+        if isinstance(request, Mapping) and request.get("attempts"):
+            return False
         recommendation = recommendations.get(region.region_id)
         if (
             recommendation is None
@@ -902,6 +913,42 @@ class AnalysisController:
         if draft is not None and draft.recommendations:
             regions = []
             for recommendation in draft.recommendations:
+                request = iterative_refit_request(draft, recommendation.region_id)
+                attempts = (
+                    request.get("attempts")
+                    if isinstance(request, Mapping)
+                    else None
+                )
+                if isinstance(attempts, list) and attempts:
+                    attempt = attempts[-1]
+                    alternatives = attempt.get("alternatives", [])
+                    alternatives = alternatives if isinstance(alternatives, list) else []
+                    eligible_count = sum(
+                        bool(item.get("eligible"))
+                        for item in alternatives
+                        if isinstance(item, Mapping)
+                    )
+                    rounds = [
+                        matrix.get("optimization_rounds")
+                        for item in alternatives
+                        if isinstance(item, Mapping)
+                        for matrix in item.get("matrices", [])
+                        if isinstance(matrix, Mapping)
+                        and matrix.get("optimization_rounds") is not None
+                    ]
+                    reasons = tuple(dict.fromkeys(
+                        reason
+                        for item in alternatives
+                        if isinstance(item, Mapping) and not item.get("eligible")
+                        for reason in item.get("rejection_reasons", [])
+                    ))
+                    regions.append(
+                        f"{recommendation.region_id}: iterative refit "
+                        f"{attempt.get('outcome', 'unknown')}; "
+                        f"{len(alternatives)} alternatives, {eligible_count} eligible; "
+                        f"optimization rounds {','.join(map(str, rounds)) or 'unavailable'}; "
+                        f"rejected: {', '.join(reasons) or 'none'}"
+                    )
                 assessments = " | ".join(
                     (
                         f"{assessment.choice.family}/{assessment.choice.component_count}: "
@@ -968,28 +1015,37 @@ class AnalysisController:
             "built_in", "file", "workspace", "cli_override", "ui_override"
         ]
         | None = None,
+        *,
+        fitting_overrides: Mapping[str, int] | None = None,
     ) -> AnalysisPlanDraft:
         if profile_source_kind is not None:
             self.workflow.profile_source_kind = profile_source_kind
         profile = self.workflow.profile
+        previous_provenance = dict(self.workflow.draft.preprocessing_provenance)
+        fitting = dict(previous_provenance.get("fitting", ()))
+        if fitting_overrides:
+            fitting.update(fitting_overrides)
         lifecycle = (
             "needs_baseline_review"
             if profile.discovery.baseline.method == "asls"
             else "needs_discovery"
         )
+        preprocessing_provenance = staged_preprocessing_provenance(
+            profile,
+            self.workflow.profile_source_kind,
+            despike_enabled=self.workflow.despike_enabled_var.get(),
+            despike_threshold=self.workflow.despike_threshold,
+            despike_max_passes=self.workflow.despike_max_passes,
+            despike_max_width_cm1=self.workflow.despike_max_width_cm1,
+            endpoint_leveling_enabled=self.workflow.endpoint_leveling_enabled_var.get(),
+            endpoint_leveling_fraction=self.workflow.endpoint_leveling_fraction,
+        )
+        if fitting:
+            preprocessing_provenance["fitting"] = fitting
         replacement = build_analysis_plan_draft(
             lifecycle=lifecycle,
             acquisition_profile=profile,
-            preprocessing_provenance=staged_preprocessing_provenance(
-                profile,
-                self.workflow.profile_source_kind,
-                despike_enabled=self.workflow.despike_enabled_var.get(),
-                despike_threshold=self.workflow.despike_threshold,
-                despike_max_passes=self.workflow.despike_max_passes,
-                despike_max_width_cm1=self.workflow.despike_max_width_cm1,
-                endpoint_leveling_enabled=self.workflow.endpoint_leveling_enabled_var.get(),
-                endpoint_leveling_fraction=self.workflow.endpoint_leveling_fraction,
-            ),
+            preprocessing_provenance=preprocessing_provenance,
         )
         if self.workflow.spot_combination is not None:
             provenance = dict(replacement.preprocessing_provenance)
@@ -1082,6 +1138,37 @@ class AnalysisController:
             f"{previous.bounds_cm1[0]:.2f}–{previous.bounds_cm1[1]:.2f} to "
             f"{widened.bounds_cm1[0]:.2f}–{widened.bounds_cm1[1]:.2f} cm⁻¹; "
             "reassessment pending."
+        )
+        self._clear_app_outputs()
+        return replacement
+
+    def refit_active_region(self) -> AnalysisPlanDraft:
+        region_id = self.workflow.decision_region_var.get().strip()
+        if not region_id:
+            raise ValueError(
+                "Choose a region with a numerical rejection before iterative refit."
+            )
+        region = next(
+            item
+            for item in self.workflow.draft.selected_regions
+            if item.region_id == region_id
+        )
+        replacement = iterative_refit_region(self.workflow.draft, region_id)
+        self.workflow.draft = replacement
+        self.workflow.last_valid_draft = replacement
+        self.workflow.resolved_plan = None
+        self.workflow.resolved_generation = None
+        self.workflow.resolved_draft_sha256 = None
+        self.workflow.generation += 1
+        self.workflow.decision_regions_var.set(())
+        self.workflow.decision_region_var.set("")
+        self.workflow.decision_choices_var.set(())
+        self.workflow.decision_choice_var.set("")
+        self.workflow.draft_status_var.set("Draft: regions selected")
+        self.workflow.evidence_var.set(
+            f"{region_id}: iterative refit requested (same range "
+            f"{region.bounds_cm1[0]:.2f}–{region.bounds_cm1[1]:.2f} cm⁻¹, "
+            "rounds 4–6); reassessment pending."
         )
         self._clear_app_outputs()
         return replacement
@@ -1182,7 +1269,17 @@ class AnalysisController:
                 and isinstance(value, (int, float))
             ):
                 discovery_updates[optional_float] = float(value)
-        unknown = set(overrides) - region_fields - discovery_fields
+        fitting_fields = {
+            "assessment_fit_attempts",
+            "assessment_fit_maxfev",
+        }
+        fitting_updates: dict[str, int] = {}
+        for key in fitting_fields.intersection(overrides):
+            value = overrides[key]
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{key} must be a positive integer.")
+            fitting_updates[key] = value
+        unknown = set(overrides) - region_fields - discovery_fields - fitting_fields
         if unknown:
             raise ValueError(
                 f"Unknown acquisition-profile overrides: {sorted(unknown)!r}."
@@ -1216,7 +1313,7 @@ class AnalysisController:
         self.workflow.profile_display_var.set(
             f"Profile: {derived.profile_id} (ui override)"
         )
-        return self._reset_draft()
+        return self._reset_draft(fitting_overrides=fitting_updates)
 
     def select_candidate_ids(self, candidate_ids: tuple[str, ...]) -> None:
         self._require_candidate_selection_editable()
@@ -2235,9 +2332,20 @@ class SersGuiApp:
                 for item in self.state.workflow.draft.recommendations
             )
             if no_eligible:
+                region_id = self.state.workflow.decision_region_var.get().strip()
+                if can_iterative_refit_region(self.state.workflow.draft, region_id):
+                    return (
+                        f"{no_eligible} region(s) have no eligible model. Select one; "
+                        "rejection is numerical: use Iterative refit (same range)."
+                    )
+                if can_widen_no_eligible_region(self.state.workflow.draft, region_id):
+                    return (
+                        f"{no_eligible} region(s) have no eligible model. Select one; "
+                        "rejection is structural: Widen range & reassess."
+                    )
                 return (
-                    f"{no_eligible} region(s) have no eligible model. "
-                    "Select one, then use Widen range & reassess."
+                    f"{no_eligible} region(s) have no eligible model. Select one; "
+                    "neither recovery applies; review the reasons."
                 )
             return (
                 f"{unresolved} unresolved region(s). Eligible models only are shown; "
@@ -2898,6 +3006,7 @@ class SersGuiApp:
         provenance = dict(self.state.workflow.draft.preprocessing_provenance)
         despike = dict(provenance.get("despike", ()))
         leveling = dict(provenance.get("endpoint_leveling", ()))
+        fitting = dict(provenance.get("fitting", ()))
         return AnalysisConfig(
             base_dir=self._source(),
             acquisition_profile=profile,
@@ -2912,6 +3021,11 @@ class SersGuiApp:
             endpoint_leveling_enabled=bool(leveling.get("enabled", False)),
             endpoint_leveling_fraction=float(leveling.get("fraction", 0.02)),
             spectrum_normalization=str(provenance.get("normalization", "none")),
+            assessment_fit_attempts=int(fitting.get("assessment_fit_attempts", 2)),
+            assessment_fit_maxfev=int(fitting.get("assessment_fit_maxfev", 1200)),
+            assessment_fit_tolerance=float(
+                fitting.get("assessment_fit_tolerance", 1e-8)
+            ),
         )
 
     def _cancel_check(self) -> None:
@@ -3565,6 +3679,22 @@ class SersGuiApp:
             ),
         )
 
+    def refit_and_reassess(self) -> None:
+        try:
+            draft = self.controller.refit_active_region()
+            self.state.status_var.set("Iterative refit requested; reassessing models")
+            self._refresh_workflow_controls()
+            self._update_buttons()
+        except (StopIteration, ValueError) as exc:
+            messagebox.showerror("Iterative refit", str(exc))
+            self._refresh_workflow_controls()
+            self._update_buttons()
+            return
+        self._start(
+            "Iterative refit (same range, up to 6 optimization rounds)",
+            lambda: self._run_plan(draft, assessment_only=True),
+        )
+
     def widen_and_reassess(self) -> None:
         try:
             self.controller.widen_active_region()
@@ -3870,6 +4000,19 @@ class SersGuiApp:
                 and self.state.last_result.plan is not None
                 else "disabled"
             ))
+        refit_button = getattr(self.controls, "refit_button", None)
+        if refit_button is not None:
+            region_id = self.state.workflow.decision_region_var.get().strip()
+            refit_button.configure(
+                state=(
+                    "normal"
+                    if not busy
+                    and not is_uvvis
+                    and self.state.workflow.resolved_plan is None
+                    and can_iterative_refit_region(draft, region_id)
+                    else "disabled"
+                )
+            )
         widen_button = getattr(self.controls, "widen_button", None)
         if widen_button is not None:
             region_id = self.state.workflow.decision_region_var.get().strip()
@@ -4012,7 +4155,8 @@ class SersGuiApp:
             text=spec.summary
         )
         for name in (
-            "discover_button", "select_button", "assess_button", "widen_button",
+            "discover_button", "select_button", "assess_button", "refit_button",
+            "widen_button",
             "decide_button", "run_button", "export_button", "cancel_button",
             "merge_candidate_button",
         ):
@@ -4113,13 +4257,15 @@ class SersGuiApp:
             "discover": self.controls.discover_button,
             "select": self.controls.select_button,
             "assess": self.controls.assess_button,
+            "refit": getattr(self.controls, "refit_button", None),
             "widen": self.controls.widen_button,
             "decide": self.controls.decide_button,
             "run": self.controls.run_button,
             "export": self.controls.export_button,
         }
         for name, button in controls.items():
-            button.configure(state="normal" if name in enabled else "disabled")
+            if button is not None:
+                button.configure(state="normal" if name in enabled else "disabled")
         self.controls.cancel_button.configure(state="disabled")
         self.state.status_var.set(spec.status)
         self.header.status_label.configure(

@@ -21,6 +21,7 @@ from sers_core.types import (
     FinalRegionDecision,
     ModelAssessment,
     ModelChoice,
+    MatrixFitProvenance,
     PeakCandidate,
     ResolvedAnalysisPlan,
     RegionAnalysisResult,
@@ -218,7 +219,7 @@ def _desktop_cpa_absence_scenario(tmp_path: Path) -> None:
         assert not hasattr(controls, "cpa_button")
         actions = controls.export_button.master
         # When each responsive width is delivered through the real Tk event surface.
-        for width, export, cancel in ((280, (8, 0, 1), (9, 0, 1)), (500, (6, 0, 2), (7, 0, 2)), (900, (4, 0, 1), (4, 1, 1))):
+        for width, export, cancel in ((280, (9, 0, 1), (10, 0, 1)), (500, (6, 0, 2), (7, 0, 2)), (900, (4, 1, 1), (4, 2, 1))):
             actions.event_generate("<Configure>", width=width)
             # Then export and cancel retain their distinct responsive positions.
             for button, expected in ((controls.export_button, export), (controls.cancel_button, cancel)):
@@ -386,6 +387,40 @@ def _unresolved_assessed_draft(scenario: str):
     )
 
 
+def _numerically_recoverable_draft():
+    draft = _unresolved_assessed_draft("no_eligible_model")
+    recommendation = draft.recommendations[0]
+    assessment = replace(
+        recommendation.assessments[0],
+        rejection_reasons=("matrix_fit_failed", "multi_start_no_common_basin"),
+        fit_status="fit_failed",
+        matrix_fit_provenance=(MatrixFitProvenance(
+            matrix_id="1" * 64,
+            matrix_input_sha256="2" * 64,
+            assessment_input_sha256="a" * 64,
+            choice_id="pseudo_voigt_1",
+            fit_status="fit_failed",
+            decision_status="no_eligible_model",
+            objective_row_ids=(),
+            center_covariance=None,
+            covariance_method=None,
+            covariance_source=None,
+            used_all_active_native_points=True,
+        ),),
+    )
+    return build_analysis_plan_draft(
+        lifecycle="assessed",
+        acquisition_profile=draft.acquisition_profile,
+        candidates=draft.candidates,
+        selected_regions=draft.selected_regions,
+        recommendations=(replace(
+            recommendation,
+            assessments=(assessment, *recommendation.assessments[1:]),
+        ),),
+        preprocessing_provenance=draft.preprocessing_provenance,
+    )
+
+
 def test_basic_state_uses_visible_built_in_profile_without_scalar_controls() -> None:
     root = tk.Tcl()
     state = create_gui_state(root, "D:/data")  # type: ignore[arg-type]
@@ -526,6 +561,7 @@ def test_workflow_focus_order_matches_the_analysis_task_sequence() -> None:
         discover_button="discover",
         select_button="confirm",
         assess_button="assess",
+        refit_button="iterative-refit",
         widen_button="widen-reassess",
         decide_button="save-decision",
         run_button="run",
@@ -550,6 +586,7 @@ def test_workflow_focus_order_matches_the_analysis_task_sequence() -> None:
         "discover",
         "confirm",
         "assess",
+        "iterative-refit",
         "widen-reassess",
         "save-decision",
         "run",
@@ -1127,6 +1164,141 @@ def test_tk_widen_and_reassess_expands_range_and_runs_one_assessment(monkeypatch
     assert widened.selected_regions[0].bounds_cm1 == (2205.0, 2255.0)
     assert widened.recommendations == ()
     assert widened.partial_decisions == ()
+
+
+def test_tk_iterative_refit_control_and_handler_keep_bounds_and_decisions_unresolved(
+    monkeypatch,
+) -> None:
+    class Button:
+        def __init__(self) -> None:
+            self.state = ""
+
+        def configure(self, **options) -> None:
+            self.__dict__.update(options)
+
+    root = tk.Tcl()
+    state = create_gui_state(root, "D:/data")
+    state.workflow.draft = _unresolved_assessed_draft("no_eligible_model")
+    app = object.__new__(SersGuiApp)
+    app.state = state
+    app.controller = AnalysisController(app)
+    app.controller.sync_decision_controls()
+    app.controls = SimpleNamespace(
+        discover_button=Button(), select_button=Button(), assess_button=Button(),
+        refit_button=Button(), widen_button=Button(), decide_button=Button(),
+        run_button=Button(), export_button=Button(), cancel_button=Button(),
+    )
+    app._refresh_workflow_controls = lambda: None
+    calls: list[tuple[object, bool]] = []
+    app._run_plan = lambda plan, *, assessment_only=False: calls.append(
+        (plan, assessment_only)
+    )
+    app._start = lambda _label, operation: operation()
+    monkeypatch.setattr(app_module.messagebox, "showerror", pytest.fail)
+
+    app._update_buttons()
+    assert app.controls.refit_button.state == "disabled"
+
+    state.workflow.draft = _numerically_recoverable_draft()
+    app.controller.sync_decision_controls()
+    app._update_buttons()
+    assert app.controls.refit_button.state == "normal"
+    original_bounds = state.workflow.draft.selected_regions[0].bounds_cm1
+    app.refit_and_reassess()
+
+    assert len(calls) == 1
+    requested, assessment_only = calls[0]
+    assert assessment_only is True
+    assert requested is state.workflow.draft
+    assert requested.lifecycle == "regions_selected"
+    assert requested.selected_regions[0].bounds_cm1 == original_bounds
+    assert requested.recommendations == ()
+    assert requested.partial_decisions == ()
+    assert state.workflow.resolved_plan is None
+    assert state.workflow.last_valid_draft is requested
+    assert app.controls.refit_button.state == "disabled"
+    assert app.controls.run_button.state == "disabled"
+
+
+def test_tk_recovered_refit_requires_explicit_saved_decision_before_final() -> None:
+    requested = app_module.iterative_refit_region(
+        _numerically_recoverable_draft(), "region-1"
+    )
+    provenance = analysis_plan_to_dict(requested)["preprocessing_provenance"]
+    request = provenance["iterative_refit"]["regions"]["region-1"][0]
+    request["attempts"].append({
+        "attempt": 1,
+        "assessment_input_sha256": "b" * 64,
+        "status": "recommended",
+        "outcome": "recovered",
+        "alternatives": [],
+    })
+    recommended = _assessed_draft()
+    recovered = build_analysis_plan_draft(
+        lifecycle="assessed",
+        acquisition_profile=requested.acquisition_profile,
+        candidates=requested.candidates,
+        selected_regions=requested.selected_regions,
+        recommendations=recommended.recommendations,
+        preprocessing_provenance=provenance,
+    )
+    state = create_gui_state(tk.Tcl(), "D:/data")
+    state.workflow.draft = recovered
+    controller = AnalysisController(SimpleNamespace(state=state))
+    controller.sync_decision_controls()
+
+    assert not app_module._can_accept_remaining_assessed_choices(recovered)
+    assert not controller.can_run
+    controller.save_decision()
+    controller.promote()
+    assert controller.can_run
+
+
+@pytest.mark.parametrize("field", ["assessment_fit_attempts", "assessment_fit_maxfev"])
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, False, "2"])
+def test_tk_screening_budget_overrides_require_positive_json_integers(field, value) -> None:
+    state = create_gui_state(tk.Tcl(), "D:/data")
+    controller = AnalysisController(SimpleNamespace(state=state))
+
+    with pytest.raises(ValueError, match="positive integer"):
+        controller.apply_advanced_overrides({field: value})
+
+
+def test_tk_screening_budget_round_trips_through_reset_and_config() -> None:
+    state = create_gui_state(tk.Tcl(), "D:/data")
+    state.base_dir_var.set("D:/data")
+    app = object.__new__(SersGuiApp)
+    app.state = state
+    app.controller = AnalysisController(app)
+
+    draft = app.controller.apply_advanced_overrides({
+        "assessment_fit_attempts": 1,
+        "assessment_fit_maxfev": 7,
+    })
+    fitting = dict(dict(draft.preprocessing_provenance)["fitting"])
+    assert fitting["assessment_fit_attempts"] == 1
+    assert fitting["assessment_fit_maxfev"] == 7
+    config = app._config()
+    assert config.assessment_fit_attempts == 1
+    assert config.assessment_fit_maxfev == 7
+
+    recoverable = _numerically_recoverable_draft()
+    state.workflow.draft = build_analysis_plan_draft(
+        lifecycle=recoverable.lifecycle,
+        acquisition_profile=recoverable.acquisition_profile,
+        candidates=recoverable.candidates,
+        selected_regions=recoverable.selected_regions,
+        recommendations=recoverable.recommendations,
+        preprocessing_provenance=dict(draft.preprocessing_provenance),
+    )
+    state.workflow.draft = app_module.iterative_refit_region(
+        state.workflow.draft, "region-1"
+    )
+    assert "iterative_refit" in dict(state.workflow.draft.preprocessing_provenance)
+
+    reset = app.controller.invalidate_for_source_change("D:/other")
+    assert dict(dict(reset.preprocessing_provenance)["fitting"]) == fitting
+    assert "iterative_refit" not in dict(reset.preprocessing_provenance)
 
 
 def test_tk_save_decision_handler_accepts_ambiguous_checked_choice_without_reason(

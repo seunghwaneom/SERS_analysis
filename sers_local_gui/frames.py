@@ -122,6 +122,7 @@ class ControlsWidgets:
     discover_button: ttk.Button
     select_button: ttk.Button
     assess_button: ttk.Button
+    refit_button: ttk.Button
     widen_button: ttk.Button
     decide_button: ttk.Button
     run_button: ttk.Button
@@ -1240,6 +1241,7 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
         ("1  Discover spectra", handlers.discover),
         ("2  Confirm regions", handlers.select_regions),
         ("3  Assess global models", handlers.assess),
+        ("Iterative refit (same range)", handlers.refit_and_reassess),
         ("Widen range & reassess", handlers.widen_and_reassess),
         ("4  Save decision", handlers.save_decision),
         ("5  Run final analysis", handlers.run_final),
@@ -1279,7 +1281,7 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
             button.grid_forget()
         if column_count in {1, 2}:
             if column_count == 1:
-                positions = tuple((2 + index, 0, 1) for index in range(8))
+                positions = tuple((2 + index, 0, 1) for index in range(9))
             else:
                 positions = (
                     (2, 0, 1),
@@ -1287,7 +1289,8 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
                     (3, 0, 2),
                     (4, 0, 1),
                     (4, 1, 1),
-                    (5, 0, 2),
+                    (5, 0, 1),
+                    (5, 1, 1),
                     (6, 0, 2),
                     (7, 0, 2),
                 )
@@ -1365,10 +1368,11 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
         discover_button=buttons[0],
         select_button=buttons[1],
         assess_button=buttons[2],
-        widen_button=buttons[3],
-        decide_button=buttons[4],
-        run_button=buttons[5],
-        export_button=buttons[6],
+        refit_button=buttons[3],
+        widen_button=buttons[4],
+        decide_button=buttons[5],
+        run_button=buttons[6],
+        export_button=buttons[7],
         cancel_button=cancel_button,
         advanced_frame=advanced_frame,
         advanced_apply_button=advanced_apply_button,

@@ -73,6 +73,24 @@ Inspect residuals and compare reasonable padding and baseline choices. AIC or
 AICc should not directly rank fits using different observation domains.
 Automatic window-sensitivity sweeps are not part of this feature.
 
+## Same-range iterative refit
+
+A region whose alternatives were all excluded for numerical reasons can be
+reassessed once over the identical range and candidate set, with the
+optimization budget raised from the default 3 rounds to 6. Automatic assessment
+keeps the default 3. Thresholds, model families, bounds, native arrays,
+normalization and baseline choice do not change during the retry, competing
+minima from earlier rounds are retained, and no model is accepted for you: the
+explicit confirmation and final-analysis steps are unchanged.
+
+Structural exclusions such as saturation, prominence, width, separation or
+identity ambiguity keep the action unavailable under this conservative retry
+policy. Each attempt records its status, per-choice rejection reasons and
+per-matrix round history, then reports `recovered`, `exhausted` or
+`unrecoverable`. Recovery raises optimizer effort only. It is not a new
+acceptance criterion and does not widen the validated support envelope. See
+`docs/ITERATIVE_FIT_RECOVERY.md`.
+
 ## Interfaces and exports
 
 - **marimo:** load the source, select the acquisition folder under the SPOT
@@ -82,6 +100,10 @@ Automatic window-sensitivity sweeps are not part of this feature.
   contributors and processing, then build and save the mean.
 - Both interfaces expose an adjustable padded-region action. Summary
   contributor choices and normalization do not change fit inputs.
+- Both interfaces expose the same-range iterative refit for eligible regions
+  (Tk **Iterative refit (same range)**, marimo **반복 피팅 · {region_id}**).
+  marimo downloads the audit as JSON; Tk retains it in recovery and plan/report
+  provenance.
 
 The summary bundle contains a 600 dpi PNG, vector PDF and SVG, a CSV of the
 displayed means and SD values, and JSON processing/source/selection provenance.

@@ -1,6 +1,8 @@
 from concurrent.futures import CancelledError
+import ast
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from threading import Event
 
 import numpy as np
@@ -13,6 +15,64 @@ from sers_core.models import pseudo_voigt
 from sers_core.reporting import load_report_manifest
 from sers_core.types import ModelChoice
 from tests.test_explorer_staged import _candidate_set, _recommendation
+
+
+NOTEBOOK = Path(__file__).resolve().parents[1] / "SERS data analysis marimo.py"
+
+
+def test_notebook_wires_iterative_refit_budget_action_and_audit_serializer():
+    tree = ast.parse(NOTEBOOK.read_text(encoding="utf-8"), filename=str(NOTEBOOK))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    batch_mappings = [
+        node.args[1]
+        for node in calls
+        if isinstance(node.func, ast.Attribute)
+        and node.func.attr == "batch"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Dict)
+    ]
+    fields = {
+        key.value: value
+        for mapping in batch_mappings
+        for key, value in zip(mapping.keys, mapping.values)
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    }
+    for key, default in (
+        ("assessment_fit_attempts", 2),
+        ("assessment_fit_maxfev", 1200),
+    ):
+        widget = fields[key]
+        assert isinstance(widget, ast.Call)
+        assert isinstance(widget.func, ast.Attribute) and widget.func.attr == "number"
+        values = {item.arg: item.value for item in widget.keywords}
+        assert isinstance(values["value"], ast.Constant)
+        assert values["value"].value == default
+
+    configure = next(
+        node for node in calls
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "configure"
+    )
+    assert any(item.arg is None and isinstance(item.value, ast.Name)
+               and item.value.id == "settings" for item in configure.keywords)
+
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    attributes = {
+        node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+    }
+    assert "can_iterative_refit_region" in names
+    assert "analysis_plan_to_dict" in names
+    assert "refit_region" in attributes
+    assert "download" in attributes
+
+    refit_line = min(
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == "refit_region"
+    )
+    widen_line = min(
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == "widen_region"
+    )
+    assert refit_line < widen_line
 
 
 def wait_until_idle(workflow):

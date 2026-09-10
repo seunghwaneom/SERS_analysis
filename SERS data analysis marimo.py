@@ -7,13 +7,18 @@ app = marimo.App(width="full", app_title="SERS · marimo")
 @app.cell
 def _():
     import atexit
+    import json
     import os
     from html import escape
     from pathlib import Path
 
     import marimo as mo
 
-    from sers_core.config import can_accept_recommended_decisions, can_widen_no_eligible_region
+    from sers_core.config import (
+        can_accept_recommended_decisions,
+        can_iterative_refit_region,
+        can_widen_no_eligible_region,
+    )
     from sers_core.explorer_redesign import (
         build_staged_candidate_cards,
         build_staged_decision_cards,
@@ -23,6 +28,7 @@ def _():
     from sers_core.gallery_rendering import AnalysisGalleryRegistry, GallerySelection, GALLERY_CATEGORIES
     from sers_core.marimo_workflow import MarimoWorkflow
     from sers_core.marimo_views import raw_preview, gallery_preview
+    from sers_core.scenarios import analysis_plan_to_dict
     from sers_core.spot_combination import spot_record_id
     from sers_core.spot_summary import summary_cohort_id, summarize_spots, spot_summary_zip
     from sers_core.spot_summary_ui import summary_preview_png
@@ -61,12 +67,60 @@ def _():
             set_notice(str(error))
         sync_revision()
 
+    def iterative_refit_audit(draft):
+        if draft is None:
+            return None
+        payload = analysis_plan_to_dict(draft)
+        iterative = payload.get("preprocessing_provenance", {}).get("iterative_refit")
+        regions = iterative.get("regions", {}) if isinstance(iterative, dict) else {}
+        completed = {
+            region_id: requests
+            for region_id, requests in regions.items()
+            if any(request.get("attempts") for request in requests)
+        }
+        if not completed:
+            return None
+        return {
+            "schema": "sers-marimo-iterative-refit-audit/v1",
+            "analysis_plan_draft": payload,
+        }
+
+    def iterative_refit_summary(audit):
+        provenance = audit["analysis_plan_draft"]["preprocessing_provenance"]
+        regions = provenance["iterative_refit"]["regions"]
+        summaries = []
+        for region_id, requests in regions.items():
+            attempts = [attempt for request in requests for attempt in request.get("attempts", [])]
+            if not attempts:
+                continue
+            latest = attempts[-1]
+            matrices = [
+                matrix
+                for alternative in latest.get("alternatives", [])
+                for matrix in alternative.get("matrices", [])
+            ]
+            rounds = [matrix.get("optimization_rounds") for matrix in matrices
+                      if matrix.get("optimization_rounds") is not None]
+            terminations = sorted({str(matrix.get("optimization_termination"))
+                                   for matrix in matrices})
+            round_text = f"최대 {max(rounds)}라운드" if rounds else "라운드 기록 없음"
+            summaries.append(
+                f"{region_id}: 결과 {latest.get('outcome')} · 상태 {latest.get('status')} · "
+                f"{round_text} · 종료 {', '.join(terminations)}"
+            )
+        return "\n".join(summaries)
+
+    def iterative_refit_audit_json(audit):
+        return json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
     return (
         AnalysisGalleryRegistry, GALLERY_CATEGORIES, GallerySelection,
         build_staged_assessment_cards, build_staged_assessment_table_html,
         build_staged_candidate_cards, build_staged_decision_cards,
-        can_accept_recommended_decisions, can_widen_no_eligible_region,
-        action_button, escape, execute, gallery_preview, mo, notice, os, project, raw_preview,
+        can_accept_recommended_decisions, can_iterative_refit_region,
+        can_widen_no_eligible_region, action_button, escape, execute, gallery_preview,
+        iterative_refit_audit, iterative_refit_audit_json, iterative_refit_summary,
+        mo, notice, os, project, raw_preview,
         data_revision, revision, sync_revision, workflow,
         spot_record_id, summary_cohort_id, summarize_spots, spot_summary_zip, summary_preview_png,
     )
@@ -124,7 +178,11 @@ def _(mo, os, project):
 
 {baseline}
 
-{endpoint_leveling}"""), {
+{endpoint_leveling}
+
+{assessment_fit_attempts}
+
+{assessment_fit_maxfev}"""), {
         "source": mo.ui.text(value=os.environ.get("SERS_DATA_ROOT", str(project / "Data")),
                              label="ASC 파일 또는 폴더 경로", full_width=True),
         "low": mo.ui.number(value=2200, label="탐색 시작 (cm⁻¹)"),
@@ -133,6 +191,10 @@ def _(mo, os, project):
                                    value="arPLS (기본)", label="배경 보정"),
         "endpoint_leveling": mo.ui.checkbox(
             value=False, label="끝점 기반 선형 기울기 제거 (선택사항 · 강도 정규화 아님)"),
+        "assessment_fit_attempts": mo.ui.number(
+            value=2, start=1, step=1, label="선별 시작점 수"),
+        "assessment_fit_maxfev": mo.ui.number(
+            value=1200, start=1, step=1, label="선별 평가 한도"),
     }).form(submit_button_label="설정 적용", show_clear_button=False)
     mo.vstack([mo.md("## 1 · 자료와 분석 범위"), source_form])
     return (source_form,)
@@ -374,7 +436,9 @@ def _(action_button, execute, mo, revision, workflow):
 @app.cell
 def _(action_button, build_staged_assessment_cards, build_staged_assessment_table_html,
       build_staged_decision_cards, can_accept_recommended_decisions,
-      can_widen_no_eligible_region, execute, mo, revision, workflow):
+      can_iterative_refit_region, can_widen_no_eligible_region, execute,
+      iterative_refit_audit, iterative_refit_audit_json, iterative_refit_summary,
+      mo, revision, workflow):
     revision()
     _draft = workflow.draft
     _decisions = build_staged_decision_cards(_draft) if _draft else ()
@@ -399,10 +463,27 @@ def _(action_button, build_staged_assessment_cards, build_staged_assessment_tabl
             _control,
             action_button(label=f"모델 확정 · {_card.region_id}", on_click=_save,
                          disabled=workflow.busy or not _choices),
+            action_button(label=f"반복 피팅 · {_card.region_id}",
+                         disabled=workflow.busy or not can_iterative_refit_region(_draft, _card.region_id),
+                         on_click=lambda _, region_id=_card.region_id: execute(
+                             lambda: workflow.refit_region(region_id), "반복 피팅")),
             action_button(label=f"범위 확장 후 재평가 · {_card.region_id}",
                          disabled=workflow.busy or not can_widen_no_eligible_region(_draft, _card.region_id),
                          on_click=lambda _, region_id=_card.region_id: execute(lambda: workflow.widen_region(region_id), "범위 확장 · 재평가")),
         ], wrap=True))
+    _audit = iterative_refit_audit(_draft)
+    if _audit is not None:
+        _audit_json = iterative_refit_audit_json(_audit)
+        _parts.append(mo.callout(mo.plain_text(iterative_refit_summary(_audit)), kind="info"))
+        _parts.append(mo.accordion({
+            "반복 피팅 전체 이력": mo.plain_text(_audit_json.decode("utf-8")),
+        }))
+        _parts.append(mo.download(
+            _audit_json,
+            filename="sers-iterative-refit-audit.json",
+            mimetype="application/json",
+            label="반복 피팅 이력 JSON 저장",
+        ))
     _parts.append(action_button(label="권장 모델 모두 수락", disabled=workflow.busy or _draft is None or not can_accept_recommended_decisions(_draft),
                               on_click=lambda _: execute(workflow.accept_recommendations, "권장 모델 수락", background=False)))
     mo.vstack(_parts)
