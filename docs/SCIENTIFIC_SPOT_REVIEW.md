@@ -75,7 +75,7 @@ Automatic window-sensitivity sweeps are not part of this feature.
 
 ## Same-range iterative refit
 
-A region whose alternatives were all excluded for numerical reasons can be
+A region with no eligible alternative and at least one numerical failure can be
 reassessed once over the identical range and candidate set, with the
 optimization budget raised from the default 3 rounds to 6. Automatic assessment
 keeps the default 3. Thresholds, model families, bounds, native arrays,
@@ -83,9 +83,12 @@ normalization and baseline choice do not change during the retry, competing
 minima from earlier rounds are retained, and no model is accepted for you: the
 explicit confirmation and final-analysis steps are unchanged.
 
-Structural exclusions such as saturation, prominence, width, separation or
-identity ambiguity keep the action unavailable under this conservative retry
-policy. Each attempt records its status, per-choice rejection reasons and
+Saturation and missing acquisition information keep the action unavailable.
+Numerical instability may coexist with width, prominence, separation, bound,
+identity or covariance failures; those flags do not veto retry, but their
+original eligibility gates remain mandatory. Quality-only exclusions without
+numerical failure remain outside this policy. Each attempt records its status,
+per-choice rejection reasons and
 per-matrix round history, then reports `recovered`, `exhausted` or
 `unrecoverable`. Recovery raises optimizer effort only. It is not a new
 acceptance criterion and does not widen the validated support envelope. See

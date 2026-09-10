@@ -41,16 +41,21 @@ must hold:
 - at least one assessment is numerically recoverable;
 - no completed attempt already exists for this exact bounds/candidate scope.
 
-"Numerically recoverable" (`is_numerically_recoverable`) means the rejection
-reasons fall inside the frozen numerical set: `multi_start_no_common_basin`,
+"Numerically recoverable" (`is_numerically_recoverable`) includes
+`multi_start_no_common_basin`,
 `multi_start_excess_center_spread`, `multi_start_excess_fwhm_spread`,
 `matrix_fit_failed`. Undefined downstream metrics (`chi_square_undefined`,
 `aicc_undefined`, `nonfinite_information_criterion`,
-`ill_conditioned_covariance`) count only when `fit_status == "fit_failed"`.
+`ill_conditioned_covariance`) are also allowed when `fit_status == "fit_failed"`.
 
-Saturation, prominence, bound or width violations, peak separation, active
-bounds, identity ambiguity and integrity errors are outside this retry policy.
-Inspect the acquisition, model and region before choosing another action.
+When an optimizer failure coexists with width, prominence, separation, center or
+active-bound, identity or covariance failures, those fitted-parameter flags do
+not veto the numerical retry. Every such flag still blocks eligibility until
+the resulting fit passes its original gate. A quality-only rejection with no
+numerical failure does not gain retry permission.
+
+Saturation, missing acquisition information, integrity errors and unknown
+rejection reasons remain outside this policy, even alongside optimizer failures.
 Widening is not a general remedy for saturation or missing information.
 
 Recovery runs once per scope. After a completed attempt the button stays

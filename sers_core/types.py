@@ -1104,6 +1104,18 @@ def is_numerically_recoverable(assessment: ModelAssessment) -> bool:
     if not assessment.matrix_fit_provenance or not reasons:
         return False
     allowed = NUMERICAL_RECOVERY_REASONS
+    if reasons & NUMERICAL_RECOVERY_REASONS:
+        # Unstable fits can also violate parameter-quality gates. Retrying does
+        # not waive those gates; they must still pass on the resulting fit.
+        allowed = allowed | {
+            "width_out_of_bounds",
+            "insufficient_component_separation",
+            "below_minimum_prominence",
+            "center_at_or_outside_bound",
+            "active_parameter_bound",
+            "component_identity_ambiguous",
+            "ill_conditioned_covariance",
+        }
     if assessment.fit_status == "fit_failed":
         allowed = allowed | FAILED_FIT_DOWNSTREAM_REASONS
     return reasons <= allowed
