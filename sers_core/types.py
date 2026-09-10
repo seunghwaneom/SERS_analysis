@@ -1044,6 +1044,24 @@ class GalleryBuildResult:
         object.__setattr__(self, "omissions", omissions)
 
 
+NUMERICAL_RECOVERY_REASONS = frozenset(
+    {
+        "multi_start_no_common_basin",
+        "multi_start_excess_center_spread",
+        "multi_start_excess_fwhm_spread",
+        "matrix_fit_failed",
+    }
+)
+FAILED_FIT_DOWNSTREAM_REASONS = frozenset(
+    {
+        "chi_square_undefined",
+        "aicc_undefined",
+        "nonfinite_information_criterion",
+        "ill_conditioned_covariance",
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ModelAssessment:
     choice: ModelChoice
@@ -1078,6 +1096,17 @@ class ModelAssessment:
         object.__setattr__(self, "matrix_fit_provenance", matrix_fit_provenance)
         if self.fit_status is not None:
             _require_literal("fit_status", self.fit_status, get_args(FitStatus))
+
+
+def is_numerically_recoverable(assessment: ModelAssessment) -> bool:
+    """Return whether more unchanged optimizer rounds can address a rejection."""
+    reasons = frozenset(assessment.rejection_reasons)
+    if not assessment.matrix_fit_provenance or not reasons:
+        return False
+    allowed = NUMERICAL_RECOVERY_REASONS
+    if assessment.fit_status == "fit_failed":
+        allowed = allowed | FAILED_FIT_DOWNSTREAM_REASONS
+    return reasons <= allowed
 
 
 @dataclass(frozen=True, slots=True)

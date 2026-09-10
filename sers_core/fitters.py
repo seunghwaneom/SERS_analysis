@@ -55,6 +55,7 @@ from .types import (
     VoltageMatrixRow,
     VoltageSetMatrix,
     freeze_json_mapping,
+    is_numerically_recoverable,
 )
 
 
@@ -178,6 +179,7 @@ GLOBAL_VOLTAGE_LSMR_TOLERANCE = 1e-12
 GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT = 48
 GLOBAL_VOLTAGE_COMMON_BASIN_DELTA_CHI2 = 1.0
 GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS = 3
+GLOBAL_VOLTAGE_RECOVERY_MAX_ROUNDS = 6
 
 
 def _canonical_voltage_path(value: str | Path) -> str:
@@ -276,6 +278,7 @@ def _region_assessment_input_digest(
     fit_attempts: int,
     fit_tolerance: float,
     fit_maxfev: int,
+    assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
 ) -> str:
     selected_candidate_ids = list(region.candidate_ids)
     _, choices, _ = assessment_policy_for_selected_peaks(region)
@@ -333,7 +336,7 @@ def _region_assessment_input_digest(
             "same_grid_warm_reuse_policy": "finite_final_gradient/v1",
             "warm_start_continuation_policy": "finite_budget_limited_iterate/v1",
             "assessment_reoptimization_policy": "scientific_gates_retained_independent_starts/v2",
-            "assessment_max_rounds": GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+            "assessment_max_rounds": assessment_max_rounds,
             "round_total_start_count": "requested_attempt_count_times_round",
             "round_max_nfev": "requested_max_nfev_times_round",
             "round_continuation_policy": "best_finite_native_iterate_per_independent_start/v1",
@@ -361,6 +364,7 @@ def build_region_assessment_scope(
     fit_attempts: int,
     fit_tolerance: float,
     fit_maxfev: int,
+    assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
 ) -> tuple[tuple[VoltageSetMatrix, ...], tuple[VoltageSetMatrix, ...], str]:
     matrices = build_voltage_matrices(region, inputs, records_by_id)
     assessment_input_sha256 = _region_assessment_input_digest(
@@ -372,6 +376,7 @@ def build_region_assessment_scope(
         fit_attempts=fit_attempts,
         fit_tolerance=fit_tolerance,
         fit_maxfev=fit_maxfev,
+        assessment_max_rounds=assessment_max_rounds,
     )
     eligible = tuple(
         matrix for matrix in matrices if matrix.status == "global_eligible"
@@ -1878,17 +1883,27 @@ class StagedRegionFitter:
         fit_maxfev: int = 6000,
         fit_tolerance: float = 1e-12,
         random_seed: int = 0,
+        assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     ) -> None:
         if fit_attempts <= 0 or fit_maxfev <= 0:
             raise ValueError("fit_attempts and fit_maxfev must be positive.")
         if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
             raise ValueError("fit_tolerance must be finite and positive.")
+        if (
+            type(assessment_max_rounds) is not int
+            or not 1 <= assessment_max_rounds <= GLOBAL_VOLTAGE_RECOVERY_MAX_ROUNDS
+        ):
+            raise ValueError(
+                "assessment_max_rounds must be an integer between 1 and "
+                f"{GLOBAL_VOLTAGE_RECOVERY_MAX_ROUNDS}."
+            )
         self.region = region
         self.profile = profile
         self.fit_attempts = int(fit_attempts)
         self.fit_maxfev = int(fit_maxfev)
         self.fit_tolerance = float(fit_tolerance)
         self.random_seed = int(random_seed)
+        self.assessment_max_rounds = assessment_max_rounds
         self._voltage_jacobian_mode = "analytic"
         self.last_voltage_matrices: tuple[VoltageSetMatrix, ...] = ()
         self.last_matrix_fit_provenance: tuple[MatrixFitProvenance, ...] = ()
@@ -2063,6 +2078,7 @@ class StagedRegionFitter:
             fit_attempts=self.fit_attempts,
             fit_tolerance=self.fit_tolerance,
             fit_maxfev=self.fit_maxfev,
+            assessment_max_rounds=self.assessment_max_rounds,
         )
         choice_id = f"{choice.family}_{choice.component_count}"
         selected_choice_id = choice_id
@@ -2093,7 +2109,8 @@ class StagedRegionFitter:
         )
         indices = _validated_voltage_matrix_input_indices(matrix, self.region, inputs)
         optimization_state = _VoltageOptimizationState()
-        for round_number in range(1, GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS + 1):
+        optimization_round_history: list[dict[str, object]] = []
+        for round_number in range(1, self.assessment_max_rounds + 1):
             if cancel_check is not None:
                 cancel_check()
             optimization_state.round_number = round_number
@@ -2117,13 +2134,49 @@ class StagedRegionFitter:
                 ((matrix, fitted, provenance, diagnostics),),
             )
             diagnostics["optimization_rounds"] = round_number
-            diagnostics["optimization_termination"] = (
-                "eligible" if assessment.eligible else "round_limit"
-            )
             diagnostics["optimization_rejection_reasons"] = assessment.rejection_reasons
+            optimization_round_history.append(
+                {
+                    "round": round_number,
+                    "successful_full_grid_attempt_count": int(
+                        diagnostics.get("successful_full_grid_attempt_count", 0)
+                    ),
+                    "common_basin_start_count": int(
+                        diagnostics.get("common_basin_start_count", 0)
+                    ),
+                    "winning_full_grid_chi2": (
+                        float(diagnostics["winning_full_grid_chi2"])
+                        if diagnostics.get("winning_full_grid_chi2") is not None
+                        else None
+                    ),
+                    "best_finite_full_grid_chi2": (
+                        float(diagnostics["best_finite_full_grid_chi2"])
+                        if diagnostics.get("best_finite_full_grid_chi2") is not None
+                        else None
+                    ),
+                    "stronger_unconverged_start": bool(
+                        diagnostics.get("stronger_unconverged_start", False)
+                    ),
+                    "fit_status": assessment.fit_status,
+                    "eligible": bool(assessment.eligible),
+                    "rejection_reasons": list(assessment.rejection_reasons),
+                }
+            )
+            diagnostics["optimization_round_history"] = optimization_round_history
+            if assessment.eligible:
+                termination = "eligible"
+            elif (
+                round_number >= GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS
+                and round_number < self.assessment_max_rounds
+                and not is_numerically_recoverable(assessment)
+            ):
+                termination = "unrecoverable"
+            else:
+                termination = "round_limit"
+            diagnostics["optimization_termination"] = termination
             if cancel_check is not None:
                 cancel_check()
-            if assessment.eligible:
+            if termination != "round_limit" or round_number == self.assessment_max_rounds:
                 break
         return fitted, provenance
 
@@ -4148,12 +4201,14 @@ def assess_region_models(
     records_by_id: Mapping[str, SpectralRecord] | None = None,
     cancel_check: CancelCheck | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+    optimization_audit: dict[str, dict[str, dict[str, object]]] | None = None,
 ) -> ComponentRecommendation:
     """Compare both families for counts 1..N in the selected candidate pool.
 
-    With ``records_by_id``, each voltage matrix uses at most
-    ``GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS`` scientific-gated optimization
-    rounds. Native inputs, eligibility thresholds, and accumulated competitive
+    With ``records_by_id``, each voltage matrix uses at most the configured
+    ``assessment_max_rounds`` scientific-gated optimization rounds. Native
+    inputs, eligibility thresholds, and accumulated competitive
     minima remain unchanged by retrying. Every requested model is compared;
     the first eligible model is not automatically the recommendation.
     An explicit legacy count restricts this search to that count.
@@ -4182,6 +4237,7 @@ def assess_region_models(
         fit_maxfev=fit_maxfev,
         fit_tolerance=fit_tolerance,
         random_seed=random_seed,
+        assessment_max_rounds=assessment_max_rounds,
     )
     assessments: list[ModelAssessment] = []
     identity_ambiguous = False
@@ -4205,6 +4261,7 @@ def assess_region_models(
                 fit_attempts=fit_attempts,
                 fit_tolerance=fit_tolerance,
                 fit_maxfev=fit_maxfev,
+                assessment_max_rounds=assessment_max_rounds,
             )
         )
         pooled_assessments: list[ModelAssessment] = []
@@ -4213,6 +4270,12 @@ def assess_region_models(
             matrix.status == "input_integrity_error" for matrix in matrices
         )
         for choice in choices:
+            choice_id = f"{choice.family}_{choice.component_count}"
+            choice_audit = (
+                optimization_audit.setdefault(choice_id, {})
+                if optimization_audit is not None
+                else None
+            )
             matrix_runs: list[
                 tuple[
                     VoltageSetMatrix,
@@ -4236,6 +4299,19 @@ def assess_region_models(
                         diagnostics = dict(
                             getattr(fitter, "_last_voltage_fit_diagnostics", {})
                         )
+                        if choice_audit is not None:
+                            choice_audit[matrix.matrix_id] = {
+                                "fit_status": provenance.fit_status,
+                                "optimization_rounds": diagnostics.get(
+                                    "optimization_rounds"
+                                ),
+                                "optimization_termination": diagnostics.get(
+                                    "optimization_termination"
+                                ),
+                                "optimization_round_history": diagnostics.get(
+                                    "optimization_round_history", []
+                                ),
+                            }
                     except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
                         results = ()
                         provenance = MatrixFitProvenance(
@@ -4259,6 +4335,8 @@ def assess_region_models(
                         diagnostics = {
                             "fit_exception": f"{type(exc).__name__}: {exc}"
                         }
+                        if choice_audit is not None:
+                            choice_audit[matrix.matrix_id] = dict(diagnostics)
                     matrix_runs.append(
                         (
                             matrix,
