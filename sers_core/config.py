@@ -29,6 +29,7 @@ from .types import (
     canonical_sha256,
     freeze_json_mapping,
     _is_frozen_json_mapping,
+    is_numerically_recoverable,
 )
 
 
@@ -1006,6 +1007,148 @@ def _widened_no_eligible_region_bounds(
     if widened_low < domain_low or widened_high > domain_high:
         return None
     return widened_low, widened_high
+
+
+def _iterative_refit_requests(
+    provenance: FrozenJsonMap | Mapping[str, object],
+    region_id: str,
+) -> list[dict[str, object]]:
+    values = _thaw_frozen_json(provenance)
+    if not isinstance(values, dict):
+        return []
+    iterative = values.get("iterative_refit")
+    regions = iterative.get("regions") if isinstance(iterative, dict) else None
+    requests = regions.get(region_id) if isinstance(regions, dict) else None
+    if not isinstance(requests, list):
+        return []
+    return [item for item in requests if isinstance(item, dict)]
+
+
+def iterative_refit_request(
+    draft: AnalysisPlanDraft,
+    region_id: str,
+) -> dict[str, object] | None:
+    region = next(
+        (item for item in draft.selected_regions if item.region_id == region_id),
+        None,
+    )
+    if region is None:
+        return None
+    expected_bounds = list(region.bounds_cm1)
+    expected_candidates = list(region.candidate_ids)
+    return next(
+        (
+            request
+            for request in reversed(
+                _iterative_refit_requests(draft.preprocessing_provenance, region_id)
+            )
+            if request.get("bounds_cm1") == expected_bounds
+            and request.get("candidate_ids") == expected_candidates
+        ),
+        None,
+    )
+
+
+def iterative_refit_max_rounds(
+    provenance: FrozenJsonMap | Mapping[str, object],
+    region: SelectedRegion,
+) -> int:
+    requests = _iterative_refit_requests(provenance, region.region_id)
+    expected_bounds = list(region.bounds_cm1)
+    expected_candidates = list(region.candidate_ids)
+    return 6 if any(
+        request.get("bounds_cm1") == expected_bounds
+        and request.get("candidate_ids") == expected_candidates
+        and request.get("requested_max_rounds") == 6
+        for request in requests
+    ) else 3
+
+
+def can_iterative_refit_region(
+    draft: AnalysisPlanDraft,
+    region_id: str,
+) -> bool:
+    if draft.lifecycle not in {"assessed", "awaiting_decisions"}:
+        return False
+    region = next(
+        (item for item in draft.selected_regions if item.region_id == region_id),
+        None,
+    )
+    recommendation = next(
+        (item for item in draft.recommendations if item.region_id == region_id),
+        None,
+    )
+    if region is None or not region.candidate_ids or recommendation is None:
+        return False
+    request = iterative_refit_request(draft, region_id)
+    return (
+        recommendation.status == "no_eligible_model"
+        and recommendation.assessment_operation == "ready"
+        and recommendation.assessment_input_sha256 is not None
+        and any(is_numerically_recoverable(item) for item in recommendation.assessments)
+        and not (request is not None and bool(request.get("attempts")))
+    )
+
+
+def iterative_refit_region(
+    draft: AnalysisPlanDraft,
+    region_id: str,
+) -> AnalysisPlanDraft:
+    validate_analysis_plan_draft(draft)
+    if draft.lifecycle not in {"assessed", "awaiting_decisions"}:
+        raise ValueError("Assess models before requesting an iterative refit.")
+    region = next(
+        (item for item in draft.selected_regions if item.region_id == region_id),
+        None,
+    )
+    if region is None:
+        raise ValueError("Choose a region present in the assessment.")
+    recommendation = next(
+        (item for item in draft.recommendations if item.region_id == region_id),
+        None,
+    )
+    if recommendation is None or recommendation.status != "no_eligible_model":
+        raise ValueError("Choose a region with no eligible model before iterative refit.")
+    if not region.candidate_ids:
+        raise ValueError("Iterative refit requires selected peak candidates.")
+    if recommendation.assessment_operation != "ready" or recommendation.assessment_input_sha256 is None:
+        raise ValueError("Iterative refit requires a completed exact-input assessment.")
+    if not any(is_numerically_recoverable(item) for item in recommendation.assessments):
+        raise ValueError("Iterative refit requires a numerical rejection.")
+    matching = iterative_refit_request(draft, region_id)
+    if matching is not None and matching.get("attempts"):
+        raise ValueError("A completed iterative refit already exists for this region scope.")
+
+    provenance = _thaw_frozen_json(draft.preprocessing_provenance)
+    assert isinstance(provenance, dict)
+    iterative = provenance.setdefault("iterative_refit", {
+        "schema": "sers-iterative-refit/v1",
+        "policy": "same_range_rounds_4_to_6/v1",
+        "regions": {},
+    })
+    regions = iterative.setdefault("regions", {})
+    requests = regions.setdefault(region_id, [])
+    requests.append({
+        "bounds_cm1": region.bounds_cm1,
+        "candidate_ids": region.candidate_ids,
+        "requested_max_rounds": 6,
+        "requested_from": {
+            "assessment_input_sha256": recommendation.assessment_input_sha256,
+            "rejection_reasons": {
+                f"{item.choice.family}_{item.choice.component_count}": item.rejection_reasons
+                for item in recommendation.assessments
+            },
+        },
+        "attempts": [],
+    })
+    return build_analysis_plan_draft(
+        lifecycle="regions_selected",
+        acquisition_profile=draft.acquisition_profile,
+        candidates=draft.candidates,
+        suggested_regions=draft.suggested_regions,
+        selected_regions=draft.selected_regions,
+        preprocessing_provenance=provenance,
+    )
 
 
 def can_widen_no_eligible_region(

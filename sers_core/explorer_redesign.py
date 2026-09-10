@@ -72,6 +72,7 @@ from .config import (
     built_in_acquisition_profile,
     can_accept_recommended_decisions,
     can_widen_no_eligible_region,
+    iterative_refit_region,
     derive_acquisition_profile,
     replace_migration_baseline,
     resolve_analysis_plan,
@@ -326,12 +327,12 @@ def _staged_profile_provenance(
             )
         ),
         "fitting": {
-            "assessment_fit_attempts": 2,
-            "assessment_fit_maxfev": 1200,
-            "assessment_fit_tolerance": 1e-8,
-            "fit_attempts": 6,
-            "fit_maxfev": 6000,
-            "random_seed": 0,
+            "assessment_fit_attempts": (processing_config.assessment_fit_attempts if processing_config else 2),
+            "assessment_fit_maxfev": (processing_config.assessment_fit_maxfev if processing_config else 1200),
+            "assessment_fit_tolerance": (processing_config.assessment_fit_tolerance if processing_config else 1e-8),
+            "fit_attempts": (processing_config.fit_attempts if processing_config else 6),
+            "fit_maxfev": (processing_config.fit_maxfev if processing_config else 6000),
+            "random_seed": (processing_config.random_seed if processing_config else 0),
             "likelihood": "estimated_noise_gaussian",
         },
         "explorer_stage": stage,
@@ -619,7 +620,11 @@ class StagedExplorerController:
                 }
             )
             assessed = build_analysis_plan_draft(
-                lifecycle="assessed",
+                lifecycle=(
+                    source_draft.lifecycle
+                    if isinstance(assessment, AnalysisResult)
+                    else "assessed"
+                ),
                 acquisition_profile=selected.acquisition_profile,
                 candidates=selected.candidates,
                 suggested_regions=selected.suggested_regions,
@@ -637,6 +642,9 @@ class StagedExplorerController:
         if isinstance(assessment, AnalysisResult):
             self.result = replace(assessment, draft=assessed)
         return assessed
+
+    def iterative_refit_region(self, region_id: str) -> "AnalysisPlanDraft":
+        return self._publish(iterative_refit_region(self.draft, region_id))
 
     def widen_no_eligible_region(self, region_id: str) -> "AnalysisPlanDraft":
         return self._publish(widen_no_eligible_region(self.draft, region_id))
@@ -1239,6 +1247,9 @@ def _analysis_config(
         despike_max_width_cm1=float(despike.get("max_width_cm1", 2.0)),
         endpoint_leveling_enabled=bool(leveling.get("enabled", not bool(provenance))),
         endpoint_leveling_fraction=float(leveling.get("fraction", 0.02)),
+        assessment_fit_attempts=int(fitting.get("assessment_fit_attempts", 2)),
+        assessment_fit_maxfev=int(fitting.get("assessment_fit_maxfev", 1200)),
+        assessment_fit_tolerance=float(fitting.get("assessment_fit_tolerance", 1e-8)),
         fit_attempts=int(fitting.get("fit_attempts", 6)),
         fit_maxfev=int(fitting.get("fit_maxfev", 6000)),
         random_seed=int(fitting.get("random_seed", 0)),

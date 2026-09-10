@@ -119,8 +119,13 @@ class MarimoWorkflow:
             self._events.put((self._local.generation, "progress", f"{stage}: {current}/{total}"))
 
     def configure(self, source: str, low: float, high: float, baseline: str = "arpls",
-                  endpoint_leveling: bool = False) -> None:
+                  endpoint_leveling: bool = False, *, assessment_fit_attempts: int = 2,
+                  assessment_fit_maxfev: int = 1200) -> None:
         self._guard()
+        for name, value in (("assessment_fit_attempts", assessment_fit_attempts),
+                            ("assessment_fit_maxfev", assessment_fit_maxfev)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer.")
         if not source.strip():
             raise ValueError("Provide a local ASC file or directory.")
         source_path = Path(source.strip()).expanduser().resolve(strict=True)
@@ -153,6 +158,18 @@ class MarimoWorkflow:
         controller.invalidate_for_preprocessing_change(
             despike_enabled=True, endpoint_leveling_enabled=endpoint_leveling,
         )
+        provenance = dict(controller.draft.preprocessing_provenance)
+        fitting = dict(provenance["fitting"])
+        fitting.update({
+            "assessment_fit_attempts": assessment_fit_attempts,
+            "assessment_fit_maxfev": assessment_fit_maxfev,
+        })
+        provenance["fitting"] = fitting
+        controller._publish(build_analysis_plan_draft(
+            lifecycle=controller.draft.lifecycle,
+            acquisition_profile=controller.draft.acquisition_profile,
+            preprocessing_provenance=provenance,
+        ))
         state = _WorkflowState(source=str(source_path), controller=controller)
         state.config = _analysis_config(state.source, profile, source_kind="ui_override",
                                         provenance=controller.draft.preprocessing_provenance)
@@ -286,6 +303,19 @@ class MarimoWorkflow:
         self._require_controller().accept_recommendations()
         self._invalidate_result()
         self._changed("Recommended model decisions saved.")
+        return self.draft
+
+    def refit_region(self, region_id: str):
+        controller = self._require_controller()
+        controller.iterative_refit_region(region_id)
+        self._invalidate_result()
+        controller.assess((self._state.source,))
+        self._state.result = controller.result
+        provenance = dict(controller.draft.preprocessing_provenance)
+        requests = dict(dict(provenance["iterative_refit"])["regions"])[region_id]
+        latest = list(requests)[-1]
+        outcome = dict(list(dict(latest)["attempts"])[-1])["outcome"]
+        self._changed(f"Iterative refit complete: {outcome}.")
         return self.draft
 
     def widen_region(self, region_id: str):

@@ -14,6 +14,7 @@ from .config import (
     acquisition_profile_sha256,
     build_analysis_plan_draft,
     candidate_region_bounds,
+    iterative_refit_max_rounds,
     resolve_analysis_plan,
     validate_analysis_plan_draft,
     validate_resolved_analysis_plan,
@@ -695,11 +696,13 @@ def _readonly_staged_array(values: np.ndarray, dtype) -> np.ndarray:
 
 def _thaw_staged_json(value: object) -> object:
     if isinstance(value, tuple):
-        if all(
-            isinstance(item, tuple)
-            and len(item) == 2
-            and isinstance(item[0], str)
-            for item in value
+        if type(value).__name__ == "_FrozenJsonObject" or (
+            bool(value) and all(
+                isinstance(item, tuple)
+                and len(item) == 2
+                and isinstance(item[0], str)
+                for item in value
+            )
         ):
             return {
                 item[0]: _thaw_staged_json(item[1])
@@ -707,6 +710,70 @@ def _thaw_staged_json(value: object) -> object:
             }
         return [_thaw_staged_json(item) for item in value]
     return value
+
+
+def _append_iterative_refit_attempt(
+    provenance: dict[str, object],
+    region: SelectedRegion,
+    recommendation: ComponentRecommendation,
+    audit: dict[str, dict[str, dict[str, object]]],
+) -> None:
+    iterative = provenance.get("iterative_refit")
+    regions = iterative.get("regions") if isinstance(iterative, dict) else None
+    requests = regions.get(region.region_id) if isinstance(regions, dict) else None
+    if not isinstance(requests, list):
+        return
+    matching = next((
+        request for request in reversed(requests)
+        if isinstance(request, dict)
+        and request.get("bounds_cm1") == list(region.bounds_cm1)
+        and request.get("candidate_ids") == list(region.candidate_ids)
+    ), None)
+    if matching is None:
+        return
+    attempts = matching.get("attempts")
+    if not isinstance(attempts, list) or attempts:
+        return
+    assessments = {
+        f"{item.choice.family}_{item.choice.component_count}": item
+        for item in recommendation.assessments
+    }
+    alternatives = []
+    for choice_id, assessment in assessments.items():
+        matrices = []
+        for matrix_id, item in audit.get(choice_id, {}).items():
+            matrices.append({
+                "matrix_id": matrix_id,
+                "optimization_rounds": item.get("optimization_rounds"),
+                "optimization_termination": item.get("optimization_termination"),
+                "round_history": item.get("optimization_round_history", []),
+            })
+        alternatives.append({
+            "choice_id": choice_id,
+            "fit_status": assessment.fit_status,
+            "eligible": assessment.eligible,
+            "rejection_reasons": assessment.rejection_reasons,
+            "matrices": matrices,
+        })
+    terminations = [
+        matrix["optimization_termination"]
+        for alternative in alternatives
+        for matrix in alternative["matrices"]
+    ]
+    outcome = (
+        "recovered" if recommendation.status != "no_eligible_model"
+        else "unrecoverable" if terminations and all(
+            item == "unrecoverable" for item in terminations
+        )
+        else "exhausted"
+    )
+    attempts.append({
+        "attempt": len(attempts) + 1,
+        "assessment_input_sha256": recommendation.assessment_input_sha256,
+        "status": recommendation.status,
+        "outcome": outcome,
+        "alternatives": alternatives,
+    })
 
 
 def _validate_staged_record_identity(
@@ -1216,6 +1283,9 @@ def _assessment_bundle_matches_current_inputs(
                 fit_attempts=config.assessment_fit_attempts,
                 fit_tolerance=config.assessment_fit_tolerance,
                 fit_maxfev=config.assessment_fit_maxfev,
+                assessment_max_rounds=iterative_refit_max_rounds(
+                    plan.preprocessing_provenance, region,
+                ),
             )
         except (KeyError, TypeError, ValueError):
             return False
@@ -1660,6 +1730,9 @@ def _attach_voltage_independent_fallback(
             fit_attempts=config.assessment_fit_attempts,
             fit_tolerance=config.assessment_fit_tolerance,
             fit_maxfev=config.assessment_fit_maxfev,
+            assessment_max_rounds=iterative_refit_max_rounds(
+                draft.preprocessing_provenance, region,
+            ),
         )[2]
         if digest != recommendations[region.region_id].assessment_input_sha256:
             reassessment = build_analysis_plan_draft(
@@ -1986,6 +2059,10 @@ def _run_analysis_on_records(
                 fit_attempts=config.assessment_fit_attempts,
                 fit_tolerance=config.assessment_fit_tolerance,
                 fit_maxfev=config.assessment_fit_maxfev,
+                assessment_max_rounds=iterative_refit_max_rounds(
+                    active.preprocessing_provenance,
+                    regions_by_id[recommendation.region_id],
+                ),
             )[2]
             for recommendation in active.recommendations
         )
@@ -2064,22 +2141,29 @@ def _run_analysis_on_records(
                     cancel_check,
                 )
 
-            recommendations.append(
-                assess_region_models(
-                    region_inputs[region.region_id],
-                    region,
-                    active.acquisition_profile,
-                    fit_attempts=config.assessment_fit_attempts,
-                    fit_maxfev=config.assessment_fit_maxfev,
-                    fit_tolerance=config.assessment_fit_tolerance,
-                    random_seed=config.random_seed,
-                    legacy_component_count=requested_component_count,
-                    records_by_id={
-                        record.filepath: record for record in working
-                    },
-                    cancel_check=cancel_check,
-                    progress_callback=publish_assessment_progress,
-                )
+            optimization_audit: dict[str, dict[str, dict[str, object]]] = {}
+            recommendation = assess_region_models(
+                region_inputs[region.region_id],
+                region,
+                active.acquisition_profile,
+                fit_attempts=config.assessment_fit_attempts,
+                fit_maxfev=config.assessment_fit_maxfev,
+                fit_tolerance=config.assessment_fit_tolerance,
+                random_seed=config.random_seed,
+                legacy_component_count=requested_component_count,
+                records_by_id={
+                    record.filepath: record for record in working
+                },
+                cancel_check=cancel_check,
+                progress_callback=publish_assessment_progress,
+                assessment_max_rounds=iterative_refit_max_rounds(
+                    active.preprocessing_provenance, region,
+                ),
+                optimization_audit=optimization_audit,
+            )
+            recommendations.append(recommendation)
+            _append_iterative_refit_attempt(
+                staged_provenance, region, recommendation, optimization_audit,
             )
             completed_work_units += work_units
             if reported_work_units < completed_work_units:
@@ -2100,7 +2184,7 @@ def _run_analysis_on_records(
             suggested_regions=active.suggested_regions,
             selected_regions=active.selected_regions,
             recommendations=tuple(recommendations),
-            preprocessing_provenance=active.preprocessing_provenance,
+            preprocessing_provenance=staged_provenance,
         )
         if assessment_only:
             has_no_eligible = any(
