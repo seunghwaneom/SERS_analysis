@@ -320,6 +320,8 @@ def test_tk_and_widget_manual_qa_call_the_shared_family_renderer(
         "aggregate-slope-forest",
         "representative-fit-residual",
         "global-fit-voltage-set",
+        "joint-component-overlay",
+        "joint-center-voltage",
     )
     assert MANDATORY_GALLERY_FIGURE_NAMES + OPTIONAL_GALLERY_FIGURE_NAMES == canonical
     assert _MANUAL_QA_FIGURE_KEYS == canonical
@@ -468,6 +470,8 @@ def test_tk_manual_qa_wait_idle_preserves_tampered_owned_stale_png(tmp_path) -> 
         "aggregate-slope-forest",
         "representative-fit-residual",
         "global-fit-voltage-set",
+        "joint-component-overlay",
+        "joint-center-voltage",
     }
 
 

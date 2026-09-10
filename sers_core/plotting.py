@@ -1515,6 +1515,44 @@ def _draw_manual_qa_fixture_family(axis: Any, figure_key: str) -> None:
         quality_axis.set(xlabel="RMSE", ylabel="error")
         quality_axis.tick_params(labelsize=4.5)
         return
+    if figure_key == "joint-component-overlay":
+        x_values = np.linspace(990.0, 1040.0, 101)
+        components = (
+            0.34 * np.exp(-((x_values - 1007.0) / 5.5) ** 2),
+            0.25 * np.exp(-((x_values - 1021.0) / 7.0) ** 2),
+        )
+        total = components[0] + components[1]
+        axis.plot(x_values, total + 0.008 * np.sin(x_values), ".", color="#64748b",
+                  markersize=2, label="observed")
+        axis.plot(x_values, total, color="#1f2933", lw=1.2, label="joint fit")
+        for index, (component, color) in enumerate(
+            zip(components, ("#2563eb", "#f59e0b"), strict=True), start=1
+        ):
+            axis.plot(x_values, component, color=color, lw=1.0, ls="--",
+                      label=f"component {index}")
+        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel="Component intensity")
+        axis.legend(fontsize=5, frameon=False)
+        return
+    if figure_key == "joint-center-voltage":
+        axis.set_frame_on(False)
+        axis.set_xticks(())
+        axis.set_yticks(())
+        axis.grid(False)
+        voltages = np.asarray((0.0, 1.0, 2.0))
+        for index, (center, slope, color) in enumerate(
+            ((1007.0, 0.24, "#2563eb"), (1021.0, 0.13, "#f59e0b"))
+        ):
+            panel = axis.inset_axes((0.13, 0.56 - index * 0.45, 0.80, 0.34))
+            panel.errorbar(voltages, center + slope * voltages, yerr=0.08,
+                           fmt="o-", lw=1.0, capsize=2, color=color)
+            panel.set_title(f"Component {index + 1}", fontsize=6, pad=2)
+            panel.set_ylabel("Center (cm⁻¹)", fontsize=5)
+            panel.tick_params(labelsize=5)
+            panel.yaxis.get_offset_text().set_fontsize(5)
+            panel.grid(alpha=0.18, linestyle=":")
+            if index == 1:
+                panel.set_xlabel("Voltage (V)", fontsize=5)
+        return
     raise ValueError(f"Unknown manual QA figure key: {figure_key}")
 
 

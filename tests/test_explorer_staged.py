@@ -3672,12 +3672,12 @@ def test_widget_manual_qa_exports_self_contained_post_action_html(tmp_path) -> N
     assert "Eligible recommendation" in document
     assert "Final analysis complete" in document
     assert document.index("Eligible recommendation") < document.index("Workflow controls")
-    assert document.count("data:image/png;base64,") == 6
+    assert document.count("data:image/png;base64,") == 8
     embedded_pngs = tuple(
         base64.b64decode(encoded)
         for encoded in re.findall(r"data:image/png;base64,([A-Za-z0-9+/=]+)", document)
     )
-    assert len(embedded_pngs) == 6
+    assert len(embedded_pngs) == 8
     assert all(
         tuple(int.from_bytes(png[offset : offset + 4], "big") for offset in (16, 20))
         == (640, 320)
