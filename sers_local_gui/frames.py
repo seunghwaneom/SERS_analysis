@@ -114,6 +114,11 @@ class ControlsWidgets:
     candidate_hint_label: ttk.Label
     merged_label: ttk.Label
     merged_listbox: tk.Listbox
+    cc_roles_frame: ttk.LabelFrame
+    cc_role_combos: dict[str, ttk.Combobox]
+    cc_role_summary_label: ttk.Label
+    cc_return_button: ttk.Button
+    actions_frame: ttk.LabelFrame
     action_hint_label: ttk.Label
     select_candidate_button: ttk.Button
     deselect_candidate_button: ttk.Button
@@ -139,9 +144,38 @@ class OptionsWidgets:
     analysis_host: ttk.Frame
     controls_host: ttk.Frame
     setup_canvas: tk.Canvas
+    setup_scrollbar: ttk.Scrollbar
+    setup_frame: ttk.LabelFrame
+    spots_frame: ttk.LabelFrame
     workspace_notebook: ttk.Notebook
     analysis_type_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
+    analysis_mode_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
     mode_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
+    cc_settings_frame: ttk.LabelFrame
+    cc_instrument_sigma_entry: ttk.Entry
+    cc_noise_sigma_entry: ttk.Entry
+    cc_advanced_settings_entry: ttk.Entry
+    cc_input_summary_label: ttk.Label
+    cc_task_bar: ttk.Frame
+    cc_normal_body: ttk.Frame
+    cc_peak_editor: ttk.Frame
+    cc_raw_frame: ttk.LabelFrame
+    cc_raw_summary_label: ttk.Label
+    cc_load_spots_button: ttk.Button
+    cc_cohort_combo: ttk.Combobox
+    cc_spot_combo: ttk.Combobox
+    cc_confirmed_frame: ttk.Frame
+    cc_confirmed_label: ttk.Label
+    cc_edit_peaks_button: ttk.Button
+    cc_return_button: ttk.Button
+    cc_policy_toggle_button: ttk.Button
+    cc_policy_frame: ttk.Frame
+    cc_raw_error_label: ttk.Label
+    cc_role_error_label: ttk.Label
+    cc_role_combos: dict[str, ttk.Combobox]
+    cc_role_summary_label: ttk.Label
+    cc_settings_error_label: ttk.Label
+    cc_action_strip: ttk.LabelFrame
     decision_region_combo: ttk.Combobox
     decision_choice_check_frame: ttk.Frame
     intake_frame: ttk.Frame
@@ -582,12 +616,26 @@ def build_options_frame(
 ) -> OptionsWidgets:
     frame = ttk.Frame(parent, style="Canvas.TFrame")
     frame.grid(row=3, column=0, sticky="nsew", pady=(0, 8))
-    frame.columnconfigure(0, weight=7, uniform="workspace")
-    frame.columnconfigure(1, weight=13, uniform="workspace")
-    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=0, minsize=460)
+    frame.columnconfigure(1, weight=1)
+    frame.rowconfigure(0, minsize=40)
+    frame.rowconfigure(1, weight=1)
+
+    cc_task_bar = ttk.Frame(frame, style="Card.TFrame", padding=(8, 3))
+    cc_task_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
+    cc_task_bar.columnconfigure(2, weight=1)
+    ttk.Label(cc_task_bar, text="Analysis path:", style="Label.TLabel").grid(row=0, column=0, sticky="w")
+    nir_button = ttk.Radiobutton(cc_task_bar, text="NIR / Raman", variable=state.analysis_type_var, value="nir", style="Choice.TRadiobutton")
+    nir_button.grid(row=0, column=1, sticky="w", padx=(4, 10))
+    uvvis_button = ttk.Radiobutton(cc_task_bar, text="UV-Vis review", variable=state.analysis_type_var, value="uvvis", style="Choice.TRadiobutton")
+    uvvis_button.grid(row=0, column=2, sticky="w")
+    peak_mode_button = ttk.Radiobutton(cc_task_bar, text="Return to peak analysis", variable=handlers.analysis_mode_var, value="peak", style="Choice.TRadiobutton")
+    peak_mode_button.grid(row=0, column=5, sticky="e", padx=(10, 4))
+    cc_mode_button = ttk.Radiobutton(cc_task_bar, text="CC comparison", variable=handlers.analysis_mode_var, value="cc", style="Choice.TRadiobutton")
+    cc_mode_button.grid(row=0, column=6, sticky="e")
 
     setup_shell = ttk.Frame(frame, style="Card.TFrame")
-    setup_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+    setup_shell.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
     setup_shell.columnconfigure(0, weight=1)
     setup_shell.rowconfigure(0, weight=1)
     setup_canvas = tk.Canvas(
@@ -595,6 +643,72 @@ def build_options_frame(
         width=1, height=280, takefocus=False,
     )
     setup_canvas.grid(row=0, column=0, sticky="nsew")
+
+    cc_normal_body = ttk.Frame(setup_shell, style="Card.TFrame", padding=(8, 0))
+    cc_normal_body.columnconfigure(0, weight=1)
+    cc_peak_editor = ttk.Frame(setup_shell, style="Card.TFrame")
+    cc_peak_editor.columnconfigure(0, weight=1)
+    cc_peak_editor.rowconfigure(1, weight=1)
+    cc_return_button = ttk.Button(cc_peak_editor, text="Return to CC setup", command=handlers.show_cc_setup, style="Quiet.TButton")
+    cc_return_button.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+    cc_raw_frame = ttk.LabelFrame(
+        cc_normal_body, text="  ORIGINAL RAW SPOT  ",
+        style="Card.TLabelframe", padding=(8, 4),
+    )
+    cc_raw_frame.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+    cc_raw_frame.columnconfigure(1, weight=1)
+    cc_load_spots_button = ttk.Button(
+        cc_raw_frame, text="Load source records", command=handlers.load_spots,
+        style="Quiet.TButton",
+    )
+    cc_load_spots_button.grid(row=0, column=0, sticky="w", padx=(0, 5))
+    cc_cohort_combo = ttk.Combobox(cc_raw_frame, textvariable=state.workflow.spot_cohort_var, state="readonly")
+    cc_cohort_combo.grid(row=0, column=1, sticky="ew")
+    cc_cohort_combo.bind("<<ComboboxSelected>>", handlers._refresh_spot_list)
+    ttk.Label(cc_raw_frame, text="Original spot", style="Label.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 5), pady=(4, 0))
+    cc_spot_combo = ttk.Combobox(cc_raw_frame, textvariable=handlers.cc_spot_display_var, state="readonly")
+    cc_spot_combo.grid(row=1, column=1, sticky="ew", pady=(4, 0))
+    cc_spot_combo.bind("<<ComboboxSelected>>", handlers._on_cc_spot_selection)
+    cc_raw_summary_label = ttk.Label(
+        cc_raw_frame, textvariable=handlers.cc_raw_summary_var,
+        style="Muted.TLabel", wraplength=400, justify="left",
+    )
+    cc_raw_summary_label.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+    cc_raw_error_label = ttk.Label(cc_raw_frame, textvariable=handlers.cc_raw_error_var, style="Muted.TLabel", wraplength=330, justify="left")
+    cc_raw_error_label.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+
+    cc_confirmed_frame = ttk.Frame(cc_normal_body, style="Card.TFrame")
+    cc_confirmed_frame.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+    cc_confirmed_frame.columnconfigure(0, weight=1)
+    cc_confirmed_label = ttk.Label(cc_confirmed_frame, textvariable=handlers.cc_confirmed_peaks_var, style="Label.TLabel")
+    cc_confirmed_label.grid(row=0, column=0, sticky="w")
+    cc_edit_peaks_button = ttk.Button(cc_confirmed_frame, text="Edit peaks", command=handlers.show_cc_peak_editor, style="Quiet.TButton")
+    cc_edit_peaks_button.grid(row=0, column=1, sticky="e")
+
+    cc_roles_frame = ttk.LabelFrame(
+        cc_normal_body, text="  CONFIRMED PEAK ROLES  ",
+        style="Card.TLabelframe", padding=(8, 4),
+    )
+    cc_roles_frame.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+    cc_roles_frame.columnconfigure(1, weight=1)
+    cc_role_combos: dict[str, ttk.Combobox] = {}
+    for role_row, (key, label) in enumerate((("lower_cc", "Lower CC peak"), ("upper_cc", "Upper CC peak"), ("cn_nuisance", "CN nuisance peak"))):
+        ttk.Label(cc_roles_frame, text=label, style="Label.TLabel").grid(row=role_row, column=0, sticky="w", padx=(0, 6), pady=1)
+        combo = ttk.Combobox(cc_roles_frame, textvariable=handlers.cc_role_display_vars[key], state="disabled", width=22)
+        combo.grid(row=role_row, column=1, sticky="ew", pady=1)
+        combo.bind("<<ComboboxSelected>>", lambda _event, role=key: handlers._on_cc_role_display_changed(role))
+        cc_role_combos[key] = combo
+    cc_role_summary_label = ttk.Label(cc_roles_frame, textvariable=handlers.cc_role_summary_var, style="Muted.TLabel", wraplength=330, justify="left")
+    cc_role_summary_label.grid_remove()
+    cc_role_error_label = ttk.Label(cc_roles_frame, textvariable=handlers.cc_role_error_var, style="Muted.TLabel", wraplength=330, justify="left")
+    cc_role_error_label.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+
+    cc_action_strip = ttk.LabelFrame(frame, text="  CURRENT TASK  ", style="Card.TLabelframe")
+    cc_action_strip.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+    for action_column in range(6):
+        cc_action_strip.columnconfigure(action_column, weight=1 if action_column == 2 else 0)
+
     setup_scrollbar = ttk.Scrollbar(setup_shell, command=setup_canvas.yview)
     setup_scrollbar.grid(row=0, column=1, sticky="ns")
     setup_canvas.configure(yscrollcommand=setup_scrollbar.set)
@@ -638,48 +752,25 @@ def build_options_frame(
     frame.winfo_toplevel().bind("<MouseWheel>", scroll_setup, add="+")
     frame.winfo_toplevel().bind("<FocusIn>", reveal_setup_focus, add="+")
 
-    ttk.Label(setup, text="Analysis path", style="Label.TLabel").grid(
-        row=0, column=0, columnspan=2, sticky="w"
-    )
-    nir_button = ttk.Radiobutton(
-        setup,
-        text="NIR / Raman",
-        variable=state.analysis_type_var,
-        value="nir",
-        style="Choice.TRadiobutton",
-    )
-    nir_button.grid(row=1, column=0, sticky="w", pady=(2, 8))
-    uvvis_button = ttk.Radiobutton(
-        setup,
-        text="UV–Vis review",
-        variable=state.analysis_type_var,
-        value="uvvis",
-        style="Choice.TRadiobutton",
-    )
-    uvvis_button.grid(row=1, column=1, sticky="w", pady=(2, 8))
-
-    ttk.Label(setup, text="Control level", style="Label.TLabel").grid(
-        row=2, column=0, columnspan=2, sticky="w"
-    )
     guided_button = ttk.Radiobutton(
-        setup,
+        cc_task_bar,
         text="Guided",
         variable=state.ui_mode_var,
         value="basic",
         style="Choice.TRadiobutton",
     )
-    guided_button.grid(row=3, column=0, sticky="w", pady=(2, 8))
+    guided_button.grid(row=0, column=3, sticky="e", padx=(8, 4))
     advanced_button = ttk.Radiobutton(
-        setup,
+        cc_task_bar,
         text="Advanced",
         variable=state.ui_mode_var,
         value="advanced",
         style="Choice.TRadiobutton",
     )
-    advanced_button.grid(row=3, column=1, sticky="w", pady=(2, 8))
+    advanced_button.grid(row=0, column=4, sticky="e")
 
     chips = ttk.Frame(setup, style="Card.TFrame")
-    chips.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+    chips.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(2, 10))
     profile_chip = ttk.Label(
         chips,
         textvariable=state.workflow.profile_display_var,
@@ -694,7 +785,7 @@ def build_options_frame(
     draft_chip.pack(side="left")
 
     intake_frame = ttk.Frame(setup, style="Card.TFrame")
-    intake_frame.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+    intake_frame.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, 8))
     intake_frame.columnconfigure(0, weight=1)
     intake_frame.columnconfigure(1, weight=1)
     profile_import_button = ttk.Button(
@@ -725,11 +816,57 @@ def build_options_frame(
         style="Label.TLabel",
         justify="left",
     )
-    manual_bounds_label.grid(row=6, column=0, columnspan=2, sticky="w")
+    manual_bounds_label.grid(row=9, column=0, columnspan=2, sticky="w")
     manual_bounds_entry = ttk.Entry(setup, textvariable=state.workflow.manual_bounds_var)
     manual_bounds_entry.grid(
-        row=7, column=0, columnspan=2, sticky="ew", pady=(3, 3)
+        row=10, column=0, columnspan=2, sticky="ew", pady=(3, 3)
     )
+
+    cc_settings_frame = ttk.LabelFrame(
+        cc_normal_body,
+        text="  CALIBRATION  ",
+        style="Card.TLabelframe",
+        padding=(8, 4),
+    )
+    cc_settings_frame.grid(row=3, column=0, sticky="ew")
+    cc_settings_frame.columnconfigure(1, weight=1)
+    ttk.Label(
+        cc_settings_frame,
+        text="Instrument Gaussian σ (cm⁻¹)",
+        style="Label.TLabel",
+    ).grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+    cc_instrument_sigma_entry = ttk.Entry(
+        cc_settings_frame,
+        textvariable=handlers.cc_instrument_sigma_var,
+        width=12,
+    )
+    cc_instrument_sigma_entry.grid(row=0, column=1, sticky="ew", pady=2)
+    ttk.Label(
+        cc_settings_frame,
+        text="Known noise σ (counts)",
+        style="Label.TLabel",
+    ).grid(row=1, column=0, sticky="w", padx=(0, 8), pady=2)
+    cc_noise_sigma_entry = ttk.Entry(
+        cc_settings_frame,
+        textvariable=handlers.cc_noise_sigma_var,
+        width=12,
+    )
+    cc_noise_sigma_entry.grid(row=1, column=1, sticky="ew", pady=2)
+    cc_policy_toggle_button = ttk.Button(
+        cc_settings_frame, text="Show numerical policy", command=handlers.toggle_cc_policy,
+        style="Quiet.TButton",
+    )
+    cc_policy_toggle_button.grid(row=2, column=0, sticky="ew", padx=(0, 8), pady=(3, 0))
+    cc_policy_frame = ttk.Frame(cc_settings_frame, style="Card.TFrame")
+    cc_policy_frame.columnconfigure(0, weight=1)
+    cc_advanced_settings_entry = ttk.Entry(cc_policy_frame, textvariable=handlers.cc_advanced_settings_var)
+    cc_advanced_settings_entry.grid(row=0, column=0, sticky="ew")
+    cc_settings_error_label = ttk.Label(cc_settings_frame, textvariable=handlers.cc_settings_error_var, style="Muted.TLabel", wraplength=330, justify="left")
+    cc_settings_error_label.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+    cc_input_summary_label = ttk.Label(cc_settings_frame, textvariable=handlers.cc_readiness_var, style="Muted.TLabel", wraplength=330, justify="left")
+    cc_input_summary_label.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+    cc_policy_toggle_button.grid_remove()
+    cc_policy_frame.grid_remove()
 
     responsive_setup = {"stacked": False}
 
@@ -752,7 +889,7 @@ def build_options_frame(
     setup.bind("<Configure>", layout_setup_details, add="+")
 
     workspace_notebook = ttk.Notebook(frame, style="Evidence.TNotebook")
-    workspace_notebook.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+    workspace_notebook.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
     analysis_host = ttk.Frame(workspace_notebook, style="Card.TFrame")
     analysis_host.columnconfigure(0, weight=1)
     analysis_host.rowconfigure(0, weight=1)
@@ -975,19 +1112,21 @@ def build_options_frame(
         setup_shell.grid_forget()
         workspace_notebook.grid_forget()
         if compact:
-            frame.columnconfigure(0, weight=1, uniform="")
+            frame.columnconfigure(0, weight=1, minsize=0, uniform="")
             frame.columnconfigure(1, weight=0, uniform="")
             frame.rowconfigure(0, weight=0)
-            frame.rowconfigure(1, weight=1)
-            setup_shell.grid(row=0, column=0, sticky="ew", pady=(0, 5))
-            workspace_notebook.grid(row=1, column=0, sticky="nsew")
-        else:
-            frame.columnconfigure(0, weight=7, uniform="workspace")
-            frame.columnconfigure(1, weight=13, uniform="workspace")
-            frame.rowconfigure(0, weight=1)
             frame.rowconfigure(1, weight=0)
-            setup_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-            workspace_notebook.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+            frame.rowconfigure(2, weight=1)
+            setup_shell.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+            workspace_notebook.grid(row=2, column=0, sticky="nsew")
+        else:
+            frame.columnconfigure(0, weight=0, minsize=460, uniform="")
+            frame.columnconfigure(1, weight=1, uniform="")
+            frame.rowconfigure(0, weight=0)
+            frame.rowconfigure(1, weight=1)
+            frame.rowconfigure(2, weight=0)
+            setup_shell.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
+            workspace_notebook.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
 
     frame.bind("<Configure>", layout_options, add="+")
     return OptionsWidgets(
@@ -995,9 +1134,38 @@ def build_options_frame(
         analysis_host=analysis_host,
         controls_host=controls_host,
         setup_canvas=setup_canvas,
+        setup_scrollbar=setup_scrollbar,
+        setup_frame=setup,
+        spots_frame=spots,
         workspace_notebook=workspace_notebook,
         analysis_type_buttons=(nir_button, uvvis_button),
+        analysis_mode_buttons=(peak_mode_button, cc_mode_button),
         mode_buttons=(guided_button, advanced_button),
+        cc_settings_frame=cc_settings_frame,
+        cc_instrument_sigma_entry=cc_instrument_sigma_entry,
+        cc_noise_sigma_entry=cc_noise_sigma_entry,
+        cc_advanced_settings_entry=cc_advanced_settings_entry,
+        cc_input_summary_label=cc_input_summary_label,
+        cc_task_bar=cc_task_bar,
+        cc_normal_body=cc_normal_body,
+        cc_peak_editor=cc_peak_editor,
+        cc_raw_frame=cc_raw_frame,
+        cc_raw_summary_label=cc_raw_summary_label,
+        cc_load_spots_button=cc_load_spots_button,
+        cc_cohort_combo=cc_cohort_combo,
+        cc_spot_combo=cc_spot_combo,
+        cc_confirmed_frame=cc_confirmed_frame,
+        cc_confirmed_label=cc_confirmed_label,
+        cc_edit_peaks_button=cc_edit_peaks_button,
+        cc_return_button=cc_return_button,
+        cc_policy_toggle_button=cc_policy_toggle_button,
+        cc_policy_frame=cc_policy_frame,
+        cc_raw_error_label=cc_raw_error_label,
+        cc_role_error_label=cc_role_error_label,
+        cc_role_combos=cc_role_combos,
+        cc_role_summary_label=cc_role_summary_label,
+        cc_settings_error_label=cc_settings_error_label,
+        cc_action_strip=cc_action_strip,
         decision_region_combo=decision_region_combo,
         decision_choice_check_frame=decision_choice_check_frame,
         intake_frame=intake_frame,
@@ -1017,6 +1185,15 @@ def build_options_frame(
             profile_import_button,
             plan_import_button,
             manual_bounds_entry,
+            cc_load_spots_button,
+            cc_cohort_combo,
+            cc_spot_combo,
+            cc_edit_peaks_button,
+            *cc_role_combos.values(),
+            cc_instrument_sigma_entry,
+            cc_noise_sigma_entry,
+            cc_policy_toggle_button,
+            cc_advanced_settings_entry,
             spot_cohort_combo,
             *spot_controls,
         ),
@@ -1191,6 +1368,15 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
     )
     clear_merge_button.grid(row=0, column=3, sticky="ew", padx=(2, 0))
 
+    cc_roles_frame = handlers.options.cc_role_combos["lower_cc"].master
+    cc_role_combos = handlers.options.cc_role_combos
+    cc_role_summary_label = handlers.options.cc_role_summary_label
+    cc_return_button = ttk.Button(
+        candidates, text="Return to CC setup", command=handlers.show_cc_setup,
+        style="Quiet.TButton",
+    )
+    cc_return_button.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(7, 0))
+
     responsive_candidate_buttons = {"compact": False}
 
     def layout_candidate_buttons(event: tk.Event[ttk.Frame]) -> None:
@@ -1218,17 +1404,9 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
 
     candidate_buttons.bind("<Configure>", layout_candidate_buttons, add="+")
 
-    actions = ttk.LabelFrame(
-        frame,
-        text="  GUIDED ACTIONS  ",
-        style="Card.TLabelframe",
-    )
-    actions.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
+    actions = handlers.options.cc_action_strip
     for column in range(3):
         actions.columnconfigure(column, weight=1)
-    ttk.Label(actions, text="Continue from the highlighted step", style="Title.TLabel").grid(
-        row=0, column=0, columnspan=3, sticky="w"
-    )
     action_hint_label = ttk.Label(
         actions,
         text="Discover candidate regions from the selected spectra folder.",
@@ -1271,12 +1449,7 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
     )
 
     action_buttons = (*buttons, cancel_button)
-    responsive_columns = {"count": 0}
-
     def layout_action_buttons(column_count: int) -> None:
-        if responsive_columns["count"] == column_count:
-            return
-        responsive_columns["count"] = column_count
         for button in action_buttons:
             button.grid_forget()
         if column_count in {1, 2}:
@@ -1318,16 +1491,20 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
             )
 
     layout_action_buttons(3)
-    actions.bind(
-        "<Configure>",
-        lambda event: (
-            layout_action_buttons(
-                1 if event.width < 285 else 2 if event.width < 760 else 3
-            ),
-            action_hint_label.configure(wraplength=max(200, event.width - 28)),
-        ),
-        add="+",
-    )
+    def layout_actions(event: tk.Event[ttk.LabelFrame]) -> None:
+        if handlers._is_cc_mode():
+            for button in action_buttons:
+                button.grid_forget()
+            for column, button in enumerate((
+                buttons[0], buttons[1], buttons[6], buttons[7], cancel_button,
+            )):
+                button.grid(row=1, column=column, sticky="ew", padx=(0 if column == 0 else 4, 0))
+        else:
+            action_hint_label.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 9))
+            layout_action_buttons(1 if event.width < 285 else 2 if event.width < 760 else 3)
+        action_hint_label.configure(wraplength=max(200, event.width - 28))
+
+    actions.bind("<Configure>", layout_actions, add="+")
 
     responsive_controls = {"compact": False}
 
@@ -1337,18 +1514,15 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
             return
         responsive_controls["compact"] = compact
         candidates.grid_forget()
-        actions.grid_forget()
         if compact:
             frame.columnconfigure(0, weight=1, uniform="")
             frame.columnconfigure(1, weight=0, uniform="")
             candidates.grid(row=1, column=0, sticky="nsew", pady=(0, 5))
-            actions.grid(row=2, column=0, sticky="nsew")
             candidate_listbox.configure(height=4)
         else:
             frame.columnconfigure(0, weight=4, uniform="actions")
             frame.columnconfigure(1, weight=6, uniform="actions")
-            candidates.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
-            actions.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
+            candidates.grid(row=1, column=0, sticky="nsew")
             candidate_listbox.configure(height=4)
 
     frame.bind("<Configure>", layout_controls, add="+")
@@ -1360,6 +1534,11 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
         merged_label=merged_label,
         merged_listbox=merged_listbox,
         candidate_hint_label=candidate_hint_label,
+        cc_roles_frame=cc_roles_frame,
+        cc_role_combos=cc_role_combos,
+        cc_role_summary_label=cc_role_summary_label,
+        cc_return_button=cc_return_button,
+        actions_frame=actions,
         action_hint_label=action_hint_label,
         select_candidate_button=select_candidate_button,
         deselect_candidate_button=deselect_candidate_button,
@@ -1376,7 +1555,11 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
         cancel_button=cancel_button,
         advanced_frame=advanced_frame,
         advanced_apply_button=advanced_apply_button,
-        advanced_focus_controls=(advanced_entry, advanced_apply_button),
+        advanced_focus_controls=(
+            advanced_entry,
+            advanced_apply_button,
+            cc_return_button,
+        ),
     )
 
 

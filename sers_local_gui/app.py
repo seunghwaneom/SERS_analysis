@@ -112,6 +112,22 @@ from .analysis_visualization import AnalysisVisualization
 from .figures import close_owned_figures, prune_closed_figures, register_figure
 from .output_window import OutputWindow
 from .publication_review import PublicationReviewWindow
+from .cc_comparison import (
+    CCExportOutcome,
+    CCPeakSelection,
+    CCRawSelection,
+    CCRunOutcome,
+    CCRunRequest,
+    CCComparisonView,
+    CC_ROLE_FIELDS,
+    available_cc_candidate_ids,
+    build_cc_fit_settings,
+    build_cc_peak_selection,
+    cc_candidate_choices,
+    cc_role_summary,
+    default_advanced_settings_json,
+    select_cc_raw_records,
+)
 from .state import (
     DIGEST_UNAVAILABLE_TEXT,
     NOT_RECORDED_TEXT,
@@ -632,6 +648,7 @@ def _workflow_focus_order(
         paths.source_entry,
         paths.browse_button,
         *options.analysis_type_buttons,
+        *getattr(options, "analysis_mode_buttons", ()),
         *options.mode_buttons,
         *getattr(options, "setup_focus_controls", ()),
         *getattr(controls, "advanced_focus_controls", ()),
@@ -1645,6 +1662,40 @@ class SersGuiApp:
         self.cancel_event = threading.Event()
         self.active_thread: threading.Thread | None = None
         self._publication_reviews: list[PublicationReviewWindow] = []
+        self.analysis_mode_var = tk.StringVar(root, "peak")
+        self.cc_instrument_sigma_var = tk.StringVar(root, "")
+        self.cc_noise_sigma_var = tk.StringVar(root, "")
+        self.cc_advanced_settings_var = tk.StringVar(
+            root, default_advanced_settings_json()
+        )
+        self.cc_input_summary_var = tk.StringVar(
+            root, "Load original spots and confirm at least three peak candidates."
+        )
+        self.cc_role_summary_var = tk.StringVar(
+            root, "Confirm at least three candidate peaks, then assign all three roles."
+        )
+        self.cc_role_vars = {
+            key: tk.StringVar(root, "") for key, _label in CC_ROLE_FIELDS
+        }
+        self.cc_role_display_vars = {
+            key: tk.StringVar(root, "") for key, _label in CC_ROLE_FIELDS
+        }
+        self.cc_spot_display_var = tk.StringVar(root, "")
+        self.cc_confirmed_peaks_var = tk.StringVar(root, "0 confirmed peaks")
+        self.cc_raw_summary_var = tk.StringVar(root, "")
+        self.cc_readiness_var = tk.StringVar(root, "Next: Raw input")
+        self.cc_raw_error_var = tk.StringVar(root, "")
+        self.cc_role_error_var = tk.StringVar(root, "")
+        self.cc_settings_error_var = tk.StringVar(root, "")
+        self._cc_choice_id_to_display: dict[str, str] = {}
+        self._cc_choice_display_to_id: dict[str, str] = {}
+        self._cc_spot_display_to_id: dict[str, str] = {}
+        self._cc_policy_expanded = False
+        self._cc_editing_peaks = False
+        self._syncing_cc_inputs = False
+        self._cc_peak_ready = False
+        self._cc_raw_ready = False
+        self._cc_settings_ready = False
         self._completed_configs: dict[int, AnalysisConfig] = {}
         self._source_quality_snapshots: dict[int, SourceQualitySnapshot] = {}
         self._last_source = self.state.base_dir_var.get()
@@ -1691,6 +1742,8 @@ class SersGuiApp:
             show_image=self.output.append_png_output,
         )
         self.analysis_visualization.frame.grid(row=0, column=0, sticky="nsew")
+        self.cc_comparison_view = CCComparisonView(self.options.analysis_host)
+        self.cc_comparison_view.hide()
         self.publication_export_button = ttk.Button(
             self.options.analysis_host, text="Save publication figures…",
             command=self.save_publication_export, state="disabled", style="Quiet.TButton",
@@ -1718,6 +1771,8 @@ class SersGuiApp:
         )
         self.controls = build_controls_frame(self.options.controls_host, self.state, self)
         self.controls.frame.grid_configure(row=1, column=0)
+        self.options.cc_peak_editor = self.controls.frame
+        self.options.cc_return_button = self.controls.cc_return_button
         self.preprocessing_frame = ttk.LabelFrame(
             self.options.controls_host, text="Before peak search and fitting", padding=8,
         )
@@ -1838,6 +1893,14 @@ class SersGuiApp:
         self.state.analysis_type_var.trace_add(
             "write", self._on_analysis_type_changed
         )
+        self.analysis_mode_var.trace_add("write", self._on_analysis_mode_changed)
+        for variable in (
+            self.cc_instrument_sigma_var,
+            self.cc_noise_sigma_var,
+            self.cc_advanced_settings_var,
+            *self.cc_role_vars.values(),
+        ):
+            variable.trace_add("write", self._on_cc_input_changed)
         self.options.decision_region_combo.bind(
             "<<ComboboxSelected>>",
             self._on_decision_region_changed,
@@ -1852,12 +1915,19 @@ class SersGuiApp:
             + (self.despike_check, self.endpoint_leveling_check)
             + tuple(self.preprocessing_number_entries.values())
             + self.analysis_visualization.focus_controls
+            + self.cc_comparison_view.focus_controls
         )
         self.options.workspace_notebook.configure(takefocus=True)
         self.options.workspace_notebook.enable_traversal()
         self.analysis_visualization.canvas.get_tk_widget().configure(
             takefocus=False
         )
+        for canvas in (
+            self.cc_comparison_view.spectrum_canvas,
+            self.cc_comparison_view.trend_canvas,
+            self.cc_comparison_view.profile_canvas,
+        ):
+            canvas.get_tk_widget().configure(takefocus=False)
         for index, widget in enumerate(self._focus_order):
             widget.configure(takefocus=True)
             widget.bind(
@@ -1892,8 +1962,14 @@ class SersGuiApp:
                 continue
             visualization = getattr(self, "analysis_visualization", None)
             result_controls = getattr(visualization, "focus_controls", ())
+            cc_view = getattr(self, "cc_comparison_view", None)
+            cc_result_controls = getattr(cc_view, "focus_controls", ())
             if target in result_controls:
                 if target is not visualization.summary_toggle and visualization._gallery_result is None:
+                    continue
+                self.options.workspace_notebook.select(0)
+            elif target in cc_result_controls:
+                if not self._is_cc_mode() or not target.winfo_viewable():
                     continue
                 self.options.workspace_notebook.select(0)
             elif target in decision_controls:
@@ -1943,6 +2019,298 @@ class SersGuiApp:
             self.state.workflow.decision_region_var.get() or None,
             self.state.workflow.generation,
         )
+
+    def _is_cc_mode(self) -> bool:
+        mode = getattr(self, "analysis_mode_var", None)
+        return bool(
+            mode is not None
+            and mode.get() == "cc"
+            and self.state.analysis_type_var.get() == "nir"
+        )
+
+    def _on_cc_role_display_changed(self, role: str) -> None:
+        display = self.cc_role_display_vars[role].get()
+        self.cc_role_vars[role].set(self._cc_choice_display_to_id.get(display, ""))
+
+    def _on_cc_spot_selection(self, _event: object = None) -> None:
+        spot_id = self._cc_spot_display_to_id.get(self.cc_spot_display_var.get(), "")
+        self.state.workflow.pending_spot_ids = {spot_id} if spot_id else set()
+        self._refresh_spot_list()
+        self._update_buttons()
+
+    def toggle_cc_policy(self) -> None:
+        self._cc_policy_expanded = not self._cc_policy_expanded
+        self._refresh_analysis_mode_surfaces()
+
+    def show_cc_peak_editor(self) -> None:
+        self._cc_editing_peaks = True
+        self._refresh_analysis_mode_surfaces()
+        self.options.setup_canvas.yview_moveto(0.0)
+
+    def show_cc_setup(self) -> None:
+        self._cc_editing_peaks = False
+        self.options.setup_canvas.yview_moveto(0.0)
+        self._refresh_analysis_mode_surfaces()
+
+    def _refresh_cc_inputs(self) -> None:
+        if getattr(self, "_syncing_cc_inputs", False):
+            return
+        role_vars = getattr(self, "cc_role_vars", None)
+        if not role_vars:
+            return
+        self._syncing_cc_inputs = True
+        try:
+            draft = self.state.workflow.draft
+            choices = cc_candidate_choices(draft)
+            candidate_ids = tuple(candidate_id for candidate_id, _display in choices)
+            self._cc_choice_id_to_display = dict(choices)
+            self._cc_choice_display_to_id = {
+                display: candidate_id for candidate_id, display in choices
+            }
+            self.cc_confirmed_peaks_var.set(f"{len(candidate_ids)} confirmed peaks")
+            controls = getattr(self, "controls", None)
+            role_combos = getattr(controls, "cc_role_combos", {})
+            displays = tuple(display for _candidate_id, display in choices)
+            for key, _label in CC_ROLE_FIELDS:
+                variable = role_vars[key]
+                if variable.get() and variable.get() not in candidate_ids:
+                    variable.set("")
+                self.cc_role_display_vars[key].set(
+                    self._cc_choice_id_to_display.get(variable.get(), "")
+                )
+                combo = role_combos.get(key)
+                if combo is not None:
+                    combo.configure(values=displays)
+
+            assignments = {
+                key: role_vars[key].get() for key, _label in CC_ROLE_FIELDS
+            }
+            raw: CCRawSelection | None = None
+            peaks: CCPeakSelection | None = None
+            settings = None
+            raw_error = ""
+            peak_error = ""
+            settings_error = ""
+            try:
+                cohort_id = self.state.workflow.spot_cohort_var.get()
+                cohort_records = tuple(
+                    record
+                    for record in self.state.workflow.spot_records
+                    if spot_record_id(record).rsplit("::", 1)[0] == cohort_id
+                )
+                raw = select_cc_raw_records(
+                    cohort_records,
+                    tuple(sorted(self.state.workflow.pending_spot_ids)),
+                )
+            except (TypeError, ValueError, OSError) as error:
+                raw_error = str(error)
+            try:
+                peaks = build_cc_peak_selection(draft, assignments)
+            except (TypeError, ValueError) as error:
+                peak_error = str(error)
+            if peaks is not None:
+                try:
+                    settings = build_cc_fit_settings(
+                        peaks,
+                        instrument_sigma_text=self.cc_instrument_sigma_var.get(),
+                        noise_sigma_text=self.cc_noise_sigma_var.get(),
+                        advanced_json=self.cc_advanced_settings_var.get(),
+                    )
+                except (TypeError, ValueError) as error:
+                    settings_error = str(error)
+            else:
+                settings_error = "Valid CC role geometry is required before calibration can be checked."
+
+            self._cc_raw_selection = raw
+            self._cc_peak_selection = peaks
+            self._cc_fit_settings = settings
+            self._cc_raw_ready = raw is not None
+            self._cc_peak_ready = peaks is not None
+            self._cc_settings_ready = settings is not None
+            self.cc_raw_summary_var.set(raw.summary if raw is not None else "")
+            self.cc_raw_error_var.set(raw_error)
+            self.cc_role_error_var.set(peak_error)
+            self.cc_settings_error_var.set(settings_error)
+            options = getattr(self, "options", None)
+            raw_summary_label = getattr(options, "cc_raw_summary_label", None)
+            if raw_summary_label is not None:
+                if raw is not None:
+                    raw_summary_label.grid()
+                else:
+                    raw_summary_label.grid_remove()
+            for name, error in (
+                ("cc_raw_error_label", raw_error),
+                ("cc_role_error_label", peak_error),
+                ("cc_settings_error_label", settings_error if peaks is not None else ""),
+            ):
+                label = getattr(options, name, None)
+                if label is not None:
+                    if error:
+                        label.grid()
+                    else:
+                        label.grid_remove()
+            if peaks is None:
+                self.cc_role_summary_var.set("")
+            else:
+                self.cc_role_summary_var.set(" · ".join(
+                    f"{label}: {self._cc_choice_id_to_display.get(role_vars[key].get(), '')}"
+                    for key, label in CC_ROLE_FIELDS
+                ))
+            summary_parts = [
+                raw.summary if raw is not None else f"Raw input unavailable: {raw_error}",
+            ]
+            if peak_error:
+                summary_parts.append(f"Peak roles: {peak_error}")
+            if settings_error:
+                summary_parts.append(f"Settings: {settings_error}")
+            if raw is not None and peaks is not None and settings is not None:
+                summary_parts.append(
+                    "Ready: original selected raw spectra will be jointly fitted; "
+                    "no peak summaries or processed fit outputs are inputs."
+                )
+            summary = "\n".join(summary_parts)
+            self.cc_input_summary_var.set(summary)
+            if raw is None:
+                readiness = "Next: Raw input"
+            elif not candidate_ids:
+                readiness = "Next: Selected peaks"
+            elif peaks is None:
+                readiness = "Next: Roles"
+            elif settings is None:
+                readiness = "Next: Calibration"
+            else:
+                readiness = "Ready: original applied-voltage records"
+            self.cc_readiness_var.set(readiness)
+
+            record_key = tuple(
+                (
+                    record.filepath,
+                    float(record.voltage),
+                    record.suffix,
+                    record.metadata.get("voltage_kind"),
+                    record.metadata.get("is_voltage_applied"),
+                )
+                for record in self.state.workflow.spot_records
+            )
+            input_key = (
+                self.state.workflow.generation,
+                draft.content_sha256,
+                self.state.workflow.spot_cohort_var.get(),
+                tuple(sorted(self.state.workflow.pending_spot_ids)),
+                tuple(sorted(self.state.workflow.selected_candidate_ids)),
+                tuple(self.state.workflow.merged_candidate_groups),
+                tuple(assignments[key] for key, _label in CC_ROLE_FIELDS),
+                record_key,
+                self.cc_instrument_sigma_var.get(),
+                self.cc_noise_sigma_var.get(),
+                self.cc_advanced_settings_var.get(),
+            )
+            view = getattr(self, "cc_comparison_view", None)
+            if view is not None:
+                view.set_input_state(
+                    input_key,
+                    ready=raw is not None and peaks is not None and settings is not None,
+                    message=summary,
+                )
+        finally:
+            self._syncing_cc_inputs = False
+
+    def _build_cc_run_request(self) -> CCRunRequest:
+        self._refresh_cc_inputs()
+        raw = getattr(self, "_cc_raw_selection", None)
+        peaks = getattr(self, "_cc_peak_selection", None)
+        settings = getattr(self, "_cc_fit_settings", None)
+        view = getattr(self, "cc_comparison_view", None)
+        if raw is None or peaks is None or settings is None or view is None:
+            raise ValueError(self.cc_input_summary_var.get())
+        return CCRunRequest(
+            input_revision=view.input_revision,
+            raw=raw,
+            peaks=peaks,
+            settings=settings,
+        )
+
+    def _refresh_analysis_mode_surfaces(self) -> None:
+        cc_mode = self._is_cc_mode()
+        options = getattr(self, "options", None)
+        controls = getattr(self, "controls", None)
+        if (
+            options is not None
+            and controls is not None
+            and hasattr(options, "cc_normal_body")
+            and hasattr(controls, "frame")
+        ):
+            if cc_mode and not getattr(self, "_cc_editing_peaks", False):
+                options.setup_canvas.grid_remove()
+                options.setup_scrollbar.grid_remove()
+                controls.frame.grid_remove()
+                options.cc_normal_body.grid(row=0, column=0, sticky="nsew")
+            else:
+                options.cc_normal_body.grid_remove()
+                options.setup_canvas.grid(row=0, column=0, sticky="nsew")
+                options.setup_scrollbar.grid(row=0, column=1, sticky="ns")
+                controls.frame.grid()
+                if cc_mode:
+                    options.setup_frame.grid_remove()
+                    options.spots_frame.grid_remove()
+                    controls.advanced_frame.grid_remove()
+                    controls.cc_return_button.grid()
+                else:
+                    options.setup_frame.grid()
+                    options.spots_frame.grid()
+            options.cc_peak_editor = controls.frame
+            options.cc_return_button = controls.cc_return_button
+            if cc_mode:
+                controls.action_hint_label.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 4))
+                for widget in (controls.assess_button, controls.refit_button, controls.widen_button, controls.decide_button):
+                    widget.grid_remove()
+                for column, widget in enumerate((
+                    controls.discover_button, controls.select_button, controls.run_button,
+                    controls.export_button, controls.cancel_button,
+                )):
+                    widget.grid(row=1, column=column, sticky="ew", padx=(0 if column == 0 else 4, 0))
+                advanced = self.state.ui_mode_var.get() == "advanced"
+                if advanced:
+                    options.cc_policy_toggle_button.grid()
+                    options.cc_policy_toggle_button.configure(
+                        text="Hide numerical policy" if self._cc_policy_expanded
+                        else "Show numerical policy"
+                    )
+                    if self._cc_policy_expanded:
+                        options.cc_policy_frame.grid(row=2, column=1, sticky="ew", pady=(3, 0))
+                    else:
+                        options.cc_policy_frame.grid_remove()
+                else:
+                    options.cc_policy_toggle_button.grid_remove()
+                    options.cc_policy_frame.grid_remove()
+            else:
+                controls.cc_return_button.grid_remove()
+                controls.actions_frame.event_generate(
+                    "<Configure>", width=max(900, controls.actions_frame.winfo_width())
+                )
+
+        preprocessing = getattr(self, "preprocessing_frame", None)
+        if preprocessing is not None:
+            if cc_mode:
+                preprocessing.grid_remove()
+            else:
+                preprocessing.grid()
+        visualization = getattr(self, "analysis_visualization", None)
+        cc_view = getattr(self, "cc_comparison_view", None)
+        if visualization is not None and cc_view is not None:
+            if cc_mode:
+                visualization.frame.grid_remove()
+                cc_view.show()
+            else:
+                cc_view.hide()
+                visualization.frame.grid()
+        for name in ("publication_export_button", "publication_review_button", "publication_review_status_label"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                if cc_mode:
+                    widget.grid_remove()
+                else:
+                    widget.grid()
 
     def _refresh_workflow_controls(self) -> None:
         controls = getattr(self, "controls", None)
@@ -2096,6 +2464,8 @@ class SersGuiApp:
             )
         self._refresh_decision_choice_checks()
         self._refresh_source_quality()
+        self._refresh_cc_inputs()
+        self._refresh_analysis_mode_surfaces()
         self._refresh_analysis_visualization()
         self._refresh_visual_state()
         self._persist_recovery_snapshot()
@@ -2265,6 +2635,23 @@ class SersGuiApp:
     def _workflow_stage_index(self) -> int:
         if self.state.analysis_type_var.get() == "uvvis":
             return 0
+        if self._is_cc_mode():
+            view = getattr(self, "cc_comparison_view", None)
+            if view is not None and view.has_current_result:
+                return 5
+            draft = self.state.workflow.draft
+            if draft.lifecycle in {"needs_discovery", "needs_baseline_review"}:
+                return 0
+            if draft.lifecycle == "discovered":
+                return 1
+            if not getattr(self, "_cc_peak_ready", False):
+                return 2
+            if not (
+                getattr(self, "_cc_raw_ready", False)
+                and getattr(self, "_cc_settings_ready", False)
+            ):
+                return 3
+            return 4
         last_result = self.state.last_result
         if isinstance(last_result, AnalysisResult) and (
             last_result.plan is not None or last_result.voltage_independent_finalized
@@ -2293,6 +2680,24 @@ class SersGuiApp:
             )
         if self.state.analysis_type_var.get() == "uvvis":
             return "Choose a spectra folder, then open the isolated UV–Vis review."
+        if self._is_cc_mode():
+            view = getattr(self, "cc_comparison_view", None)
+            if view is not None and view.has_current_result:
+                return (
+                    "CC comparison complete. Review model scores, joint fits/residuals "
+                    "and the g/kappa profile; mechanism identification remains withheld."
+                )
+            if stage_index == 0:
+                return (
+                    "Discover spectra to reuse the original raw spot and peak candidates "
+                    "for CC comparison."
+                )
+            if stage_index == 1:
+                return (
+                    "Include at least three candidate peaks (grouping is allowed), then "
+                    "Confirm regions."
+                )
+            return self.cc_readiness_var.get()
         result = self.state.last_result
         if _independent_rebuild_ready(self.state.workflow.draft, result):
             return (
@@ -2393,9 +2798,16 @@ class SersGuiApp:
         result = self.state.last_result
         independent = isinstance(result, AnalysisResult) and bool(result.voltage_independent_results)
         busy = self._is_busy()
+        cc_mode = self._is_cc_mode()
         stage_index = self._workflow_stage_index()
+        stage_titles = (
+            ("DISCOVER", "SELECT", "ROLES", "SETTINGS", "RUN")
+            if cc_mode
+            else ("DISCOVER", "SELECT", "ASSESS", "DECIDE", "RUN")
+        )
         for index, stage in enumerate(workflow_header.stages):
-            if independent and index == 3 and stage_index >= 4:
+            stage.title_label.configure(text=stage_titles[index])
+            if not cc_mode and independent and index == 3 and stage_index >= 4:
                 number_bg = COLORS["signal"]
                 number_fg = COLORS["ink"]
                 title_fg = COLORS["ink"]
@@ -2431,7 +2843,9 @@ class SersGuiApp:
         workflow_header.hint_label.configure(text=hint)
         action_hint_label = getattr(self.controls, "action_hint_label", None)
         if action_hint_label is not None:
-            action_hint_label.configure(text=hint)
+            action_hint_label.configure(
+                text=self.cc_readiness_var.get() if cc_mode else hint
+            )
 
         status = self.state.status_var.get().lower()
         status = re.sub(r"\b0 failed (?:record|region)\(s\)", "", status)
@@ -2452,9 +2866,13 @@ class SersGuiApp:
         for control_name in ("despike_check", "endpoint_leveling_check"):
             control = getattr(self, control_name, None)
             if control is not None:
-                control.configure(state="disabled" if is_uvvis else "normal")
+                control.configure(
+                    state="disabled" if is_uvvis or cc_mode else "normal"
+                )
         if is_uvvis:
             discover_text = "Open UV–Vis review"
+        elif cc_mode:
+            discover_text = "Discover spectra"
         elif stage_index == 5:
             discover_text = "Start new discovery"
         elif stage_index > 0:
@@ -2462,15 +2880,26 @@ class SersGuiApp:
         else:
             discover_text = "1  Discover spectra"
         self.controls.discover_button.configure(text=discover_text)
+        self.controls.select_button.configure(
+            text="Confirm peak regions" if cc_mode else "2  Confirm regions"
+        )
         self.controls.assess_button.configure(
             text=(
-                "Rebuild independent fits"
+                "3  Roles assigned above"
+                if cc_mode
+                else "Rebuild independent fits"
                 if _independent_rebuild_ready(
                     self.state.workflow.draft,
                     self.state.last_result,
                 )
                 else "3  Assess global models"
             )
+        )
+        self.controls.decide_button.configure(
+            text="4  Check CC settings" if cc_mode else "4  Save decision"
+        )
+        self.controls.run_button.configure(
+            text="Run CC comparison" if cc_mode else "5  Run final analysis"
         )
         action_buttons = (
             self.controls.discover_button,
@@ -2491,6 +2920,7 @@ class SersGuiApp:
         decision_enabled = (
             not busy
             and not is_uvvis
+            and not cc_mode
             and self.state.workflow.draft.lifecycle
             in {"assessed", "awaiting_decisions"}
         )
@@ -2878,19 +3308,22 @@ class SersGuiApp:
     def _on_mode_changed(self, *_args: object) -> None:
         if getattr(self, "_restoring_mode", False):
             return
-        if not self._confirm_reset("Changing the acquisition profile"):
-            self._restoring_mode = True
-            try:
-                self.state.ui_mode_var.set(getattr(self, "_last_mode", "basic"))
-            finally:
-                self._restoring_mode = False
-            return
+        if not self._is_cc_mode():
+            if not self._confirm_reset("Changing the acquisition profile"):
+                self._restoring_mode = True
+                try:
+                    self.state.ui_mode_var.set(getattr(self, "_last_mode", "basic"))
+                finally:
+                    self._restoring_mode = False
+                return
+            if self.state.ui_mode_var.get() == "basic":
+                self.controller.reset_to_basic_profile()
+                self._sync_preprocessing_number_vars()
+            else:
+                self.controller.invalidate_for_source_change(
+                    self.state.base_dir_var.get()
+                )
         self._last_mode = self.state.ui_mode_var.get()
-        if self.state.ui_mode_var.get() == "basic":
-            self.controller.reset_to_basic_profile()
-            self._sync_preprocessing_number_vars()
-        else:
-            self.controller.invalidate_for_source_change(self.state.base_dir_var.get())
         self._refresh_workflow_controls()
         self._update_buttons()
 
@@ -2910,6 +3343,29 @@ class SersGuiApp:
         self.controller.invalidate_for_analysis_type_change()
         self.state.status_var.set("Analysis path changed")
         self._refresh_workflow_controls()
+        self._update_buttons()
+
+    def _on_analysis_mode_changed(self, *_args: object) -> None:
+        if self._is_busy():
+            return
+        self.state.last_error_var.set("")
+        self.state.status_var.set(
+            "CC comparison mode"
+            if self._is_cc_mode()
+            else "Existing peak analysis mode"
+        )
+        self._refresh_spot_list()
+        self._refresh_workflow_controls()
+        options = getattr(self, "options", None)
+        if self._is_cc_mode() and options is not None:
+            options.workspace_notebook.select(options.analysis_host)
+        self._update_buttons()
+
+    def _on_cc_input_changed(self, *_args: object) -> None:
+        if getattr(self, "_syncing_cc_inputs", False):
+            return
+        self._refresh_cc_inputs()
+        self._refresh_visual_state()
         self._update_buttons()
 
     def _on_decision_region_changed(self, *_args: object) -> None:
@@ -3147,6 +3603,11 @@ class SersGuiApp:
             return
         if generation != self.state.workflow.generation:
             self._close_unconsumed_gallery(value)
+            cc_view = getattr(self, "cc_comparison_view", None)
+            if cc_view is not None:
+                cc_view.discard_pending(
+                    "CC operation discarded because the source or peak selection changed."
+                )
             if kind in {"success", "error"}:
                 completed_configs = getattr(self, "_completed_configs", {})
                 completed_configs.pop(generation, None)
@@ -3212,6 +3673,7 @@ class SersGuiApp:
             kind == "success"
             and ((isinstance(value, tuple) and len(value) == 2 and value[0] == "spots_loaded")
                  or isinstance(value, AnalysisResult)
+                 or isinstance(value, (CCRunOutcome, CCExportOutcome))
                  or (isinstance(value, tuple) and len(value) == 2
                      and value[0] == "publication_export"))
             and self.cancel_event.is_set()
@@ -3230,7 +3692,26 @@ class SersGuiApp:
             self.state.workflow.source_quality = source_quality
         if kind == "success":
             try:
-                if isinstance(value, tuple) and len(value) == 2 and value[0] == "spots_loaded":
+                if isinstance(value, CCRunOutcome):
+                    if self.cc_comparison_view.present_result(value):
+                        self.options.workspace_notebook.select(
+                            self.options.analysis_host
+                        )
+                        self.state.status_var.set(
+                            "CC comparison complete · mechanism identification withheld"
+                        )
+                    else:
+                        self.state.status_var.set(
+                            "Stale CC comparison discarded after input selection changed"
+                        )
+                elif isinstance(value, CCExportOutcome):
+                    if self.cc_comparison_view.present_export(value):
+                        self.state.status_var.set("CC report saved")
+                    else:
+                        self.state.status_var.set(
+                            "CC export completed for stale evidence; current result unchanged"
+                        )
+                elif isinstance(value, tuple) and len(value) == 2 and value[0] == "spots_loaded":
                     self._publish_spot_catalogue(value[1])
                     self.state.status_var.set("Spots loaded; choose a cohort and contributors")
                 elif isinstance(value, tuple) and len(value) == 2 and value[0] == "publication_export":
@@ -3298,6 +3779,10 @@ class SersGuiApp:
                 self._close_unconsumed_gallery(value)
                 kind = "error"
                 value = exc
+        if kind != "success":
+            cc_view = getattr(self, "cc_comparison_view", None)
+            if cc_view is not None and cc_view.running and isinstance(value, BaseException):
+                cc_view.finish_operation(value)
         if kind == "success":
             if not (
                 isinstance(value, tuple)
@@ -3321,6 +3806,8 @@ class SersGuiApp:
                     if value.voltage_independent_finalized
                     else "Global model rejected · independent fits ready for Run final analysis"
                 )
+            elif isinstance(value, (CCRunOutcome, CCExportOutcome)):
+                pass
             elif not (
                 isinstance(value, tuple)
                 and len(value) == 2
@@ -3511,6 +3998,13 @@ class SersGuiApp:
         self._spot_list_ids = sorted({spot_record_id(r) for r in records})
         options = getattr(self, "options", None)
         if options is not None and hasattr(options, "spot_listbox"):
+            cohorts = sorted({spot_record_id(r).rsplit("::", 1)[0] for r in workflow.spot_records})
+            options.cc_cohort_combo.configure(values=cohorts)
+            labels = tuple(spot_id.rsplit("::", 1)[-1] for spot_id in self._spot_list_ids)
+            self._cc_spot_display_to_id = dict(zip(labels, self._spot_list_ids, strict=True))
+            selected = next(iter(workflow.pending_spot_ids), "") if len(workflow.pending_spot_ids) == 1 else ""
+            self.cc_spot_display_var.set(selected.rsplit("::", 1)[-1] if selected in self._spot_list_ids else "")
+            options.cc_spot_combo.configure(values=labels)
             box = options.spot_listbox
             prior_state = str(box.cget("state"))
             box.configure(state="normal")
@@ -3525,15 +4019,25 @@ class SersGuiApp:
                     box.selection_set(index)
             box.configure(state=prior_state)
         spec = workflow.spot_combination
-        workflow.spot_status_var.set(
-            f"Committed raw {spec.mode}: {len(spec.spot_ids)} spots; before correction."
-            if spec else "Original spots; select at least two and Combine. Counts are per condition."
-        )
+        if self._is_cc_mode():
+            workflow.spot_status_var.set(
+                "CC uses one selected original spot and all of its applied-voltage "
+                "records; OCV/non-applied records are excluded."
+            )
+        else:
+            workflow.spot_status_var.set(
+                f"Committed raw {spec.mode}: {len(spec.spot_ids)} spots; before correction."
+                if spec
+                else "Original spots; select at least two and Combine. Counts are per condition."
+            )
+        self._refresh_cc_inputs()
 
     def _on_spot_selection(self, _event: object = None) -> None:
         self.state.workflow.pending_spot_ids = {
             self._spot_list_ids[int(index)] for index in self.options.spot_listbox.curselection()
         }
+        self._refresh_cc_inputs()
+        self._update_buttons()
 
     def combine_selected_spots(self) -> None:
         if self._is_busy():
@@ -3744,6 +4248,9 @@ class SersGuiApp:
         if self.state.analysis_type_var.get() == "uvvis":
             self._start("Loading UV/Vis", self._run_uvvis)
             return
+        if self._is_cc_mode():
+            self.run_cc_comparison()
+            return
         result = self.state.last_result
         if isinstance(result, AnalysisResult) and any(
             item.records for item in result.voltage_independent_results
@@ -3771,6 +4278,41 @@ class SersGuiApp:
             return
         self._start("Running final analysis", lambda: self._run_plan(plan))
 
+    def run_cc_comparison(self) -> None:
+        """Dispatch CC fitting through the main worker using explicit raw file paths."""
+        if self._is_busy() or not self._is_cc_mode():
+            return
+        view = self.cc_comparison_view
+        try:
+            request = self._build_cc_run_request()
+            view.begin_run(request)
+        except (TypeError, ValueError, OSError) as error:
+            message = str(error)
+            self.state.last_error_var.set(message)
+            self.state.status_var.set("CC comparison input is incomplete")
+            messagebox.showerror("CC comparison", message)
+            self._update_buttons()
+            return
+
+        def compare() -> CCRunOutcome:
+            self._cancel_check()
+            result, _report = self.core.run_cc_comparison(
+                request.source_paths,
+                request.settings,
+                output_dir=None,
+                cancel_check=self._cancel_check,
+            )
+            self._cancel_check()
+            payload = result.to_payload()
+            self._cancel_check()
+            return CCRunOutcome(request=request, result=result, payload=payload)
+
+        try:
+            self._start("Running CC model comparison", compare)
+        except BaseException as error:
+            view.finish_operation(error)
+            raise
+
     def _run_uvvis(self) -> object:
         source = Path(self._source())
         records = []
@@ -3786,6 +4328,9 @@ class SersGuiApp:
         return argparse.Namespace(records=records, summaries=summaries)
 
     def save_export(self) -> None:
+        if self._is_cc_mode():
+            self.save_cc_export()
+            return
         if not isinstance(self.state.last_result, AnalysisResult) or not (
             self.state.last_result.plan is not None or self.state.last_result.voltage_independent_results
         ):
@@ -3798,6 +4343,43 @@ class SersGuiApp:
             "Saving analysis report",
             lambda: ("export", self.export_result(output_dir)),
         )
+
+    def save_cc_export(self) -> None:
+        view = self.cc_comparison_view
+        if not view.has_current_result or view.result is None:
+            messagebox.showerror(
+                "Save CC report", "Run a current CC comparison before exporting."
+            )
+            return
+        parent = filedialog.askdirectory(
+            title="Choose a parent folder for a new CC report",
+            initialdir=self._source(),
+        )
+        if not parent:
+            return
+        destination = (
+            Path(parent)
+            / f"cc-comparison-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+        )
+        result = view.result
+        revision = view.begin_export()
+
+        def export() -> CCExportOutcome:
+            from sers_core.cc_mechanism_reporting import save_cc_mechanism_report
+
+            report_path = save_cc_mechanism_report(
+                result,
+                destination,
+                cancel_check=self._cancel_check,
+            )
+            self._cancel_check()
+            return CCExportOutcome(revision, Path(report_path))
+
+        try:
+            self._start("Exporting CC comparison report", export)
+        except BaseException as error:
+            view.finish_operation(error)
+            raise
 
     def save_publication_export(self) -> None:
         result, config = self.state.last_result, self.state.last_config
@@ -3920,6 +4502,7 @@ class SersGuiApp:
             options.spot_cohort_combo.configure(state="disabled" if busy else "readonly")
         draft = self.state.workflow.draft
         is_uvvis = self.state.analysis_type_var.get() == "uvvis"
+        cc_mode = self._is_cc_mode()
         if busy:
             states = {
                 "discover": "disabled",
@@ -3935,6 +4518,28 @@ class SersGuiApp:
                 "assess": "disabled",
                 "decide": "disabled",
                 "run": "disabled",
+            }
+        elif cc_mode:
+            cc_view = getattr(self, "cc_comparison_view", None)
+            states = {
+                "discover": "normal",
+                "select": (
+                    "normal"
+                    if draft.lifecycle == "discovered" and draft.candidates is not None
+                    else "disabled"
+                ),
+                "assess": "disabled",
+                "decide": "disabled",
+                "run": (
+                    "normal"
+                    if cc_view is not None and cc_view.can_run
+                    else "disabled"
+                ),
+                "export": (
+                    "normal"
+                    if cc_view is not None and cc_view.has_current_result
+                    else "disabled"
+                ),
             }
         else:
             states = {
@@ -3996,11 +4601,19 @@ class SersGuiApp:
         if export_button is not None:
             export_button.configure(state=states["export"])
             independent = isinstance(self.state.last_result, AnalysisResult) and bool(self.state.last_result.voltage_independent_results)
-            export_button.configure(text="Save independent report…" if independent else "Save resolved result…")
+            export_button.configure(
+                text=(
+                    "Export CC report…"
+                    if cc_mode
+                    else "Save independent report…"
+                    if independent
+                    else "Save resolved result…"
+                )
+            )
         publication_button = getattr(self, "publication_export_button", None)
         if publication_button is not None:
             publication_button.configure(state=(
-                "normal" if not busy and not is_uvvis
+                "normal" if not busy and not is_uvvis and not cc_mode
                 and isinstance(self.state.last_result, AnalysisResult)
                 and self.state.last_result.plan is not None and self.state.last_config is not None
                 else "disabled"))
@@ -4008,7 +4621,7 @@ class SersGuiApp:
         if review_button is not None:
             review_button.configure(state=(
                 "normal"
-                if not busy and not is_uvvis
+                if not busy and not is_uvvis and not cc_mode
                 and isinstance(self.state.last_publication_evidence, GeneralSersPublicationEvidence)
                 and self.state.last_publication_evidence_generation == self.state.workflow.generation
                 and isinstance(self.state.last_result, AnalysisResult)
@@ -4023,6 +4636,7 @@ class SersGuiApp:
                     "normal"
                     if not busy
                     and not is_uvvis
+                    and not cc_mode
                     and self.state.workflow.resolved_plan is None
                     and can_iterative_refit_region(draft, region_id)
                     else "disabled"
@@ -4036,6 +4650,7 @@ class SersGuiApp:
                     "normal"
                     if not busy
                     and not is_uvvis
+                    and not cc_mode
                     and self.state.workflow.resolved_plan is None
                     and can_widen_no_eligible_region(draft, region_id)
                     else "disabled"
@@ -4096,6 +4711,39 @@ class SersGuiApp:
                 *getattr(options, "mode_buttons", ()),
             ):
                 button.configure(state="disabled" if busy else "normal")
+            for button in getattr(options, "analysis_mode_buttons", ()):
+                button.configure(
+                    state="disabled" if busy or is_uvvis else "normal"
+                )
+            options.cc_spot_combo.configure(
+                state="disabled" if busy or not cc_mode else "readonly"
+            )
+            options.cc_cohort_combo.configure(
+                state="disabled" if busy or not cc_mode else "readonly"
+            )
+            options.cc_load_spots_button.configure(
+                state="normal" if cc_mode and not busy else "disabled"
+            )
+            for entry_name in (
+                "cc_instrument_sigma_entry",
+                "cc_noise_sigma_entry",
+                "cc_advanced_settings_entry",
+            ):
+                entry = getattr(options, entry_name, None)
+                if entry is not None:
+                    entry.configure(
+                        state="normal" if cc_mode and not busy else "disabled"
+                    )
+        role_combos = getattr(self.controls, "cc_role_combos", {})
+        role_values = available_cc_candidate_ids(draft)
+        for combo in role_combos.values():
+            combo.configure(
+                state=(
+                    "readonly"
+                    if cc_mode and not busy and bool(role_values)
+                    else "disabled"
+                )
+            )
         for intake_name in ("profile_import_button", "plan_import_button"):
             intake_button = getattr(options, intake_name, None)
             if intake_button is not None:
@@ -4113,7 +4761,10 @@ class SersGuiApp:
                 )
             )
         self.controls.cancel_button.configure(
-            state="normal" if busy and not self.state.cancelling else "disabled"
+            state=(
+                "normal" if busy and not self.state.cancelling
+                else "disabled"
+            )
         )
         self._refresh_visual_state()
 
@@ -4390,6 +5041,9 @@ class SersGuiApp:
         self._shutting_down = True
         self.cancel_event.set()
         self.state.cancelling = self._is_busy()
+        cc_view = getattr(self, "cc_comparison_view", None)
+        if cc_view is not None:
+            cc_view.close()
         visualization = getattr(self, "analysis_visualization", None)
         if visualization is not None:
             visualization.close()

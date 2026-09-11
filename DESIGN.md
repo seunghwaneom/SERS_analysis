@@ -94,9 +94,47 @@ All spacing derives from 4 px.
   column. The evidence column owns plot growth.
 - Long evidence belongs inside its own bounded region; it must not push the
   footer out of view.
-- Tk grid weights, not fixed pixel widths, determine resize behavior.
+- Tk grid weights determine growth; the control column has a readable minimum.
+- In CC comparison, the task switch and action strip are outside every scrolling
+  canvas. The normal confirmed-peaks setup fits at 1040 x 900 without scrolling.
+- The compact CC pane reserves 460 px; the evidence column receives growth.
+  Long audit identities belong in bounded details, not the normal setup form.
 
 ## 5. Components
+
+### CC Task Workspace
+
+- **Structure**: a fixed task switch, compact original-spot selector, confirmed
+  peak summary with `Edit peaks`, three role selectors, two calibration fields,
+  and a fixed action strip beside the existing embedded CC evidence notebook.
+- **Normal state**: original spot, all roles, both calibrations, readiness and
+  Run/Export/Cancel are simultaneously visible at 1040 x 900. The full candidate
+  editor and raw spot combination controls do not occupy this state.
+- **Peak editor**: `Edit peaks` replaces the compact CC body with the existing
+  candidate/group controls; `Return to CC setup` restores the compact body.
+  Editing never invents or silently confirms peak bounds.
+- **Identity**: role choices show discovery-order P numbers and centers, while
+  existing candidate IDs remain the only request/provenance identities. Full
+  IDs and paths remain available in Audit/details.
+- **Errors**: original-input, role and calibration errors appear under their
+  owning group. The fixed readiness line names the first incomplete group;
+  invalid Run remains disabled. Editing itself does not raise a modal.
+- **Advanced policy**: Guided hides the existing JSON policy without changing
+  its value. Advanced exposes a collapsed-by-default policy editor. Both sigma
+  calibrations remain explicit, finite positive input in every control level.
+- **Continuity**: Peak/CC and Guided/Advanced switches preserve entered values,
+  both result objects and the current input revision. Source/profile changes,
+  role/calibration edits and existing stale/cancel guards remain authoritative.
+- **Actions**: Discover, Confirm peaks, Run CC, Export and Cancel retain their
+  existing handlers. Roles and calibration are workflow states, not disabled
+  buttons. Cancel stays visible, enabled only during an uncancelled operation.
+- **Scroll ownership**: only the expanded peak editor, explicitly expanded
+  advanced policy and bounded evidence views may scroll. Normal setup, current
+  action, task switch, source row and footer do not depend on scrolling.
+- **Accessibility**: keyboard order follows source -> roles -> calibrations ->
+  Run/Export/Cancel; every action has a visible verb, and task switching offers
+  an explicit return to peak analysis. Existing palette/fonts/spacing apply.
+- **Motion**: none; layout and state changes are immediate and deterministic.
 
 ### Workflow Rail
 
