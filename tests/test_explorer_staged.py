@@ -588,14 +588,79 @@ def test_assessment_table_ranks_models_and_exposes_decision_evidence_safely() ->
     assert rendered.index("asymmetric pseudo-Voigt · 1 component") < rendered.index(
         "asymmetric pseudo-Voigt · 2 components"
     )
-    assert "Lowest eligible reduced chi-square" in rendered
+    assert "Lowest eligible reduced chi-square" not in rendered
+    assert "AICc/BIC consensus" in rendered
     assert "Recommended" in rendered
+    # Unknown codes stay visible as raw text rather than disappearing.
     assert "covariance_condition" in rendered
     assert "autocorrelated_residuals" in rendered
     assert "Analyst override" in rendered
     assert "Observed asymmetric shoulder." in rendered
     assert "region-&lt;unsafe&gt;" in rendered
     assert "<script>" not in rendered
+
+
+def test_assessment_table_signal_reflects_aicc_bic_consensus_not_reduced_chi2() -> None:
+    # Reproduces a real screen: the AICc/BIC winner was NOT the reduced-chi2
+    # minimum, yet the table called it "Lowest eligible reduced chi-square".
+    winner_choice = ModelChoice("pseudo_voigt", 3)
+    lower_chi2_choice = ModelChoice("asymmetric_pseudo_voigt", 3)
+    rejected_choice = ModelChoice("pseudo_voigt", 2)
+    winner = replace(
+        _assessment(
+            winner_choice, eligible=True, reduced_chi2=0.0636, aicc=32.8951, bic=122.81
+        ),
+        residuals=(
+            ResidualDiagnostics(
+                mean_standardized=0.0,
+                std_standardized=0.4,
+                lag1_autocorrelation=0.5,
+                max_abs_standardized=2.0,
+                unresolved_peak_count=0,
+                flags=("residual_lag1_autocorrelation", "residual_std"),
+            ),
+        ),
+    )
+    lower_chi2 = _assessment(
+        lower_chi2_choice, eligible=True, reduced_chi2=0.0631, aicc=39.5001, bic=140.136
+    )
+    rejected = replace(
+        _assessment(
+            rejected_choice, eligible=False, reduced_chi2=42.1875, aicc=14632.4, bic=14693.2
+        ),
+        rejection_reasons=("multi_start_no_common_basin",),
+    )
+    card = StagedAssessmentCard(
+        region_id="region-1",
+        status="ambiguous",
+        recommendation=winner_choice,
+        assessments=(lower_chi2, rejected, winner),
+        rationale="At least one eligible alternative has residual warnings.",
+        sensitivity_reasons=(),
+    )
+
+    rendered = build_staged_assessment_table_html((card,))
+
+    assert "Lowest eligible reduced chi-square" not in rendered
+    assert "chi-square tie" not in rendered
+    # Recommended row first, then the other eligible row by AICc, rejected last.
+    assert rendered.index("pseudo-Voigt · 3 components") < rendered.index(
+        "asymmetric pseudo-Voigt · 3 components"
+    )
+    assert rendered.index("asymmetric pseudo-Voigt · 3 components") < rendered.index(
+        "pseudo-Voigt · 2 components"
+    )
+    # The signal names the real criterion and its margins.
+    assert "AICc/BIC" in rendered
+    assert "ΔAICc 6.6" in rendered
+    assert "ΔBIC 17.3" in rendered
+    # Rejection reason is rendered from the catalogue, not as a raw code.
+    assert "multi_start_no_common_basin" not in rendered
+    assert "다중 시작 불일치" in rendered
+    # Residual flags likewise.
+    assert "residual_lag1_autocorrelation" not in rendered
+    assert "잔차 자기상관" in rendered
+    assert "잔차 표준편차 이상" in rendered
 
 
 def test_assessment_table_explains_unavailable_aicc_point_requirement() -> None:

@@ -59,6 +59,7 @@ from sers_core.general_sers_validation import (
 from sers_core.io import AdmissionResult, load_spectral_data
 from sers_core.nir_publication_conditions import parse_acquisition_settings
 from sers_core.cpa_band import supports_voltage_independent_bounds
+from sers_core.rejection_catalog import describe_rejection
 from sers_core.pipeline import finalize_voltage_independent_analysis, run_analysis_on_records
 from sers_core.nir_publication_result import PublicationQuantificationResult
 from sers_core.plotting import (
@@ -844,10 +845,24 @@ class AnalysisController:
                     for item in recommendation.assessments
                     for reason in item.rejection_reasons
                 ))
-                self.workflow.decision_evidence_var.set(
-                    "No eligible model · "
-                    + (", ".join(reasons) or recommendation.rationale)
+                infos = tuple(describe_rejection(reason) for reason in reasons)
+                lines = [
+                    f"{info.label_ko} [{info.code}] · {info.explanation_ko}"
+                    if info.category != "unknown"
+                    else info.code
+                    for info in infos
+                ]
+                actions = tuple(dict.fromkeys(
+                    info.suggested_action_ko
+                    for info in infos
+                    if info.category != "unknown"
+                ))
+                text = "No eligible model · " + (
+                    "\n".join(lines) or recommendation.rationale
                 )
+                if actions:
+                    text += "\n→ " + "\n→ ".join(actions)
+                self.workflow.decision_evidence_var.set(text)
                 return
             self.workflow.decision_evidence_var.set(
                 "Assess models to compare evidence."

@@ -82,6 +82,7 @@ from .config import (
     widen_no_eligible_region,
 )
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
+from .rejection_catalog import CATEGORY_LABEL_KO, describe_rejection
 from .types import (
     AcquisitionProfile,
     AnalysisPlanDraft,
@@ -997,31 +998,32 @@ def build_staged_assessment_table_html(
     decisions = {card.region_id: card for card in decision_cards}
     sections: list[str] = []
     for index, card in enumerate(cards):
-        finite_reduced_chi2 = [
-            float(assessment.reduced_chi2)
-            for assessment in card.assessments
-            if assessment.eligible
-            and assessment.reduced_chi2 is not None
-            and isfinite(float(assessment.reduced_chi2))
-        ]
-        best_reduced_chi2 = (
-            min(finite_reduced_chi2) if finite_reduced_chi2 else None
-        )
-        reduced_chi2_winner_count = (
-            sum(
-                value == best_reduced_chi2
-                for value in finite_reduced_chi2
-            )
-            if best_reduced_chi2 is not None
-            else 0
-        )
-
         def finite_metric(value: float | None) -> float:
             return (
                 float(value)
                 if value is not None and isfinite(float(value))
                 else float("inf")
             )
+
+        # The core recommends by AICc+BIC consensus with a margin of 2
+        # (fitters.recommend_region_model). Reduced chi-square is descriptive
+        # only. Mirror that here so the signal never contradicts the decision.
+        eligible = [item for item in card.assessments if item.eligible]
+        recommended_assessment = next(
+            (item for item in eligible if item.choice == card.recommendation), None
+        )
+        aicc_margin: float | None = None
+        bic_margin: float | None = None
+        if recommended_assessment is not None and len(eligible) > 1:
+            others = [item for item in eligible if item is not recommended_assessment]
+            other_aicc = min(finite_metric(item.aicc) for item in others)
+            other_bic = min(finite_metric(item.bic) for item in others)
+            winner_aicc = finite_metric(recommended_assessment.aicc)
+            winner_bic = finite_metric(recommended_assessment.bic)
+            if isfinite(other_aicc) and isfinite(winner_aicc):
+                aicc_margin = other_aicc - winner_aicc
+            if isfinite(other_bic) and isfinite(winner_bic):
+                bic_margin = other_bic - winner_bic
 
         def metric_text(value: float | None) -> str:
             return (
@@ -1047,24 +1049,32 @@ def build_staged_assessment_table_html(
         def rejection_reason_text(
             assessment: ModelAssessment, reason: str
         ) -> str:
-            if reason != "aicc_undefined":
-                return reason
-            if assessment.n_points <= assessment.n_parameters + 1:
+            if reason == "aicc_undefined" and (
+                assessment.n_points <= assessment.n_parameters + 1
+            ):
                 return (
                     f"AICc unavailable: {assessment.n_points} ROI points; "
                     f"need at least {assessment.n_parameters + 2}"
                 )
-            return "AICc unavailable"
+            if reason == "aicc_undefined":
+                return "AICc unavailable"
+            info = describe_rejection(reason)
+            if info.category == "unknown":
+                return reason
+            return f"{info.label_ko} ({CATEGORY_LABEL_KO[info.category]})"
 
         def rank_key(assessment: ModelAssessment) -> tuple[object, ...]:
             return (
+                assessment.choice != card.recommendation,
                 not assessment.eligible,
-                finite_metric(assessment.reduced_chi2),
                 finite_metric(assessment.aicc),
                 finite_metric(assessment.bic),
                 assessment.choice.family,
                 assessment.choice.component_count,
             )
+
+        def margin_text(value: float | None) -> str:
+            return "n/a" if value is None else f"{value:.1f}"
 
         rows: list[str] = []
         for assessment in sorted(card.assessments, key=rank_key):
@@ -1076,13 +1086,22 @@ def build_staged_assessment_table_html(
                 else ""
             )
             residual_flags = _assessment_residual_flags(assessment)
-            residual_text = ", ".join(residual_flags) or "none reported"
+            residual_text = ", ".join(
+                describe_rejection(flag).label_ko
+                if describe_rejection(flag).category != "unknown"
+                else flag
+                for flag in residual_flags
+            ) or "none reported"
             if assessment.eligible:
                 eligibility = '<span class="sers-assessment__eligible">Eligible</span>'
-                if recommended and reduced_chi2_winner_count == 1:
-                    signal = "Lowest eligible reduced chi-square"
-                elif recommended and reduced_chi2_winner_count > 1:
-                    signal = "Reduced chi-square tie; AICc/BIC tiebreak"
+                if recommended and len(eligible) == 1:
+                    signal = "Only eligible alternative"
+                elif recommended:
+                    signal = (
+                        "AICc/BIC consensus · "
+                        f"ΔAICc {margin_text(aicc_margin)} · "
+                        f"ΔBIC {margin_text(bic_margin)}"
+                    )
                 else:
                     signal = "Eligible alternative"
             else:

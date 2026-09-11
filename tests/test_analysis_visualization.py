@@ -1119,6 +1119,42 @@ def test_assessment_view_explains_when_no_model_is_eligible() -> None:
     )
 
 
+def test_assessment_view_names_catalogued_rejection_with_action() -> None:
+    result = _assessed_result()
+    assert result.draft is not None
+    recommendation = replace(
+        result.draft.recommendations[0],
+        status="no_eligible_model",
+        recommendation=None,
+        assessments=tuple(
+            replace(
+                assessment,
+                eligible=False,
+                rejection_reasons=("multi_start_no_common_basin",),
+            )
+            for assessment in result.draft.recommendations[0].assessments
+        ),
+    )
+    draft = build_analysis_plan_draft(
+        lifecycle="assessed",
+        acquisition_profile=result.draft.acquisition_profile,
+        candidates=result.draft.candidates,
+        selected_regions=result.draft.selected_regions,
+        recommendations=(recommendation,),
+        preprocessing_provenance=result.draft.preprocessing_provenance,
+    )
+    visualization = _visualization()
+
+    visualization.render(replace(result, draft=draft), draft, frozenset(), ())
+
+    summary = visualization.summary_var.get()
+    assert summary.startswith("No eligible model")
+    assert "다중 시작 불일치" in summary
+    assert "multi_start_no_common_basin" in summary
+    assert "반복 피팅" in summary
+    assert "Revise regions" not in summary
+
+
 
 def test_assessment_view_preserves_unsupported_selection_reason() -> None:
     result = _assessed_result()

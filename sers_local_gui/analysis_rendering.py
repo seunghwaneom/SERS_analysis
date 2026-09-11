@@ -16,6 +16,7 @@ from sers_core.plotting import (
     intensity_axis_label,
     representative_fit,
 )
+from sers_core.rejection_catalog import describe_rejection
 from sers_core.types import (
     MANDATORY_GALLERY_FIGURE_NAMES,
     OPTIONAL_GALLERY_FIGURE_NAMES,
@@ -285,13 +286,21 @@ def _assessment_summary(recommendation: ComponentRecommendation) -> str:
                 f"{subject} {used_text} valid ROI points; these models need at "
                 f"least {required_text}. Widen the region and assess again."
             )
-        reasons = sorted(
-            {
-                reason.replace("_", " ")
+        codes = tuple(
+            dict.fromkeys(
+                reason
                 for assessment in recommendation.assessments
                 for reason in assessment.rejection_reasons
-            }
+            )
         )
+        infos = tuple(describe_rejection(code) for code in codes)
+        if infos and all(info.category != "unknown" for info in infos):
+            reason_text = "; ".join(
+                f"{info.label_ko} [{info.code}]" for info in infos
+            )
+            actions = tuple(dict.fromkeys(info.suggested_action_ko for info in infos))
+            return f"No eligible model · {reason_text}. {' '.join(actions)}"
+        reasons = sorted({code.replace("_", " ") for code in codes})
         reason_text = "; ".join(reasons) if reasons else "fit diagnostics unavailable"
         return f"No eligible model · {reason_text}. Revise regions and assess again."
     if choice is None:

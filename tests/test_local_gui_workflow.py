@@ -2102,6 +2102,10 @@ def test_tk_ineligible_multipeak_evidence_preserves_reasons_and_descriptive_chi2
     assert "No eligible model" in decision_evidence
     assert "below_minimum_prominence" in decision_evidence
     assert "ill_conditioned_covariance" in decision_evidence
+    # Catalogued codes carry their Korean label and a suggested action.
+    assert "피크 높이 부족" in decision_evidence
+    assert "공분산 불량" in decision_evidence
+    assert "성분 수를 줄이" in decision_evidence
     assert tuple(state.workflow.decision_choices_var.get()) == ()
     assert state.workflow.decision_choice_var.get() == ""
     assert controller.can_run is False
