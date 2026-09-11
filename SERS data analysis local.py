@@ -995,7 +995,7 @@ def load_records_from_dirs(
     *,
     cancel_check: CancelCheck | None = None,
 ) -> tuple[list[Any], dict[str, int]]:
-    from sers_core.io import load_spectral_data
+    from sers_core.io import InputAdmissionError, NoReadableSpectraError, load_spectral_data
 
     if cancel_check is not None:
         cancel_check()
@@ -1011,7 +1011,25 @@ def load_records_from_dirs(
             str(directory),
             max_workers=max_workers,
             cancel_check=cancel_check,
-        ).require_complete()
+        )
+        try:
+            admission.require_complete()
+        except NoReadableSpectraError as exc:
+            raise CLIUsageError(
+                f"{exc} Folder: {directory}. Choose a folder that contains "
+                "readable .asc spectra."
+            ) from exc
+        except InputAdmissionError as exc:
+            skipped = "; ".join(
+                f"{Path(entry.filepath).name}: {entry.reason}"
+                for entry in admission.skipped
+            )
+            raise CLIUsageError(
+                f"{len(admission.skipped)} of {len(admission.discovered)} .asc "
+                f"file(s) in {directory} could not be read and the CLI does not "
+                f"skip files silently. Move or fix them, then rerun. Excluded: "
+                f"{skipped}"
+            ) from exc
         loaded = admission.records
         if cancel_check is not None:
             cancel_check()

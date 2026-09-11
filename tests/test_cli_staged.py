@@ -853,6 +853,36 @@ def test_invalid_plan_hash_exits_two_before_loading_or_fitting(runner, tmp_path)
     pipeline.assert_not_called()
 
 
+def test_empty_source_folder_exits_two_with_message_not_traceback(runner, tmp_path, capsys) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    exit_code = runner.main(["--base-dir", str(empty), "--plot-scope", "none"])
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "Traceback" not in captured.err
+    assert captured.err.startswith("ERROR:")
+    assert "No readable .asc" in captured.err
+
+
+def test_unreadable_sibling_asc_exits_two_naming_the_file(runner, tmp_path, capsys) -> None:
+    folder = tmp_path / "mixed"
+    folder.mkdir()
+    rows = "\n".join(f"{2200.0 + i * 0.5!r} {100.0 + (i % 7)!r}" for i in range(80))
+    (folder / "CPA 0_00V.asc").write_text("Date and Time: Mon Jan 06 10:00:00 2026\n" + rows + "\n", encoding="utf-8")
+    (folder / "notes.asc").write_text("this is not a spectrum\n", encoding="utf-8")
+
+    exit_code = runner.main(["--base-dir", str(folder), "--plot-scope", "none"])
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "Traceback" not in captured.err
+    assert captured.err.startswith("ERROR:")
+    assert "notes.asc" in captured.err
+    assert "acknowledged=True" not in captured.err
+
+
 def test_missing_pybaselines_exits_five_before_loading_while_endpoint_runs(runner, tmp_path) -> None:
     with (
         patch.object(runner, "load_records_from_dirs") as loader,
