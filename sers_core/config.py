@@ -933,6 +933,9 @@ def validate_analysis_plan_draft(draft: AnalysisPlanDraft) -> AnalysisPlanDraft:
     return _validate_draft_structure(draft, check_hash=True)
 
 
+_EMPTY_PLAN_PROVENANCE = freeze_json_mapping({})
+
+
 def build_analysis_plan_draft(
     *,
     lifecycle: DraftLifecycle,
@@ -942,7 +945,7 @@ def build_analysis_plan_draft(
     selected_regions: tuple[SelectedRegion, ...] = (),
     recommendations: tuple[ComponentRecommendation, ...] = (),
     partial_decisions: tuple[FinalRegionDecision, ...] = (),
-    preprocessing_provenance: Mapping[str, object] | FrozenJsonMap = (),
+    preprocessing_provenance: Mapping[str, object] | FrozenJsonMap = _EMPTY_PLAN_PROVENANCE,
 ) -> AnalysisPlanDraft:
     frozen_provenance = (
         preprocessing_provenance

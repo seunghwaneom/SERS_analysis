@@ -74,6 +74,26 @@ def profile(method: str = "arpls", *, challengers: bool = False):
     )
 
 
+def test_builder_default_provenance_is_a_canonical_empty_object() -> None:
+    draft = build_analysis_plan_draft(
+        lifecycle="needs_discovery",
+        acquisition_profile=profile(),
+    )
+
+    payload = analysis_plan_to_dict(draft)
+    assert payload["preprocessing_provenance"] == {}
+    assert analysis_plan_from_dict(payload) == draft
+
+
+def test_builder_still_rejects_explicit_noncanonical_provenance() -> None:
+    with pytest.raises(ValueError):
+        build_analysis_plan_draft(
+            lifecycle="needs_discovery",
+            acquisition_profile=profile(),
+            preprocessing_provenance=(),
+        )
+
+
 def thaw(value):
     if isinstance(value, tuple):
         if all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in value):
