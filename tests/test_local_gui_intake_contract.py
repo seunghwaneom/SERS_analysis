@@ -8,6 +8,7 @@ without the P0-B intake surface fails inside a named test instead of collection.
 from __future__ import annotations
 
 import dataclasses
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -115,14 +116,10 @@ def _launcher_module():
 
 @pytest.fixture(scope="module", autouse=True)
 def _owned_tcl_interpreter():
-    """Own exactly one interpreter for this module and destroy it at teardown."""
+    """Release test-owned interpreters and cycles at the module boundary."""
     yield
-    while _TCL:
-        interpreter = _TCL.pop()
-        try:
-            interpreter.destroy()
-        except tk.TclError:
-            pass
+    _TCL.clear()
+    gc.collect()
 
 
 def _tcl_root():
@@ -308,7 +305,7 @@ def test_valid_profile_import_uses_the_launcher_wrapper_and_invalidates_once(
     payload = _profile_payload()
     payload["region_search"]["search_range_cm1"] = [1980.0, 2060.0]
     path = tmp_path / "generic-profile.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    _ = path.write_text(json.dumps(payload), encoding="utf-8")
 
     app.load_acquisition_profile(path)
 
