@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from .nir_publication_archive_types import PublicationArchiveFitRequest
     from .nir_publication_benchmark_types import PublicationBenchmarkFitRequest, PublicationBenchmarkResult
     from .nir_publication_fitting_types import PublicationRegionFitRequest
+    from .nir_publication_real_types import RealComparisonInput, RealComparisonResult
     from .nir_publication_recovery_types import (
         RecoveryPredictionRecord, RecoveryScore, RecoveryTruthRecord,
         ValidatedRecoveryProtocolCase,
@@ -144,6 +145,12 @@ def score_publication_voltage_effects(request: EffectScoringInput) -> EffectVali
     """Evaluate the frozen null and known-change effect metrics."""
     from .nir_publication_effect_metrics import score_voltage_effects
     return score_voltage_effects(request)
+
+
+def score_publication_real_comparison(request: RealComparisonInput) -> RealComparisonResult:
+    """Evaluate frozen real-data evidence through the lazy scoring adapter."""
+    from .nir_publication_real import evaluate_real_comparison
+    return evaluate_real_comparison(request)
 
 
 def _check_staged_cancel(cancel_check: CancelCheck | None) -> None:
