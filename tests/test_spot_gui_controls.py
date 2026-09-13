@@ -185,8 +185,19 @@ def test_busy_catalogue_list_population_restores_disabled_state(tmp_path):
                 self.rows.append(value)
         def selection_set(self, index):
             pass
+    class ComboBoundary:
+        values: list[str] | tuple[str, ...] = ()
+
+        def configure(self, *, values: list[str] | tuple[str, ...]) -> None:
+            self.values = values
     box = ListBoundary()
-    app.options = SimpleNamespace(spot_listbox=box, spot_cohort_combo=SimpleNamespace(configure=lambda **kwargs: None))
+    app.cc_spot_display_var = tk.StringVar(app.root, "")
+    app.options = SimpleNamespace(
+        spot_listbox=box,
+        spot_cohort_combo=ComboBoundary(),
+        cc_cohort_combo=ComboBoundary(),
+        cc_spot_combo=ComboBoundary(),
+    )
     app._publish_spot_catalogue(records(tmp_path))
     assert len(box.rows) == 3
     assert box.state == 'disabled'
