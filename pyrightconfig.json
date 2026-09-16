@@ -1,0 +1,19 @@
+{
+  "include": [
+    "sers_core",
+    "sers_local_gui",
+    "tests",
+    "scripts",
+    "SERS data analysis local.py",
+    "SERS data analysis marimo.py"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    "**/fixtures",
+    "**/holdout",
+    "**/holdouts",
+    "**/measurements",
+    "**/data",
+    "**/Data"
+  ]
+}
