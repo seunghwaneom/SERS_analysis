@@ -1,0 +1,7 @@
+{
+  "analyze": {
+    "indexOnly": true,
+    "embeddings": false,
+    "workers": 4
+  }
+}

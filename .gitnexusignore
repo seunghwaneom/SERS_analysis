@@ -1,0 +1,31 @@
+# Source-only scope. Keep local data, generated maps and agent state out.
+/*
+!/sers_core/
+!/sers_local_gui/
+!/tests/
+!/scripts/
+!/docs/
+!/SERS data analysis local.py
+!/SERS data analysis marimo.py
+
+# The allowlisted trees may contain fixtures or generated evidence.
+**/__pycache__/
+**/fixtures/
+**/holdout/
+**/holdouts/
+**/measurements/
+**/data/
+**/Data/
+*.asc
+*.csv
+*.parquet
+*.npy
+*.npz
+*.ipynb
+*.bak
+*.bak-*
+*.orig
+*.png
+*.jpg
+*.pdf
+*.docx
