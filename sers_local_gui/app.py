@@ -61,6 +61,15 @@ from sers_core.nir_publication_conditions import parse_acquisition_settings
 from sers_core.cpa_band import supports_voltage_independent_bounds
 from sers_core.rejection_catalog import describe_rejection
 from sers_core.pipeline import finalize_voltage_independent_analysis, run_analysis_on_records
+from sers_core.potential_response_workflow import (
+    PotentialJSONFileBinding,
+    attach_potential_response_ancillary_bindings,
+    load_potential_response_metadata_with_provenance,
+    review_potential_response_records,
+    run_reviewed_potential_response,
+    verify_potential_response_ancillary_bindings,
+    verify_potential_response_source_current,
+)
 from sers_core.nir_publication_result import PublicationQuantificationResult
 from sers_core.plotting import (
     _draw_no_eligible_status_panel,
@@ -112,6 +121,12 @@ from .analysis_visualization import AnalysisVisualization
 from .figures import close_owned_figures, prune_closed_figures, register_figure
 from .output_window import OutputWindow
 from .publication_review import PublicationReviewWindow
+from .potential_response import (
+    PotentialExportOutcome, PotentialResponseView, PotentialReviewOutcome,
+    PotentialRunOutcome, PotentialRunRequest, PotentialValidationOutcome,
+    capture_raw_file_hashes,
+    verify_raw_file_hashes,
+)
 from .cc_comparison import (
     CCExportOutcome,
     CCPeakSelection,
@@ -141,6 +156,18 @@ from .state import (
 )
 
 MAX_FINAL_GALLERY_FIGURES = 48
+
+_POTENTIAL_ROLE_FIELDS = (
+    ("CN", "CN"), ("CC_low", "CC low"), ("CC_mid", "CC mid"),
+    ("CC_high", "CC high"), ("band_2090", "Band 2090"),
+    ("band_2176", "Band 2176"), ("auxiliary", "Auxiliary"),
+)
+_POTENTIAL_SETTINGS_DEFAULTS = {
+    "window_low": "1700", "window_high": "2400",
+    "cc_window_low": "1900", "cc_window_high": "2080",
+    "starts": "3", "max_nfev": "1200", "knot_spacing_cm1": "150",
+    "baseline_penalty": "1", "seed": "1337",
+}
 
 _MANUAL_QA_FIGURE_KEYS = (
     MANDATORY_GALLERY_FIGURE_NAMES + OPTIONAL_GALLERY_FIGURE_NAMES
@@ -1649,7 +1676,8 @@ class SersGuiApp:
         self.core = core
         self.root = root
         self.root.title("SERS Lab Console")
-        self.root.geometry("1160x900")
+        initial_width, initial_height = 1160, 900
+        self.root.geometry(f"{initial_width}x{initial_height}")
         self.root.minsize(390, 640)
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
@@ -1663,6 +1691,55 @@ class SersGuiApp:
         self.active_thread: threading.Thread | None = None
         self._publication_reviews: list[PublicationReviewWindow] = []
         self.analysis_mode_var = tk.StringVar(root, "peak")
+        self.potential_source_var = tk.StringVar(root, "")
+        self.potential_metadata_json_var = tk.StringVar(root, "{}")
+        self.potential_metadata_file_var = tk.StringVar(root, "")
+        self.potential_summary_var = tk.StringVar(
+            root, "Choose a dedicated raw source or use explicitly loaded raw records, then review candidates."
+        )
+        self.potential_status_var = tk.StringVar(root, "Source review required before role assignment.")
+        self.potential_error_var = tk.StringVar(root, "")
+        self.potential_models_var = tk.StringVar(root, "R,S,RS,R_W,RS_W,E3")
+        self.potential_background_var = tk.StringVar(root, "spline")
+        self.potential_noise_model_var = tk.StringVar(root, "ar1")
+        self.potential_settings_json_var = tk.StringVar(root, "{}")
+        self.potential_bootstrap_replicates_var = tk.StringVar(root, "0")
+        self.potential_bootstrap_block_size_var = tk.StringVar(root, "8")
+        self.potential_bootstrap_shared_var = tk.BooleanVar(root, False)
+        self.potential_bootstrap_model_var = tk.StringVar(root, "")
+        self.potential_role_vars = {
+            role: tk.StringVar(root, "") for role, _label in _POTENTIAL_ROLE_FIELDS
+        }
+        self.potential_bounds_low_vars = {
+            role: tk.StringVar(root, "") for role, _label in _POTENTIAL_ROLE_FIELDS
+        }
+        self.potential_bounds_high_vars = {
+            role: tk.StringVar(root, "") for role, _label in _POTENTIAL_ROLE_FIELDS
+        }
+        self.potential_confirmed_by_vars = {
+            role: tk.StringVar(root, "") for role, _label in _POTENTIAL_ROLE_FIELDS
+        }
+        self.potential_confirm_vars = {
+            role: tk.BooleanVar(root, False) for role, _label in _POTENTIAL_ROLE_FIELDS
+        }
+        self.potential_settings_vars = {
+            key: tk.StringVar(root, value) for key, value in _POTENTIAL_SETTINGS_DEFAULTS.items()
+        }
+        self._potential_input_revision = 0
+        self._potential_source_label = ""
+        self._potential_source_input_snapshot: str | None = None
+        self._potential_records: tuple[SpectralRecord, ...] = ()
+        self._potential_review: Mapping[str, Any] | None = None
+        self._potential_discovery: Mapping[str, Any] | None = None
+        self._potential_candidate_map: dict[str, Mapping[str, Any]] = {}
+        self._potential_result: Any | None = None
+        self._potential_raw_file_hashes: tuple[tuple[str, str], ...] = ()
+        self._potential_source_spec: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        self._potential_result_source_spec: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        self._potential_result_input_sha256: str | None = None
+        self._potential_result_settings_sha256: str | None = None
+        self._potential_settings: Any | None = None
+        self._potential_syncing = False
         self.cc_instrument_sigma_var = tk.StringVar(root, "")
         self.cc_noise_sigma_var = tk.StringVar(root, "")
         self.cc_advanced_settings_var = tk.StringVar(
@@ -1723,7 +1800,12 @@ class SersGuiApp:
         scrollbar = ttk.Scrollbar(root, orient="vertical", command=viewport.yview)
         viewport.configure(yscrollcommand=scrollbar.set)
         main = ttk.Frame(viewport, padding=(18, 12), style="Canvas.TFrame")
-        main_window = viewport.create_window((0, 0), window=main, anchor="nw")
+        # Bound the content before the first native Configure event. Leaving
+        # width/height at zero lets wrapped labels and requested geometry feed
+        # back indefinitely inside update_idletasks during a mode transition.
+        main_window = viewport.create_window(
+            (0, 0), window=main, anchor="nw", width=initial_width, height=initial_height
+        )
         main.columnconfigure(0, weight=1)
         main.rowconfigure(3, weight=1)
         main.rowconfigure(4, minsize=0, weight=0)
@@ -1744,6 +1826,8 @@ class SersGuiApp:
         self.analysis_visualization.frame.grid(row=0, column=0, sticky="nsew")
         self.cc_comparison_view = CCComparisonView(self.options.analysis_host)
         self.cc_comparison_view.hide()
+        self.potential_response_view = PotentialResponseView(self.options.analysis_host)
+        self.potential_response_view.hide()
         self.publication_export_button = ttk.Button(
             self.options.analysis_host, text="Save publication figures…",
             command=self.save_publication_export, state="disabled", style="Quiet.TButton",
@@ -1857,6 +1941,11 @@ class SersGuiApp:
                 width=max(1, event.width),
                 height=max(1, event.height),
             )
+            viewport.itemconfigure(
+                main_window,
+                width=max(1, event.width - scrollbar.winfo_reqwidth() if compact else event.width),
+                height=0 if compact else max(1, event.height),
+            )
             if compact:
                 scrollbar.grid(row=0, column=0, sticky="nse")
                 main.configure(padding=(8, 7))
@@ -1895,6 +1984,27 @@ class SersGuiApp:
         )
         self.analysis_mode_var.trace_add("write", self._on_analysis_mode_changed)
         for variable in (
+            self.potential_source_var, self.potential_models_var,
+            self.potential_background_var, self.potential_noise_model_var,
+            self.potential_settings_json_var,
+            *self.potential_role_vars.values(), *self.potential_bounds_low_vars.values(),
+            *self.potential_bounds_high_vars.values(), *self.potential_confirmed_by_vars.values(),
+            *self.potential_confirm_vars.values(), *self.potential_settings_vars.values(),
+        ):
+            variable.trace_add("write", self._on_potential_input_changed)
+        for variable in (
+            self.potential_metadata_json_var,
+            self.potential_metadata_file_var,
+        ):
+            variable.trace_add("write", self._on_potential_metadata_changed)
+        for variable in (
+            self.potential_bootstrap_replicates_var,
+            self.potential_bootstrap_block_size_var,
+            self.potential_bootstrap_shared_var,
+            self.potential_bootstrap_model_var,
+        ):
+            variable.trace_add("write", self._on_potential_validation_input_changed)
+        for variable in (
             self.cc_instrument_sigma_var,
             self.cc_noise_sigma_var,
             self.cc_advanced_settings_var,
@@ -1916,6 +2026,7 @@ class SersGuiApp:
             + tuple(self.preprocessing_number_entries.values())
             + self.analysis_visualization.focus_controls
             + self.cc_comparison_view.focus_controls
+            + self.potential_response_view.focus_controls
         )
         self.options.workspace_notebook.configure(takefocus=True)
         self.options.workspace_notebook.enable_traversal()
@@ -1964,12 +2075,18 @@ class SersGuiApp:
             result_controls = getattr(visualization, "focus_controls", ())
             cc_view = getattr(self, "cc_comparison_view", None)
             cc_result_controls = getattr(cc_view, "focus_controls", ())
+            potential_view = getattr(self, "potential_response_view", None)
+            potential_result_controls = getattr(potential_view, "focus_controls", ())
             if target in result_controls:
                 if target is not visualization.summary_toggle and visualization._gallery_result is None:
                     continue
                 self.options.workspace_notebook.select(0)
             elif target in cc_result_controls:
                 if not self._is_cc_mode() or not target.winfo_viewable():
+                    continue
+                self.options.workspace_notebook.select(0)
+            elif target in potential_result_controls:
+                if not self._is_potential_response_mode() or not target.winfo_viewable():
                     continue
                 self.options.workspace_notebook.select(0)
             elif target in decision_controls:
@@ -2028,6 +2145,14 @@ class SersGuiApp:
             and self.state.analysis_type_var.get() == "nir"
         )
 
+
+    def _is_potential_response_mode(self) -> bool:
+        mode = getattr(self, "analysis_mode_var", None)
+        return bool(
+            mode is not None
+            and mode.get() == "potential_response"
+            and self.state.analysis_type_var.get() == "nir"
+        )
     def _on_cc_role_display_changed(self, role: str) -> None:
         display = self.cc_role_display_vars[role].get()
         self.cc_role_vars[role].set(self._cc_choice_display_to_id.get(display, ""))
@@ -2230,8 +2355,772 @@ class SersGuiApp:
             settings=settings,
         )
 
+
+    def _potential_source_records(self) -> tuple[SpectralRecord, ...]:
+        """Return explicitly loaded original records, never a combined display record."""
+        if self._potential_records:
+            return tuple(self._potential_records)
+        records = tuple(self.state.workflow.spot_records)
+        if not records:
+            raise ValueError("Load original raw records or choose a dedicated source first.")
+        selected_ids = set(self.state.workflow.pending_spot_ids)
+        if selected_ids:
+            selected = tuple(
+                record for record in records if spot_record_id(record) in selected_ids
+            )
+            if not selected:
+                raise ValueError("The selected raw spot records are no longer available.")
+            return selected
+        return records
+
+    def _potential_review_summary(
+        self,
+        review: Mapping[str, Any] | None = None,
+        discovery: Mapping[str, Any] | None = None,
+    ) -> str:
+        review = review if review is not None else self._potential_review
+        discovery = discovery if discovery is not None else self._potential_discovery
+        if review is None:
+            return "Source review required before role assignment."
+        source_review = review.get("source_review", {})
+        if isinstance(source_review, Mapping):
+            rows = tuple(source_review.get("records", ()))
+            exclusions = tuple(source_review.get("exclusions", ()))
+        else:
+            rows = tuple(review.get("records", ()))
+            exclusions = tuple(review.get("exclusions", ()))
+        rows = tuple(row for row in rows if isinstance(row, Mapping))
+        potential_rows = tuple(row for row in rows if row.get("voltage") is not None)
+        ocv_rows = sum(bool(row.get("ocv")) for row in rows)
+        spots = {
+            row.get("identity", {}).get("source_spot_id")
+            for row in rows
+            if row.get("identity", {}).get("source_spot_id")
+        }
+        timestamps = sum(bool(row.get("timestamp")) for row in rows)
+        conflicts = []
+        for row in rows:
+            evidence = row.get("metadata_evidence", {})
+            conflicts.extend(evidence.get("conflicts", ()))
+            conflicts.extend(row.get("metadata", {}).get("metadata_conflicts", ()))
+        candidates = ()
+        if discovery is not None:
+            candidate_set = discovery.get("candidate_set", {})
+            if isinstance(candidate_set, Mapping):
+                candidates = tuple(candidate_set.get("candidates", ()))
+        role_tokens = []
+        for role, _label in _POTENTIAL_ROLE_FIELDS:
+            candidate_id = self.potential_role_vars[role].get().strip()
+            if not candidate_id:
+                continue
+            confirmed = self.potential_confirm_vars[role].get()
+            role_tokens.append(f"{role}={candidate_id} ({'confirmed' if confirmed else 'unconfirmed'})")
+        window = (
+            discovery.get("window_cm1", (1700, 2400))
+            if discovery else (1700, 2400)
+        )
+        return "\n".join((
+            f"Source: {self._potential_source_label or 'loaded raw records'}",
+            f"Raw source records: {len(rows)} admitted snapshot(s) · {len(exclusions)} exclusion(s) · "
+            f"SPOT identities: {len(spots)} · potential/applied records: {len(potential_rows)} · OCV: {ocv_rows}",
+            f"SPOT timestamps retained: {timestamps}/{len(rows)}",
+            f"Reviewed source/metadata byte bindings: {len(self._potential_raw_file_hashes)} file(s) verified; "
+            "these exact bytes are checked before run publication and export.",
+            "Source review spec: " + (
+                f"{self._potential_source_spec[0]} · {len(self._potential_source_spec[1])} exact byte hash(es)"
+                if self._potential_source_spec is not None else "not captured"
+            ),
+            f"Window: {tuple(window)} cm⁻¹ · candidates: {len(candidates)} · roles assigned: {len(role_tokens)}",
+            f"Metadata/conflicts: {len(conflicts)} recorded conflict(s) · "
+            + ("details: " + "; ".join(str(item) for item in conflicts[:3]) if conflicts else "no recorded conflicts") + "; "
+            "calibration: observed_profile_uncalibrated (no instrument σ inferred)",
+            "Roles: " + ("; ".join(role_tokens) if role_tokens else "none; assign and confirm explicitly"),
+            f"Input SHA-256: {review.get('input_sha256', 'unavailable')}",
+        ))
+
+    def _potential_invalidate(self, message: str, *, clear_review: bool = False) -> None:
+        self._potential_input_revision += 1
+        self._potential_result = None
+        self._potential_result_input_sha256 = None
+        self._potential_result_settings_sha256 = None
+        self._potential_result_source_spec = None
+        self._potential_settings = None
+        if clear_review:
+            self._potential_raw_file_hashes = ()
+            self._potential_source_spec = None
+            self._potential_source_input_snapshot = None
+            self._potential_records = ()
+            self._potential_review = None
+            self._potential_discovery = None
+            self._potential_candidate_map.clear()
+        view = getattr(self, "potential_response_view", None)
+        if view is not None:
+            view.invalidate(message, revision=self._potential_input_revision)
+        self.potential_status_var.set(message)
+
+    def _on_potential_input_changed(self, *_args: object) -> None:
+        if self._potential_syncing:
+            return
+        source_text = self.potential_source_var.get().strip()
+        expected_source_text = getattr(self, "_potential_source_input_snapshot", None)
+        source_changed = bool(
+            self._potential_review is not None
+            and expected_source_text is not None
+            and source_text != expected_source_text
+        )
+        self._potential_invalidate(
+            "Potential-response inputs changed; review/run evidence is stale.",
+            clear_review=source_changed,
+        )
+        self._refresh_potential_inputs()
+        self._update_buttons()
+
+    def _set_potential_candidate_choices(self) -> None:
+        options = getattr(self, "options", None)
+        potential = getattr(options, "potential_widgets", None)
+        if potential is None:
+            return
+        choices = []
+        for candidate_id, candidate in self._potential_candidate_map.items():
+            center = candidate.get("center_cm1", "?")
+            choices.append((candidate_id, f"{candidate_id} · {center} cm⁻¹"))
+        values = tuple(item[0] for item in choices)
+        potential.candidate_listbox.configure(state="normal")
+        potential.candidate_listbox.delete(0, tk.END)
+        for _candidate_id, display in choices:
+            potential.candidate_listbox.insert(tk.END, display)
+        if not choices:
+            potential.candidate_listbox.configure(state="disabled")
+        for combo in potential.role_combos.values():
+            combo.configure(values=values)
+
+    def _refresh_potential_inputs(self) -> None:
+        if not self._is_potential_response_mode():
+            return
+        if self._potential_review is None:
+            self.potential_summary_var.set(self._potential_review_summary())
+            self.potential_status_var.set("Source review required before role assignment.")
+            view = getattr(self, "potential_response_view", None)
+            if view is not None:
+                view.set_input_state(
+                    ("potential", self._potential_input_revision, None),
+                    ready=False,
+                    message=self.potential_status_var.get(),
+                    revision=self._potential_input_revision,
+                )
+            self._set_potential_candidate_choices()
+            return
+        self._set_potential_candidate_choices()
+        self.potential_summary_var.set(self._potential_review_summary())
+        try:
+            settings = self._build_potential_settings()
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            self._potential_settings = None
+            message = f"Role/settings review required: {error}"
+            self.potential_error_var.set(message)
+            self.potential_status_var.set(message)
+            ready = False
+        else:
+            self._potential_settings = settings
+            self.potential_error_var.set("")
+            self.potential_status_var.set(
+                "Ready: explicit role confirmations and observed uncalibrated native input captured."
+            )
+            ready = True
+        key = (
+            "potential",
+            self._potential_input_revision,
+            self._potential_review.get("input_sha256"),
+            getattr(self._potential_settings, "settings_hash", None),
+        )
+        view = getattr(self, "potential_response_view", None)
+        if view is not None:
+            view.set_input_state(
+                key,
+                ready=ready,
+                message=self.potential_status_var.get(),
+                revision=self._potential_input_revision,
+            )
+
+    def _build_potential_settings(self) -> Any:
+        if self._potential_review is None:
+            raise ValueError("Review raw source records first.")
+        from sers_core.potential_response_types import BandRole, PotentialResponseSettings
+
+        input_sha256 = str(self._potential_review.get("input_sha256", ""))
+        if len(input_sha256) != 64 or any(char not in "0123456789abcdef" for char in input_sha256):
+            raise ValueError("Source review is missing a canonical input SHA-256 binding.")
+        advanced: dict[str, Any] = {}
+        advanced_text = self.potential_settings_json_var.get().strip()
+        if advanced_text and advanced_text != "{}":
+            parsed_advanced = json.loads(advanced_text)
+            if not isinstance(parsed_advanced, Mapping):
+                raise ValueError("Potential-response settings JSON must be an object.")
+            advanced = dict(parsed_advanced)
+        raw_role_policies = advanced.pop("role_policies", {})
+        if not isinstance(raw_role_policies, Mapping):
+            raise ValueError("role_policies must be an object keyed by confirmed role.")
+        role_policies: dict[str, Mapping[str, Any]] = {}
+        for role_name, policy in raw_role_policies.items():
+            if role_name not in {name for name, _label in _POTENTIAL_ROLE_FIELDS}:
+                raise ValueError(f"role_policies references unknown role: {role_name}")
+            if not isinstance(policy, Mapping):
+                raise ValueError(f"role_policies.{role_name} must be an object.")
+            unknown_policy = set(policy) - {"center_mode", "width_mode"}
+            if unknown_policy:
+                raise ValueError(
+                    f"role_policies.{role_name} has unknown fields: {sorted(unknown_policy)}"
+                )
+            role_policies[str(role_name)] = policy
+        bands = []
+        window_low = float(self.potential_settings_vars["window_low"].get())
+        window_high = float(self.potential_settings_vars["window_high"].get())
+        for role, _label in _POTENTIAL_ROLE_FIELDS:
+            candidate_id = self.potential_role_vars[role].get().strip()
+            if not candidate_id:
+                continue
+            if not self.potential_confirm_vars[role].get():
+                raise ValueError(f"{role} requires the explicit OK confirmation.")
+            confirmed_by = self.potential_confirmed_by_vars[role].get().strip()
+            if not confirmed_by:
+                raise ValueError(f"{role} requires a reviewer or manual-review reason.")
+            low_text = self.potential_bounds_low_vars[role].get().strip()
+            high_text = self.potential_bounds_high_vars[role].get().strip()
+            if not low_text or not high_text:
+                raise ValueError(f"{role} requires explicit bounds.")
+            low, high = float(low_text), float(high_text)
+            if not window_low <= low < high <= window_high:
+                raise ValueError(f"{role} bounds must lie within the observed window.")
+            manual_candidate = candidate_id not in self._potential_candidate_map
+            policy = role_policies.get(role, {})
+            bands.append(
+                BandRole(
+                    role=role,
+                    candidate_id=candidate_id,
+                    bounds_cm1=(low, high),
+                    confirmed_by=confirmed_by,
+                    center_mode=str(policy.get("center_mode", "linear")),
+                    width_mode=str(policy.get("width_mode", "constant")),
+                    origin="manual" if manual_candidate else "automatic",
+                    rationale=confirmed_by if manual_candidate else "",
+                )
+            )
+        if not bands:
+            raise ValueError("Assign and confirm at least one explicit band role.")
+        models = tuple(
+            item.strip() for item in self.potential_models_var.get().split(",") if item.strip()
+        )
+        if not models:
+            raise ValueError("Select at least one declared model.")
+        values: dict[str, Any] = {
+            "bands": tuple(bands),
+            "window_cm1": (window_low, window_high),
+            "cc_window_cm1": (
+                float(self.potential_settings_vars["cc_window_low"].get()),
+                float(self.potential_settings_vars["cc_window_high"].get()),
+            ),
+            "models": models,
+            "background": self.potential_background_var.get().strip(),
+            "noise_model": self.potential_noise_model_var.get().strip(),
+            "starts": int(self.potential_settings_vars["starts"].get()),
+            "max_nfev": int(self.potential_settings_vars["max_nfev"].get()),
+            "knot_spacing_cm1": float(self.potential_settings_vars["knot_spacing_cm1"].get()),
+            "baseline_penalty": float(self.potential_settings_vars["baseline_penalty"].get()),
+            "seed": int(self.potential_settings_vars["seed"].get()),
+        }
+        if advanced:
+            values.update(advanced)
+            values["bands"] = tuple(bands)
+            values["window_cm1"] = (window_low, window_high)
+            values["cc_window_cm1"] = tuple(values["cc_window_cm1"])
+            values["models"] = tuple(values["models"])
+        values["review_input_sha256"] = input_sha256
+        return PotentialResponseSettings.from_dict(values)
+
+    def _potential_metadata_snapshot(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], tuple[PotentialJSONFileBinding, ...]]:
+        """Capture parsed metadata and its byte binding from one file read."""
+        def adapt(
+            value: Any,
+            label: str,
+        ) -> dict[str, dict[str, Any]]:
+            if not isinstance(value, Mapping):
+                raise ValueError(f"{label} must be a JSON object.")
+            # A flat object is an explicit all-record override; keyed nested
+            # objects remain available for record-specific overrides.
+            if value and all(not isinstance(item, Mapping) for item in value.values()):
+                value = {"*": dict(value)}
+            output: dict[str, dict[str, Any]] = {}
+            for record_id, metadata in value.items():
+                if not isinstance(record_id, str) or not record_id.strip():
+                    raise ValueError(f"{label} keys must be record IDs or '*'.")
+                if not isinstance(metadata, Mapping):
+                    raise ValueError(f"{label}.{record_id} must be a JSON object.")
+                output[record_id] = dict(metadata)
+            return output
+
+        file_path = self.potential_metadata_file_var.get().strip()
+        merged: dict[str, dict[str, Any]] = {}
+        bindings: list[PotentialJSONFileBinding] = []
+        if file_path:
+            path = Path(file_path).expanduser()
+            try:
+                # The core loader reads, parses, and hashes this exact byte
+                # buffer before returning both values; do not read the file
+                # separately for metadata and provenance.
+                file_metadata, binding = load_potential_response_metadata_with_provenance(
+                    path
+                )
+            except (TypeError, ValueError, OSError) as error:
+                raise ValueError(
+                    f"Metadata override file is unreadable: {path}"
+                ) from error
+            merged.update(adapt(file_metadata, f"Metadata override file {path}"))
+            if binding is not None:
+                bindings.append(binding)
+
+        inline_text = self.potential_metadata_json_var.get().strip()
+        if inline_text:
+            try:
+                inline_value = json.loads(inline_text)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Metadata JSON override must be valid JSON: {error}"
+                ) from error
+            inline = adapt(inline_value, "Metadata JSON override")
+            for record_id, metadata in inline.items():
+                merged[record_id] = {**merged.get(record_id, {}), **metadata}
+        return merged, tuple(bindings)
+
+    def choose_potential_metadata_file(self) -> None:
+        if self._is_busy():
+            return
+        selected = filedialog.askopenfilename(
+            title="Choose metadata override JSON",
+            filetypes=(("JSON metadata", "*.json"), ("All files", "*.*")),
+        )
+        if not selected:
+            return
+        self._potential_syncing = True
+        try:
+            self.potential_metadata_file_var.set(str(selected))
+        finally:
+            self._potential_syncing = False
+        self._potential_invalidate(
+            "Metadata override file changed; source review is stale.",
+            clear_review=True,
+        )
+        self.potential_status_var.set("Metadata override file selected; review the dedicated source again.")
+        self._refresh_potential_inputs()
+        self._update_buttons()
+
+    def choose_potential_source(self) -> None:
+        if self._is_busy():
+            return
+        source = filedialog.askdirectory(title="Choose original raw spectra for potential response")
+        if not source:
+            source = filedialog.askopenfilename(
+                title="Choose one original raw spectrum",
+                filetypes=(("ASC spectra", "*.asc"), ("All files", "*.*")),
+            )
+        if not source:
+            return
+        self._potential_syncing = True
+        try:
+            self.potential_source_var.set(str(source))
+        finally:
+            self._potential_syncing = False
+        self._potential_records = ()
+        self._potential_source_label = str(source)
+        self._potential_invalidate("Dedicated source selected; review is required.", clear_review=True)
+        self.review_potential_source()
+
+    def review_loaded_potential_records(self) -> None:
+        if self._is_busy():
+            return
+        if self.potential_metadata_json_var.get().strip() not in {"", "{}"} or self.potential_metadata_file_var.get().strip():
+            self.potential_error_var.set(
+                "Metadata overrides apply to a dedicated source path; choose a source before reviewing them."
+            )
+            self.potential_status_var.set("Choose a dedicated raw source for metadata overrides.")
+            self._update_buttons()
+            return
+        try:
+            records = self._potential_source_records()
+        except (TypeError, ValueError, OSError) as error:
+            self.potential_error_var.set(str(error))
+            self.potential_status_var.set("Raw source selection is incomplete.")
+            self._update_buttons()
+            return
+        self._potential_records = tuple(records)
+        self._potential_syncing = True
+        try:
+            self.potential_source_var.set("")
+        finally:
+            self._potential_syncing = False
+        self._potential_source_label = "loaded original raw records"
+        self._potential_invalidate("Loaded raw records changed; reviewing source…", clear_review=True)
+        self._start_potential_review(tuple(records), self._potential_source_label)
+
+    def review_potential_source(self) -> None:
+        if self._is_busy():
+            return
+        source = self.potential_source_var.get().strip()
+        if source:
+            source_label = source
+            try:
+                metadata_overrides, metadata_bindings = self._potential_metadata_snapshot()
+            except (TypeError, ValueError, OSError) as error:
+                self.potential_error_var.set(str(error))
+                self.potential_status_var.set("Metadata override is invalid; source review did not start.")
+                self._update_buttons()
+                return
+            self._potential_invalidate(
+                "Reviewing dedicated source; prior potential-response result is stale.",
+                clear_review=True,
+            )
+            self._potential_records = ()
+            self._potential_source_input_snapshot = source
+            revision = self._potential_input_revision
+            generation = self.state.workflow.generation
+            window_cm1 = (
+                float(self.potential_settings_vars["window_low"].get()),
+                float(self.potential_settings_vars["window_high"].get()),
+            )
+            def operation() -> PotentialReviewOutcome:
+                from sers_core.potential_response_inputs import load_potential_response_records
+                verify_potential_response_ancillary_bindings(
+                    metadata_bindings, cancel_check=self._cancel_check
+                )
+                records = load_potential_response_records(
+                    source, metadata_overrides=metadata_overrides, cancel_check=self._cancel_check
+                )
+                review = review_potential_response_records(
+                    records,
+                    window_cm1=window_cm1,
+                    cancel_check=self._cancel_check,
+                )
+                verify_potential_response_ancillary_bindings(
+                    metadata_bindings, cancel_check=self._cancel_check
+                )
+                review = attach_potential_response_ancillary_bindings(
+                    review, metadata_bindings
+                )
+                raw_file_hashes = capture_raw_file_hashes(review)
+                verify_raw_file_hashes(raw_file_hashes)
+                return PotentialReviewOutcome(
+                    generation, revision, source_label, tuple(records), review, review,
+                    raw_file_hashes,
+                )
+            self._start("Reviewing potential-response source", operation)
+            return
+        if self.potential_metadata_json_var.get().strip() not in {"", "{}"} or self.potential_metadata_file_var.get().strip():
+            self.potential_error_var.set(
+                "Metadata overrides apply to a dedicated source path; choose a source before reviewing them."
+            )
+            self.potential_status_var.set("Choose a dedicated raw source for metadata overrides.")
+            self._update_buttons()
+            return
+        try:
+            records = self._potential_source_records()
+        except (TypeError, ValueError, OSError) as error:
+            self.potential_error_var.set(str(error))
+            self.potential_status_var.set("Choose or load original raw records first.")
+            self._update_buttons()
+            return
+        self._potential_records = tuple(records)
+        self._potential_source_label = "loaded original raw records"
+        self._potential_invalidate(
+            "Reviewing loaded raw records; prior potential-response result is stale.",
+            clear_review=True,
+        )
+        self._start_potential_review(tuple(records), self._potential_source_label)
+
+    def _start_potential_review(
+        self, records: tuple[SpectralRecord, ...], source_label: str
+    ) -> None:
+        self._potential_source_input_snapshot = self.potential_source_var.get().strip()
+        revision = self._potential_input_revision
+        generation = self.state.workflow.generation
+        window_cm1 = (
+            float(self.potential_settings_vars["window_low"].get()),
+            float(self.potential_settings_vars["window_high"].get()),
+        )
+        def operation() -> PotentialReviewOutcome:
+            review = review_potential_response_records(
+                records,
+                window_cm1=window_cm1,
+                cancel_check=self._cancel_check,
+            )
+            raw_file_hashes = capture_raw_file_hashes(review)
+            verify_raw_file_hashes(raw_file_hashes)
+            return PotentialReviewOutcome(
+                generation, revision, source_label, records, review, review, raw_file_hashes,
+            )
+        self._start("Reviewing potential-response source", operation)
+
+    def _present_potential_review(self, outcome: PotentialReviewOutcome) -> bool:
+        if outcome.input_revision != self._potential_input_revision:
+            return False
+        self._potential_records = tuple(outcome.records)
+        self._potential_source_label = outcome.source_label
+        self._potential_review = dict(outcome.review)
+        self._potential_discovery = dict(outcome.discovery)
+        self._potential_raw_file_hashes = tuple(outcome.raw_file_hashes)
+        self._potential_source_spec = (
+            outcome.source_label, tuple(sorted(set(outcome.raw_file_hashes)))
+        )
+        # Candidate choices must be derived from the same immutable review
+        # snapshot that will be passed to the shared reviewed runner.
+        candidate_set = self._potential_review.get("candidate_set", {})
+        candidates = candidate_set.get("candidates", ()) if isinstance(candidate_set, Mapping) else ()
+        self._potential_candidate_map = {
+            str(candidate.get("candidate_id")): dict(candidate)
+            for candidate in candidates
+            if isinstance(candidate, Mapping) and candidate.get("candidate_id")
+        }
+        self.potential_error_var.set("")
+        self.potential_summary_var.set(self._potential_review_summary())
+        self.potential_status_var.set(
+            "Review complete. Assign explicit roles, bounds and reviewer confirmation before Run."
+        )
+        self._refresh_potential_inputs()
+        return True
+
+    def import_potential_settings(self) -> None:
+        text = self.potential_settings_json_var.get().strip()
+        try:
+            value = json.loads(text or "{}")
+            if not isinstance(value, Mapping):
+                raise ValueError("Settings JSON must be an object.")
+            self._potential_syncing = True
+            try:
+                for key, var in self.potential_settings_vars.items():
+                    if key in value:
+                        var.set(str(value[key]))
+                if "models" in value:
+                    self.potential_models_var.set(",".join(map(str, value["models"])))
+                if "background" in value:
+                    self.potential_background_var.set(str(value["background"]))
+                if "noise_model" in value:
+                    self.potential_noise_model_var.set(str(value["noise_model"]))
+            finally:
+                self._potential_syncing = False
+            self.potential_status_var.set("Advanced settings imported; review current roles and bounds before Run.")
+            self._potential_invalidate("Advanced settings changed; result is stale.")
+            self._refresh_potential_inputs()
+            self._update_buttons()
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            self.potential_error_var.set(str(error))
+            self.potential_status_var.set("Settings JSON was not imported.")
+
+    def _build_potential_run_request(self) -> PotentialRunRequest:
+        self._refresh_potential_inputs()
+        if self._potential_review is None or self._potential_settings is None:
+            raise ValueError(self.potential_status_var.get())
+        records = self._potential_source_records()
+        view = self.potential_response_view
+        if not view.can_run:
+            raise ValueError("Potential-response inputs changed; review them before fitting.")
+        return PotentialRunRequest(
+            self.state.workflow.generation,
+            self._potential_input_revision,
+            self._potential_source_label or "loaded original raw records",
+            tuple(records),
+            dict(self._potential_review),
+            self._potential_settings,
+            self._potential_raw_file_hashes,
+        )
+
+    def run_potential_response(self) -> None:
+        if self._is_busy() or not self._is_potential_response_mode():
+            return
+        try:
+            request = self._build_potential_run_request()
+            self.potential_response_view.begin_run(request)
+        except (TypeError, ValueError, OSError) as error:
+            self.potential_error_var.set(str(error))
+            self.state.status_var.set("Potential-response input is incomplete")
+            messagebox.showerror("Potential response", str(error))
+            self._update_buttons()
+            return
+        def operation() -> PotentialRunOutcome:
+            self._cancel_check()
+            verify_raw_file_hashes(request.raw_file_hashes)
+            result = run_reviewed_potential_response(
+                request.records,
+                request.settings,
+                request.review,
+                cancel_check=self._cancel_check,
+            )
+            self._cancel_check()
+            verify_raw_file_hashes(request.raw_file_hashes)
+            payload = result.to_payload() if hasattr(result, "to_payload") else dict(result)
+            return PotentialRunOutcome(request, result, payload)
+        try:
+            self._start("Running observed potential response", operation)
+        except BaseException as error:
+            self.potential_response_view.finish_operation(error)
+            raise
+
+    def _on_potential_metadata_changed(self, *_args: object) -> None:
+        if self._potential_syncing:
+            return
+        self._potential_invalidate(
+            "Metadata override changed; source review is stale.",
+            clear_review=True,
+        )
+        self._refresh_potential_inputs()
+        self._update_buttons()
+
+    def _on_potential_validation_input_changed(self, *_args: object) -> None:
+        if not getattr(self, "_potential_syncing", False):
+            self._update_buttons()
+
+    def _potential_validation_parameters(self) -> tuple[int, int, bool, str]:
+        try:
+            replicates = int(self.potential_bootstrap_replicates_var.get().strip())
+            block_size = int(self.potential_bootstrap_block_size_var.get().strip())
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError("Validation resamples and block size must be integers.") from error
+        if replicates <= 0:
+            raise ValueError("Set a positive validation resample count before starting optional validation.")
+        if block_size <= 0:
+            raise ValueError("Validation block size must be positive.")
+        model_id = self.potential_bootstrap_model_var.get().strip()
+        if model_id not in getattr(self._potential_settings, "models", ()):
+            raise ValueError("Choose an explicitly fitted model for optional validation.")
+        return replicates, block_size, bool(self.potential_bootstrap_shared_var.get()), model_id
+
+    def validate_potential_result(self) -> None:
+        """Opt-in bootstrap validation of the current immutable result only."""
+        if self._is_busy() or not self._is_potential_response_mode():
+            return
+        view = self.potential_response_view
+        if not view.has_current_result or view.result is None:
+            messagebox.showerror(
+                "Potential-response validation",
+                "Run a current potential-response result before optional validation.",
+            )
+            return
+        try:
+            replicates, block_size, shared_across_voltages, model_id = self._potential_validation_parameters()
+            request = self._build_potential_run_request()
+            verify_raw_file_hashes(request.raw_file_hashes)
+            if request.input_revision != self._potential_input_revision:
+                raise ValueError("Potential-response result is stale; review it again before validation.")
+            if request.input_sha256 != self._potential_result_input_sha256:
+                raise ValueError("Potential-response input hash is stale; review it again before validation.")
+            if request.settings_sha256 != self._potential_result_settings_sha256:
+                raise ValueError("Potential-response settings hash is stale; review it again before validation.")
+            if self._potential_result_source_spec != (
+                request.source_label, tuple(sorted(set(request.raw_file_hashes)))
+            ):
+                raise ValueError("Potential-response source specification is stale; review it again before validation.")
+            validation_result = view.result
+            if validation_result is None:
+                raise ValueError("Current potential-response result disappeared before validation.")
+            view.begin_validation(request)
+        except (TypeError, ValueError, OSError) as error:
+            if isinstance(error, ValueError) and (
+                "stale" in str(error).casefold()
+                or "source specification" in str(error).casefold()
+                or "raw bytes" in str(error).casefold()
+            ):
+                self._potential_invalidate(
+                    "Potential-response result cleared because reviewed source evidence is stale.",
+                    clear_review=True,
+                )
+            self.potential_error_var.set(str(error))
+            self.potential_status_var.set("Optional validation did not start.")
+            messagebox.showerror("Potential-response validation", str(error))
+            self._update_buttons()
+            return
+
+        def operation() -> PotentialValidationOutcome:
+            from sers_core.potential_response_workflow import validate_potential_response_result
+            self._cancel_check()
+            verify_raw_file_hashes(request.raw_file_hashes)
+            validated = validate_potential_response_result(
+                validation_result,
+                request.settings,
+                n_replicates=replicates,
+                block_size=block_size,
+                seed=request.settings.seed,
+                shared_across_voltages=shared_across_voltages,
+                model_id=model_id,
+                cancel_check=self._cancel_check,
+            )
+            self._cancel_check()
+            verify_raw_file_hashes(request.raw_file_hashes)
+            payload = validated.to_payload() if hasattr(validated, "to_payload") else dict(validated)
+            return PotentialValidationOutcome(request, validated, payload)
+
+        try:
+            self._start("Validating current potential-response result", operation)
+        except BaseException as error:
+            view.finish_operation(error)
+            raise
+
+    def save_potential_export(self) -> None:
+        view = self.potential_response_view
+        if not view.has_current_result or view.result is None:
+            messagebox.showerror("Save potential-response report", "Run a current potential response before exporting.")
+            return
+        initial_dir = self.state.base_dir_var.get().strip() or self._potential_source_label or str(Path.cwd())
+        parent = filedialog.askdirectory(
+            title="Choose a parent folder for a new potential-response report",
+            initialdir=initial_dir,
+        )
+        if not parent:
+            return
+        destination = Path(parent) / f"potential-response-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+        revision = view.begin_export()
+        result = view.result
+        input_sha256 = self._potential_result_input_sha256
+        settings_sha256 = self._potential_result_settings_sha256
+        raw_file_hashes = tuple(self._potential_raw_file_hashes)
+        source_spec = (
+            self._potential_source_label, tuple(sorted(set(raw_file_hashes)))
+        )
+        result_source_spec = self._potential_result_source_spec
+        def export() -> PotentialExportOutcome:
+            verify_raw_file_hashes(raw_file_hashes)
+            if self._potential_review is None:
+                raise ValueError("Potential-response source review is missing before export.")
+            verify_potential_response_source_current(
+                self._potential_review, cancel_check=self._cancel_check
+            )
+            if result_source_spec is None or source_spec != result_source_spec:
+                raise ValueError("Potential-response source specification is stale before export.")
+            current_input_sha256 = (
+                self._potential_review.get("input_sha256")
+                if self._potential_review is not None else None
+            )
+            current_settings_sha256 = getattr(self._potential_settings, "settings_hash", None)
+            if (revision != self._potential_input_revision
+                    or current_input_sha256 != input_sha256
+                    or current_settings_sha256 != settings_sha256):
+                raise ValueError("Potential-response source review or settings changed before export.")
+            from sers_core.potential_response_reporting import save_potential_response_report
+            report_path = save_potential_response_report(
+                result, destination, cancel_check=self._cancel_check
+            )
+            # The report writer's atomic staging rename is the publication
+            # commit point.  Once it returns, cancellation or later source
+            # changes must not reclassify the committed report as cancelled.
+            return PotentialExportOutcome(
+                revision, input_sha256, settings_sha256, Path(report_path), raw_file_hashes
+            )
+        try:
+            self._start("Exporting potential-response report", export)
+        except BaseException as error:
+            view.finish_operation(error)
+            raise
     def _refresh_analysis_mode_surfaces(self) -> None:
         cc_mode = self._is_cc_mode()
+        potential_mode = self._is_potential_response_mode()
         options = getattr(self, "options", None)
         controls = getattr(self, "controls", None)
         if (
@@ -2243,10 +3132,21 @@ class SersGuiApp:
             if cc_mode and not getattr(self, "_cc_editing_peaks", False):
                 options.setup_canvas.grid_remove()
                 options.setup_scrollbar.grid_remove()
+                options.potential_body.grid_remove()
                 controls.frame.grid_remove()
                 options.cc_normal_body.grid(row=0, column=0, sticky="nsew")
+            elif potential_mode:
+                options.setup_canvas.grid_remove()
+                options.setup_scrollbar.grid_remove()
+                options.cc_normal_body.grid_remove()
+                options.potential_body.grid(row=0, column=0, sticky="nsew")
+                controls.frame.grid()
+                controls.candidate_frame.grid_remove()
+                controls.advanced_frame.grid_remove()
+                controls.cc_return_button.grid_remove()
             else:
                 options.cc_normal_body.grid_remove()
+                options.potential_body.grid_remove()
                 options.setup_canvas.grid(row=0, column=0, sticky="nsew")
                 options.setup_scrollbar.grid(row=0, column=1, sticky="ns")
                 controls.frame.grid()
@@ -2256,12 +3156,15 @@ class SersGuiApp:
                     controls.advanced_frame.grid_remove()
                     controls.cc_return_button.grid()
                 else:
+                    controls.candidate_frame.grid()
+                    controls.cc_return_button.grid_remove()
                     options.setup_frame.grid()
                     options.spots_frame.grid()
             options.cc_peak_editor = controls.frame
             options.cc_return_button = controls.cc_return_button
             if cc_mode:
-                controls.action_hint_label.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 4))
+                controls.candidate_frame.grid_remove()
+                controls.action_hint_label.grid_remove()
                 for widget in (controls.assess_button, controls.refit_button, controls.widen_button, controls.decide_button):
                     widget.grid_remove()
                 for column, widget in enumerate((
@@ -2283,6 +3186,21 @@ class SersGuiApp:
                 else:
                     options.cc_policy_toggle_button.grid_remove()
                     options.cc_policy_frame.grid_remove()
+            elif potential_mode:
+                controls.action_hint_label.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 4))
+                controls.action_hint_label.configure(
+                    text="Review raw records and explicitly confirm each role before fitting; observed calibration stays uncalibrated."
+                )
+                for widget in (
+                    controls.select_button, controls.assess_button, controls.refit_button,
+                    controls.widen_button, controls.decide_button,
+                ):
+                    widget.grid_remove()
+                for column, widget in enumerate((
+                    controls.discover_button, controls.run_button,
+                    controls.export_button, controls.cancel_button,
+                )):
+                    widget.grid(row=1, column=column, sticky="ew", padx=(0 if column == 0 else 4, 0))
             else:
                 controls.cc_return_button.grid_remove()
                 controls.actions_frame.event_generate(
@@ -2291,23 +3209,33 @@ class SersGuiApp:
 
         preprocessing = getattr(self, "preprocessing_frame", None)
         if preprocessing is not None:
-            if cc_mode:
+            if cc_mode or potential_mode:
                 preprocessing.grid_remove()
             else:
                 preprocessing.grid()
         visualization = getattr(self, "analysis_visualization", None)
         cc_view = getattr(self, "cc_comparison_view", None)
+        potential_view = getattr(self, "potential_response_view", None)
         if visualization is not None and cc_view is not None:
             if cc_mode:
                 visualization.frame.grid_remove()
                 cc_view.show()
+                if potential_view is not None:
+                    potential_view.hide()
+            elif potential_mode:
+                visualization.frame.grid_remove()
+                cc_view.hide()
+                if potential_view is not None:
+                    potential_view.show()
             else:
                 cc_view.hide()
+                if potential_view is not None:
+                    potential_view.hide()
                 visualization.frame.grid()
         for name in ("publication_export_button", "publication_review_button", "publication_review_status_label"):
             widget = getattr(self, name, None)
             if widget is not None:
-                if cc_mode:
+                if cc_mode or potential_mode:
                     widget.grid_remove()
                 else:
                     widget.grid()
@@ -2465,6 +3393,7 @@ class SersGuiApp:
         self._refresh_decision_choice_checks()
         self._refresh_source_quality()
         self._refresh_cc_inputs()
+        self._refresh_potential_inputs()
         self._refresh_analysis_mode_surfaces()
         self._refresh_analysis_visualization()
         self._refresh_visual_state()
@@ -2635,6 +3564,17 @@ class SersGuiApp:
     def _workflow_stage_index(self) -> int:
         if self.state.analysis_type_var.get() == "uvvis":
             return 0
+        if self._is_potential_response_mode():
+            view = getattr(self, "potential_response_view", None)
+            if view is not None and view.has_current_result:
+                return 5
+            if self._potential_review is None:
+                return 0
+            try:
+                self._build_potential_settings()
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return 2
+            return 4
         if self._is_cc_mode():
             view = getattr(self, "cc_comparison_view", None)
             if view is not None and view.has_current_result:
@@ -2680,6 +3620,17 @@ class SersGuiApp:
             )
         if self.state.analysis_type_var.get() == "uvvis":
             return "Choose a spectra folder, then open the isolated UV–Vis review."
+        if self._is_potential_response_mode():
+            view = getattr(self, "potential_response_view", None)
+            if view is not None and view.has_current_result:
+                return (
+                    "Potential-response fit complete. Review numerical previews, execution/noise/uncertainty flags and source scope before export."
+                )
+            if stage_index == 0:
+                return "Review original raw source records and discover candidates; OCV/exclusions and metadata conflicts remain visible."
+            if stage_index in {2, 3}:
+                return self.potential_status_var.get()
+            return "Explicit roles and bounds are confirmed. Run the observed potential-response fit when ready."
         if self._is_cc_mode():
             view = getattr(self, "cc_comparison_view", None)
             if view is not None and view.has_current_result:
@@ -2800,14 +3751,17 @@ class SersGuiApp:
         busy = self._is_busy()
         cc_mode = self._is_cc_mode()
         stage_index = self._workflow_stage_index()
+        potential_mode = self._is_potential_response_mode()
         stage_titles = (
-            ("DISCOVER", "SELECT", "ROLES", "SETTINGS", "RUN")
+            ("REVIEW", "ROLES", "BOUNDS", "SETTINGS", "RUN")
+            if potential_mode
+            else ("DISCOVER", "SELECT", "ROLES", "SETTINGS", "RUN")
             if cc_mode
             else ("DISCOVER", "SELECT", "ASSESS", "DECIDE", "RUN")
         )
         for index, stage in enumerate(workflow_header.stages):
             stage.title_label.configure(text=stage_titles[index])
-            if not cc_mode and independent and index == 3 and stage_index >= 4:
+            if not cc_mode and not potential_mode and independent and index == 3 and stage_index >= 4:
                 number_bg = COLORS["signal"]
                 number_fg = COLORS["ink"]
                 title_fg = COLORS["ink"]
@@ -2840,11 +3794,25 @@ class SersGuiApp:
             stage.state_label.configure(text=state_text, foreground=state_fg)
 
         hint = self._workflow_hint(stage_index)
+        current_label = getattr(workflow_header, "current_label", None)
+        if current_label is not None:
+            stage_names = (
+                ("Review raw source", "Assign roles", "Confirm bounds", "Check settings", "Run potential response")
+                if potential_mode else
+                ("Discover peaks", "Confirm peaks", "Assign roles", "Check settings", "Run CC comparison")
+                if cc_mode else
+                ("Discover spectra", "Confirm regions", "Assess models", "Resolve model choices", "Run final analysis")
+            )
+            current_label.configure(text=(
+                "Analysis complete · review and export"
+                if stage_index >= len(stage_names)
+                else f"{stage_index + 1:02d} / {stage_names[stage_index]}"
+            ))
         workflow_header.hint_label.configure(text=hint)
         action_hint_label = getattr(self.controls, "action_hint_label", None)
         if action_hint_label is not None:
             action_hint_label.configure(
-                text=self.cc_readiness_var.get() if cc_mode else hint
+                text=(self.potential_status_var.get() if potential_mode else self.cc_readiness_var.get() if cc_mode else hint)
             )
 
         status = self.state.status_var.get().lower()
@@ -2867,10 +3835,12 @@ class SersGuiApp:
             control = getattr(self, control_name, None)
             if control is not None:
                 control.configure(
-                    state="disabled" if is_uvvis or cc_mode else "normal"
+                    state="disabled" if is_uvvis or cc_mode or potential_mode else "normal"
                 )
         if is_uvvis:
             discover_text = "Open UV–Vis review"
+        elif potential_mode:
+            discover_text = "Review source & discover candidates"
         elif cc_mode:
             discover_text = "Discover spectra"
         elif stage_index == 5:
@@ -2881,12 +3851,13 @@ class SersGuiApp:
             discover_text = "1  Discover spectra"
         self.controls.discover_button.configure(text=discover_text)
         self.controls.select_button.configure(
-            text="Confirm peak regions" if cc_mode else "2  Confirm regions"
+            text=("Assign roles above" if potential_mode
+                  else "Confirm peak regions" if cc_mode else "2  Confirm regions")
         )
         self.controls.assess_button.configure(
             text=(
                 "3  Roles assigned above"
-                if cc_mode
+                if cc_mode or potential_mode
                 else "Rebuild independent fits"
                 if _independent_rebuild_ready(
                     self.state.workflow.draft,
@@ -2896,10 +3867,12 @@ class SersGuiApp:
             )
         )
         self.controls.decide_button.configure(
-            text="4  Check CC settings" if cc_mode else "4  Save decision"
+            text=("4  Check potential settings" if potential_mode
+                  else "4  Check CC settings" if cc_mode else "4  Save decision")
         )
         self.controls.run_button.configure(
-            text="Run CC comparison" if cc_mode else "5  Run final analysis"
+            text=("Run potential response" if potential_mode
+                  else "Run CC comparison" if cc_mode else "5  Run final analysis")
         )
         action_buttons = (
             self.controls.discover_button,
@@ -3301,6 +4274,19 @@ class SersGuiApp:
                 self._restoring_source = False
             return
         self.controller.invalidate_for_source_change(self.state.base_dir_var.get())
+        potential_review = getattr(self, "_potential_review", None)
+        potential_result = getattr(self, "_potential_result", None)
+        potential_records = getattr(self, "_potential_records", ())
+        potential_invalidate = getattr(self, "_potential_invalidate", None)
+        if (
+            callable(potential_invalidate)
+            and (potential_review is not None or potential_result is not None or potential_records)
+        ):
+            setattr(self, "_potential_source_label", source)
+            potential_invalidate(
+                "Global source changed; potential-response review is stale.",
+                clear_review=True,
+            )
         self._last_source = source
         self._refresh_workflow_controls()
         self._update_buttons()
@@ -3349,15 +4335,16 @@ class SersGuiApp:
         if self._is_busy():
             return
         self.state.last_error_var.set("")
-        self.state.status_var.set(
-            "CC comparison mode"
-            if self._is_cc_mode()
-            else "Existing peak analysis mode"
-        )
+        if self._is_cc_mode():
+            self.state.status_var.set("CC comparison mode")
+        elif self._is_potential_response_mode():
+            self.state.status_var.set("Observed potential-response mode · uncalibrated")
+        else:
+            self.state.status_var.set("Existing peak analysis mode")
         self._refresh_spot_list()
         self._refresh_workflow_controls()
         options = getattr(self, "options", None)
-        if self._is_cc_mode() and options is not None:
+        if (self._is_cc_mode() or self._is_potential_response_mode()) and options is not None:
             options.workspace_notebook.select(options.analysis_host)
         self._update_buttons()
 
@@ -3608,6 +4595,11 @@ class SersGuiApp:
                 cc_view.discard_pending(
                     "CC operation discarded because the source or peak selection changed."
                 )
+            potential_view = getattr(self, "potential_response_view", None)
+            if potential_view is not None:
+                potential_view.discard_pending(
+                    "Potential-response operation discarded because the source or settings changed."
+                )
             if kind in {"success", "error"}:
                 completed_configs = getattr(self, "_completed_configs", {})
                 completed_configs.pop(generation, None)
@@ -3673,10 +4665,15 @@ class SersGuiApp:
             kind == "success"
             and ((isinstance(value, tuple) and len(value) == 2 and value[0] == "spots_loaded")
                  or isinstance(value, AnalysisResult)
-                 or isinstance(value, (CCRunOutcome, CCExportOutcome))
+                 or isinstance(value, (CCRunOutcome, CCExportOutcome, PotentialReviewOutcome, PotentialRunOutcome, PotentialValidationOutcome, PotentialExportOutcome))
                  or (isinstance(value, tuple) and len(value) == 2
                      and value[0] == "publication_export"))
             and self.cancel_event.is_set()
+            # A PotentialExportOutcome is emitted only after the report
+            # writer's atomic publication commit. Cancellation arriving
+            # after that point must not turn the committed export into an
+            # error event.
+            and not isinstance(value, PotentialExportOutcome)
         ):
             self._close_unconsumed_gallery(value)
             kind, value = "error", CancelledError()
@@ -3692,6 +4689,33 @@ class SersGuiApp:
             self.state.workflow.source_quality = source_quality
         if kind == "success":
             try:
+                if isinstance(value, PotentialReviewOutcome):
+                    verify_raw_file_hashes(value.raw_file_hashes)
+                    if self._present_potential_review(value):
+                        self.options.workspace_notebook.select(self.options.analysis_host)
+                        self.state.status_var.set("Potential-response source reviewed; assign explicit roles")
+                    else:
+                        self.state.status_var.set("Stale potential-response source review discarded")
+                elif isinstance(value, (PotentialRunOutcome, PotentialValidationOutcome)):
+                    verify_raw_file_hashes(value.request.raw_file_hashes)
+                    if self.potential_response_view.present_result(value):
+                        self._potential_result = value.result
+                        self._potential_result_input_sha256 = value.request.input_sha256
+                        self._potential_result_settings_sha256 = value.request.settings_sha256
+                        self._potential_result_source_spec = (
+                            value.request.source_label, tuple(sorted(set(value.request.raw_file_hashes)))
+                        )
+                        self.options.workspace_notebook.select(self.options.analysis_host)
+                        self.state.status_var.set(self.potential_response_view.status_var.get())
+                    else:
+                        self.state.status_var.set("Stale potential-response result discarded")
+                elif isinstance(value, PotentialExportOutcome):
+                    if self.potential_response_view.present_export(value):
+                        self.state.last_export = value.report_path
+                        self.output.append_output_now(f"Potential-response report:\n{value.report_path}")
+                        self.state.status_var.set(f"Potential-response report saved: {value.report_path}")
+                    else:
+                        self.state.status_var.set("Potential-response export completed for stale evidence; current result unchanged")
                 if isinstance(value, CCRunOutcome):
                     if self.cc_comparison_view.present_result(value):
                         self.options.workspace_notebook.select(
@@ -3783,6 +4807,27 @@ class SersGuiApp:
             cc_view = getattr(self, "cc_comparison_view", None)
             if cc_view is not None and cc_view.running and isinstance(value, BaseException):
                 cc_view.finish_operation(value)
+            potential_view = getattr(self, "potential_response_view", None)
+            if potential_view is not None and potential_view.running and isinstance(value, BaseException):
+                potential_view.finish_operation(value)
+            if self._is_potential_response_mode() and isinstance(value, BaseException):
+                stale_source = isinstance(value, ValueError) and (
+                    "stale" in str(value).casefold()
+                    or "raw bytes" in str(value).casefold()
+                    or "source specification" in str(value).casefold()
+                    or "source review" in str(value).casefold()
+                    or "source changed" in str(value).casefold()
+                )
+                if stale_source and not isinstance(value, CancelledError):
+                    self._potential_invalidate(
+                        "Potential-response source evidence is stale; review it again before fitting or export.",
+                        clear_review=True,
+                    )
+                self.potential_error_var.set(str(value))
+                self.potential_status_var.set(
+                    "Potential-response operation cancelled." if isinstance(value, CancelledError)
+                    else "Potential-response operation failed; inspect the error and review again."
+                )
         if kind == "success":
             if not (
                 isinstance(value, tuple)
@@ -3806,7 +4851,7 @@ class SersGuiApp:
                     if value.voltage_independent_finalized
                     else "Global model rejected · independent fits ready for Run final analysis"
                 )
-            elif isinstance(value, (CCRunOutcome, CCExportOutcome)):
+            elif isinstance(value, (CCRunOutcome, CCExportOutcome, PotentialReviewOutcome, PotentialRunOutcome, PotentialValidationOutcome, PotentialExportOutcome)):
                 pass
             elif not (
                 isinstance(value, tuple)
@@ -4158,6 +5203,9 @@ class SersGuiApp:
         if self.state.analysis_type_var.get() == "uvvis":
             self._start("Loading UV/Vis", self._run_uvvis)
             return
+        if self._is_potential_response_mode():
+            self.review_potential_source()
+            return
         if self.state.workflow.draft.lifecycle not in {
             "needs_discovery",
             "needs_baseline_review",
@@ -4248,6 +5296,9 @@ class SersGuiApp:
         if self.state.analysis_type_var.get() == "uvvis":
             self._start("Loading UV/Vis", self._run_uvvis)
             return
+        if self._is_potential_response_mode():
+            self.run_potential_response()
+            return
         if self._is_cc_mode():
             self.run_cc_comparison()
             return
@@ -4328,6 +5379,9 @@ class SersGuiApp:
         return argparse.Namespace(records=records, summaries=summaries)
 
     def save_export(self) -> None:
+        if self._is_potential_response_mode():
+            self.save_potential_export()
+            return
         if self._is_cc_mode():
             self.save_cc_export()
             return
@@ -4503,6 +5557,7 @@ class SersGuiApp:
         draft = self.state.workflow.draft
         is_uvvis = self.state.analysis_type_var.get() == "uvvis"
         cc_mode = self._is_cc_mode()
+        potential_mode = self._is_potential_response_mode()
         if busy:
             states = {
                 "discover": "disabled",
@@ -4538,6 +5593,24 @@ class SersGuiApp:
                 "export": (
                     "normal"
                     if cc_view is not None and cc_view.has_current_result
+                    else "disabled"
+                ),
+            }
+        elif potential_mode:
+            potential_view = getattr(self, "potential_response_view", None)
+            states = {
+                "discover": "normal",
+                "select": "disabled",
+                "assess": "disabled",
+                "decide": "disabled",
+                "run": (
+                    "normal"
+                    if potential_view is not None and potential_view.can_run
+                    else "disabled"
+                ),
+                "export": (
+                    "normal"
+                    if potential_view is not None and potential_view.has_current_result
                     else "disabled"
                 ),
             }
@@ -4605,6 +5678,8 @@ class SersGuiApp:
                 text=(
                     "Export CC report…"
                     if cc_mode
+                    else "Export potential report…"
+                    if potential_mode
                     else "Save independent report…"
                     if independent
                     else "Save resolved result…"
@@ -4613,7 +5688,7 @@ class SersGuiApp:
         publication_button = getattr(self, "publication_export_button", None)
         if publication_button is not None:
             publication_button.configure(state=(
-                "normal" if not busy and not is_uvvis and not cc_mode
+                "normal" if not busy and not is_uvvis and not cc_mode and not potential_mode
                 and isinstance(self.state.last_result, AnalysisResult)
                 and self.state.last_result.plan is not None and self.state.last_config is not None
                 else "disabled"))
@@ -4621,7 +5696,7 @@ class SersGuiApp:
         if review_button is not None:
             review_button.configure(state=(
                 "normal"
-                if not busy and not is_uvvis and not cc_mode
+                if not busy and not is_uvvis and not cc_mode and not potential_mode
                 and isinstance(self.state.last_publication_evidence, GeneralSersPublicationEvidence)
                 and self.state.last_publication_evidence_generation == self.state.workflow.generation
                 and isinstance(self.state.last_result, AnalysisResult)
@@ -4666,6 +5741,7 @@ class SersGuiApp:
                 "normal"
                 if not busy
                 and not is_uvvis
+                and not potential_mode
                 and candidate_selection_editable
                 and candidate_count
                 else "disabled"
@@ -4674,6 +5750,7 @@ class SersGuiApp:
                 "normal"
                 if not busy
                 and not is_uvvis
+                and not potential_mode
                 and candidate_selection_editable
                 and candidate_count
                 else "disabled"
@@ -4682,6 +5759,7 @@ class SersGuiApp:
                 "normal"
                 if not busy
                 and not is_uvvis
+                and not potential_mode
                 and candidate_selection_editable
                 and candidate_count >= 2
                 else "disabled"
@@ -4690,6 +5768,7 @@ class SersGuiApp:
                 "normal"
                 if not busy
                 and not is_uvvis
+                and not potential_mode
                 and candidate_selection_editable
                 and merged_count
                 else "disabled"
@@ -4734,6 +5813,54 @@ class SersGuiApp:
                     entry.configure(
                         state="normal" if cc_mode and not busy else "disabled"
                     )
+            potential = getattr(options, "potential_widgets", None)
+            if potential is not None:
+                editable = potential_mode and not busy
+                potential.source_entry.configure(state="normal" if editable else "disabled")
+                potential.choose_source_button.configure(state="normal" if editable else "disabled")
+                potential.metadata_json_entry.configure(state="normal" if editable else "disabled")
+                potential.metadata_file_entry.configure(state="normal" if editable else "disabled")
+                potential.choose_metadata_file_button.configure(state="normal" if editable else "disabled")
+                potential.use_loaded_button.configure(state="normal" if editable else "disabled")
+                potential.review_button.configure(state="normal" if editable else "disabled")
+                potential.import_settings_button.configure(state="normal" if editable else "disabled")
+                role_state = "normal" if editable and self._potential_review is not None else "disabled"
+                potential.candidate_listbox.configure(state=role_state)
+                for combo in potential.role_combos.values():
+                    combo.configure(state=role_state)
+                for entry in (*potential.confirmed_entries.values(), *potential.settings_entries.values(), potential.models_entry, potential.advanced_json_entry):
+                    entry.configure(state="normal" if editable else "disabled")
+                potential.background_combo.configure(state="readonly" if editable else "disabled")
+                potential.noise_model_combo.configure(state="readonly" if editable else "disabled")
+                try:
+                    validation_replicates = int(self.potential_bootstrap_replicates_var.get().strip())
+                except (AttributeError, TypeError, ValueError):
+                    validation_replicates = 0
+                potential_view = getattr(self, "potential_response_view", None)
+                potential.validate_button.configure(
+                    state=(
+                        "normal"
+                        if potential_mode and not busy and validation_replicates > 0
+                        and potential_view is not None and potential_view.has_current_result
+                        and self.potential_bootstrap_model_var.get() in getattr(self._potential_settings, "models", ())
+                        else "disabled"
+                    )
+                )
+                potential.bootstrap_replicates_entry.configure(
+                    state="normal" if editable else "disabled"
+                )
+                potential.bootstrap_block_size_entry.configure(
+                    state="normal" if editable else "disabled"
+                )
+                potential.bootstrap_shared_check.configure(
+                    state="normal" if editable else "disabled"
+                )
+                potential.bootstrap_model_combo.configure(
+                    values=getattr(self._potential_settings, "models", ()),
+                    state="readonly" if editable else "disabled",
+                )
+                for check in potential.confirm_checks.values():
+                    check.configure(state="normal" if editable else "disabled")
         role_combos = getattr(self.controls, "cc_role_combos", {})
         role_values = available_cc_candidate_ids(draft)
         for combo in role_combos.values():
@@ -4755,7 +5882,7 @@ class SersGuiApp:
             advanced_apply_button.configure(
                 state=(
                     "normal"
-                    if not busy and not is_uvvis
+                    if not busy and not is_uvvis and not potential_mode
                     and self.state.ui_mode_var.get() == "advanced"
                     else "disabled"
                 )
@@ -5044,6 +6171,9 @@ class SersGuiApp:
         cc_view = getattr(self, "cc_comparison_view", None)
         if cc_view is not None:
             cc_view.close()
+        potential_view = getattr(self, "potential_response_view", None)
+        if potential_view is not None:
+            potential_view.close()
         visualization = getattr(self, "analysis_visualization", None)
         if visualization is not None:
             visualization.close()

@@ -351,6 +351,7 @@ def _staged_plain(value: object) -> object:
         return {
             item.name: _staged_plain(getattr(value, item.name))
             for item in value.__dataclass_fields__.values()
+            if item.name != "candidate_filter_cm1" or getattr(value, item.name) is not None
         }
     if isinstance(value, tuple):
         if type(value).__name__ == "_FrozenJsonObject" or (
@@ -511,10 +512,14 @@ def _challengers_from_dict(value: object) -> BaselineChallengeSpec:
 
 
 def _region_search_from_dict(value: object) -> RegionSearchConfig:
-    data = _closed_mapping(value, "region_search", {
+    data = _closed_mapping({
+        "candidate_filter_cm1": None,
+        **_mapping(value, "region_search"),
+    }, "region_search", {
         "search_range_cm1", "fallback_region_cm1", "suggested_region_width_cm1",
         "step_cm1", "minimum_region_points", "optimization_iterations",
         "minimum_points_for_score", "selection_policy",
+        "candidate_filter_cm1",
     })
     return RegionSearchConfig(
         search_range_cm1=_pair(_required(data, "search_range_cm1"), "region_search.search_range_cm1"),
@@ -525,6 +530,10 @@ def _region_search_from_dict(value: object) -> RegionSearchConfig:
         optimization_iterations=_integer(_required(data, "optimization_iterations"), "region_search.optimization_iterations"),
         minimum_points_for_score=_integer(_required(data, "minimum_points_for_score"), "region_search.minimum_points_for_score"),
         selection_policy=_string(_required(data, "selection_policy"), "region_search.selection_policy"),
+        candidate_filter_cm1=(
+            None if data.get("candidate_filter_cm1") is None
+            else _pair(data["candidate_filter_cm1"], "region_search.candidate_filter_cm1")
+        ),
     )
 
 

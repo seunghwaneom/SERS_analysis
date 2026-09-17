@@ -42,8 +42,13 @@ def _():
     _data_key = [None]
 
     def sync_revision():
-        key = (id(workflow.draft), id(workflow.result), id(workflow.publication_package),
-               tuple(id(record) for record in workflow.records))
+        key = (
+            id(workflow.draft), id(workflow.result), id(workflow.publication_package),
+            id(workflow.potential_review), id(workflow.potential_result),
+            id(workflow.potential_last_export),
+            tuple(id(record) for record in workflow.records),
+            tuple(id(record) for record in workflow.potential_records),
+        )
         if key != _data_key[0]:
             _data_key[0] = key
             _set_data_revision(lambda value: value + 1)
@@ -595,6 +600,344 @@ def _(action_button, execute, export_path, mo, revision, workflow):
         mo.plain_text(str(workflow.publication_package.output_dir)) if workflow.publication_package else mo.md(""),
     ])
     return
+
+
+@app.cell
+def _(mo, os, project):
+    potential_form = mo.ui.batch(mo.md("""{source}
+
+{window_low}
+
+{window_high}
+
+{settings}
+
+{metadata}
+
+{confirm}"""), {
+        "source": mo.ui.text(
+            value=os.environ.get("SERS_DATA_ROOT", str(project / "Data")),
+            label="Potential-response ASC 파일 또는 폴더", full_width=True,
+        ),
+        "window_low": mo.ui.number(value=1700, label="관측 창 시작 (cm⁻¹)"),
+        "window_high": mo.ui.number(value=2400, label="관측 창 끝 (cm⁻¹)"),
+        "settings": mo.ui.text(value="", label="명시적 역할·모델 설정 JSON (선택; 실행 시 필요)", full_width=True),
+        "metadata": mo.ui.text(value="", label="획득 메타데이터 override JSON (선택)", full_width=True),
+        "confirm": mo.ui.checkbox(value=False, label="현재 source/candidate review와 역할 확인을 명시적으로 승인"),
+    }).form(submit_button_label="Potential-response 설정 적용", show_clear_button=False)
+    mo.vstack([
+        mo.md("## Optional · observed potential response (CC/CN/2176)"),
+        mo.md("이 경로는 기존 staged NIR 분석과 분리되어 원 native counts를 사용합니다. "
+              "관측 profile은 보정되지 않으며 2176 정체성은 후보 확인으로 확정되지 않습니다."),
+        potential_form,
+    ])
+    return (potential_form,)
+
+
+@app.cell
+def _(execute, potential_form, workflow):
+    # A submitted form is the explicit configuration boundary.  This cell does
+    # not depend on revision/poll state, so a worker completion cannot rerun it
+    # and wipe a valid review/result.  A submission while busy retires that
+    # generation and clears its evidence; idle submissions configure a fresh
+    # review boundary.
+    _values = potential_form.value
+    if _values is not None and workflow.busy:
+        execute(
+            workflow.block_form_submission_while_busy,
+            "Potential-response settings changed while busy",
+            background=False,
+        )
+    elif _values is not None:
+        def _apply_form():
+            import json as _json
+            _settings = _values["settings"].strip() or None
+            _metadata = _values["metadata"].strip() or None
+            if _settings is not None and _settings.lstrip().startswith(("{", "[")):
+                _settings = _json.loads(_settings)
+            if _metadata is not None and _metadata.lstrip().startswith(("{", "[")):
+                _metadata = _json.loads(_metadata)
+            workflow.configure_potential_response(
+                _values["source"], settings=_settings, metadata_overrides=_metadata,
+                window_cm1=(_values["window_low"], _values["window_high"]),
+            )
+        execute(_apply_form, "Potential-response settings applied", background=False)
+    return ()
+
+
+@app.cell
+def _(action_button, execute, mo, revision, workflow, potential_form):
+    revision()
+    _values = potential_form.value
+
+    def _review_potential(_):
+        execute(workflow.review_potential_response, "Potential-response source/candidate review")
+
+    _button = action_button(
+        label="Potential-response source 검토 / 후보 탐색",
+        disabled=workflow.busy or workflow.potential_form_blocked or _values is None or not workflow.potential_source,
+        on_click=_review_potential,
+    )
+    mo.vstack([_button, mo.md("실행 전 이 버튼을 눌러 raw-source hash와 후보 표를 만드세요. 자동 fitting은 하지 않습니다.")])
+    return ()
+
+
+@app.cell
+def _(data_revision, mo, revision, workflow):
+    data_revision()
+    revision()
+    _review = workflow.potential_review
+    _candidate_set = _review.get("candidate_set", {}) if isinstance(_review, dict) else {}
+    _candidates = _candidate_set.get("candidates", ()) if isinstance(_candidate_set, dict) else ()
+    _rows = []
+    for _candidate in _candidates:
+        if isinstance(_candidate, dict):
+            _rows.append({
+                "candidate_id": _candidate.get("candidate_id"),
+                "center_cm⁻¹": _candidate.get("center_cm1"),
+                "width_cm⁻¹": _candidate.get("width_cm1"),
+                "support": _candidate.get("support_record_count"),
+                "flags": ", ".join(_candidate.get("flags", ())),
+            })
+    _table = mo.ui.table(
+        _rows, selection="multi", page_size=12,
+        hidden_columns=["candidate_id"] if _rows else None,
+        label="Potential-response 후보 review (역할 지정 전)", show_data_types=False,
+    )
+    _source_rows = _review.get("source_review", {}).get("records", ()) if isinstance(_review, dict) else ()
+    _metadata_lines = []
+    for _source_row in _source_rows:
+        if not isinstance(_source_row, dict):
+            continue
+        _evidence = _source_row.get("metadata_evidence", {})
+        _metadata_lines.append({
+            "record_id": _source_row.get("record_id"),
+            "calibration_status": _evidence.get("calibration_status", "unavailable"),
+            "conflicts": _evidence.get("conflicts", "unavailable"),
+            "unverified": _evidence.get("unverified", "unavailable"),
+        })
+    _metadata_text = __import__("json").dumps(
+        _metadata_lines, ensure_ascii=False, indent=2, allow_nan=False,
+    ) if _metadata_lines else "metadata evidence unavailable"
+    mo.vstack([
+        mo.md("### Potential-response candidate review"),
+        mo.md("**Source status:** observed_profile_uncalibrated · 역할(CN/CC/2176)은 설정 JSON의 "
+              "`bands`에서 `candidate_id`, `bounds_cm1`, `confirmed_by`를 직접 확인하세요."),
+        mo.plain_text("input_sha256: " + str(_review.get("input_sha256")) if _review else "후보 review가 아직 없습니다."),
+        mo.accordion({"획득 메타데이터·conflict·unverified evidence": mo.plain_text(_metadata_text)}),
+        mo.accordion({"Potential-response review warnings": mo.plain_text("\n".join(workflow.potential_warnings))}) if workflow.potential_warnings else mo.md(""),
+        _table,
+    ])
+    return (_table,)
+
+
+@app.cell
+def _(action_button, execute, mo, revision, workflow, potential_form):
+    revision()
+    _values = potential_form.value
+    _confirmed = bool(_values and _values.get("confirm"))
+    _review_ready = workflow.potential_review is not None
+    _settings_ready = workflow.potential_settings is not None
+
+    def _run_potential(_):
+        if not _confirmed:
+            raise ValueError("현재 potential-response source/candidate review와 역할을 먼저 승인하세요.")
+        execute(workflow.run_potential_response, "Potential-response observed-profile fitting")
+
+    mo.vstack([
+        action_button(
+            label="Potential-response run (explicit confirmed bands)", kind="success",
+            disabled=(workflow.busy or workflow.potential_form_blocked
+                      or not _review_ready or not _settings_ready or not _confirmed),
+            on_click=_run_potential,
+        ),
+        mo.md("실행 결과는 조건부 observed profile이며 calibration/metal identity를 자동으로 부여하지 않습니다."),
+    ])
+    return ()
+
+
+@app.cell
+def _(data_revision, mo, revision, workflow):
+    data_revision()
+    revision()
+    _result = workflow.potential_result
+    if _result is None:
+        _content = mo.md("Potential-response run 후 diagnostics와 결과 figure가 표시됩니다.")
+    else:
+        import io as _io
+        import json as _json
+        from sers_core.potential_response_reporting import build_potential_response_figures
+        _payload = _result.to_payload()
+        _figures = build_potential_response_figures(_payload)
+        _validation = _payload.get("validation", {})
+        _validation_config = _validation.get("configuration", {}) if isinstance(_validation, dict) else {}
+        _parts = [mo.plain_text(_json.dumps({
+            "status": _payload.get("status"),
+            "calibration_status": "observed_profile_uncalibrated",
+            "input_sha256": _payload.get("provenance", {}).get("input_sha256"),
+            "settings_sha256": _payload.get("settings_sha256"),
+            "groups": len(_payload.get("groups", ())),
+            "validation_status": _validation.get("status", "not_requested") if isinstance(_validation, dict) else "unavailable",
+            "bootstrap_replicates": _validation_config.get("n_replicates", 0) if isinstance(_validation_config, dict) else 0,
+        }, ensure_ascii=False, sort_keys=True, allow_nan=False))]
+        for _name, _figure in _figures.items():
+            _buffer = _io.BytesIO()
+            _figure.savefig(_buffer, format="png", dpi=120, bbox_inches="tight")
+            _parts.extend([mo.md(f"**{_name}**"), mo.image(_buffer.getvalue(), alt=_name, width="100%")])
+            _figure.clear()
+        _content = mo.vstack(_parts)
+    _content
+    return ()
+
+
+@app.cell
+def _(mo):
+    # Keep widget instances in a stable, non-poll-dependent cell.  Reactive
+    # action rendering below consumes their values without recreating them.
+    potential_bootstrap_replicates = mo.ui.number(
+        value=0, start=0, step=1,
+        label="moving-block bootstrap replicates (0=disabled)",
+    )
+    potential_bootstrap_block_size = mo.ui.number(
+        value=8, start=1, step=1, label="bootstrap block size",
+    )
+    potential_bootstrap_seed = mo.ui.number(
+        value=1337, start=0, step=1, label="bootstrap seed",
+    )
+    potential_bootstrap_model = mo.ui.dropdown(
+        {
+            "Choose a fitted model": None,
+            "R": "R",
+            "S": "S",
+            "RS": "RS",
+            "R_W": "R_W",
+            "RS_W": "RS_W",
+            "E3": "E3",
+        },
+        value="Choose a fitted model",
+        label="bootstrap model (select a fitted model)",
+    )
+    potential_bootstrap_shared = mo.ui.checkbox(
+        value=False, label="compatible native grids: share blocks across voltages",
+    )
+    return (
+        potential_bootstrap_replicates, potential_bootstrap_block_size,
+        potential_bootstrap_seed, potential_bootstrap_model, potential_bootstrap_shared,
+    )
+
+
+@app.cell
+def _(action_button, execute, mo,
+        potential_bootstrap_block_size, potential_bootstrap_model,
+        potential_bootstrap_replicates, potential_bootstrap_seed,
+        potential_bootstrap_shared, revision, workflow):
+    revision()
+    _result = workflow.potential_result
+    _result_payload = _result.to_payload() if _result is not None else {}
+    _groups = _result_payload.get("groups", ()) if isinstance(_result_payload, dict) else ()
+    _model_sets = []
+    for _group in _groups if isinstance(_groups, (tuple, list)) else ():
+        _models = _group.get("models", {}) if isinstance(_group, dict) else {}
+        if isinstance(_models, dict):
+            _model_sets.append({str(_model_id) for _model_id in _models})
+    if _model_sets:
+        _valid_model_set = set.intersection(*_model_sets)
+        _configured_models = getattr(workflow.potential_settings, "models", ())
+        if _configured_models:
+            _valid_model_set.intersection_update(str(_model_id) for _model_id in _configured_models)
+        _valid_models = tuple(sorted(_valid_model_set))
+    else:
+        _valid_models = ()
+    _replicates = potential_bootstrap_replicates.value
+    _selected_model = potential_bootstrap_model.value
+    _valid_selection = _selected_model in _valid_models
+    _positive_replicates = (
+        isinstance(_replicates, (int, float))
+        and not isinstance(_replicates, bool)
+        and int(_replicates) == _replicates
+        and _replicates > 0
+    )
+    _ready = (
+        not workflow.busy
+        and not workflow.potential_form_blocked
+        and _result is not None
+        and _positive_replicates
+        and _valid_selection
+    )
+
+    def _validate_potential(_):
+        if not _ready:
+            raise ValueError(
+                "Choose a positive replicate count and a fitted model from the current result."
+            )
+        execute(
+            lambda: workflow.validate_potential_response(
+                n_replicates=int(potential_bootstrap_replicates.value),
+                block_size=int(potential_bootstrap_block_size.value),
+                seed=int(potential_bootstrap_seed.value),
+                shared_across_voltages=bool(potential_bootstrap_shared.value),
+                model_id=str(potential_bootstrap_model.value),
+            ),
+            "Potential-response bootstrap validation",
+        )
+
+    _validate_button = action_button(
+        label="Optional bootstrap validation (explicit)",
+        disabled=not _ready, on_click=_validate_potential,
+    )
+    _model_hint = (
+        "Valid fitted models: " + ", ".join(_valid_models)
+        if _valid_models else "Run potential-response first; no fitted model is available."
+    )
+    mo.vstack([
+        mo.md("### Optional validation (no automatic bootstrap)"),
+        mo.hstack([
+            potential_bootstrap_replicates, potential_bootstrap_block_size,
+            potential_bootstrap_seed, potential_bootstrap_model, potential_bootstrap_shared,
+        ], wrap=True),
+        mo.plain_text(_model_hint),
+        _validate_button,
+        mo.md("Bootstrap output is conditional observed-profile uncertainty only; it does not certify calibration, reference covariance, or mechanism identity."),
+    ])
+    return ()
+
+
+@app.cell
+def _(mo, project):
+    # Stable creator: changing the destination must not recreate this widget
+    # while workflow polling updates result state.
+    potential_export_path = mo.ui.text(
+        value=str(project / "output" / "potential-response"),
+        label="새 potential-response report 폴더", full_width=True,
+    )
+    potential_export_path
+    return (potential_export_path,)
+
+
+@app.cell
+def _(action_button, execute, mo, potential_export_path, revision, workflow):
+    revision()
+    _destination = str(potential_export_path.value or "").strip()
+    _ready = (
+        not workflow.busy
+        and not workflow.potential_form_blocked
+        and workflow.potential_result is not None
+        and bool(_destination)
+    )
+    _button = action_button(
+        label="Potential-response report 저장 (no refit)",
+        disabled=not _ready,
+        on_click=lambda _: execute(
+            lambda: workflow.export_potential_response(_destination),
+            "Potential-response report export",
+        ),
+    )
+    mo.vstack([
+        _button,
+        mo.plain_text(str(workflow.potential_last_export))
+        if workflow.potential_last_export else mo.md(""),
+    ])
+    return ()
 
 
 if __name__ == "__main__":

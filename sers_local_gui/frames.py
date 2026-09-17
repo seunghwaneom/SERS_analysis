@@ -97,6 +97,7 @@ class WorkflowWidgets:
     frame: tk.Frame
     stages: tuple[StageWidgets, ...]
     hint_label: tk.Label
+    current_label: tk.Label
 
 
 @dataclass(slots=True)
@@ -109,6 +110,7 @@ class PathWidgets:
 @dataclass(slots=True)
 class ControlsWidgets:
     frame: ttk.Frame
+    candidate_frame: ttk.LabelFrame
     candidate_buttons: ttk.Frame
     candidate_listbox: tk.Listbox
     candidate_hint_label: ttk.Label
@@ -142,6 +144,8 @@ class ControlsWidgets:
 class OptionsWidgets:
     frame: ttk.Frame
     analysis_host: ttk.Frame
+    potential_body: ttk.Frame
+    potential_widgets: "PotentialResponseWidgets"
     controls_host: ttk.Frame
     setup_canvas: tk.Canvas
     setup_scrollbar: ttk.Scrollbar
@@ -149,7 +153,7 @@ class OptionsWidgets:
     spots_frame: ttk.LabelFrame
     workspace_notebook: ttk.Notebook
     analysis_type_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
-    analysis_mode_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
+    analysis_mode_buttons: tuple[ttk.Radiobutton, ...]
     mode_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
     cc_settings_frame: ttk.LabelFrame
     cc_instrument_sigma_entry: ttk.Entry
@@ -192,6 +196,40 @@ class OptionsWidgets:
     spot_listbox: tk.Listbox
     spot_controls: tuple[tk.Misc, ...]
     setup_focus_controls: tuple[tk.Misc, ...] = ()
+
+
+@dataclass(slots=True)
+class PotentialResponseWidgets:
+    """Task-local controls for the observed potential-response review."""
+
+    frame: ttk.Frame
+    source_entry: ttk.Entry
+    choose_source_button: ttk.Button
+    metadata_json_entry: ttk.Entry
+    metadata_file_entry: ttk.Entry
+    choose_metadata_file_button: ttk.Button
+    use_loaded_button: ttk.Button
+    review_button: ttk.Button
+    candidate_listbox: tk.Listbox
+    role_combos: dict[str, ttk.Combobox]
+    bounds_entries: dict[str, tuple[ttk.Entry, ttk.Entry]]
+    confirmed_entries: dict[str, ttk.Entry]
+    confirm_checks: dict[str, ttk.Checkbutton]
+    settings_entries: dict[str, ttk.Entry]
+    models_entry: ttk.Entry
+    background_combo: ttk.Combobox
+    noise_model_combo: ttk.Combobox
+    advanced_json_entry: ttk.Entry
+    import_settings_button: ttk.Button
+    bootstrap_replicates_entry: ttk.Entry
+    bootstrap_block_size_entry: ttk.Entry
+    bootstrap_shared_check: ttk.Checkbutton
+    bootstrap_model_combo: ttk.Combobox
+    validate_button: ttk.Button
+    summary_label: ttk.Label
+    status_label: ttk.Label
+    error_label: ttk.Label
+    focus_controls: tuple[tk.Misc, ...] = ()
 
 
 @dataclass(slots=True)
@@ -504,6 +542,15 @@ def build_workflow_frame(parent: ttk.Frame) -> WorkflowWidgets:
         stages.append(StageWidgets(stage, number_label, title_label, state_label))
         stage_text_frames.append(text)
 
+    current_label = tk.Label(
+        frame,
+        text="01 / Discover spectra",
+        background=COLORS["surface_alt"],
+        foreground=COLORS["accent_dark"],
+        font=("Bahnschrift", 12, "bold"),
+        anchor="w", padx=18, pady=3,
+    )
+    current_label.grid(row=1, column=0, sticky="ew")
     hint_label = tk.Label(
         frame,
         text="Choose a spectra folder to begin.",
@@ -514,13 +561,14 @@ def build_workflow_frame(parent: ttk.Frame) -> WorkflowWidgets:
         padx=18,
         pady=3,
     )
-    hint_label.grid(row=1, column=0, sticky="ew")
+    hint_label.grid(row=2, column=0, sticky="ew")
 
     responsive_workflow = {"compact": False}
 
     def layout_workflow(event: tk.Event[tk.Frame]) -> None:
         compact = _is_compact_width(event.width)
         hint_label.configure(wraplength=max(220, event.width - 36))
+        current_label.configure(wraplength=max(220, event.width - 36))
         if responsive_workflow["compact"] == compact:
             return
         responsive_workflow["compact"] = compact
@@ -546,7 +594,10 @@ def build_workflow_frame(parent: ttk.Frame) -> WorkflowWidgets:
                 stage.state_label.configure(font=("Cascadia Mono", 7, "bold"))
 
     frame.bind("<Configure>", layout_workflow, add="+")
-    return WorkflowWidgets(frame=frame, stages=tuple(stages), hint_label=hint_label)
+    return WorkflowWidgets(
+        frame=frame, stages=tuple(stages), hint_label=hint_label,
+        current_label=current_label,
+    )
 
 
 def build_paths_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> PathWidgets:
@@ -633,6 +684,11 @@ def build_options_frame(
     peak_mode_button.grid(row=0, column=5, sticky="e", padx=(10, 4))
     cc_mode_button = ttk.Radiobutton(cc_task_bar, text="CC comparison", variable=handlers.analysis_mode_var, value="cc", style="Choice.TRadiobutton")
     cc_mode_button.grid(row=0, column=6, sticky="e")
+    potential_mode_button = ttk.Radiobutton(
+        cc_task_bar, text="Potential response", variable=handlers.analysis_mode_var,
+        value="potential_response", style="Choice.TRadiobutton",
+    )
+    potential_mode_button.grid(row=0, column=7, sticky="e", padx=(10, 0))
 
     setup_shell = ttk.Frame(frame, style="Card.TFrame")
     setup_shell.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
@@ -646,6 +702,271 @@ def build_options_frame(
 
     cc_normal_body = ttk.Frame(setup_shell, style="Card.TFrame", padding=(8, 0))
     cc_normal_body.columnconfigure(0, weight=1)
+
+    potential_shell = ttk.Frame(setup_shell, style="Card.TFrame")
+    potential_shell.columnconfigure(0, weight=1)
+    potential_shell.rowconfigure(0, weight=1)
+    potential_canvas = tk.Canvas(potential_shell, width=1, height=280, highlightthickness=0, background=COLORS["surface"])
+    potential_canvas.grid(row=0, column=0, sticky="nsew")
+    potential_y_scroll = ttk.Scrollbar(potential_shell, command=potential_canvas.yview)
+    potential_y_scroll.grid(row=0, column=1, sticky="ns")
+    potential_x_scroll = ttk.Scrollbar(potential_shell, orient="horizontal", command=potential_canvas.xview)
+    potential_x_scroll.grid(row=1, column=0, sticky="ew")
+    potential_canvas.configure(yscrollcommand=potential_y_scroll.set, xscrollcommand=potential_x_scroll.set)
+    potential_body = ttk.Frame(potential_canvas, style="Card.TFrame", padding=(8, 4))
+    potential_window = potential_canvas.create_window((0, 0), window=potential_body, anchor="nw", width=600)
+    potential_body.bind("<Configure>", lambda event: potential_canvas.configure(scrollregion=potential_canvas.bbox("all")), add="+")
+    potential_canvas.bind("<Configure>", lambda event: potential_canvas.itemconfigure(potential_window, width=max(600, event.width)), add="+")
+
+    def inside_potential(widget):
+        while widget is not None:
+            if widget is potential_shell:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def scroll_potential(event):
+        if not inside_potential(event.widget):
+            return None
+        amount = -int(event.delta / 120) if getattr(event, "delta", 0) else -1 if getattr(event, "num", 0) == 4 else 1
+        if event.state & 1:
+            potential_canvas.xview_scroll(amount, "units")
+        else:
+            potential_canvas.yview_scroll(amount, "units")
+        return "break"
+
+    def focus_potential(event):
+        if not inside_potential(event.widget):
+            return
+        reveal_focused_widget(event.widget, potential_canvas, potential_body)
+        left = event.widget.winfo_rootx() - potential_canvas.winfo_rootx()
+        right = left + event.widget.winfo_width()
+        offset = left if left < 0 else right-potential_canvas.winfo_width() if right>potential_canvas.winfo_width() else 0
+        if offset:
+            potential_canvas.xview_moveto(potential_canvas.xview()[0]+offset/max(1,potential_body.winfo_width()))
+
+    for event_name in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        potential_shell.winfo_toplevel().bind(event_name, scroll_potential, add="+")
+    potential_shell.winfo_toplevel().bind("<FocusIn>", focus_potential, add="+")
+    potential_body.columnconfigure(1, weight=1)
+    potential_body.columnconfigure(3, weight=1)
+    potential_body.rowconfigure(8, weight=1)
+    _pvar = lambda name, default="": getattr(handlers, name, tk.StringVar(potential_body, default))
+    _pmap = lambda name: getattr(handlers, name, {})
+    potential_source_var = _pvar("potential_source_var")
+    ttk.Label(potential_body, text="Observed raw source", style="Title.TLabel").grid(
+        row=0, column=0, columnspan=4, sticky="w", pady=(0, 4)
+    )
+    ttk.Label(
+        potential_body,
+        text="Original native counts only · calibration is not inferred or supplied automatically.",
+        style="Muted.TLabel", wraplength=430, justify="left",
+    ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 6))
+    ttk.Label(potential_body, text="Source", style="Label.TLabel").grid(
+        row=2, column=0, sticky="w", padx=(0, 5)
+    )
+    potential_source_entry = ttk.Entry(potential_body, textvariable=potential_source_var)
+    potential_source_entry.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(0, 5))
+    potential_choose_source_button = ttk.Button(
+        potential_body, text="Choose source…",
+        command=getattr(handlers, "choose_potential_source", lambda: None),
+        style="Quiet.TButton",
+    )
+    potential_choose_source_button.grid(row=2, column=3, sticky="e")
+    potential_use_loaded_button = ttk.Button(
+        potential_body, text="Use loaded raw records",
+        command=getattr(handlers, "review_loaded_potential_records", lambda: None),
+        style="Quiet.TButton",
+    )
+    potential_use_loaded_button.grid(row=3, column=0, sticky="ew", padx=(0, 5), pady=(4, 0))
+    potential_review_button = ttk.Button(
+        potential_body, text="Review source & discover candidates",
+        command=getattr(handlers, "review_potential_source", lambda: None),
+        style="Secondary.TButton",
+    )
+    potential_review_button.grid(row=3, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+    ttk.Label(potential_body, text="Metadata JSON override", style="Muted.TLabel").grid(
+        row=4, column=0, sticky="w", padx=(0, 5), pady=(4, 0)
+    )
+    potential_metadata_json_entry = ttk.Entry(
+        potential_body, textvariable=_pvar("potential_metadata_json_var", "{}")
+    )
+    potential_metadata_json_entry.grid(row=4, column=1, columnspan=2, sticky="ew", padx=(0, 5), pady=(4, 0))
+    potential_choose_metadata_file_button = ttk.Button(
+        potential_body, text="Use metadata file…",
+        command=getattr(handlers, "choose_potential_metadata_file", lambda: None),
+        style="Quiet.TButton",
+    )
+    potential_choose_metadata_file_button.grid(row=4, column=3, sticky="e", pady=(4, 0))
+    ttk.Label(potential_body, text="Metadata file", style="Muted.TLabel").grid(
+        row=5, column=0, sticky="w", padx=(0, 5), pady=(3, 0)
+    )
+    potential_metadata_file_entry = ttk.Entry(
+        potential_body, textvariable=_pvar("potential_metadata_file_var", "")
+    )
+    potential_metadata_file_entry.grid(row=5, column=1, columnspan=3, sticky="ew", pady=(3, 0))
+    potential_summary_var = _pvar("potential_summary_var")
+    potential_status_var = _pvar("potential_status_var")
+    potential_error_var = _pvar("potential_error_var")
+    potential_summary_label = ttk.Label(
+        potential_body, textvariable=potential_summary_var, style="Muted.TLabel",
+        wraplength=470, justify="left",
+    )
+    potential_summary_label.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(5, 0))
+    ttk.Label(potential_body, text="Discovered candidates (review only)", style="Label.TLabel").grid(
+        row=7, column=0, columnspan=4, sticky="w", pady=(7, 2)
+    )
+    potential_candidate_listbox = tk.Listbox(
+        potential_body, selectmode=tk.SINGLE, exportselection=False, height=4,
+        background=COLORS["white"], foreground=COLORS["ink"],
+        selectbackground=COLORS["accent"], selectforeground=COLORS["white"],
+        font=("Cascadia Mono", 8), borderwidth=0, highlightthickness=0,
+    )
+    potential_candidate_listbox.grid(row=8, column=0, columnspan=4, sticky="nsew")
+
+    ttk.Label(potential_body, text="Explicit band roles · each non-empty row needs bounds and reviewer confirmation",
+              style="Label.TLabel").grid(row=9, column=0, columnspan=4, sticky="w", pady=(7, 2))
+    role_header = ("Role", "Candidate ID (or manual ID)", "Bounds cm⁻¹", "Confirmed by")
+    for column, text in enumerate(role_header):
+        ttk.Label(potential_body, text=text, style="Muted.TLabel").grid(
+            row=10, column=column, sticky="w", padx=(0 if column == 0 else 4, 3)
+        )
+    potential_role_combos: dict[str, ttk.Combobox] = {}
+    potential_bounds_entries: dict[str, tuple[ttk.Entry, ttk.Entry]] = {}
+    potential_confirmed_entries: dict[str, ttk.Entry] = {}
+    potential_confirm_checks: dict[str, ttk.Checkbutton] = {}
+    role_labels = (("CN", "CN"), ("CC_low", "CC low"), ("CC_mid", "CC mid"),
+                   ("CC_high", "CC high"), ("band_2090", "Band 2090"),
+                   ("band_2176", "Band 2176"), ("auxiliary", "Auxiliary"))
+    role_vars = _pmap("potential_role_vars")
+    low_vars = _pmap("potential_bounds_low_vars")
+    high_vars = _pmap("potential_bounds_high_vars")
+    by_vars = _pmap("potential_confirmed_by_vars")
+    check_vars = _pmap("potential_confirm_vars")
+    for role_row, (role, label) in enumerate(role_labels, start=11):
+        ttk.Label(potential_body, text=label, style="Body.TLabel").grid(
+            row=role_row, column=0, sticky="w", padx=(0, 3), pady=1
+        )
+        combo = ttk.Combobox(
+            potential_body, textvariable=role_vars.get(role), state="normal", width=16
+        )
+        combo.grid(row=role_row, column=1, sticky="ew", padx=(0, 4), pady=1)
+        potential_role_combos[role] = combo
+        bounds_frame = ttk.Frame(potential_body, style="Card.TFrame")
+        bounds_frame.grid(row=role_row, column=2, sticky="ew", padx=(0, 4), pady=1)
+        bounds_frame.columnconfigure(0, weight=1)
+        bounds_frame.columnconfigure(2, weight=1)
+        low_entry = ttk.Entry(bounds_frame, textvariable=low_vars.get(role), width=8)
+        high_entry = ttk.Entry(bounds_frame, textvariable=high_vars.get(role), width=8)
+        low_entry.grid(row=0, column=0, sticky="ew")
+        ttk.Label(bounds_frame, text="–", style="Muted.TLabel").grid(row=0, column=1, padx=2)
+        high_entry.grid(row=0, column=2, sticky="ew")
+        potential_bounds_entries[role] = (low_entry, high_entry)
+        confirm_frame = ttk.Frame(potential_body, style="Card.TFrame")
+        confirm_frame.grid(row=role_row, column=3, sticky="ew", pady=1)
+        confirm_frame.columnconfigure(1, weight=1)
+        check = ttk.Checkbutton(confirm_frame, variable=check_vars.get(role), text="OK")
+        check.grid(row=0, column=0, sticky="w", padx=(0, 3))
+        potential_confirm_checks[role] = check
+        by_entry = ttk.Entry(confirm_frame, textvariable=by_vars.get(role), width=15)
+        by_entry.grid(row=0, column=1, sticky="ew")
+        potential_confirmed_entries[role] = by_entry
+
+    ttk.Label(potential_body, text="Basic fit settings", style="Label.TLabel").grid(
+        row=18, column=0, columnspan=4, sticky="w", pady=(8, 2)
+    )
+    setting_vars = _pmap("potential_settings_vars")
+    potential_settings_entries: dict[str, ttk.Entry] = {}
+    setting_specs = (("window_low", "Window low"), ("window_high", "Window high"),
+                     ("cc_window_low", "CC window low"), ("cc_window_high", "CC window high"),
+                     ("starts", "Starts"), ("max_nfev", "Max evaluations"),
+                     ("knot_spacing_cm1", "Knot spacing"), ("baseline_penalty", "Baseline penalty"),
+                     ("seed", "Seed"))
+    for index, (key, label) in enumerate(setting_specs):
+        row, column = 19 + index // 3, (index % 3) * 2
+        ttk.Label(potential_body, text=label, style="Muted.TLabel").grid(
+            row=row, column=column, sticky="w", padx=(0, 3), pady=1
+        )
+        entry = ttk.Entry(potential_body, textvariable=setting_vars.get(key), width=10)
+        entry.grid(row=row, column=column + 1, sticky="ew", padx=(0, 8), pady=1)
+        potential_settings_entries[key] = entry
+    ttk.Label(potential_body, text="Background", style="Muted.TLabel").grid(row=22, column=0, sticky="w", padx=(0, 3), pady=1)
+    potential_background_combo = ttk.Combobox(
+        potential_body, textvariable=_pvar("potential_background_var", "spline"),
+        values=("spline", "polynomial", "polynomial_cubic"), state="readonly", width=15,
+    )
+    potential_background_combo.grid(row=22, column=1, sticky="ew", padx=(0, 8), pady=1)
+    ttk.Label(potential_body, text="Noise model", style="Muted.TLabel").grid(row=22, column=2, sticky="w", padx=(0, 3), pady=1)
+    potential_noise_model_combo = ttk.Combobox(
+        potential_body, textvariable=_pvar("potential_noise_model_var", "ar1"),
+        values=("white", "ar1"), state="readonly", width=12,
+    )
+    potential_noise_model_combo.grid(row=22, column=3, sticky="ew", pady=1)
+    models_var = _pvar("potential_models_var", "R,S,RS,R_W,RS_W,E3")
+    ttk.Label(potential_body, text="Models", style="Muted.TLabel").grid(row=23, column=0, sticky="w", padx=(0, 3), pady=1)
+    potential_models_entry = ttk.Entry(potential_body, textvariable=models_var)
+    potential_models_entry.grid(row=23, column=1, columnspan=3, sticky="ew", pady=1)
+    ttk.Label(
+        potential_body,
+        text="Advanced JSON (optional role_policies: {role: {center_mode, width_mode}})",
+        style="Muted.TLabel", wraplength=420,
+    ).grid(
+        row=24, column=0, sticky="w", padx=(0, 3), pady=(4, 0)
+    )
+    potential_advanced_json_entry = ttk.Entry(
+        potential_body, textvariable=_pvar("potential_settings_json_var", "{}")
+    )
+    potential_advanced_json_entry.grid(row=24, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+    potential_import_settings_button = ttk.Button(
+        potential_body, text="Import settings JSON",
+        command=getattr(handlers, "import_potential_settings", lambda: None), style="Quiet.TButton",
+    )
+    potential_import_settings_button.grid(row=25, column=0, sticky="ew", pady=(4, 0))
+    potential_status_label = ttk.Label(
+        potential_body, textvariable=potential_status_var, style="Muted.TLabel", wraplength=470, justify="left"
+    )
+    potential_status_label.grid(row=25, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+    potential_error_label = ttk.Label(
+        potential_body, textvariable=potential_error_var, style="Muted.TLabel", wraplength=470, justify="left"
+    )
+    potential_error_label.grid(row=26, column=0, columnspan=4, sticky="ew", pady=(2, 0))
+    ttk.Label(
+        potential_body,
+        text="Optional current-result validation (never automatic)",
+        style="Label.TLabel",
+    ).grid(row=27, column=0, columnspan=4, sticky="w", pady=(8, 2))
+    ttk.Label(potential_body, text="Resamples", style="Muted.TLabel").grid(
+        row=28, column=0, sticky="w", padx=(0, 3), pady=1
+    )
+    potential_bootstrap_replicates_entry = ttk.Entry(
+        potential_body, textvariable=_pvar("potential_bootstrap_replicates_var", "0"), width=10
+    )
+    potential_bootstrap_replicates_entry.grid(row=28, column=1, sticky="ew", padx=(0, 8), pady=1)
+    ttk.Label(potential_body, text="Block size", style="Muted.TLabel").grid(
+        row=28, column=2, sticky="w", padx=(0, 3), pady=1
+    )
+    potential_bootstrap_block_size_entry = ttk.Entry(
+        potential_body, textvariable=_pvar("potential_bootstrap_block_size_var", "8"), width=10
+    )
+    potential_bootstrap_block_size_entry.grid(row=28, column=3, sticky="ew", pady=1)
+    potential_bootstrap_shared_check = ttk.Checkbutton(
+        potential_body,
+        text="Shared resampling across voltages (explicit)",
+        variable=_pvar("potential_bootstrap_shared_var", False),
+    )
+    potential_bootstrap_shared_check.grid(row=29, column=0, columnspan=3, sticky="w", pady=(2, 0))
+    potential_validate_button = ttk.Button(
+        potential_body, text="Validate current result",
+        command=getattr(handlers, "validate_potential_result", lambda: None),
+        style="Quiet.TButton",
+    )
+    potential_validate_button.grid(row=29, column=3, sticky="e", pady=(2, 0))
+    ttk.Label(potential_body, text="Bootstrap model", style="Muted.TLabel").grid(row=30, column=0, sticky="w", pady=3)
+    potential_bootstrap_model_combo = ttk.Combobox(
+        potential_body, textvariable=_pvar("potential_bootstrap_model_var"), state="readonly"
+    )
+    potential_bootstrap_model_combo.grid(row=30, column=1, columnspan=3, sticky="ew", pady=3)
+
     cc_peak_editor = ttk.Frame(setup_shell, style="Card.TFrame")
     cc_peak_editor.columnconfigure(0, weight=1)
     cc_peak_editor.rowconfigure(1, weight=1)
@@ -1132,6 +1453,47 @@ def build_options_frame(
     return OptionsWidgets(
         frame=frame,
         analysis_host=analysis_host,
+        potential_body=potential_shell,
+        potential_widgets=PotentialResponseWidgets(
+            frame=potential_shell,
+            source_entry=potential_source_entry,
+            choose_source_button=potential_choose_source_button,
+            metadata_json_entry=potential_metadata_json_entry,
+            metadata_file_entry=potential_metadata_file_entry,
+            choose_metadata_file_button=potential_choose_metadata_file_button,
+            use_loaded_button=potential_use_loaded_button,
+            review_button=potential_review_button,
+            candidate_listbox=potential_candidate_listbox,
+            role_combos=potential_role_combos,
+            bounds_entries=potential_bounds_entries,
+            confirmed_entries=potential_confirmed_entries,
+            confirm_checks=potential_confirm_checks,
+            settings_entries=potential_settings_entries,
+            models_entry=potential_models_entry,
+            advanced_json_entry=potential_advanced_json_entry,
+            background_combo=potential_background_combo,
+            noise_model_combo=potential_noise_model_combo,
+            import_settings_button=potential_import_settings_button,
+            bootstrap_replicates_entry=potential_bootstrap_replicates_entry,
+            bootstrap_block_size_entry=potential_bootstrap_block_size_entry,
+            bootstrap_shared_check=potential_bootstrap_shared_check,
+            bootstrap_model_combo=potential_bootstrap_model_combo,
+            validate_button=potential_validate_button,
+            summary_label=potential_summary_label,
+            status_label=potential_status_label,
+            error_label=potential_error_label,
+            focus_controls=(
+                potential_source_entry, potential_choose_source_button,
+                potential_metadata_json_entry, potential_metadata_file_entry,
+                potential_choose_metadata_file_button, potential_use_loaded_button, potential_review_button,
+                potential_candidate_listbox, *potential_role_combos.values(),
+                *potential_confirmed_entries.values(), *potential_settings_entries.values(),
+                potential_models_entry, potential_background_combo, potential_noise_model_combo,
+                potential_advanced_json_entry, potential_import_settings_button,
+                potential_bootstrap_replicates_entry, potential_bootstrap_block_size_entry,
+                potential_bootstrap_shared_check, potential_validate_button,
+            ),
+        ),
         controls_host=controls_host,
         setup_canvas=setup_canvas,
         setup_scrollbar=setup_scrollbar,
@@ -1139,7 +1501,7 @@ def build_options_frame(
         spots_frame=spots,
         workspace_notebook=workspace_notebook,
         analysis_type_buttons=(nir_button, uvvis_button),
-        analysis_mode_buttons=(peak_mode_button, cc_mode_button),
+        analysis_mode_buttons=(peak_mode_button, cc_mode_button, potential_mode_button),
         mode_buttons=(guided_button, advanced_button),
         cc_settings_frame=cc_settings_frame,
         cc_instrument_sigma_entry=cc_instrument_sigma_entry,
@@ -1196,6 +1558,15 @@ def build_options_frame(
             cc_advanced_settings_entry,
             spot_cohort_combo,
             *spot_controls,
+            potential_source_entry, potential_choose_source_button,
+            potential_metadata_json_entry, potential_metadata_file_entry,
+            potential_choose_metadata_file_button, potential_use_loaded_button, potential_review_button,
+            potential_candidate_listbox, *potential_role_combos.values(),
+            *potential_confirmed_entries.values(), *potential_settings_entries.values(),
+            potential_models_entry, potential_background_combo, potential_noise_model_combo,
+            potential_advanced_json_entry, potential_import_settings_button,
+            potential_bootstrap_replicates_entry, potential_bootstrap_block_size_entry,
+            potential_bootstrap_shared_check, potential_validate_button,
         ),
     )
 
@@ -1492,13 +1863,22 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
 
     layout_action_buttons(3)
     def layout_actions(event: tk.Event[ttk.LabelFrame]) -> None:
-        if handlers._is_cc_mode():
+        cc_mode = bool(handlers._is_cc_mode())
+        potential_mode = bool(getattr(handlers, "_is_potential_response_mode", lambda: False)())
+        if cc_mode or potential_mode:
             for button in action_buttons:
                 button.grid_forget()
-            for column, button in enumerate((
-                buttons[0], buttons[1], buttons[6], buttons[7], cancel_button,
-            )):
+            direct_buttons = (
+                (buttons[0], buttons[6], buttons[7], cancel_button)
+                if potential_mode
+                else (buttons[0], buttons[1], buttons[6], buttons[7], cancel_button)
+            )
+            for column, button in enumerate(direct_buttons):
                 button.grid(row=1, column=column, sticky="ew", padx=(0 if column == 0 else 4, 0))
+            if potential_mode:
+                buttons[0].configure(text="Review source & discover candidates")
+                buttons[6].configure(text="Run potential response")
+                buttons[7].configure(text="Export potential report…")
         else:
             action_hint_label.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 9))
             layout_action_buttons(1 if event.width < 285 else 2 if event.width < 760 else 3)
@@ -1529,6 +1909,7 @@ def build_controls_frame(parent: ttk.Frame, state: GuiState, handlers: Any) -> C
 
     return ControlsWidgets(
         frame=frame,
+        candidate_frame=candidates,
         candidate_buttons=candidate_buttons,
         candidate_listbox=candidate_listbox,
         merged_label=merged_label,

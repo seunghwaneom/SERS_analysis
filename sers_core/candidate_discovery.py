@@ -1060,6 +1060,16 @@ def discover_peak_candidates(
         raise ValueError(
             "Retained spectral records do not share a usable full-range domain."
         )
+    candidate_filter = profile.region_search.candidate_filter_cm1
+    if candidate_filter is not None and (
+        candidate_filter[0] < effective_range[0]
+        or candidate_filter[1] > effective_range[1]
+    ):
+        raise ValueError(
+            f"Requested candidate filter {candidate_filter[0]:g}-{candidate_filter[1]:g} "
+            f"cm^-1 is outside shared native coverage "
+            f"{effective_range[0]:g}-{effective_range[1]:g} cm^-1."
+        )
     effective_profile = replace(
         profile,
         region_search=replace(
@@ -1102,7 +1112,20 @@ def discover_peak_candidates(
             _check_cancel(cancel_check)
 
     _check_cancel(cancel_check)
-    if not primary:
+    if candidate_filter is not None:
+        discovered_count = len(primary)
+        primary = tuple(
+            item for item in primary
+            if candidate_filter[0] <= item.center_cm1 <= candidate_filter[1]
+        )
+        warnings.append(
+            f"candidate_filter_applied:lower={candidate_filter[0]:.17g}:"
+            f"upper={candidate_filter[1]:.17g}:retained={len(primary)}:"
+            f"discovered={discovered_count}"
+        )
+        if not primary:
+            warnings.append("candidate_filter_empty:review_filter_or_select_manual_region")
+    elif not primary:
         warnings.append(
             "no_candidates_found:manual_or_fallback_region_review_required"
         )

@@ -28,6 +28,7 @@ DEFAULT_UVVIS_DATA_ROOT = Path(
     os.environ.get("SERS_UVVIS_DATA_ROOT", str(DEFAULT_NIR_DATA_ROOT.parent / "UV Vis"))
 )
 UVVIS_FILE_EXTENSIONS = (".asc", ".csv", ".tsv", ".txt")
+GUI_INITIAL_TASK = "peak"
 @dataclass(frozen=True, slots=True)
 class NIRSpeedProfile:
     fit_attempts: int
@@ -237,6 +238,7 @@ def _profile_from_staged_json(value: object):
             "search_range_cm1", "fallback_region_cm1", "suggested_region_width_cm1",
             "step_cm1", "minimum_region_points", "optimization_iterations",
             "minimum_points_for_score", "selection_policy",
+            "candidate_filter_cm1",
         },
     )
     discovery_data = _staged_closed_object(
@@ -324,6 +326,13 @@ def _profile_from_staged_json(value: object):
                 selection_policy=_staged_string(
                     _staged_required(search_data, "selection_policy", "region_search"),
                     "region_search.selection_policy",
+                ),
+                candidate_filter_cm1=(
+                    None if search_data.get("candidate_filter_cm1") is None
+                    else _staged_pair(
+                        search_data["candidate_filter_cm1"],
+                        "region_search.candidate_filter_cm1",
+                    )
                 ),
             ),
             discovery=CandidateDiscoveryConfig(
@@ -1178,10 +1187,47 @@ def load_uvvis_records_from_paths(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run staged SERS NIR or isolated UV/Vis analysis."
+        description="Run staged SERS NIR, opt-in observed potential-response, or isolated UV/Vis analysis."
     )
     parser.add_argument("--base-dir", default=None)
     parser.add_argument("--data-root", default=str(DEFAULT_DATA_ROOT))
+    parser.add_argument(
+        "--task", choices=("staged", "potential_response"), default="staged",
+        help="Select the opt-in direct task; the default keeps the staged NIR path.",
+    )
+    parser.add_argument(
+        "--potential-settings", default=None, metavar="JSON",
+        help="Frozen potential-response settings JSON file or inline object.",
+    )
+    parser.add_argument(
+        "--potential-review-output", default=None, metavar="NEWFILE",
+        help="Write the source/candidate review to a new JSON file.",
+    )
+    parser.add_argument(
+        "--potential-metadata", default=None, metavar="JSON",
+        help="Optional metadata override JSON file or inline object for raw sources.",
+    )
+    parser.add_argument(
+        "--potential-bootstrap", type=int, default=0, metavar="N",
+        help="Optional moving-block validation replicates (default: 0; opt in explicitly).",
+    )
+    parser.add_argument(
+        "--potential-bootstrap-block-size", type=int, default=8, metavar="N",
+        help="Moving-block bootstrap block size (used only with --potential-bootstrap).",
+    )
+    parser.add_argument(
+        "--potential-bootstrap-seed", type=int, default=None, metavar="N",
+        help="Optional deterministic bootstrap seed.",
+    )
+    parser.add_argument(
+        "--potential-bootstrap-model", choices=("R", "S", "RS", "R_W", "RS_W", "E3"),
+        default=None, metavar="MODEL",
+        help="Model ID to validate; required when fitting multiple models.",
+    )
+    parser.add_argument(
+        "--potential-bootstrap-shared", action="store_true", default=False,
+        help="Share native-grid residual blocks across voltages (requires compatible grids).",
+    )
     parser.add_argument(
         "--analysis-type",
         choices=("nir", "sers", "uvvis", "uv-vis", "uv/vis"),
@@ -1749,6 +1795,246 @@ def _complete_staged_outcome(
     return outcome
 
 
+def _is_potential_response_task(args: argparse.Namespace) -> bool:
+    return getattr(args, "task", "staged") == "potential_response"
+
+
+def _preflight_potential_response_task(args: argparse.Namespace) -> None:
+    """Reject staged/publication controls before any potential source is read."""
+    if normalize_analysis_type(getattr(args, "analysis_type", "nir")) != "nir":
+        raise CLIUsageError(
+            "--task potential_response requires NIR/SERS modality; choose ordinary "
+            "--analysis-type uvvis without this task."
+        )
+    conflicts: list[str] = []
+    for name in (
+        "analysis_plan", "write_analysis_plan", "save_diagnostics", "decide",
+        "decision_reason", "decided_by", "publication_phase", "publication_output",
+        "protocol_input", "frozen_protocol",
+    ):
+        value = getattr(args, name, None)
+        if value not in (None, [], ""):
+            conflicts.append(f"--{name.replace('_', '-')}")
+    for name, default in (
+        ("acquisition_profile", "nir-cn-v1"),
+        ("speed_profile", "balanced"),
+        ("normalization", "none"),
+        ("io_workers", 4),
+        ("despike_enabled", True),
+        ("endpoint_leveling_enabled", True),
+        ("endpoint_leveling_fraction", 0.02),
+        ("despike_threshold", 8.0),
+        ("despike_max_passes", 3),
+        ("despike_max_width_cm1", 2.0),
+        ("plot_scope", "none"),
+        ("uvvis_wavelength_range", (300.0, 900.0)),
+        ("uvvis_normalize", False),
+    ):
+        value = getattr(args, name, default)
+        if value is not None and value != default:
+            conflicts.append(f"--{name.replace('_', '-')}")
+    for name in (
+        "region", "search_range", "fallback_region", "region_width", "roi_step",
+        "minimum_separation_cm1", "minimum_width_cm1", "maximum_width_cm1",
+        "aggregation_tolerance_cm1", "minimum_support_fraction",
+        "minimum_support_records", "smoothing_window_cm1", "baseline_method",
+        "baseline_challengers", "fit_attempts", "fit_maxfev", "random_seed",
+        "refinement_iterations",
+    ):
+        value = getattr(args, name, None)
+        if value not in (None, []):
+            conflicts.append(f"--{name.replace('_', '-')}")
+    if conflicts:
+        raise CLIUsageError(
+            "--task potential_response cannot be combined with staged/publication "
+            "options: " + ", ".join(sorted(set(conflicts)))
+        )
+    bootstrap = getattr(args, "potential_bootstrap", 0)
+    block_size = getattr(args, "potential_bootstrap_block_size", 8)
+    if type(bootstrap) is not int or bootstrap < 0:
+        raise CLIUsageError("--potential-bootstrap must be a non-negative integer.")
+    if type(block_size) is not int or block_size < 1:
+        raise CLIUsageError("--potential-bootstrap-block-size must be a positive integer.")
+    if bootstrap == 0 and any((
+        block_size != 8,
+        getattr(args, "potential_bootstrap_seed", None) is not None,
+        getattr(args, "potential_bootstrap_model", None) is not None,
+        bool(getattr(args, "potential_bootstrap_shared", False)),
+    )):
+        raise CLIUsageError("Bootstrap options require --potential-bootstrap N with N > 0.")
+
+def _preflight_potential_response_targets(args: argparse.Namespace) -> None:
+    targets = []
+    for name in ("potential_review_output", "report_output"):
+        value = getattr(args, name, None)
+        if value:
+            targets.append((name, Path(value).expanduser().resolve()))
+    paths = [path for _name, path in targets]
+    keys = [os.path.normcase(str(path)) for path in paths]
+    if len(keys) != len(set(keys)):
+        raise CLIUsageError("Potential-response review and report targets must be distinct paths.")
+    for _name, path in targets:
+        if path.exists():
+            raise CLIUsageError(f"Output target already exists; choose a new path: {path}")
+        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+            raise CLIUsageError(f"Output target parent is not a directory: {path}")
+    for first in paths:
+        for second in paths:
+            if first != second and (first in second.parents or second in first.parents):
+                raise CLIUsageError("Potential-response output targets must not contain one another.")
+
+
+def _potential_settings_window(payload: Mapping[str, object] | None) -> tuple[float, float]:
+    if not payload or "window_cm1" not in payload:
+        return (1700.0, 2400.0)
+    value = payload["window_cm1"]
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise CLIUsageError("potential settings window_cm1 must contain two numbers")
+    try:
+        low, high = float(value[0]), float(value[1])
+    except (TypeError, ValueError) as exc:
+        raise CLIUsageError("potential settings window_cm1 must contain two finite numbers") from exc
+    if not np.isfinite(low) or not np.isfinite(high) or low >= high:
+        raise CLIUsageError("potential settings window_cm1 must be a finite increasing pair")
+    return low, high
+
+
+def _print_potential_response_summary(summary: Mapping[str, object]) -> None:
+    # Keep one machine-readable, finite scalar line for shell callers.  The
+    # shared helper has already rejected non-finite values and nested arrays.
+    print("POTENTIAL_RESPONSE_SUMMARY: " + json.dumps(
+        dict(summary), ensure_ascii=False, sort_keys=True, allow_nan=False,
+    ))
+
+
+def run_potential_response_from_args(
+    args: argparse.Namespace,
+    *,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_check: CancelCheck | None = None,
+) -> CLIOutcome:
+    """Run or review the direct potential-response task without staged fitting."""
+    del progress_callback  # The solver currently exposes cancellation, not progress.
+    _preflight_potential_response_task(args)
+    _preflight_potential_response_targets(args)
+    if (getattr(args, "discover_only", False) or not getattr(args, "potential_settings", None)) and getattr(args, "report_output", None):
+        raise CLIUsageError("--report-output requires --potential-settings and a completed potential-response run.")
+    if getattr(args, "potential_bootstrap", 0) > 0 and not getattr(args, "potential_settings", None):
+        raise CLIUsageError("--potential-bootstrap requires --potential-settings and a completed potential-response run.")
+    if getattr(args, "discover_only", False) and getattr(args, "potential_bootstrap", 0) > 0:
+        raise CLIUsageError("--potential-bootstrap cannot be combined with --discover-only review mode.")
+    ensure_project_on_path()
+    from sers_core.potential_response_workflow import (
+        attach_potential_response_ancillary_bindings,
+        load_potential_response_metadata_with_provenance,
+        load_potential_response_settings_with_provenance,
+        potential_response_exit_code,
+        potential_response_summary,
+        review_potential_response_records,
+        run_reviewed_potential_response,
+        validate_potential_response_result,
+        verify_potential_response_ancillary_bindings,
+        verify_potential_response_source_current,
+        write_potential_response_review,
+    )
+    _cancel = cancel_check
+    if _cancel is not None:
+        _cancel()
+    settings_payload: Mapping[str, object] | None = None
+    settings = None
+    settings_binding = None
+    if getattr(args, "potential_settings", None):
+        # Parse settings before source admission so the fitting window is
+        # frozen before review and all fields use the closed core schema.
+        settings, settings_binding = load_potential_response_settings_with_provenance(
+            args.potential_settings
+        )
+        settings_payload = settings.to_dict()
+        if getattr(args, "potential_bootstrap", 0) > 0:
+            bootstrap_model = getattr(args, "potential_bootstrap_model", None)
+            if bootstrap_model is None and len(settings.models) > 1:
+                raise CLIUsageError("--potential-bootstrap-model is required when fitting multiple models.")
+            if bootstrap_model is not None and bootstrap_model not in settings.models:
+                raise CLIUsageError("--potential-bootstrap-model must be among the selected fit models.")
+    metadata, metadata_binding = load_potential_response_metadata_with_provenance(
+        getattr(args, "potential_metadata", None)
+    )
+    ancillary_bindings = tuple(
+        binding for binding in (settings_binding, metadata_binding) if binding is not None
+    )
+    verify_potential_response_ancillary_bindings(
+        ancillary_bindings, cancel_check=_cancel
+    )
+    source_value = getattr(args, "base_dir", None)
+    if not source_value or not str(source_value).strip():
+        raise CLIUsageError("--task potential_response requires --base-dir SOURCE.")
+    source = Path(str(source_value).strip()).expanduser().resolve(strict=True)
+    if source.is_file() and source.suffix.lower() != ".asc":
+        raise CLIUsageError("Potential-response source must be an ASC file or directory.")
+    from sers_core.potential_response_inputs import load_potential_response_records
+
+    records = load_potential_response_records(str(source), metadata, cancel_check=_cancel)
+    window = settings.window_cm1 if settings is not None else _potential_settings_window(settings_payload)
+    review = review_potential_response_records(records, window_cm1=window, cancel_check=_cancel)
+    verify_potential_response_ancillary_bindings(
+        ancillary_bindings, cancel_check=_cancel
+    )
+    review = attach_potential_response_ancillary_bindings(review, ancillary_bindings)
+    review_only = bool(getattr(args, "discover_only", False)) or settings is None
+    review_path = None
+    if getattr(args, "potential_review_output", None):
+        review_path = write_potential_response_review(
+            review, args.potential_review_output, cancel_check=_cancel,
+        )
+        print(f"POTENTIAL_RESPONSE_REVIEW: {review_path}")
+    if review_only:
+        summary = potential_response_summary(
+            status="reviewed", review=review, review_path=review_path,
+        )
+        _print_potential_response_summary(summary)
+        return CLIOutcome(0, review, None, None, None)
+
+    verify_potential_response_ancillary_bindings(
+        ancillary_bindings, cancel_check=_cancel
+    )
+    result = run_reviewed_potential_response(
+        records, settings, review, cancel_check=_cancel,
+    )
+    bootstrap = getattr(args, "potential_bootstrap", 0)
+    if bootstrap > 0:
+        result = validate_potential_response_result(
+            result, settings, n_replicates=bootstrap,
+            block_size=getattr(args, "potential_bootstrap_block_size", 8),
+            seed=getattr(args, "potential_bootstrap_seed", None),
+            shared_across_voltages=bool(getattr(args, "potential_bootstrap_shared", False)),
+            model_id=getattr(args, "potential_bootstrap_model", None),
+            cancel_check=_cancel,
+        )
+    payload = result.to_payload()
+    status = str(payload.get("status", "failed"))
+    exit_code = potential_response_exit_code(status)
+    if exit_code == 130:
+        raise CancelledError("Potential-response run cancelled.")
+    report_path = None
+    destination = getattr(args, "report_output", None)
+    if destination:
+        verify_potential_response_source_current(review, cancel_check=_cancel)
+        if exit_code == 1:
+            raise CLIUsageError("--report-output requires at least one successful potential-response group.")
+        from sers_core.potential_response_reporting import save_potential_response_report
+
+        report_path = save_potential_response_report(
+            result, destination, cancel_check=_cancel,
+        )
+        print(f"POTENTIAL_RESPONSE_REPORT: {report_path}")
+    summary = potential_response_summary(
+        status=status, review=review, result=result,
+        review_path=review_path, report_path=report_path,
+    )
+    _print_potential_response_summary(summary)
+    return CLIOutcome(exit_code, result, None, None, None)
+
+
 def run_from_args(
     args: argparse.Namespace,
     *,
@@ -1758,6 +2044,10 @@ def run_from_args(
 ) -> CLIOutcome:
     if cancel_check is not None:
         cancel_check()
+    if _is_potential_response_task(args):
+        return run_potential_response_from_args(
+            args, progress_callback=progress_callback, cancel_check=cancel_check,
+        )
     ensure_project_on_path()
     if getattr(args, "publication_phase", None) == "prepare-validation":
         if normalize_analysis_type(getattr(args, "analysis_type", "nir")) != "nir":
@@ -1955,14 +2245,24 @@ def run_from_args(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.gui:
-        return run_gui()
-    if args.matplotlib_backend:
-        matplotlib.use(args.matplotlib_backend)
-    elif args.plot_scope == "none":
-        matplotlib.use("Agg")
     try:
+        if args.gui:
+            global GUI_INITIAL_TASK
+            if _is_potential_response_task(args):
+                _preflight_potential_response_task(args)
+                GUI_INITIAL_TASK = "potential_response"
+            else:
+                GUI_INITIAL_TASK = "peak"
+            return run_gui()
+        if args.matplotlib_backend:
+            matplotlib.use(args.matplotlib_backend)
+        elif args.plot_scope == "none":
+            matplotlib.use("Agg")
         outcome = run_from_args(args)
+    except CancelledError as exc:
+        sys.stdout.flush()
+        print(f"CANCELLED: {exc}", file=sys.stderr)
+        return 130
     except MissingProviderError as exc:
         sys.stdout.flush()
         print(f"ERROR: {exc}", file=sys.stderr)

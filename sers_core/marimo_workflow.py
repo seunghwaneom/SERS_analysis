@@ -7,18 +7,31 @@ This module deliberately has no marimo dependency.
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
-from copy import copy
+from copy import copy, deepcopy
+import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread, local
-from typing import Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from .config import AnalysisConfig, build_analysis_plan_draft, built_in_acquisition_profile, derive_acquisition_profile
 from .explorer_redesign import StagedExplorerController, _analysis_config
 from .fit_window_review import padded_peak_region
 from .io import AdmissionEntry, AdmissionResult, InputAdmissionError, load_spectral_data, load_spectral_record
 from .pipeline import run_analysis_on_records
+from .potential_response_types import PotentialResponseResult, PotentialResponseSettings
+from .potential_response_workflow import (
+    PotentialJSONFileBinding,
+    attach_potential_response_ancillary_bindings,
+    load_potential_response_metadata_with_provenance,
+    load_potential_response_settings_with_provenance,
+    review_potential_response_records,
+    run_reviewed_potential_response,
+    validate_potential_response_result,
+    verify_potential_response_ancillary_bindings,
+    verify_potential_response_source_current,
+)
 from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SpectralRecord, freeze_json_mapping
 
 
@@ -33,10 +46,33 @@ class _WorkflowState:
     result: AnalysisResult | None = None
     publication_package: object | None = None
     last_export: Path | None = None
+    # Potential-response state is deliberately task-local.  It never shares
+    # the staged draft/result/export fields above.
+    potential_source: str = ""
+    potential_metadata: dict[str, Any] = field(default_factory=dict)
+    potential_ancillary_bindings: tuple[PotentialJSONFileBinding, ...] = ()
+    potential_window_cm1: tuple[float, float] = (1700.0, 2400.0)
+    potential_records: tuple[SpectralRecord, ...] = ()
+    potential_review: dict[str, Any] | None = None
+    potential_settings: PotentialResponseSettings | None = None
+    potential_result: PotentialResponseResult | None = None
+    potential_last_export: Path | None = None
+    potential_warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PotentialExportCommit:
+    """Evidence that an atomic potential-response report was published."""
+
+    report_path: Path
 
 
 class MarimoWorkflow:
-    """One analyst session; call ``poll`` from the notebook's refresh cell."""
+    """One analyst session; call ``poll`` from the notebook's refresh cell.
+
+    Staged NIR and direct potential-response state share only the worker
+    lifecycle; their records, reviews, results, and exporters stay separate.
+    """
 
     def __init__(self) -> None:
         self._published = _WorkflowState()
@@ -50,6 +86,7 @@ class MarimoWorkflow:
         self.error: str | None = None
         self.busy = False
         self.revision = 0
+        self._potential_form_blocked = False
 
     @property
     def _state(self) -> _WorkflowState:
@@ -88,6 +125,51 @@ class MarimoWorkflow:
     @property
     def last_export(self):
         return self._state.last_export
+
+    @property
+    def potential_source(self) -> str:
+        return self._state.potential_source
+
+    @property
+    def potential_metadata(self) -> Mapping[str, Any]:
+        return self._state.potential_metadata
+
+    @property
+    def potential_window_cm1(self) -> tuple[float, float]:
+        return self._state.potential_window_cm1
+
+    @property
+    def potential_ancillary_bindings(self) -> tuple[PotentialJSONFileBinding, ...]:
+        return self._state.potential_ancillary_bindings
+
+    @property
+    def potential_records(self) -> tuple[SpectralRecord, ...]:
+        return self._state.potential_records
+
+    @property
+    def potential_review(self) -> Mapping[str, Any] | None:
+        return self._state.potential_review
+
+    @property
+    def potential_settings(self) -> PotentialResponseSettings | None:
+        return self._state.potential_settings
+
+    @property
+    def potential_result(self) -> PotentialResponseResult | None:
+        return self._state.potential_result
+
+    @property
+    def potential_last_export(self) -> Path | None:
+        return self._state.potential_last_export
+
+    @property
+    def potential_warnings(self) -> tuple[str, ...]:
+        return self._state.potential_warnings
+
+    @property
+    def potential_form_blocked(self) -> bool:
+        """Whether a form submission was rejected while a worker was busy."""
+        return self._potential_form_blocked
 
     def _guard(self) -> None:
         if self._closed:
@@ -170,7 +252,22 @@ class MarimoWorkflow:
             acquisition_profile=controller.draft.acquisition_profile,
             preprocessing_provenance=provenance,
         ))
-        state = _WorkflowState(source=str(source_path), controller=controller)
+        prior = self._state
+        state = _WorkflowState(
+            source=str(source_path), controller=controller,
+            potential_source=prior.potential_source,
+            potential_metadata=deepcopy(prior.potential_metadata),
+            potential_ancillary_bindings=tuple(prior.potential_ancillary_bindings),
+            potential_window_cm1=prior.potential_window_cm1,
+            potential_records=tuple(prior.potential_records),
+            potential_review=(
+                None if prior.potential_review is None else deepcopy(prior.potential_review)
+            ),
+            potential_settings=prior.potential_settings,
+            potential_result=prior.potential_result,
+            potential_last_export=prior.potential_last_export,
+            potential_warnings=prior.potential_warnings,
+        )
         state.config = _analysis_config(state.source, profile, source_kind="ui_override",
                                         provenance=controller.draft.preprocessing_provenance)
         if hasattr(self._local, "state"):
@@ -178,6 +275,310 @@ class MarimoWorkflow:
         else:
             self._published = state
         self._changed("Source configured; discover candidates next.")
+
+    def block_form_submission_while_busy(self) -> None:
+        """Retire a worker/result when visible potential settings change while busy."""
+        if not self.busy:
+            return
+        self._cancel.set()
+        self._generation += 1
+        self._invalidate_potential_evidence()
+        self._potential_form_blocked = True
+        self.status = "Potential-response settings changed while busy; resubmit after cancellation."
+        self.error = None
+        self.revision += 1
+
+    def _invalidate_potential_evidence(self) -> None:
+        self._state.potential_records = ()
+        self._state.potential_review = None
+        self._state.potential_result = None
+        self._state.potential_last_export = None
+        self._state.potential_warnings = ()
+
+    def configure_potential_response(
+        self,
+        source: str,
+        settings: PotentialResponseSettings | Mapping[str, Any] | str | Path | None = None,
+        metadata_overrides: Mapping[str, Any] | str | Path | None = None,
+        *,
+        window_cm1: Sequence[float] | None = None,
+    ) -> None:
+        """Configure the direct potential-response task without touching staged state."""
+        self._guard()
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("Provide a local ASC file or directory for potential response.")
+        source_path = Path(source.strip()).expanduser().resolve(strict=True)
+        if source_path.is_file() and source_path.suffix.lower() != ".asc":
+            raise ValueError("Choose an ASC file or a directory containing ASC files.")
+        if settings is None:
+            potential_settings = None
+            settings_binding = None
+        else:
+            potential_settings, settings_binding = load_potential_response_settings_with_provenance(settings)
+        metadata, metadata_binding = load_potential_response_metadata_with_provenance(
+            metadata_overrides
+        )
+        bindings = tuple(
+            binding for binding in (settings_binding, metadata_binding)
+            if binding is not None
+        )
+        if window_cm1 is None:
+            potential_window = (
+                tuple(float(value) for value in potential_settings.window_cm1)
+                if potential_settings is not None else (1700.0, 2400.0)
+            )
+        else:
+            try:
+                potential_window = tuple(float(value) for value in window_cm1)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Potential-response window must contain two finite numbers.") from exc
+            if (len(potential_window) != 2
+                    or not all(math.isfinite(value) for value in potential_window)
+                    or potential_window[0] >= potential_window[1]):
+                raise ValueError("Potential-response window must be a finite increasing pair.")
+            if (potential_settings is not None
+                    and tuple(potential_settings.window_cm1) != potential_window):
+                raise ValueError("Potential-response window conflicts with settings.window_cm1.")
+        state = replace(
+            self._state,
+            potential_source=str(source_path),
+            potential_metadata=dict(metadata),
+            potential_ancillary_bindings=bindings,
+            potential_window_cm1=potential_window,
+            potential_records=(),
+            potential_review=None,
+            potential_settings=potential_settings,
+            potential_result=None,
+            potential_last_export=None,
+            potential_warnings=(),
+        )
+        if hasattr(self._local, "state"):
+            self._local.state = state
+        else:
+            self._published = state
+        if not hasattr(self._local, "state"):
+            self._potential_form_blocked = False
+        self._changed("Potential-response source configured; review candidates next.")
+
+    def review_potential_response(
+        self,
+        *,
+        window_cm1: Sequence[float] | None = None,
+    ) -> Mapping[str, Any]:
+        """Admit raw records and discover candidates, but do not fit models."""
+        self._guard()
+        if not self._state.potential_source:
+            raise ValueError("Configure a potential-response source before review.")
+        self._check_cancel()
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except ValueError:
+            self._invalidate_potential_evidence()
+            raise
+        from .potential_response_inputs import load_potential_response_records
+
+        records = load_potential_response_records(
+            self._state.potential_source,
+            dict(self._state.potential_metadata),
+            cancel_check=self._check_cancel,
+        )
+        settings = self._state.potential_settings
+        selected_window = (
+            tuple(float(value) for value in settings.window_cm1)
+            if settings is not None
+            else tuple(float(value) for value in (window_cm1 or self._state.potential_window_cm1))
+        )
+        review = review_potential_response_records(
+            records, window_cm1=selected_window, cancel_check=self._check_cancel,
+        )
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except ValueError:
+            self._invalidate_potential_evidence()
+            raise
+        review = attach_potential_response_ancillary_bindings(
+            review, self._state.potential_ancillary_bindings,
+        )
+        source_review = review.get("source_review", {})
+        source_exclusions = (
+            source_review.get("exclusions", ())
+            if isinstance(source_review, Mapping) else ()
+        )
+        warnings = tuple(
+            f"{item.get('record_id', '<source>')}: {item.get('reason', 'excluded')}"
+            for item in source_exclusions
+            if isinstance(item, Mapping)
+        )
+        self._state.potential_records = tuple(records)
+        self._state.potential_review = deepcopy(dict(review))
+        self._state.potential_warnings = warnings
+        self._state.potential_result = None
+        self._state.potential_last_export = None
+        self._changed(
+            f"Potential-response review complete; {len(records)} native spectra and "
+            f"{len(review.get('candidate_set', {}).get('candidates', ())) if isinstance(review.get('candidate_set'), Mapping) else 0} candidates reviewed."
+        )
+        return self._state.potential_review
+
+    def run_potential_response(self) -> PotentialResponseResult:
+        """Fit reviewed native records only after explicit bands and hash confirmation."""
+        self._guard()
+        if not self._state.potential_records or self._state.potential_review is None:
+            raise ValueError("Review potential-response candidates before running.")
+        settings = self._state.potential_settings
+        if settings is None:
+            raise ValueError("Configure explicit potential-response settings before running.")
+        review_hash = self._state.potential_review.get("input_sha256")
+        if not isinstance(review_hash, str) or len(review_hash) != 64:
+            raise ValueError("Potential-response review is missing a valid input hash.")
+        settings_hash = getattr(settings, "review_input_sha256", None)
+        if settings_hash not in (None, review_hash):
+            raise ValueError("Settings review_input_sha256 does not match the current source review.")
+        if settings_hash is None:
+            # Bind an unbound settings file to this explicit review without
+            # replacing its ancillary byte binding; the canonical settings
+            # hash remains separate from that byte identity.
+            settings_payload = settings.to_dict()
+            settings_payload["review_input_sha256"] = review_hash
+            settings = PotentialResponseSettings.from_dict(settings_payload)
+            self._state.potential_settings = settings
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except ValueError:
+            self._invalidate_potential_evidence()
+            raise
+        self._check_cancel()
+        try:
+            result = run_reviewed_potential_response(
+                self._state.potential_records, settings, self._state.potential_review,
+                cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except ValueError as error:
+            if "stale" in str(error).casefold() or "changed" in str(error).casefold():
+                self._invalidate_potential_evidence()
+            raise
+        self._check_cancel()
+        self._state.potential_result = result
+        self._state.potential_last_export = None
+        status = result.to_payload().get("status", "complete")
+        self._changed(f"Potential-response run {status}; observed profile remains uncalibrated.")
+        return result
+
+    def validate_potential_response(
+        self,
+        *,
+        n_replicates: int = 0,
+        block_size: int = 8,
+        seed: int | None = None,
+        shared_across_voltages: bool = False,
+        model_id: str | None = None,
+    ) -> PotentialResponseResult:
+        """Optionally bootstrap the stored result after an explicit button call."""
+        self._guard()
+        result = self._state.potential_result
+        settings = self._state.potential_settings
+        if result is None or settings is None:
+            raise ValueError("Run potential-response analysis before validation.")
+        self._check_cancel()
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except ValueError:
+            self._invalidate_potential_evidence()
+            raise
+        try:
+            validated = validate_potential_response_result(
+                result, settings, n_replicates=n_replicates, block_size=block_size,
+                seed=seed, shared_across_voltages=shared_across_voltages,
+                model_id=model_id, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except Exception as error:
+            if "stale" in str(error).casefold() or "changed" in str(error).casefold():
+                self._invalidate_potential_evidence()
+            else:
+                self._state.potential_result = None
+                self._state.potential_last_export = None
+            raise
+        self._check_cancel()
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except ValueError:
+            self._invalidate_potential_evidence()
+            raise
+        self._state.potential_result = validated
+        self._state.potential_last_export = None
+        self._changed(
+            "Potential-response validation "
+            + ("completed." if n_replicates else "not requested (0 replicates).")
+        )
+        return validated
+
+    def export_potential_response(self, destination: str) -> Path:
+        """Export the stored potential result without re-admitting or refitting."""
+        self._guard()
+        if self._state.potential_result is None:
+            raise ValueError("Run potential-response analysis before exporting a report.")
+        if not isinstance(destination, str) or not destination.strip():
+            raise ValueError("Provide a new potential-response output directory.")
+        self._check_cancel()
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except ValueError:
+            self._invalidate_potential_evidence()
+            raise
+        if self._state.potential_review is not None:
+            try:
+                verify_potential_response_source_current(
+                    self._state.potential_review, cancel_check=self._check_cancel,
+                )
+            except CancelledError:
+                raise
+            except (OSError, ValueError):
+                # A changed source invalidates the displayed result as well as
+                # blocking export; never leave a stale result attached.
+                self._invalidate_potential_evidence()
+                raise
+        from .potential_response_reporting import save_potential_response_report
+
+        output = save_potential_response_report(
+            self._state.potential_result, destination, cancel_check=self._check_cancel,
+        )
+        output_path = Path(output)
+        self._state.potential_last_export = output_path
+        self._changed(f"Potential-response report saved: {self._state.potential_last_export}")
+        # The writer's successful return is the atomic publication commit
+        # point.  Keep this marker separate from the fit snapshot so a late
+        # cancellation can retain only the committed report path.
+        if hasattr(self._local, "state"):
+            self._local.potential_export_commit = _PotentialExportCommit(output_path)
+        return output_path
 
     def _run_pipeline(self, plan=None, *, assessment_only: bool = False):
         controller = self._require_controller()
@@ -369,7 +770,18 @@ class MarimoWorkflow:
         self._guard()
         self._generation += 1
         generation = self._generation
-        snapshot = replace(self._published, controller=copy(self.controller), records=list(self.records))
+        snapshot = replace(
+            self._published,
+            controller=copy(self.controller),
+            records=list(self.records),
+            potential_metadata=deepcopy(self._published.potential_metadata),
+            potential_ancillary_bindings=tuple(self._published.potential_ancillary_bindings),
+            potential_records=tuple(self._published.potential_records),
+            potential_review=(
+                None if self._published.potential_review is None
+                else deepcopy(self._published.potential_review)
+            ),
+        )
         cancellation = self._cancel = Event()
         self.busy, self.error, self.status = True, None, label
         self.revision += 1
@@ -377,14 +789,21 @@ class MarimoWorkflow:
         def run() -> None:
             self._local.state, self._local.cancel = snapshot, cancellation
             self._local.generation, self._local.message = generation, f"{label} complete."
+            self._local.potential_export_commit = None
             try:
                 operation()
-                self._check_cancel()
-                outcome = (self._local.state, self._local.message, None)
+                commit = self._local.potential_export_commit
+                if commit is None:
+                    self._check_cancel()
+                outcome = (self._local.state, self._local.message, None, commit)
             except CancelledError:
-                outcome = (None, "Operation cancelled; previous valid state retained.", None)
+                commit = self._local.potential_export_commit
+                if commit is None:
+                    outcome = (None, "Operation cancelled; previous valid state retained.", None, None)
+                else:
+                    outcome = (self._local.state, self._local.message, None, commit)
             except Exception as error:
-                outcome = (None, f"{label} failed.", f"{type(error).__name__}: {error}")
+                outcome = (None, f"{label} failed.", f"{type(error).__name__}: {error}", None)
             self._events.put((generation, "complete", outcome))
 
         self._worker = Thread(target=run, daemon=True, name="sers-marimo-workflow")
@@ -403,23 +822,64 @@ class MarimoWorkflow:
                 generation, kind, payload = self._events.get_nowait()
             except Empty:
                 break
+            stale = generation != self._generation or self._closed
             if kind == "complete":
-                self.busy = False
-                self._worker = None
-                changed = True
-            if generation != self._generation or self._closed:
+                # A late completion must not mark a newer operation idle.  A
+                # reset/close still needs to retire its finished old worker.
+                active_worker = self._worker
+                if (not stale) or active_worker is None or not active_worker.is_alive():
+                    self.busy = False
+                    self._worker = None
+                    changed = True
+            if stale:
                 continue
             if kind == "progress":
                 if not self._cancel.is_set():
                     self.status = payload
                     changed = True
             else:
-                state, message, error = payload
-                if self._cancel.is_set():
+                state, message, error, commit = payload
+                if self._cancel.is_set() and commit is None:
                     self.status = "Operation cancelled; previous valid state retained."
+                elif commit is not None:
+                    # Do not reattach the worker's fit snapshot just to retain
+                    # an export committed after that snapshot was taken.
+                    self._published = replace(
+                        self._published, potential_last_export=commit.report_path
+                    )
+                    self.status, self.error = message, error
                 else:
                     if state is not None:
-                        self._published = state
+                        try:
+                            if state.potential_review is not None:
+                                verify_potential_response_source_current(
+                                    state.potential_review
+                                )
+                            verify_potential_response_ancillary_bindings(
+                                state.potential_ancillary_bindings
+                            )
+                        except (OSError, ValueError) as attach_error:
+                            self._published = replace(
+                                self._published, potential_records=(),
+                                potential_review=None, potential_result=None,
+                                potential_last_export=None, potential_warnings=(),
+                            )
+                            message = "Potential-response result became stale before attachment."
+                            error = f"{type(attach_error).__name__}: {attach_error}"
+                        else:
+                            self._published = state
+                    elif isinstance(error, str) and any(
+                        marker in error.casefold() for marker in ("stale", "changed since")
+                    ):
+                        # A source/spec byte change invalidates the displayed
+                        # evidence even when the worker failed before producing
+                        # a replacement snapshot.  Cancellation still retains
+                        # the previous valid state above.
+                        self._published = replace(
+                            self._published, potential_records=(),
+                            potential_review=None, potential_result=None,
+                            potential_last_export=None, potential_warnings=(),
+                        )
                     self.status, self.error = message, error
         if changed:
             self.revision += 1
@@ -429,6 +889,7 @@ class MarimoWorkflow:
         self.cancel()
         self._generation += 1
         self._published = _WorkflowState()
+        self._potential_form_blocked = False
         self.status, self.error = "Workflow reset. Configure a source to begin again.", None
         self.revision += 1
 

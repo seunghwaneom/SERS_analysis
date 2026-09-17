@@ -8,8 +8,9 @@ resampled display grid.
 
 The same analysis core is reachable from three separate surfaces: a command-line
 entry point, a Tk desktop application, and a marimo notebook workflow. They share
-`sers_core`, so a result produced in one surface follows the same staged rules as
-the others.
+`sers_core` and the same scientific contracts. The opt-in potential-response
+task is a separate raw-source review/run/export path, not a staged-NIR or
+calibrated-CC alias.
 
 Code-navigation guides: [GitNexus](docs/GITNEXUS.md),
 [DeepWiki](docs/DEEPWIKI.md), and [Serena](.serena/README.md).
@@ -41,6 +42,12 @@ Code-navigation guides: [GitNexus](docs/GITNEXUS.md),
    global-assessment fallback. Fits are independent per native spectrum, so
    eligibility and sensitivity evidence should be reviewed before the numbers are
    interpreted ([`docs/CPA_BAND_COMPARISON.md`](docs/CPA_BAND_COMPARISON.md)).
+
+7. **Analyze potential response (opt-in).** Joint native-grid observed profiles
+   compare CC redistribution, center and width response, and an explicitly
+   reviewed 2176 role. Instrument calibration is not fabricated, and detection,
+   uncertainty, and mechanism identification remain separate
+   ([`docs/POTENTIAL_RESPONSE.md`](docs/POTENTIAL_RESPONSE.md)).
 
 Fit policy, calibration rules, eligibility thresholds, and the exact review
 criteria live in those guides. They're deliberately not restated here, because
@@ -146,6 +153,8 @@ and evidence rather than treating them as disposable caches.
   export.
 - [`docs/CPA_BAND_COMPARISON.md`](docs/CPA_BAND_COMPARISON.md) - CPA band
   comparison, eligibility, and sensitivity evidence.
+- [`docs/POTENTIAL_RESPONSE.md`](docs/POTENTIAL_RESPONSE.md) - opt-in joint
+  potential response, raw provenance, uncertainty, and scientific limitations.
 - [`BACKGROUND_NORMALIZATION.md`](BACKGROUND_NORMALIZATION.md) - background and
   normalization behavior.
 - [`DESIGN.md`](DESIGN.md) - design notes.

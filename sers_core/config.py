@@ -64,6 +64,8 @@ def _semantic_value(value: object, *, omit_plan_hash: bool = False) -> object:
     if is_dataclass(value):
         result: dict[str, object] = {}
         for item in fields(value):
+            if item.name == "candidate_filter_cm1" and getattr(value, item.name) is None:
+                continue
             if omit_plan_hash and item.name in {"content_sha256", "decided_at"}:
                 continue
             if (
@@ -255,6 +257,18 @@ def validate_acquisition_profile(profile: AcquisitionProfile) -> AcquisitionProf
         raise ValueError("AcquisitionProfile.profile_id must be non-empty.")
 
     search = profile.region_search
+    if search.candidate_filter_cm1 is not None:
+        bounds = search.candidate_filter_cm1
+        if (
+            not isinstance(bounds, tuple)
+            or len(bounds) != 2
+            or not all(
+                not isinstance(value, bool) and isinstance(value, Real) and isfinite(value)
+                for value in bounds
+            )
+            or bounds[0] >= bounds[1]
+        ):
+            raise ValueError("RegionSearchConfig.candidate_filter_cm1 must be a finite increasing pair.")
     for name, bounds in (
         ("search_range_cm1", search.search_range_cm1),
         ("fallback_region_cm1", search.fallback_region_cm1),

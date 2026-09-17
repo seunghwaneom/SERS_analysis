@@ -330,6 +330,7 @@ class RegionSearchConfig:
     optimization_iterations: int
     minimum_points_for_score: int
     selection_policy: Literal["automatic", "explicit"]
+    candidate_filter_cm1: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)

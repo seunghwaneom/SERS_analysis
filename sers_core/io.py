@@ -135,18 +135,28 @@ def parse_voltage(voltage_text: str) -> Tuple[float, int]:
     return value, suffix
 
 
+def _potential_tokens(stem: str) -> tuple[str, ...]:
+    matches = (
+        *((match.start(), match.group(0)) for match in _OCV_TOKEN_RE.finditer(stem)),
+        *((match.start(), match.group(1)) for match in _VOLTAGE_TOKEN_RE.finditer(stem)),
+    )
+    return tuple(token for _, token in sorted(matches, key=lambda item: item[0]))
+
+
 def extract_voltage_info(filename: str) -> Tuple[float, int, str, str, bool]:
-    stem = Path(filename).stem
-    if _OCV_TOKEN_RE.search(stem):
+    tokens = _potential_tokens(Path(filename).stem)
+    numeric = tuple(token for token in tokens if _VOLTAGE_TOKEN_RE.fullmatch(token))
+    ocv_count = len(tokens) - len(numeric)
+    if not tokens:
+        return 0.0, 0, "none", "unknown", False
+    if not numeric:
         return 0.0, 0, "ocv", "OCV", False
 
-    match = _VOLTAGE_TOKEN_RE.search(stem)
-    if match:
-        token = match.group(1)
-        value, suffix = parse_voltage(token)
-        return value, suffix, "applied", f"{value:.2f}V", True
-
-    return 0.0, 0, "none", "OCV", False
+    parsed = tuple(parse_voltage(token) for token in numeric)
+    first_value, first_suffix = parsed[0]
+    if ocv_count or any(value != first_value or suffix != first_suffix for value, suffix in parsed[1:]):
+        return 0.0, 0, "none", "ambiguous", False
+    return first_value, first_suffix, "applied", f"{first_value:.2f}V", True
 
 
 def read_asc_text(filepath: str, encodings: Sequence[str] = ("utf-8", "cp949", "latin-1")) -> Tuple[str, str]:
@@ -271,8 +281,9 @@ def parse_metadata(
         "method": "plate" if "plate" in lowered else ("cell" if "cell" in lowered else "other"),
         "voltage_kind": voltage_kind,
         "voltage_label": voltage_label,
-        "voltage_type": "V" if is_voltage_applied else "OCV",
+        "voltage_type": "V" if is_voltage_applied else voltage_label,
         "is_voltage_applied": is_voltage_applied,
+        "potential_tokens": list(_potential_tokens(Path(filename).stem)),
         "reference_wavenumber_cm1": _extract_reference_wavenumber(stem),
         "sam_compound": _extract_compound_name(stem),
         "filename_stem": stem,
