@@ -1935,6 +1935,21 @@ def spot_summaries(groups, *, model_ids=None, roles=None):
                 or _usable_spot_identifier(group.get("source_spot_id"))
             )
 
+        def counterfactual_reference_voltage(group, model_id):
+            value = (
+                group.get("models", {})
+                .get(model_id, {})
+                .get("observables", {})
+                .get("counterfactuals", {})
+                .get("reference_voltage")
+            )
+            if isinstance(value, (bool, np.bool_)) or not isinstance(
+                value, (int, float, np.integer, np.floating)
+            ):
+                return None
+            reference = float(value)
+            return reference if np.isfinite(reference) else None
+
         expected = sorted(
             {identifier for g in selected if (identifier := spot_id(g)) is not None}
         )
@@ -1964,28 +1979,73 @@ def spot_summaries(groups, *, model_ids=None, roles=None):
             }
         )
         for model_id in models:
-            metrics = [("center_slope_cm1_per_v", role, None) for role in role_names]
+            metrics = [
+                ("center_slope_cm1_per_v", role, None, None)
+                for role in role_names
+            ]
             metrics.append(
                 (
                     "cc_envelope_rigid_shift_slope_cm1_per_v",
                     "CC_envelope",
                     None,
+                    None,
                 )
             )
             metrics += [
-                (quantity, role, voltage)
+                (quantity, role, voltage, None)
                 for voltage in potentials
                 for role in role_names
                 for quantity in ("center_cm1", "full_axis_area", "observed_fwhm_cm1")
             ]
             metrics += [
-                (quantity, "CC_envelope", voltage)
+                (quantity, "CC_envelope", voltage, None)
                 for voltage in potentials
-                for quantity in ("apex_cm1", "centroid_cm1", "registration_shift_cm1")
+                for quantity in ("apex_cm1", "centroid_cm1")
             ]
-            for quantity, role, voltage in metrics:
+            reference_voltages = sorted(
+                {
+                    reference
+                    for group in selected
+                    if (
+                        reference := counterfactual_reference_voltage(group, model_id)
+                    )
+                    is not None
+                }
+            )
+            if any(
+                counterfactual_reference_voltage(group, model_id) is None
+                for group in selected
+            ):
+                reference_voltages.append(None)
+            metrics += [
+                (
+                    "registration_shift_cm1",
+                    "CC_envelope",
+                    voltage,
+                    reference_voltage,
+                )
+                for voltage in potentials
+                for reference_voltage in reference_voltages
+            ]
+            for quantity, role, voltage, reference_voltage in metrics:
+                metric_groups = selected
+                metric_expected = expected
+                if quantity == "registration_shift_cm1":
+                    metric_groups = [
+                        group
+                        for group in selected
+                        if counterfactual_reference_voltage(group, model_id)
+                        == reference_voltage
+                    ]
+                    metric_expected = sorted(
+                        {
+                            identifier
+                            for group in metric_groups
+                            if (identifier := spot_id(group)) is not None
+                        }
+                    )
                 rows = []
-                for group in selected:
+                for group in metric_groups:
                     model = group.get("models", {}).get(model_id, {})
                     identified_spot = spot_id(group)
                     eligible = (
@@ -2011,15 +2071,16 @@ def spot_summaries(groups, *, model_ids=None, roles=None):
                             if slope.get("status") == "available":
                                 values = [slope.get("slope_cm1_per_v")]
                         elif quantity == "registration_shift_cm1":
-                            values = [
-                                r.get("registration", {}).get("shift_cm1")
-                                for r in observations.get("counterfactuals", {}).get(
-                                    "normalized_cc_envelope", []
-                                )
-                                if r.get("voltage") == voltage
-                                and r.get("registration", {}).get("status")
-                                in {"available", "reference"}
-                            ]
+                            if reference_voltage is not None:
+                                values = [
+                                    r.get("registration", {}).get("shift_cm1")
+                                    for r in observations.get(
+                                        "counterfactuals", {}
+                                    ).get("normalized_cc_envelope", [])
+                                    if r.get("voltage") == voltage
+                                    and r.get("registration", {}).get("status")
+                                    in {"available", "reference"}
+                                ]
                         else:
                             for row in observations.get("records", []):
                                 if row.get("voltage") != voltage:
@@ -2046,23 +2107,26 @@ def spot_summaries(groups, *, model_ids=None, roles=None):
                         for v in values
                         if isinstance(v, (int, float)) and np.isfinite(v)
                     ]
-                    rows.append(
-                        {
-                            "spot_id": identified_spot,
-                            "sweep_id": group.get("identity", {}).get(
-                                "sweep_id", "unknown"
-                            ),
-                            "group_id": group["group_id"],
-                            "value": float(np.mean(finite)) if finite else None,
-                            "reason": (
-                                "conditional_observed_profile"
-                                if finite
+                    row = {
+                        "spot_id": identified_spot,
+                        "sweep_id": group.get("identity", {}).get(
+                            "sweep_id", "unknown"
+                        ),
+                        "group_id": group["group_id"],
+                        "value": float(np.mean(finite)) if finite else None,
+                        "reason": (
+                            "conditional_observed_profile"
+                            if finite
+                            else (
+                                "physical_or_source_spot_identity_unavailable"
+                                if identified_spot is None
                                 else (
-                                    "physical_or_source_spot_identity_unavailable"
-                                    if identified_spot is None
+                                    "model_not_numerically_converged"
+                                    if not eligible
                                     else (
-                                        "model_not_numerically_converged"
-                                        if not eligible
+                                        "counterfactual_reference_voltage_unavailable"
+                                        if quantity == "registration_shift_cm1"
+                                        and reference_voltage is None
                                         else (
                                             "cc_envelope_rigid_shift_slope_unavailable"
                                             if quantity
@@ -2071,20 +2135,30 @@ def spot_summaries(groups, *, model_ids=None, roles=None):
                                         )
                                     )
                                 )
-                            ),
-                            "source_spot_id": group.get("identity", {}).get(
-                                "source_spot_id"
-                            ),
-                            "model_flags": model.get("flags", []),
-                        }
-                    )
+                            )
+                        ),
+                        "source_spot_id": group.get("identity", {}).get(
+                            "source_spot_id"
+                        ),
+                        "model_flags": model.get("flags", []),
+                    }
+                    if quantity == "registration_shift_cm1":
+                        row["reference_voltage"] = reference_voltage
+                    rows.append(row)
                 summary = summarize_spot_observations(
                     rows,
-                    expected_spot_ids=expected,
-                    scope_fields=fields,
+                    expected_spot_ids=metric_expected,
+                    scope_fields=(
+                        (*fields, "reference_voltage")
+                        if quantity == "registration_shift_cm1"
+                        else fields
+                    ),
                     approved_band=False,
                 )
-                key = "|".join((*scope, model_id, quantity, role, str(voltage)))
+                key_parts = (*scope, model_id, quantity, role, str(voltage))
+                if quantity == "registration_shift_cm1":
+                    key_parts = (*key_parts, f"reference_voltage={reference_voltage}")
+                key = "|".join(key_parts)
                 output[key] = {
                     **summary,
                     "identity": dict(zip(fields, scope)),
@@ -2092,6 +2166,11 @@ def spot_summaries(groups, *, model_ids=None, roles=None):
                     "quantity": quantity,
                     "role": role,
                     "voltage": voltage,
+                    **(
+                        {"reference_voltage": reference_voltage}
+                        if quantity == "registration_shift_cm1"
+                        else {}
+                    ),
                     "rows": rows,
                     "units": {
                         "center_slope_cm1_per_v": "cm^-1/V",
@@ -2107,7 +2186,12 @@ def spot_summaries(groups, *, model_ids=None, roles=None):
                         "descriptive_OLS_on_recorded_normalized_CC_envelope_"
                         "counterfactual_registration_point_estimate_only"
                         if quantity == "cc_envelope_rigid_shift_slope_cm1_per_v"
-                        else "conditional_observed_profile_not_mechanism_or_detection"
+                        else (
+                            "conditional_observed_profile_stratified_by_measured_"
+                            "reference_voltage_not_mechanism_or_detection"
+                            if quantity == "registration_shift_cm1"
+                            else "conditional_observed_profile_not_mechanism_or_detection"
+                        )
                     ),
                     "reference_covariance_status": (
                         "not_propagated_point_estimate_only_unless_bootstrap"

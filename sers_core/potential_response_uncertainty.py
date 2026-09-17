@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, is_dataclass, replace
 import itertools
 from typing import Any, Callable, Mapping, Sequence
 
@@ -69,13 +69,25 @@ def _block_start_pattern(
     rng: np.random.Generator,
     n_blocks: int | None = None,
 ) -> np.ndarray:
-    starts = _valid_block_starts(native_indices, block_size)
+    """Draw enough starts to cover the native grid without bridging its gaps."""
+    native = np.asarray(native_indices, dtype=int).reshape(-1)
+    starts = _valid_block_starts(native, block_size)
     if starts.size == 0:
         return np.empty(0, dtype=int)
-    count = int(
-        n_blocks or max(1, int(np.ceil(len(native_indices) / max(1, block_size))))
-    )
-    return starts[rng.integers(0, starts.size, size=count)]
+    if n_blocks is not None:
+        return starts[rng.integers(0, starts.size, size=int(n_blocks))]
+
+    run_ends = np.empty(native.size, dtype=int)
+    for begin, end in _native_runs(native):
+        run_ends[begin : end + 1] = end
+    width = max(1, int(block_size))
+    pattern: list[int] = []
+    covered = 0
+    while covered < native.size:
+        start = int(starts[rng.integers(0, starts.size)])
+        pattern.append(start)
+        covered += min(width, int(run_ends[start]) - start + 1)
+    return np.asarray(pattern, dtype=int)
 
 
 def moving_block_indices(
@@ -130,7 +142,10 @@ def moving_block_indices(
         if len(indices) >= n:
             break
     if len(indices) < n:
-        # Fill only from valid native positions; do not wrap across a gap.
+        if pattern is not None:
+            raise ValueError(
+                "shared block pattern does not contain enough gap-respecting blocks"
+            )
         fill = _block_start_pattern(native, block_size, rng, n_blocks=max(1, n))
         for start_value in fill:
             start = int(start_value)
@@ -799,15 +814,14 @@ def profile_fixed_interest(
 
 
 def _setting_variant(settings: Any, **changes: Any) -> Any:
-    try:
+    if is_dataclass(settings):
+        # Preserve dataclass construction and validation errors.  Falling back
+        # to setattr would mask them for frozen settings.
         return replace(settings, **changes)
-    except (TypeError, ValueError):
-        # SimpleNamespace and test doubles remain supported without mutating the
-        # caller's settings object.
-        clone = deepcopy(settings)
-        for key, value in changes.items():
-            setattr(clone, key, value)
-        return clone
+    clone = deepcopy(settings)
+    for key, value in changes.items():
+        setattr(clone, key, value)
+    return clone
 
 
 def sensitivity_helper(
@@ -833,76 +847,148 @@ def sensitivity_helper(
     selected_id = _resolve_model_id(
         available_models, settings, model_id, operation="sensitivity_helper"
     )
-    variants: list[tuple[str, Any, str]] = []
+    comparison = "same_candidates_same_noise_pixels"
+    variants: list[
+        tuple[
+            str,
+            dict[str, Any] | None,
+            dict[str, Any] | None,
+            str | None,
+        ]
+    ] = []
     for spacing in knot_spacings_cm1:
+        try:
+            value: Any = float(spacing)
+            suffix = f"{value:g}"
+        except (TypeError, ValueError, OverflowError):
+            value = spacing
+            suffix = str(spacing)
         variants.append(
-            (
-                f"knot_spacing_{spacing:g}",
-                _setting_variant(settings, knot_spacing_cm1=float(spacing)),
-                "same_candidates_same_noise_pixels",
-            )
+            (f"knot_spacing_{suffix}", {"knot_spacing_cm1": value}, None, None)
         )
     for penalty in baseline_penalties:
+        try:
+            value = float(penalty)
+            suffix = f"{value:g}"
+        except (TypeError, ValueError, OverflowError):
+            value = penalty
+            suffix = str(penalty)
         variants.append(
-            (
-                f"baseline_penalty_{penalty:g}",
-                _setting_variant(settings, baseline_penalty=float(penalty)),
-                "same_candidates_same_noise_pixels",
-            )
+            (f"baseline_penalty_{suffix}", {"baseline_penalty": value}, None, None)
         )
     variants.append(
-        (
-            "polynomial_cubic",
-            _setting_variant(settings, background="polynomial_cubic"),
-            "same_candidates_same_noise_pixels",
-        )
+        ("polynomial_cubic", {"background": "polynomial_cubic"}, None, None)
     )
+
     bands = list(getattr(settings, "bands", ()))
-    expanded = []
-    for band in bands:
-        low, high = band.bounds_cm1
-        expanded.append(
-            replace(band, bounds_cm1=(low - bounds_delta_cm1, high + bounds_delta_cm1))
-        )
-    if expanded:
+    if bands:
+        bounds_error: str | None = None
+        bounds_changes: dict[str, Any] | None = None
+        bounds_audit: dict[str, Any] | None = None
+        try:
+            delta = float(bounds_delta_cm1)
+            if not np.isfinite(delta) or delta < 0.0:
+                raise ValueError(
+                    "bounds_delta_cm1 must be a finite non-negative number"
+                )
+            window = tuple(float(value) for value in settings.window_cm1)
+            cc_window = tuple(float(value) for value in settings.cc_window_cm1)
+            expanded = []
+            band_audits = []
+            for band in bands:
+                low, high = (float(value) for value in band.bounds_cm1)
+                requested = (low - delta, high + delta)
+                role_id = canonical_role(band.role)
+                if role_id in {"CC_low", "CC_mid", "CC_high"}:
+                    role_window = cc_window
+                    role_window_name = "cc_window_cm1"
+                else:
+                    role_window = window
+                    role_window_name = "window_cm1"
+                effective = (
+                    max(requested[0], role_window[0]),
+                    min(requested[1], role_window[1]),
+                )
+                if not effective[0] < effective[1]:
+                    raise ValueError(
+                        f"{band.role}: expanded bounds do not intersect "
+                        f"{role_window_name}"
+                    )
+                expanded.append(replace(band, bounds_cm1=effective))
+                band_audits.append(
+                    {
+                        "role": band.role,
+                        "candidate_id": band.candidate_id,
+                        "role_window": role_window_name,
+                        "role_window_cm1": list(role_window),
+                        "requested_bounds_cm1": list(requested),
+                        "effective_bounds_cm1": list(effective),
+                        "clipped": effective != requested,
+                    }
+                )
+            bounds_changes = {"bands": tuple(expanded)}
+            bounds_audit = {
+                "requested_delta_cm1": delta,
+                "measurement_window_cm1": list(window),
+                "cc_window_cm1": list(cc_window),
+                "bands": band_audits,
+            }
+            bounds_suffix = f"{delta:g}"
+        except Exception as exc:
+            bounds_suffix = str(bounds_delta_cm1)
+            bounds_error = f"{type(exc).__name__}: {exc}"
         variants.append(
             (
-                f"bounds_plus_minus_{bounds_delta_cm1:g}",
-                _setting_variant(settings, bands=tuple(expanded)),
-                "same_candidates_same_noise_pixels",
+                f"bounds_plus_minus_{bounds_suffix}",
+                bounds_changes,
+                bounds_audit,
+                bounds_error,
             )
         )
+
     results = []
-    for variant_id, variant_settings, comparison in variants:
+    for variant_id, changes, bounds_audit, construction_error in variants:
         if cancel_check is not None:
             cancel_check()
-        try:
-            selected_variant_settings = _settings_for_model(
-                variant_settings, selected_id
-            )
-            fitted = fit_group(
-                group, selected_variant_settings, cancel_check=cancel_check
-            )
-            results.append(
-                {
+        if construction_error is not None:
+            row = {
+                "variant": variant_id,
+                "comparison": comparison,
+                "model_id": selected_id,
+                "status": "failed",
+                "reason": construction_error,
+            }
+        else:
+            try:
+                if changes is None:
+                    raise ValueError("variant settings are unavailable")
+                variant_settings = _setting_variant(settings, **changes)
+                selected_variant_settings = _settings_for_model(
+                    variant_settings, selected_id
+                )
+                fitted = fit_group(
+                    group, selected_variant_settings, cancel_check=cancel_check
+                )
+                row = {
                     "variant": variant_id,
                     "comparison": comparison,
                     "model_id": selected_id,
                     "status": "available",
                     "payload": fitted,
                 }
-            )
-        except CancelledError:
-            raise
-        except Exception as exc:
-            results.append(
-                {
+            except CancelledError:
+                raise
+            except Exception as exc:
+                row = {
                     "variant": variant_id,
                     "comparison": comparison,
+                    "model_id": selected_id,
                     "status": "failed",
                     "reason": f"{type(exc).__name__}: {exc}",
                 }
-            )
+        if bounds_audit is not None:
+            row["bounds_audit"] = bounds_audit
+        results.append(row)
     return {
         "status": "available",
         "quantity_scope": "conditional_observed_profile_descriptive_not_mechanism_identification",

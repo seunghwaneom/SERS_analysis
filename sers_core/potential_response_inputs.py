@@ -12,13 +12,17 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from .io import load_spectral_data, load_spectral_record, read_asc_text
 from concurrent.futures import CancelledError
 from .types import SpectralRecord, canonical_sha256
+
+
+class PotentialResponseInputError(ValueError):
+    """Raw inputs cannot form a valid potential-response discovery cohort."""
 
 
 def strict_json(value: Any) -> Any:
@@ -407,6 +411,18 @@ def review_records(
     return payload
 
 
+def _measures_requested_window(
+    row: Mapping[str, Any], low: float, high: float
+) -> bool:
+    """Return whether one source snapshot covers the complete fitting window."""
+    x = np.asarray(row["x"])
+    return not (
+        min(x) > low
+        or max(x) < high
+        or np.count_nonzero((x >= low) & (x <= high)) < 12
+    )
+
+
 def admit_records(
     records: Sequence[SpectralRecord], settings: Any, cancel_check: Any = None
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -439,11 +455,7 @@ def admit_records(
                 e for e in audit["exclusions"] if e["record_id"] == row["record_id"]
             )
             continue
-        if (
-            min(x) > low
-            or max(x) < high
-            or np.count_nonzero((x >= low) & (x <= high)) < 12
-        ):
+        if not _measures_requested_window(row, low, high):
             exclusion = {
                 "record_id": row["record_id"],
                 "reason": "requested_window_not_measured",
@@ -553,10 +565,30 @@ def discover_potential_response_candidates(
     from .config import built_in_acquisition_profile, derive_acquisition_profile
 
     audit = review_records(records, cancel_check)
+    low, high = window_cm1
     excluded = {row["record_id"] for row in audit["exclusions"]}
-    admitted = [r for r in records if r.filepath not in excluded]
+    for row in audit["records"]:
+        _check(cancel_check)
+        if row["record_id"] in excluded:
+            continue
+        if not _measures_requested_window(row, low, high):
+            audit["exclusions"].append(
+                {
+                    "record_id": row["record_id"],
+                    "reason": "requested_window_not_measured",
+                    "stage": "window_admission",
+                    "group_id": content_hash(row["identity"]),
+                }
+            )
+            excluded.add(row["record_id"])
+    admitted = [record for record in records if record.filepath not in excluded]
+    audit["n_used"] = len(admitted)
+    audit["coverage_status"] = "partial" if audit["exclusions"] else "complete"
     if not admitted:
-        raise ValueError("no applied raw records available for candidate discovery")
+        raise PotentialResponseInputError(
+            "no admitted applied raw spectra cover the requested window; "
+            "inspect source review"
+        )
     base = built_in_acquisition_profile()
     profile = derive_acquisition_profile(
         base,

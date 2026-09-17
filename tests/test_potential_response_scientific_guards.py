@@ -13,6 +13,7 @@ from sers_core.potential_response_observables import (
 )
 from sers_core.potential_response_uncertainty import (
     moving_block_bootstrap,
+    moving_block_indices,
     profile_fixed_interest,
 )
 
@@ -147,6 +148,87 @@ def test_bootstrap_draws_change_per_replicate_but_remain_reproducible(monkeypatc
     )
     assert len(captures) == len(first)
     assert all(np.array_equal(a, b) for a, b in zip(first, captures))
+
+
+def test_shared_bootstrap_reuses_complete_draw_across_identical_short_runs(
+    monkeypatch,
+):
+    native = np.arange(12, dtype=int) * 2
+    residual = np.arange(12, dtype=float)
+    records = [
+        {
+            "record_id": f"record-{index}",
+            "voltage": float(index),
+            "x": np.arange(12, dtype=float).tolist(),
+            "y": residual.tolist(),
+            "fitted": np.zeros(12, dtype=float).tolist(),
+            "residual": residual.tolist(),
+            "native_indices": native.tolist(),
+        }
+        for index in range(2)
+    ]
+    source_model = {
+        "status": "converged",
+        "flags": [],
+        "records": records,
+        "optimizer": {"converged": True},
+        "noise": {"converged": True},
+    }
+    payload = {
+        "groups": [
+            {
+                "group_id": "shared-short-runs",
+                "identity": {"source_spot_id": "A"},
+                "models": {"R": source_model},
+            }
+        ]
+    }
+    settings = SimpleNamespace(seed=19, models=("R",))
+    captures = []
+
+    def fit(group, settings, cancel_check=None):
+        captures.append(np.asarray([record["y"] for record in group["records"]]))
+        return {
+            **group,
+            "models": {
+                "R": {
+                    "status": "converged",
+                    "flags": [],
+                    "records": group["records"],
+                    "optimizer": {"converged": True},
+                    "noise": {"converged": True},
+                }
+            },
+        }
+
+    monkeypatch.setattr(
+        "sers_core.potential_response_uncertainty.derive_model_observables",
+        lambda *_args: {"mean": 1.0},
+    )
+    result = moving_block_bootstrap(
+        payload,
+        settings,
+        n_replicates=1,
+        block_size=4,
+        seed=27,
+        fit_callable=fit,
+    )
+
+    np.testing.assert_array_equal(captures[0][0], captures[0][1])
+    assert result["shared_across_voltages"] is True
+    assert result["native_grid_policy"][0]["effective_shared"] is True
+
+    gapped_native = np.asarray([0, 1, 5, 6, 11, 12], dtype=int)
+    positions = moving_block_indices(
+        len(gapped_native),
+        4,
+        np.random.default_rng(31),
+        native_indices=gapped_native,
+    )
+    assert positions.shape == gapped_native.shape
+    for block in positions.reshape(-1, 2):
+        assert block[1] == block[0] + 1
+        assert abs(gapped_native[block[1]] - gapped_native[block[0]]) == 1
 
 
 def test_bootstrap_and_profile_do_not_swallow_worker_cancellation():

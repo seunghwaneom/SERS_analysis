@@ -12,6 +12,7 @@ from sers_core.potential_response_observables import (
     summarize_spot_observations,
 )
 from sers_core.potential_response_types import BandRole
+from sers_core.potential_response_reporting import _plot_csv_rows
 from sers_core.potential_response_uncertainty import moving_block_bootstrap
 
 
@@ -165,3 +166,77 @@ def test_bootstrap_noise_failure_retains_explicit_failure_denominator():
     assert ledger["summary"]["denominator"] == 3
     assert ledger["summary"]["counts"]["noise_failed"] == 3
     assert ledger["summary"]["counts"]["ok"] == 0
+
+
+def test_plot_csv_retains_reference_scopes_and_quadratic_predictions():
+    payload = {
+        "groups": [
+            {
+                "group_id": "g",
+                "models": {
+                    "RS": {
+                        "observables": {
+                            "registration": {
+                                "reference_voltage": 1.0,
+                                "series": [
+                                    {
+                                        "record_id": "target",
+                                        "voltage": 2.0,
+                                        "shift_cm1": 1.0,
+                                    }
+                                ],
+                            },
+                            "trajectories": {
+                                "voltage": [1.0, 2.0],
+                                "imposed_quadratic_predictions": {
+                                    "centers_cm1": {"CN": [2100.0, 2103.0]}
+                                },
+                            },
+                        }
+                    }
+                },
+            }
+        ],
+        "diagnostics": {
+            "spot_summaries": {
+                "measured-reference": {
+                    "identity": {
+                        "metal": "Au",
+                        "compound": "CPA",
+                        "cohort": "one",
+                        "electrode_id": "one",
+                        "batch_id": "one",
+                    },
+                    "model_id": "RS",
+                    "quantity": "registration_shift_cm1",
+                    "role": "CC_envelope",
+                    "voltage": 2.0,
+                    "reference_voltage": 1.0,
+                    "arithmetic_mean": 1.0,
+                },
+                "missing-reference": {
+                    "identity": {},
+                    "model_id": "RS",
+                    "quantity": "registration_shift_cm1",
+                    "role": "CC_envelope",
+                    "voltage": 2.0,
+                    "reference_voltage": None,
+                    "arithmetic_mean": None,
+                },
+            }
+        },
+    }
+    rows = list(_plot_csv_rows(payload))[1:]
+    series = [row[6] for row in rows]
+
+    assert "registration_shift_cm1" in series
+    assert "imposed_quadratic_center:CN" in series
+    assert (
+        "registration_shift_cm1:equal_spot_mean:reference_voltage_V=1"
+        in series
+    )
+    assert (
+        "registration_shift_cm1:equal_spot_mean:"
+        "reference_voltage_V=unavailable"
+        in series
+    )

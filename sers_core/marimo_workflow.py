@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread, local
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from .config import AnalysisConfig, build_analysis_plan_draft, built_in_acquisition_profile, derive_acquisition_profile
 from .explorer_redesign import StagedExplorerController, _analysis_config
@@ -65,6 +65,8 @@ class _PotentialExportCommit:
     """Evidence that an atomic potential-response report was published."""
 
     report_path: Path
+
+_WorkerTask = Literal["staged", "potential_response"]
 
 
 class MarimoWorkflow:
@@ -177,8 +179,18 @@ class MarimoWorkflow:
         if self.busy and not hasattr(self._local, "state"):
             raise ValueError("Wait for the current operation or cancel it first.")
 
+    def _mark_worker_task(self, task: _WorkerTask) -> None:
+        """Bind a worker generation to one state domain without inspecting UI labels."""
+        if not hasattr(self._local, "state"):
+            return
+        active = getattr(self._local, "task", None)
+        if active is not None and active != task:
+            raise RuntimeError("One worker operation cannot mix staged and potential-response tasks.")
+        self._local.task = task
+
     def _require_controller(self) -> StagedExplorerController:
         self._guard()
+        self._mark_worker_task("staged")
         if self.controller is None:
             raise ValueError("Configure an ASC source before continuing.")
         return self.controller
@@ -204,6 +216,7 @@ class MarimoWorkflow:
                   endpoint_leveling: bool = False, *, assessment_fit_attempts: int = 2,
                   assessment_fit_maxfev: int = 1200) -> None:
         self._guard()
+        self._mark_worker_task("staged")
         for name, value in (("assessment_fit_attempts", assessment_fit_attempts),
                             ("assessment_fit_maxfev", assessment_fit_maxfev)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -289,11 +302,24 @@ class MarimoWorkflow:
         self.revision += 1
 
     def _invalidate_potential_evidence(self) -> None:
+        if hasattr(self._local, "state"):
+            self._local.potential_evidence_invalidated = True
         self._state.potential_records = ()
         self._state.potential_review = None
         self._state.potential_result = None
         self._state.potential_last_export = None
         self._state.potential_warnings = ()
+
+    @staticmethod
+    def _without_potential_evidence(state: _WorkflowState) -> _WorkflowState:
+        return replace(
+            state,
+            potential_records=(),
+            potential_review=None,
+            potential_result=None,
+            potential_last_export=None,
+            potential_warnings=(),
+        )
 
     def configure_potential_response(
         self,
@@ -305,6 +331,7 @@ class MarimoWorkflow:
     ) -> None:
         """Configure the direct potential-response task without touching staged state."""
         self._guard()
+        self._mark_worker_task("potential_response")
         if not isinstance(source, str) or not source.strip():
             raise ValueError("Provide a local ASC file or directory for potential response.")
         source_path = Path(source.strip()).expanduser().resolve(strict=True)
@@ -367,6 +394,7 @@ class MarimoWorkflow:
     ) -> Mapping[str, Any]:
         """Admit raw records and discover candidates, but do not fit models."""
         self._guard()
+        self._mark_worker_task("potential_response")
         if not self._state.potential_source:
             raise ValueError("Configure a potential-response source before review.")
         self._check_cancel()
@@ -431,6 +459,7 @@ class MarimoWorkflow:
     def run_potential_response(self) -> PotentialResponseResult:
         """Fit reviewed native records only after explicit bands and hash confirmation."""
         self._guard()
+        self._mark_worker_task("potential_response")
         if not self._state.potential_records or self._state.potential_review is None:
             raise ValueError("Review potential-response candidates before running.")
         settings = self._state.potential_settings
@@ -489,6 +518,7 @@ class MarimoWorkflow:
     ) -> PotentialResponseResult:
         """Optionally bootstrap the stored result after an explicit button call."""
         self._guard()
+        self._mark_worker_task("potential_response")
         result = self._state.potential_result
         settings = self._state.potential_settings
         if result is None or settings is None:
@@ -539,6 +569,7 @@ class MarimoWorkflow:
     def export_potential_response(self, destination: str) -> Path:
         """Export the stored potential result without re-admitting or refitting."""
         self._guard()
+        self._mark_worker_task("potential_response")
         if self._state.potential_result is None:
             raise ValueError("Run potential-response analysis before exporting a report.")
         if not isinstance(destination, str) or not destination.strip():
@@ -789,6 +820,8 @@ class MarimoWorkflow:
         def run() -> None:
             self._local.state, self._local.cancel = snapshot, cancellation
             self._local.generation, self._local.message = generation, f"{label} complete."
+            self._local.task = None
+            self._local.potential_evidence_invalidated = False
             self._local.potential_export_commit = None
             try:
                 operation()
@@ -803,8 +836,15 @@ class MarimoWorkflow:
                 else:
                     outcome = (self._local.state, self._local.message, None, commit)
             except Exception as error:
-                outcome = (None, f"{label} failed.", f"{type(error).__name__}: {error}", None)
-            self._events.put((generation, "complete", outcome))
+                outcome = (
+                    self._local.state,
+                    f"{label} failed.",
+                    f"{type(error).__name__}: {error}",
+                    None,
+                )
+            task = self._local.task or "staged"
+            invalidated = bool(self._local.potential_evidence_invalidated)
+            self._events.put((generation, "complete", (*outcome, task, invalidated)))
 
         self._worker = Thread(target=run, daemon=True, name="sers-marimo-workflow")
         self._worker.start()
@@ -838,7 +878,7 @@ class MarimoWorkflow:
                     self.status = payload
                     changed = True
             else:
-                state, message, error, commit = payload
+                state, message, error, commit, task, invalidated = payload
                 if self._cancel.is_set() and commit is None:
                     self.status = "Operation cancelled; previous valid state retained."
                 elif commit is not None:
@@ -849,6 +889,7 @@ class MarimoWorkflow:
                     )
                     self.status, self.error = message, error
                 else:
+                    attach_error: OSError | ValueError | None = None
                     if state is not None:
                         try:
                             if state.potential_review is not None:
@@ -858,27 +899,28 @@ class MarimoWorkflow:
                             verify_potential_response_ancillary_bindings(
                                 state.potential_ancillary_bindings
                             )
-                        except (OSError, ValueError) as attach_error:
-                            self._published = replace(
-                                self._published, potential_records=(),
-                                potential_review=None, potential_result=None,
-                                potential_last_export=None, potential_warnings=(),
-                            )
-                            message = "Potential-response result became stale before attachment."
-                            error = f"{type(attach_error).__name__}: {attach_error}"
+                        except (OSError, ValueError) as caught_error:
+                            attach_error = caught_error
+                    if attach_error is not None:
+                        if error is None and task == "staged" and state is not None:
+                            # Publish the completed staged work while retiring
+                            # stale optional evidence carried by its snapshot.
+                            self._published = self._without_potential_evidence(state)
                         else:
-                            self._published = state
-                    elif isinstance(error, str) and any(
-                        marker in error.casefold() for marker in ("stale", "changed since")
-                    ):
-                        # A source/spec byte change invalidates the displayed
-                        # evidence even when the worker failed before producing
-                        # a replacement snapshot.  Cancellation still retains
-                        # the previous valid state above.
-                        self._published = replace(
-                            self._published, potential_records=(),
-                            potential_review=None, potential_result=None,
-                            potential_last_export=None, potential_warnings=(),
+                            # Potential work with stale inputs, and failed work
+                            # of either task, must not replace published state.
+                            self._published = self._without_potential_evidence(
+                                self._published
+                            )
+                        message = "Potential-response result became stale before attachment."
+                        error = f"{type(attach_error).__name__}: {attach_error}"
+                    elif error is None and state is not None:
+                        self._published = state
+                    elif error is not None and invalidated:
+                        # The potential task explicitly retired its evidence
+                        # before failing; propagate only that retirement.
+                        self._published = self._without_potential_evidence(
+                            self._published
                         )
                     self.status, self.error = message, error
         if changed:

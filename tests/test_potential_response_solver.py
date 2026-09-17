@@ -6,6 +6,7 @@ from scipy.special import expit
 
 from sers_core.models import observed_pseudo_voigt_unit_area
 from sers_core.potential_response import (
+    _background_basis,
     fit_group,
     independent_jacobian_check,
     _ModelProblem,
@@ -167,6 +168,72 @@ def test_joint_fit_reconstructs_native_data_objective_and_noise_without_false_st
     )
     if model["noise"]["converged"]:
         assert delta <= settings.noise_tolerance
+
+
+def test_rank_deficient_background_objective_matches_reconstructed_residual():
+    _, template = synthetic_joint_group()
+    settings = replace(
+        template,
+        models=("E3",),
+        baseline_penalty=0.0,
+        knot_spacing_cm1=100.0,
+        noise_model="white",
+        eta=0.0,
+        fit_eta=False,
+    )
+    x = np.r_[np.linspace(1700.0, 1710.0, 11), np.linspace(2390.0, 2400.0, 11)]
+    background, _, _ = _background_basis(settings, x)
+    q, _ = np.linalg.qr(background, mode="reduced")
+    unmodelled = q[:, 4]
+    least_squares_background = background @ np.linalg.lstsq(
+        background,
+        unmodelled,
+        rcond=None,
+    )[0]
+    assert background.shape == (22, 10)
+    assert np.linalg.matrix_rank(background) == 8
+    assert np.dot(
+        unmodelled - least_squares_background,
+        unmodelled - least_squares_background,
+    ) == pytest.approx(1.0, abs=1e-12)
+
+    response = 20.0 + unmodelled
+    group = {
+        "group_id": "rank-deficient-background",
+        "identity": {"metal": "Au", "source_spot_id": "source/A"},
+        "records": [
+            {
+                "record_id": f"U{index}",
+                "voltage": voltage,
+                "x": x,
+                "y": response,
+                "native_indices": np.arange(len(x)),
+                "metadata": {},
+                "timestamp": None,
+            }
+            for index, voltage in enumerate((0.0, 0.2))
+        ],
+    }
+    _, _, records = _normalise_group(group, settings, None)
+    problem = _ModelProblem("E3", records, settings, 0.0, None)
+    vector = problem.initial()
+    for width_index, _ in problem.width_indexes.values():
+        vector[width_index] = settings.fwhm_bounds_cm1[0]
+
+    evaluation = problem.evaluate(vector, _Noise(0.0, 1.0), curves=True)
+    reconstructed_wrss = 0.0
+    for record in evaluation["records"]:
+        reconstructed = np.asarray(record["baseline"]) + np.sum(
+            record["components"],
+            axis=0,
+        )
+        assert np.allclose(reconstructed, record["fitted"], rtol=1e-12, atol=1e-12)
+        residual = np.asarray(record["y"]) - reconstructed
+        assert np.allclose(residual, record["residual"], rtol=1e-12, atol=1e-12)
+        reconstructed_wrss += float(residual @ residual)
+    assert reconstructed_wrss == pytest.approx(2.0, abs=1e-10)
+    assert evaluation["wrss"] == pytest.approx(reconstructed_wrss, abs=1e-10)
+    assert evaluation["objective"] == pytest.approx(reconstructed_wrss, abs=1e-10)
 
 
 def test_final_noise_mismatch_invalidates_earlier_convergence(monkeypatch):

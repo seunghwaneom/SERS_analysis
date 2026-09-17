@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import copy
 import json
 from pathlib import Path
+from threading import Event, Thread
 
 import numpy as np
 import pytest
@@ -14,9 +16,24 @@ from sers_core.potential_response_reporting import (
     load_potential_response_report,
     save_potential_response_report,
 )
+from sers_core.potential_response_workflow import write_potential_response_review
 
 _HASH = "a" * 64
 _MODEL_IDS = ("R", "S", "RS", "R_W", "RS_W", "E3")
+
+
+def _review_payload(writer: str) -> dict[str, object]:
+    return {
+        "schema_version": "sers-potential-response-review/v1",
+        "input_sha256": _HASH,
+        "source_review": {
+            "input_sha256": _HASH,
+            "records": [],
+            "exclusions": [],
+        },
+        "candidate_set": {"candidates": []},
+        "writer": writer,
+    }
 
 
 def _payload() -> dict[str, object]:
@@ -156,6 +173,119 @@ def test_existing_output_is_never_overwritten(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         save_potential_response_report(PotentialResponseResult(_payload()), destination)
     assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_review_file_concurrent_writers_publish_the_successful_writers_bytes(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "review.json"
+    first_review = _review_payload("first")
+    second_review = _review_payload("second")
+    first_staged = Event()
+    second_staged = Event()
+    first_finished = Event()
+    calls = {"first": 0, "second": 0}
+    outputs: dict[str, Path] = {}
+    errors: dict[str, BaseException] = {}
+
+    def cancel_first() -> None:
+        calls["first"] += 1
+        if calls["first"] == 2:
+            first_staged.set()
+            if not second_staged.wait(5):
+                raise AssertionError("second writer did not stage its review")
+
+    def cancel_second() -> None:
+        calls["second"] += 1
+        if calls["second"] == 2:
+            second_staged.set()
+            if not first_finished.wait(5):
+                raise AssertionError("first writer did not finish publication")
+
+    def publish(
+        name: str, review: dict[str, object], cancel_check: object
+    ) -> None:
+        try:
+            outputs[name] = write_potential_response_review(
+                review, destination, cancel_check=cancel_check
+            )
+        except BaseException as error:
+            errors[name] = error
+        finally:
+            if name == "first":
+                first_finished.set()
+
+    first = Thread(
+        target=publish,
+        args=("first", first_review, cancel_first),
+        daemon=True,
+    )
+    first.start()
+    assert first_staged.wait(5)
+    second = Thread(
+        target=publish,
+        args=("second", second_review, cancel_second),
+        daemon=True,
+    )
+    second.start()
+    assert second_staged.wait(5)
+    first.join(5)
+    second.join(5)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert outputs == {"first": destination.resolve()}
+    assert isinstance(errors.get("second"), FileExistsError)
+    assert json.loads(destination.read_text(encoding="utf-8")) == first_review
+    assert not list(tmp_path.glob(f".{destination.name}.*"))
+
+
+def test_review_file_collision_and_cancelled_staging_preserve_prior_files(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "review.json"
+    destination.write_bytes(b"prior review")
+    with pytest.raises(FileExistsError):
+        write_potential_response_review(_review_payload("collision"), destination)
+    assert destination.read_bytes() == b"prior review"
+
+    unrelated = tmp_path / "prior-analysis.txt"
+    unrelated.write_bytes(b"prior analysis")
+    cancelled_destination = tmp_path / "cancelled-review.json"
+    calls = 0
+
+    def cancel_after_staging() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise CancelledError()
+
+    with pytest.raises(CancelledError):
+        write_potential_response_review(
+            _review_payload("cancelled"),
+            cancelled_destination,
+            cancel_check=cancel_after_staging,
+        )
+    assert not cancelled_destination.exists()
+    assert unrelated.read_bytes() == b"prior analysis"
+    assert not list(tmp_path.glob(f".{cancelled_destination.name}.*"))
+
+
+def test_review_file_publication_is_the_cancellation_commit_point(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "review.json"
+    review = _review_payload("committed")
+
+    def cancel_if_already_published() -> None:
+        if destination.exists():
+            raise CancelledError("published review must remain successful")
+
+    output = write_potential_response_review(
+        review, destination, cancel_check=cancel_if_already_published
+    )
+
+    assert output == destination.resolve()
+    assert json.loads(destination.read_text(encoding="utf-8")) == review
 
 
 def _refresh_audit_hash(payload: dict[str, object]) -> None:

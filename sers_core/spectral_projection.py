@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.linalg import qr as pivoted_qr
 from scipy.optimize import nnls
 
 
@@ -20,9 +21,9 @@ class ProjectedNNLSResult:
     """Result of a sign-free-background, non-negative-peak projection.
 
     ``residual`` is in the original data row space and includes the fitted
-    unrestricted background. ``projected_residual`` is the residual in the QR
-    contrast (and includes trailing curvature-penalty rows when present).
-    The latter is the fast objective/gradient seam used by CC evaluation.
+    unrestricted background. ``projected_residual`` is the residual in the
+    background-orthogonal contrast (and includes trailing curvature-penalty
+    rows). The latter is the fast objective/gradient seam used by CC evaluation.
     """
 
     coefficients: np.ndarray
@@ -92,12 +93,13 @@ def project_sign_free_background_nnls(
     ``columns`` are peak/profile columns and ``response`` is the observed
     vector. A supplied ``q_background`` is used verbatim; this is the seam
     used by :mod:`sers_core.cc_mechanism`, whose existing QR basis is part of
-    its numerical contract. Otherwise ``background`` is QR projected.
+    its numerical contract. Otherwise the numerical column space of
+    ``background`` is projected.
 
     With positive ``penalty``, ``penalty_matrix`` rows are appended to the
     background design as ``sqrt(penalty) * penalty_matrix`` and zero response
     rows. A supplied penalty matrix with ``penalty=0`` is intentionally valid
-    and selects the unpenalized QR contrast.
+    and selects the unpenalized column-space contrast.
     """
     peak = _as_matrix(columns, "columns")
     y = np.asarray(response, dtype=float)
@@ -161,7 +163,19 @@ def project_sign_free_background_nnls(
             augmented_peak = peak
             augmented_y = y
         if augmented_background.shape[1]:
-            q, _ = np.linalg.qr(augmented_background, mode="reduced")
+            q, upper, _ = pivoted_qr(
+                augmented_background,
+                mode="economic",
+                pivoting=True,
+                check_finite=False,
+            )
+            diagonal = np.abs(np.diag(upper))
+            tolerance = (
+                max(augmented_background.shape)
+                * np.finfo(upper.dtype).eps
+                * (diagonal[0] if diagonal.size else 0.0)
+            )
+            q = q[:, : int(np.count_nonzero(diagonal > tolerance))]
         else:
             q = np.zeros((augmented_background.shape[0], 0), dtype=float)
 

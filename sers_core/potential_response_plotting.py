@@ -335,6 +335,10 @@ def _spot_summary_entries(
                 str(_mapping(item.get("identity")).get(field, ""))
                 for field in ("metal", "compound", "cohort", "electrode_id", "batch_id")
             ),
+            _number(item.get("reference_voltage")) is None,
+            _number(item.get("reference_voltage")) or 0.0,
+            _number(item.get("voltage")) is None,
+            _number(item.get("voltage")) or 0.0,
         ),
     )
 
@@ -502,26 +506,47 @@ def _plot_envelope_shift(payload: Mapping[str, Any]) -> Figure:
     axis = _axes(figure, "CC envelope rigid-shift comparison")
     plotted = False
     seen = set()
-    for summary in _spot_summary_entries(payload, "registration_shift_cm1", "CC_envelope"):
+    summaries = _spot_summary_entries(
+        payload, "registration_shift_cm1", "CC_envelope"
+    )
+    references = sorted(
+        {
+            reference
+            for summary in summaries
+            if (reference := _number(summary.get("reference_voltage"))) is not None
+        }
+    )
+    markers = ("D", "s", "^", "v", "P", "X")
+    for summary in summaries:
         voltage = _number(summary.get("voltage"))
         mean = _number(summary.get("arithmetic_mean"))
-        if voltage is None or mean is None:
+        reference_voltage = _number(summary.get("reference_voltage"))
+        if voltage is None or mean is None or reference_voltage is None:
             continue
         model_id = str(summary.get("model_id"))
         index = MODEL_ORDER.index(model_id) if model_id in MODEL_ORDER else 0
+        marker = markers[references.index(reference_voltage) % len(markers)]
         sd = _number(summary.get("sd_ddof1"))
         label = (
             f"{model_id} {_summary_scope_label(summary)} "
+            f"Uref={reference_voltage:g} V "
             f"n={summary.get('n_used')}/{summary.get('n_expected')} "
             + ("mean ± SPOT SD" if sd is not None else "SD unavailable")
         )
         for value in _summary_spot_values(summary):
-            axis.scatter(voltage, value, color=_COLORS[index], alpha=0.5, s=15)
+            axis.scatter(
+                voltage,
+                value,
+                color=_COLORS[index],
+                marker=marker,
+                alpha=0.5,
+                s=15,
+            )
         axis.errorbar(
             voltage,
             mean,
             yerr=sd,
-            fmt="D",
+            fmt=marker,
             color=_COLORS[index],
             capsize=3,
             label=label if label not in seen else None,
@@ -536,8 +561,8 @@ def _plot_envelope_shift(payload: Mapping[str, Any]) -> Figure:
         axis.legend(fontsize=8)
     _caption(
         figure,
-        "Normalized fitted CC-envelope registration: sweeps are summarized within each physical SPOT before equal-SPOT means and sample SD. "
-        "Reference covariance is not propagated; points are descriptive. Reference-state zero SD does not imply zero measurement error.",
+        "Normalized fitted CC-envelope registration: sweeps are summarized within each physical SPOT and measured Uref stratum before equal-SPOT means and sample SD; different references are never pooled or joined. "
+        "Missing Uref remains unavailable. Reference covariance is not propagated; points are descriptive. Reference-state zero SD does not imply zero measurement error.",
     )
     return figure
 
@@ -577,7 +602,7 @@ def _plot_voltage_trajectories(payload: Mapping[str, Any]) -> Figure:
                 if trajectory_available
                 else {}
             )
-            imposed = (
+            imposed_linear = (
                 _mapping(
                     _mapping(trajectories.get("imposed_linear_predictions")).get(
                         "centers_cm1"
@@ -586,7 +611,24 @@ def _plot_voltage_trajectories(payload: Mapping[str, Any]) -> Figure:
                 if trajectory_available
                 else {}
             )
-            role_names = list(dict.fromkeys([*free.keys(), *imposed.keys()]))
+            imposed_quadratic = (
+                _mapping(
+                    _mapping(trajectories.get("imposed_quadratic_predictions")).get(
+                        "centers_cm1"
+                    )
+                )
+                if trajectory_available
+                else {}
+            )
+            role_names = list(
+                dict.fromkeys(
+                    [
+                        *free.keys(),
+                        *imposed_linear.keys(),
+                        *imposed_quadratic.keys(),
+                    ]
+                )
+            )
             candidates = {
                 str(_mapping(band).get("role")): str(_mapping(band).get("candidate_id"))
                 for band in _sequence(_mapping(payload.get("settings")).get("bands"))
@@ -618,20 +660,33 @@ def _plot_voltage_trajectories(payload: Mapping[str, Any]) -> Figure:
                         label=f"{_label(group, str(model_id))} · {label_kind} {role}",
                     )
                     center_plotted = True
-                points = _diagnostic_points(imposed.get(role), voltages)
-                if points:
-                    center_axis.plot(
-                        [item[0] for item in points],
-                        [item[1] for item in points],
-                        linestyle="--",
-                        color=_COLORS[role_index % len(_COLORS)],
-                        alpha=0.62,
-                        label=f"{_label(group, str(model_id))} · imposed {role}",
-                    )
-                    center_plotted = True
+                for prediction, prediction_kind, linestyle in (
+                    (imposed_linear, "linear", "--"),
+                    (imposed_quadratic, "quadratic", ":"),
+                ):
+                    points = _diagnostic_points(prediction.get(role), voltages)
+                    if points:
+                        center_axis.plot(
+                            [item[0] for item in points],
+                            [item[1] for item in points],
+                            linestyle=linestyle,
+                            color=_COLORS[role_index % len(_COLORS)],
+                            alpha=0.62,
+                            label=(
+                                f"{_label(group, str(model_id))} · imposed "
+                                f"{prediction_kind} {role}"
+                            ),
+                        )
+                        center_plotted = True
             registration = _mapping(observables.get("registration"))
             if registration.get("status") != "available":
                 registration = {}
+            registration_reference = _number(registration.get("reference_voltage"))
+            registration_reference_label = (
+                f"Uref={registration_reference:g} V"
+                if registration_reference is not None
+                else "Uref unavailable"
+            )
             for row in _sequence(registration.get("series")):
                 if not isinstance(row, Mapping):
                     continue
@@ -644,11 +699,16 @@ def _plot_voltage_trajectories(payload: Mapping[str, Any]) -> Figure:
                         shift,
                         color=_COLORS[0],
                         marker="o",
-                        label=f"{_label(group, str(model_id))} · registration",
+                        label=(
+                            f"{_label(group, str(model_id))} · registration "
+                            f"({registration_reference_label})"
+                        ),
                     )
                     registration_plotted = True
     if not center_plotted:
-        _unavailable(center_axis, "Unavailable: no recorded free-center trajectory")
+        _unavailable(
+            center_axis, "Unavailable: no recorded center trajectory or imposed prediction"
+        )
     else:
         center_axis.set_xlabel("Applied voltage (V)")
         center_axis.set_ylabel("Center (cm⁻¹)")
@@ -665,7 +725,7 @@ def _plot_voltage_trajectories(payload: Mapping[str, Any]) -> Figure:
         axis.grid(True, alpha=0.24)
     _caption(
         figure,
-        "Recorded center/registration trajectories mark free centers only when the parameter map declares them free; constrained centers remain labeled constrained. Imposed predictions are separate and no fitted straight line is evidence of linearity.",
+        "Recorded center/registration trajectories mark free centers only when the parameter map declares them free; constrained centers remain labeled constrained. Imposed linear and quadratic predictions are labeled separately and are not evidence of linearity.",
     )
     return figure
 

@@ -520,10 +520,12 @@ class _ModelProblem:
             width = np.full(len(self.records), vector[width_index], dtype=float)
             if width_slope_index is not None:
                 width *= np.exp(vector[width_slope_index] * self.u)
-            asymmetry_index = self.asymmetry_indexes[role_index]
-            asymmetry = np.full(len(self.records), self.s.asymmetry, dtype=float)
-            if asymmetry_index is not None:
-                asymmetry[:] = vector[asymmetry_index]
+            asymmetry = np.zeros(len(self.records), dtype=float)
+            if role.width_mode.startswith("split"):
+                asymmetry[:] = self.s.asymmetry
+                asymmetry_index = self.asymmetry_indexes[role_index]
+                if asymmetry_index is not None:
+                    asymmetry[:] = vector[asymmetry_index]
             centers[:, role_index] = center
             widths[:, role_index] = width
             asymmetries[:, role_index] = asymmetry
@@ -1268,6 +1270,7 @@ def evaluate_parameter_trajectory(
     if voltage_values.ndim != 1 or not np.all(np.isfinite(voltage_values)):
         raise ValueError("voltages must be a finite vector")
     clone = copy(problem)
+    clone.center_free_indexes = problem.center_free_indexes.copy()
     clone.u = voltage_values - problem.reference
     clone.records = [
         _Record(

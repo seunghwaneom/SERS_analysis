@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 import numpy as np
 import pytest
 
-from sers_core.potential_response_observables import spot_summaries
+from sers_core.potential_response_observables import _trajectory, spot_summaries
 from sers_core.potential_response_plotting import (
     _group_ratio_observations,
+    _plot_voltage_trajectories,
     build_potential_response_figures,
 )
+from sers_core.potential_response_types import BandRole
 
 
 def _model(
@@ -16,6 +20,7 @@ def _model(
     cn_slope: float | None,
     band_slope: float | None,
     shifts: tuple[float, ...],
+    reference_voltage: float = 0.0,
     converged: bool = True,
 ):
     centers = {
@@ -40,6 +45,7 @@ def _model(
         "parameter_map": {"centers": centers},
         "observables": {
             "counterfactuals": {
+                "reference_voltage": reference_voltage,
                 "normalized_cc_envelope": normalized,
             },
             # A contradictory raw registration verifies that the slope metric
@@ -140,6 +146,152 @@ def test_envelope_shift_weights_physical_spots_not_sweeps():
         if line.get_marker() == "D" and list(line.get_xdata()) == [1.0]
     ]
     assert means == [6.0]
+
+
+def test_envelope_shift_keeps_reference_voltage_strata_separate():
+    groups = [
+        _group(
+            "reference-zero",
+            "spot-a",
+            {
+                "R": _model(
+                    cn_slope=1.0,
+                    band_slope=2.0,
+                    shifts=(0.0, 1.0),
+                    reference_voltage=0.0,
+                )
+            },
+        ),
+        _group(
+            "reference-one",
+            "spot-b",
+            {
+                "R": _model(
+                    cn_slope=1.0,
+                    band_slope=2.0,
+                    shifts=(1.0, 0.0),
+                    reference_voltage=1.0,
+                )
+            },
+        ),
+    ]
+    summaries = spot_summaries(
+        groups, model_ids=["R"], roles=["CN", "band_2176"]
+    )
+    at_one = [
+        row
+        for row in summaries.values()
+        if row["quantity"] == "registration_shift_cm1"
+        and row["voltage"] == 1.0
+    ]
+    assert sorted(
+        (row["reference_voltage"], row["arithmetic_mean"]) for row in at_one
+    ) == [(0.0, 1.0), (1.0, 0.0)]
+
+    figure = build_potential_response_figures(
+        {"diagnostics": {"spot_summaries": summaries}}
+    )["envelope_shift"]
+    mean_lines = [
+        line
+        for line in figure.axes[0].lines
+        if line.get_marker() in {"D", "s"}
+        and list(line.get_xdata()) == [1.0]
+    ]
+    assert sorted(float(line.get_ydata()[0]) for line in mean_lines) == [0.0, 1.0]
+    assert all(len(line.get_xdata()) == 1 for line in mean_lines)
+    legend = [text.get_text() for text in figure.axes[0].get_legend().get_texts()]
+    assert any("Uref=0 V" in label for label in legend)
+    assert any("Uref=1 V" in label for label in legend)
+
+
+def test_voltage_trajectories_render_actual_quadratic_producer_output():
+    bands = (
+        BandRole("CN", "cn", (2100.0, 2140.0), "test", center_mode="quadratic"),
+        BandRole(
+            "band_2176",
+            "weak",
+            (2160.0, 2190.0),
+            "test",
+            center_mode="quadratic",
+        ),
+    )
+    settings = SimpleNamespace(
+        bands=bands,
+        reference_record_id="r0",
+        u0=0.0,
+    )
+    records = [
+        {"record_id": "r0", "voltage": 0.0},
+        {"record_id": "r1", "voltage": 1.0},
+    ]
+    record_observables = [
+        {
+            "components": {
+                "CN": {
+                    "location_cm1": 2100.0 + 3.0 * voltage,
+                    "full_axis_area": 1.0,
+                    "observed_fwhm_cm1": 10.0,
+                },
+                "band_2176": {
+                    "location_cm1": 2176.0 - 0.5 * voltage,
+                    "full_axis_area": 1.0,
+                    "observed_fwhm_cm1": 10.0,
+                },
+            }
+        }
+        for voltage in (0.0, 1.0)
+    ]
+    parameter_centers = {
+        "cn": {
+            "role": "CN",
+            "center_mode": "quadratic",
+            "center_ref_cm1": 2100.0,
+            "slope_cm1_per_v": 2.0,
+            "curvature_q2_cm1_per_v2": 1.0,
+        },
+        "weak": {
+            "role": "band_2176",
+            "center_mode": "quadratic",
+            "center_ref_cm1": 2176.0,
+            "slope_cm1_per_v": -1.0,
+            "curvature_q2_cm1_per_v2": 0.5,
+        },
+    }
+    trajectory = _trajectory(
+        {"parameter_map": {"centers": parameter_centers, "widths": {}}},
+        records,
+        settings,
+        record_observables,
+    )
+    figure = _plot_voltage_trajectories(
+        {
+            "settings": {"bands": [band.to_dict() for band in bands]},
+            "groups": [
+                {
+                    "group_id": "quadratic",
+                    "identity": {},
+                    "models": {
+                        "RS": {
+                            "parameter_map": {"centers": parameter_centers},
+                            "observables": {"trajectories": trajectory},
+                        }
+                    },
+                }
+            ],
+        }
+    )
+    quadratic_lines = [
+        line
+        for line in figure.axes[0].lines
+        if all(word in line.get_label().lower() for word in ("imposed", "quadratic"))
+    ]
+    for role, expected in {
+        "CN": [2100.0, 2103.0],
+        "band_2176": [2176.0, 2175.5],
+    }.items():
+        line = next(line for line in quadratic_lines if role in line.get_label())
+        np.testing.assert_allclose(line.get_xdata(), [0.0, 1.0])
+        np.testing.assert_allclose(line.get_ydata(), expected)
 
 
 def test_component_slope_figure_uses_all_quantities_and_models():

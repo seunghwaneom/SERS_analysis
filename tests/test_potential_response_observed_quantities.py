@@ -315,6 +315,70 @@ def test_spot_summaries_never_mix_models_potentials_metals_or_sweep_counts():
     )
 
 
+def test_registration_shift_summaries_are_scoped_by_measured_reference_voltage():
+    def group(spot_id, reference_voltage, shift):
+        counterfactuals = {
+            "normalized_cc_envelope": [
+                {
+                    "voltage": 2.0,
+                    "registration": {
+                        "status": "available",
+                        "shift_cm1": shift,
+                    },
+                }
+            ]
+        }
+        if reference_voltage is not None:
+            counterfactuals["reference_voltage"] = reference_voltage
+        return {
+            "group_id": spot_id,
+            "identity": {"physical_spot_id": spot_id},
+            "records": [{"voltage": 2.0}],
+            "models": {
+                "RS": {
+                    "optimizer": {"converged": True},
+                    "noise": {"converged": True},
+                    "parameter_map": {"centers": {}},
+                    "observables": {"counterfactuals": counterfactuals},
+                    "flags": [],
+                }
+            },
+        }
+
+    summaries = spot_summaries(
+        [
+            group("A", 1.0, 1.0),
+            group("B", 2.0, 0.0),
+            group("C", 1.0, 3.0),
+            group("missing-reference", None, 99.0),
+        ],
+        model_ids=["RS"],
+        roles=[],
+    )
+    shifts = [
+        summary
+        for summary in summaries.values()
+        if summary["quantity"] == "registration_shift_cm1"
+        and summary["voltage"] == 2.0
+    ]
+    by_reference = {summary["reference_voltage"]: summary for summary in shifts}
+
+    assert set(by_reference) == {None, 1.0, 2.0}
+    assert by_reference[1.0]["arithmetic_mean"] == pytest.approx(2.0)
+    assert by_reference[1.0]["n_used"] == by_reference[1.0]["n_expected"] == 2
+    assert by_reference[2.0]["arithmetic_mean"] == pytest.approx(0.0)
+    assert by_reference[2.0]["n_used"] == by_reference[2.0]["n_expected"] == 1
+    assert by_reference[None]["status"] == "unavailable"
+    assert by_reference[None]["arithmetic_mean"] is None
+    assert by_reference[None]["missing_ids_reasons"] == [
+        {
+            "spot_id": "missing-reference",
+            "reason": "counterfactual_reference_voltage_unavailable",
+        }
+    ]
+    assert all(summary["arithmetic_mean"] != pytest.approx(0.5) for summary in shifts)
+
+
 def test_reml_does_not_turn_zero_or_missing_variance_into_invented_precision():
     rows = [
         {"spot_id": "A", "value": 1.0, "within_sd": 0.0},

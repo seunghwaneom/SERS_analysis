@@ -118,6 +118,26 @@ def test_variable_projection_matches_independent_constrained_augmented_problem(p
     )
 
 
+def test_variable_projection_ignores_null_background_columns():
+    columns = np.array([[1.0], [0.0], [0.0]])
+    response = np.array([1.0, 0.0, 0.0])
+    background = np.zeros((3, 1))
+
+    result = project_sign_free_background_nnls(
+        columns,
+        response,
+        background=background,
+    )
+
+    assert result.q_background.shape == (3, 0)
+    assert np.array_equal(result.projected_columns, columns)
+    assert np.array_equal(result.projected_response, response)
+    assert result.coefficients == pytest.approx([1.0])
+    assert result.background_coefficients == pytest.approx([0.0])
+    assert result.residual == pytest.approx(np.zeros(3))
+    assert result.projected_residual == pytest.approx(np.zeros(3))
+
+
 @pytest.mark.parametrize("eta", [0.0, 0.35, 1.0])
 def test_existing_height_sigma_area_conversion_remains_unchanged(eta):
     height, sigma = 3.5, 7.3

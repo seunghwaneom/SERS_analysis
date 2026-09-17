@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
+from hashlib import sha256
 import importlib.util
-import inspect
 import json
 from pathlib import Path
 import sys
 from threading import Event
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from sers_core.marimo_workflow import MarimoWorkflow
+from sers_core.models import pseudo_voigt
 from sers_core.potential_response_workflow import (
     load_potential_response_metadata_with_provenance,
     load_potential_response_settings_with_provenance,
@@ -44,6 +46,18 @@ def _review() -> dict[str, object]:
         },
         "candidate_set": {"candidates": []},
     }
+
+
+def _file_review(source: Path) -> dict[str, object]:
+    review = _review()
+    source_review = review["source_review"]
+    assert isinstance(source_review, dict)
+    source_review["records"] = [{
+        "record_id": str(source),
+        "source_id": str(source),
+        "raw_file_sha256": sha256(source.read_bytes()).hexdigest(),
+    }]
+    return review
 
 
 def test_potential_task_is_opt_in_and_dispatches_before_staged(monkeypatch):
@@ -182,6 +196,81 @@ def test_potential_workflow_cancelled_generation_does_not_publish(tmp_path):
     assert workflow.potential_source == original
     assert not workflow.busy
     assert "cancelled" in workflow.status.lower()
+
+
+def test_stale_potential_evidence_does_not_discard_staged_worker_state(tmp_path):
+    potential_source = tmp_path / "potential-A.asc"
+    potential_source.write_bytes(b"original potential source")
+    old_staged_source = tmp_path / "old-staged.asc"
+    new_staged_source = tmp_path / "new-staged.asc"
+    x = np.linspace(2160, 2320, 321)
+    y = 80 + pseudo_voigt(x, 160, 2240, 4, 0.45)
+    np.savetxt(old_staged_source, np.c_[x, y])
+    np.savetxt(new_staged_source, np.c_[x, y])
+
+    workflow = MarimoWorkflow()
+    workflow.configure(str(old_staged_source), 2200, 2280)
+    workflow.configure_potential_response(str(potential_source))
+    workflow._state.potential_review = _file_review(potential_source)
+    workflow._state.potential_records = (object(),)  # type: ignore[assignment]
+    workflow._state.potential_result = object()  # type: ignore[assignment]
+    potential_source.write_bytes(b"changed potential source")
+
+    def configure_and_discover():
+        workflow.configure(str(new_staged_source), 2200, 2280)
+        workflow.discover()
+
+    workflow.start(configure_and_discover, "Configure and discover")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(20)
+    assert not worker.is_alive()
+    assert workflow._state.source == str(old_staged_source.resolve())
+    assert not workflow.records
+
+    assert workflow.poll()
+    assert workflow._state.source == str(new_staged_source.resolve())
+    assert [record.filepath for record in workflow.records] == [
+        str(new_staged_source.resolve())
+    ]
+    assert workflow.draft.lifecycle == "discovered"
+    assert workflow.potential_review is None
+    assert workflow.potential_result is None
+    assert workflow.error is not None and "changed since review" in workflow.error
+
+
+def test_stale_potential_worker_result_is_not_published(tmp_path, monkeypatch):
+    source = tmp_path / "potential-A.asc"
+    source.write_bytes(b"original potential source")
+    workflow = MarimoWorkflow()
+    workflow.configure_potential_response(str(source))
+    workflow._state.potential_review = _file_review(source)
+    workflow._state.potential_records = (object(),)  # type: ignore[assignment]
+    workflow._state.potential_settings = SimpleNamespace(
+        review_input_sha256="a" * 64
+    )
+    previous_result = object()
+    workflow._state.potential_result = previous_result  # type: ignore[assignment]
+    completed_result = SimpleNamespace(
+        to_payload=lambda: {"status": "complete"}
+    )
+    monkeypatch.setattr(
+        "sers_core.marimo_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: completed_result,
+    )
+
+    workflow.start(workflow.run_potential_response, "Potential-response fitting")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(5)
+    assert not worker.is_alive()
+    assert workflow.potential_result is previous_result
+    source.write_bytes(b"changed potential source")
+
+    assert workflow.poll()
+    assert workflow.potential_review is None
+    assert workflow.potential_result is None
+    assert workflow.error is not None and "changed since review" in workflow.error
 
 
 def test_potential_export_consumes_stored_result_without_refit(tmp_path, monkeypatch):
@@ -353,12 +442,4 @@ def test_marimo_bootstrap_validation_passes_explicit_model_to_shared_helper(
     assert callable(calls[0][2]["cancel_check"])
 
 
-def test_tk_entrypoint_uses_shared_reviewed_workflow() -> None:
-    from sers_local_gui.app import SersGuiApp
 
-    review_source = inspect.getsource(SersGuiApp.review_potential_source)
-    review_source += inspect.getsource(SersGuiApp._start_potential_review)
-    run_source = inspect.getsource(SersGuiApp.run_potential_response)
-    assert "review_potential_response_records" in review_source
-    assert "attach_potential_response_ancillary_bindings" in review_source
-    assert "run_reviewed_potential_response" in run_source

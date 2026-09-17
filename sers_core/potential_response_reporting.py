@@ -1017,6 +1017,14 @@ def _plot_csv_rows(payload: Mapping[str, Any]):
                         )
                     ),
                 ),
+                (
+                    "imposed_quadratic_center",
+                    _mapping(
+                        _mapping(
+                            trajectories.get("imposed_quadratic_predictions")
+                        ).get("centers_cm1")
+                    ),
+                ),
             ):
                 for role, values in source_values.items():
                     for voltage_value, value in zip(
@@ -1074,6 +1082,50 @@ def _plot_csv_rows(payload: Mapping[str, Any]):
                                     "",
                                 )
                             )
+    diagnostics = _mapping(payload.get("diagnostics"))
+    summaries = diagnostics.get("spot_summaries")
+    if not isinstance(summaries, Mapping):
+        summaries = payload.get("spot_summaries")
+    summary_values = (
+        summaries.values()
+        if isinstance(summaries, Mapping)
+        else _sequence(summaries)
+    )
+    for summary in summary_values:
+        if (
+            not isinstance(summary, Mapping)
+            or summary.get("quantity") != "registration_shift_cm1"
+            or summary.get("role") != "CC_envelope"
+        ):
+            continue
+        identity = _mapping(summary.get("identity"))
+        scope = "|".join(
+            str(identity.get(field, "unknown"))
+            for field in ("metal", "compound", "cohort", "electrode_id", "batch_id")
+        )
+        reference_voltage = _number(summary.get("reference_voltage"))
+        reference_label = (
+            f"{reference_voltage:g}"
+            if reference_voltage is not None
+            else "unavailable"
+        )
+        yield tuple(
+            _csv_value(item)
+            for item in (
+                "envelope_shift",
+                scope,
+                summary.get("model_id", ""),
+                "",
+                summary.get("voltage", ""),
+                "",
+                (
+                    "registration_shift_cm1:equal_spot_mean:"
+                    f"reference_voltage_V={reference_label}"
+                ),
+                summary.get("arithmetic_mean"),
+                "",
+            )
+        )
 
 
 def _write_plot_csv(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1176,7 +1228,7 @@ def _html_document(
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Potential response report</title>
 <style>:root{{color-scheme:light;--ink:#163a37;--muted:#526965;--border:#cbd9d5;--warn:#8a2e2e}}*{{box-sizing:border-box}}body{{margin:0;background:#f3f7f5;color:var(--ink);font:15px/1.5 system-ui,sans-serif}}header{{background:#163a37;color:white;padding:24px 4vw}}header p{{color:#d3e2df}}main{{max-width:1450px;margin:auto;padding:18px}}section{{background:white;border:1px solid var(--border);border-radius:6px;margin:0 0 18px;padding:18px}}nav{{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0 20px}}nav a{{color:var(--ink);text-decoration:none;border-bottom:1px solid var(--border)}}h1{{margin:0;font-size:28px}}h2{{margin-top:0;text-transform:capitalize}}.warning{{border-left:6px solid #d66b48}}.warning strong{{color:var(--warn)}}.muted{{color:var(--muted)}}table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;border-bottom:1px solid var(--border);padding:6px;vertical-align:top}}figure{{margin:0;overflow:auto}}figure svg{{display:block;max-width:100%;height:auto}}pre{{white-space:pre-wrap;overflow:auto}}code{{font-size:12px}}a{{color:#087f78}}</style></head>
 <body><header><h1>Potential response / CC redistribution / 2176 comparison</h1><p>{html.escape(str(title_identity))} · schema {html.escape(POTENTIAL_RESPONSE_SCHEMA_VERSION)}</p><p>Metal labels: {html.escape(metal_text)} · {html.escape(range_text)}</p></header><main>
-<section class="warning"><strong>Observed profile is uncalibrated and conditional.</strong> This report cannot assign 2176, infer absent Ag, or turn fitted straight lines into evidence of linearity. Values are raw fitted conditional observations, not mechanism claims. Voltage is shown relative to Uref where recorded; SD0 is the reference state, not an independent calibration. Au/Ag labels and full/common ranges are shown only when explicitly recorded; otherwise they remain unavailable.</section>
+<section class="warning"><strong>Observed profile is uncalibrated and conditional.</strong> This report cannot assign 2176, infer absent Ag, or turn fitted straight lines into evidence of linearity. Values are raw fitted conditional observations, not mechanism claims. Voltage is shown relative to Uref where recorded; registration summaries are stratified by measured Uref and never pool different or unavailable references. SD0 is the reference state, not an independent calibration. Au/Ag labels and full/common ranges are shown only when explicitly recorded; otherwise they remain unavailable.</section>
 <nav aria-label="Figure navigation">{nav}</nav>
 <section><h2>Recorded states</h2><p class="muted">Missing states remain unavailable/not recorded; they are never inferred as verified.</p><table><thead><tr><th>State axis</th><th>Recorded value</th></tr></thead><tbody>{status_rows}</tbody></table><p><a href="{PAYLOAD_FILENAME}">Raw payload JSON</a> · <a href="{MANIFEST_FILENAME}">Integrity manifest</a> · <a download href="plots.csv">Plot CSV</a></p></section>
 {''.join(sections)}
@@ -1187,8 +1239,8 @@ def _html_document(
 def _figure_caption(name: str) -> str:
     captions = {
         "component_slopes": "CN and 2176 component slopes plus normalized CC-envelope rigid-shift slopes across recorded models: each SPOT and equal-SPOT mean ± sample SD (cm⁻¹/V); CC slopes are descriptive point estimates, not molecular assignments.",
-        "envelope_shift": "Normalized fitted CC-envelope registration, summarized within physical SPOT before equal-SPOT aggregation; reference covariance is not propagated.",
-        "voltage_trajectories": "Recorded center/registration trajectories are distinct from imposed linear predictions.",
+        "envelope_shift": "Normalized fitted CC-envelope registration, summarized within physical SPOT and measured-Uref stratum before equal-SPOT aggregation; different or unavailable references are never pooled and reference covariance is not propagated.",
+        "voltage_trajectories": "Recorded center/registration trajectories are distinct from separately labeled imposed linear and quadratic predictions.",
         "native_fit_residual": "Raw, background, fit, components, residual and ACF on native points.",
         "area_widths": "Guarded 2176/CN and 2176/CC-total whole-axis area ratios and conditional widths, shown by group without pooling metals or sweeps.",
         "counterfactual_shapley": "Recorded counterfactual/Shapley diagnostics only.",

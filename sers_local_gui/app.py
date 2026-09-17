@@ -2356,10 +2356,8 @@ class SersGuiApp:
         )
 
 
-    def _potential_source_records(self) -> tuple[SpectralRecord, ...]:
-        """Return explicitly loaded original records, never a combined display record."""
-        if self._potential_records:
-            return tuple(self._potential_records)
+    def _potential_loaded_records(self) -> tuple[SpectralRecord, ...]:
+        """Resolve the current loaded/selected raw cohort, ignoring reviewed snapshots."""
         records = tuple(self.state.workflow.spot_records)
         if not records:
             raise ValueError("Load original raw records or choose a dedicated source first.")
@@ -2372,6 +2370,12 @@ class SersGuiApp:
                 raise ValueError("The selected raw spot records are no longer available.")
             return selected
         return records
+
+    def _potential_source_records(self) -> tuple[SpectralRecord, ...]:
+        """Return the frozen reviewed cohort, or the current loaded cohort before review."""
+        if self._potential_records:
+            return tuple(self._potential_records)
+        return self._potential_loaded_records()
 
     def _potential_review_summary(
         self,
@@ -2747,7 +2751,7 @@ class SersGuiApp:
             self._update_buttons()
             return
         try:
-            records = self._potential_source_records()
+            records = self._potential_loaded_records()
         except (TypeError, ValueError, OSError) as error:
             self.potential_error_var.set(str(error))
             self.potential_status_var.set("Raw source selection is incomplete.")
@@ -2823,7 +2827,7 @@ class SersGuiApp:
             self._update_buttons()
             return
         try:
-            records = self._potential_source_records()
+            records = self._potential_loaded_records()
         except (TypeError, ValueError, OSError) as error:
             self.potential_error_var.set(str(error))
             self.potential_status_var.set("Choose or load original raw records first.")

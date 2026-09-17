@@ -7,6 +7,7 @@ import pytest
 
 from sers_core.io import load_spectral_record
 from sers_core.potential_response_inputs import (
+    PotentialResponseInputError,
     admit_records,
     discover_potential_response_candidates,
     load_potential_response_records,
@@ -16,10 +17,16 @@ from concurrent.futures import CancelledError
 from sers_core.types import SpectralRecord
 
 
-def _raw(tmp_path, name="CPA_633nm_50um_+0.0V.asc", offset=0.0, descending=False):
+def _raw(
+    tmp_path,
+    name="CPA_633nm_50um_+0.0V.asc",
+    offset=0.0,
+    descending=False,
+    bounds=(1650.0, 2450.0),
+):
     path = tmp_path / "Au" / "CPA" / "SPOTA1" / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    x = np.linspace(1650, 2450, 161)
+    x = np.linspace(*bounds, 161)
     if descending:
         x = x[::-1]
     y = 30 + offset + 150 * np.exp(-0.5 * ((x - 2024) / 12) ** 2)
@@ -202,6 +209,44 @@ def test_discovery_reuses_candidate_engine_without_changing_raw_input(tmp_path):
     assert review["candidate_set"]["record_ids"] == [raw.filepath]
     assert review["role_status"] == "unassigned_requires_explicit_confirmation"
     assert np.array_equal(raw.intensities, before)
+
+
+def test_discovery_admits_only_records_measuring_the_requested_window(tmp_path):
+    complete = _raw(tmp_path / "complete")
+    partial = _raw(tmp_path / "partial", bounds=(1800.0, 2300.0))
+    source_audit = review_records([complete, partial])
+
+    review = discover_potential_response_candidates([complete, partial])
+    audited = review["source_review"]
+
+    assert audited["records"] == source_audit["records"]
+    assert review["input_sha256"] == audited["input_sha256"]
+    assert review["input_sha256"] == source_audit["input_sha256"]
+    assert audited["n_used"] == 1
+    assert audited["coverage_status"] == "partial"
+    assert [
+        (row["record_id"], row["reason"], row["stage"])
+        for row in audited["exclusions"]
+    ] == [
+        (
+            partial.filepath,
+            "requested_window_not_measured",
+            "window_admission",
+        )
+    ]
+    assert audited["records"][1]["native_indices"] == source_audit["records"][1][
+        "native_indices"
+    ]
+    assert review["candidate_set"]["record_ids"] == [complete.filepath]
+
+
+def test_discovery_reports_typed_input_error_when_no_record_measures_window(
+    tmp_path,
+):
+    partial = _raw(tmp_path, bounds=(1800.0, 2300.0))
+
+    with pytest.raises(PotentialResponseInputError, match="cover the requested window"):
+        discover_potential_response_candidates([partial])
 
 
 def test_explicit_metadata_override_preserves_conflicting_values(tmp_path):

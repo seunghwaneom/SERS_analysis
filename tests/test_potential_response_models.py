@@ -137,6 +137,123 @@ def test_free_centers_and_quadratic_curvature_are_distinct_from_pair_fraction():
     assert centers[1, 3] == centers[2, 3]  # same potential, normal independent repeat
 
 
+def test_free_center_trajectory_queries_do_not_mutate_the_numerical_problem():
+    from sers_core.potential_response import evaluate_parameter_trajectory
+
+    settings = _settings()
+    settings = replace(
+        settings,
+        bands=(
+            *settings.bands[:3],
+            replace(settings.bands[3], center_mode="free"),
+            settings.bands[4],
+        ),
+    )
+    problem = _problem("E3", settings)
+    vector = problem.initial()
+    original_indexes = {
+        role_index: indexes.copy()
+        for role_index, indexes in problem.center_free_indexes.items()
+    }
+    vector[np.unique(original_indexes[3])] = [2220.0, 2230.0, 2240.0]
+
+    cases = (
+        ([0.4, 0.0], [2240.0, 2230.0]),
+        ([0.0, -0.3, 0.4], [2230.0, 2220.0, 2240.0]),
+        ([0.0, 0.0], [2230.0, 2230.0]),
+    )
+    for voltages, expected in cases:
+        trajectory = evaluate_parameter_trajectory(problem, vector, voltages)
+        assert np.array_equal(
+            np.asarray(trajectory["centers_cm1"])[:, 3],
+            expected,
+        )
+
+    for role_index, indexes in original_indexes.items():
+        assert np.array_equal(problem.center_free_indexes[role_index], indexes)
+    centers, _, _ = problem.centers_widths(vector)
+    assert np.array_equal(centers[:, 3], [2220.0, 2230.0, 2230.0, 2240.0])
+
+
+@pytest.mark.parametrize(
+    "fit_asymmetry,split_asymmetry",
+    [(False, 0.35), (True, -0.25)],
+    ids=("configured", "fitted"),
+)
+def test_effective_shape_parameters_reconstruct_fitted_components_and_moments(
+    fit_asymmetry,
+    split_asymmetry,
+):
+    from sers_core.models import observed_pseudo_voigt_unit_area
+    from sers_core.potential_response import _Noise
+
+    settings = _settings(
+        asymmetry=0.35,
+        fit_asymmetry=fit_asymmetry,
+        fit_eta=False,
+        background="polynomial",
+    )
+    settings = replace(
+        settings,
+        bands=(
+            *settings.bands[:4],
+            replace(settings.bands[4], width_mode="split_loglinear"),
+        ),
+    )
+    problem = _problem("E3", settings)
+    vector = problem.initial()
+    split_index = problem.asymmetry_indexes[4]
+    if split_index is not None:
+        vector[split_index] = split_asymmetry
+    centers, widths, _ = problem.centers_widths(vector)
+    etas = problem.eta_values(vector)
+    effective_asymmetries = np.array([0.0, 0.0, 0.0, 0.0, split_asymmetry])
+    source_areas = np.array([900.0, 800.0, 700.0, 600.0, 500.0])
+    for record_index, record in enumerate(problem.records):
+        source_profiles = np.column_stack(
+            [
+                observed_pseudo_voigt_unit_area(
+                    record.x,
+                    centers[record_index, role_index],
+                    widths[record_index, role_index],
+                    etas[record_index, role_index],
+                    asymmetry=effective_asymmetries[role_index],
+                )
+                for role_index in range(len(problem.roles))
+            ]
+        )
+        record.y = 7.0 + source_profiles @ source_areas
+
+    evaluation = problem.evaluate(vector, _Noise(0.0, 1.0), curves=True)
+    for record in evaluation["records"]:
+        x = np.asarray(record["x"])
+        components = np.asarray(record["components"])
+        areas = np.asarray(record["areas"])
+        assert np.all(areas > 0.0)
+        assert np.array_equal(record["asymmetry"][:4], np.zeros(4))
+        assert record["asymmetry"][4] == pytest.approx(split_asymmetry)
+        for role_index, component in enumerate(components):
+            reconstructed = areas[role_index] * observed_pseudo_voigt_unit_area(
+                x,
+                record["centers_cm1"][role_index],
+                record["fwhm_cm1"][role_index],
+                record["eta"][role_index],
+                asymmetry=record["asymmetry"][role_index],
+            )
+            assert np.allclose(reconstructed, component, rtol=1e-12, atol=1e-12)
+            assert np.dot(x, reconstructed) / np.sum(reconstructed) == pytest.approx(
+                np.dot(x, component) / np.sum(component),
+                rel=1e-12,
+            )
+        symmetric_split = areas[4] * observed_pseudo_voigt_unit_area(
+            x,
+            record["centers_cm1"][4],
+            record["fwhm_cm1"][4],
+            record["eta"][4],
+        )
+        assert not np.allclose(components[4], symmetric_split, rtol=1e-5, atol=1e-12)
+
+
 def test_settings_require_confirmed_unique_roles_and_review_hash():
     with pytest.raises(ValueError, match="confirmed_by"):
         BandRole("CN", "cn", (2200, 2250), "")

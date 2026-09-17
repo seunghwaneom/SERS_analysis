@@ -182,6 +182,16 @@ Use the public workflow boundary for application integrations:
 `run_reviewed_potential_response(records, settings, review)`. CLI, Tk and
 marimo use this same boundary. A review alone never starts fitting.
 
+Candidate discovery applies the same complete native-window admission as
+fitting. Records missing either requested boundary remain in the raw source
+audit and input hash, but are excluded before shared candidate discovery.
+An empty usable cohort is an input error, not an internal discovery failure.
+
+Tk's loaded-record review resolves the current workflow selection afresh;
+running still consumes the detached, reviewed cohort. In marimo, stale
+optional potential-response evidence is cleared without discarding a
+successful staged configure/discover result.
+
 For the CLI, first write a new review:
 
 ```sh
@@ -211,8 +221,11 @@ exact shared measured voltages (`actual_common_au_ag_voltages`). Repeated
 voltage ratios need an explicit aggregation before cross-series comparison;
 record ordering never chooses the representative repeat.
 
-Atomic publication is the export commit point. A cancellation arriving after
-publication does not turn a saved immutable report into a cancelled export.
+Atomic publication is the commit point for both review JSON and report
+exports. Each review writer uses private staging and a no-replace commit;
+an existing or concurrently published destination is never overwritten.
+A cancellation arriving after publication does not turn saved immutable
+output into a cancelled operation.
 The report's identity axis uses scientific `identity_status`, not the sample's
 metal, electrode or SPOT identity.
 
@@ -223,8 +236,30 @@ in cm⁻¹/V. These CC slopes remain point estimates without propagated referenc
 covariance. Failed/missing slopes stay unavailable, and ratio plots never
 substitute unrelated raw component-area ratios for uncertain 2176 detection.
 
-Fresh integration evidence and rerun scripts for the September 17 review are
+Equal-SPOT registration-shift summaries are stratified by the measured
+`reference_voltage` as well as target voltage. Different references have
+separate means, SDs and coverage denominators; an absent or non-finite
+reference makes the shift unavailable. Plots and CSV disclose each reference
+stratum and do not join reference-incompatible points. Other quantity and
+slope scopes are unchanged.
+
+Recorded asymmetry describes the profile actually fitted: symmetric roles
+record zero, while split-width nuisance roles retain their configured or
+fitted value. Rank-deficient backgrounds project only their numerical column
+space, so the objective agrees with reconstructed residuals. Free-center
+trajectory queries do not mutate the numerical problem, and quadratic
+trajectories are displayed explicitly as imposed predictions.
+
+Shared moving-block bootstrap draws cover the entire compatible native grid,
+including every short run separated by missing pixels. No remainder is filled
+with independent per-voltage randomness. Sensitivity bound expansion keeps
+the measured window fixed, clips CC roles to `cc_window_cm1` and other roles
+to `window_cm1`, and records requested/effective bounds in `bounds_audit`.
+Invalid optional variants remain failed rows instead of bypassing immutable
+settings validation or preventing valid variants from running.
+
+Historical integration evidence and rerun scripts for the September 17 review are
 under `reports/potential-response-review-20260917/`. They use newly generated
 synthetic spectra only; no measured corpus or sealed holdout is used. Read the
 final receipt there for executed tests, unresolved baseline failures and
-validation limits rather than treating an older receipt as current evidence.
+validation limits rather than treating that receipt as current patch verification.

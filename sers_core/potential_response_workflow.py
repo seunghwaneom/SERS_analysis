@@ -16,6 +16,7 @@ from hashlib import sha256
 import json
 import math
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -722,29 +723,40 @@ def write_potential_response_review(
             )
     _cancel(cancel_check)
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(f".{output.name}.potential-review.tmp")
+    payload = json.dumps(
+        deepcopy(dict(review)),
+        ensure_ascii=False,
+        sort_keys=True,
+        indent=2,
+        allow_nan=False,
+    ).encode("utf-8")
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{output.name}.", dir=str(output.parent)
+    )
+    temporary = Path(temporary_name)
     try:
-        text = json.dumps(
-            deepcopy(dict(review)),
-            ensure_ascii=False,
-            sort_keys=True,
-            indent=2,
-            allow_nan=False,
-        )
-        temporary.write_text(text, encoding="utf-8")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
         _cancel(cancel_check)
-        if os.path.lexists(str(output)):
+        try:
+            os.link(temporary, output)
+        except FileExistsError as error:
             raise FileExistsError(
                 f"Potential-response review output already exists: {output}"
-            )
-        temporary.replace(output)
-        _cancel(cancel_check)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        if output.exists() and output.stat().st_size == 0:
-            output.unlink(missing_ok=True)
-        raise
-    temporary.unlink(missing_ok=True)
+            ) from error
+        if os.name != "nt":
+            directory_fd = os.open(output.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
     return output
 
 

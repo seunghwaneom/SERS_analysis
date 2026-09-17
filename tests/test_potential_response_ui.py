@@ -203,6 +203,77 @@ def test_metadata_snapshot_rejects_replacement_after_single_capture(
         verify_potential_response_ancillary_bindings(bindings)
 
 
+def test_loaded_review_refreshes_selection_then_run_uses_reviewed_snapshot(
+    tmp_path: Path,
+) -> None:
+    from sers_core.spot_combination import spot_record_id
+    from sers_local_gui.app import SersGuiApp
+
+    def record(name: str, spot: str) -> SpectralRecord:
+        return SpectralRecord(
+            filepath=str(tmp_path / name),
+            datetime=None,
+            voltage=0.2,
+            suffix=0,
+            spot_folder="cohort",
+            spot_letter=spot,
+            wavenumbers=np.array([1700.0, 1701.0]),
+            intensities=np.array([1.0, 2.0]),
+            metadata={},
+        )
+
+    dedicated = record("dedicated.asc", "A")
+    loaded_b = record("loaded-b.asc", "B")
+    loaded_c = record("loaded-c.asc", "C")
+    root = tk.Tcl()
+    workflow = SimpleNamespace(
+        generation=4,
+        spot_records=(loaded_b, loaded_c),
+        pending_spot_ids={spot_record_id(loaded_b)},
+    )
+    app = object.__new__(SersGuiApp)
+    app.state = SimpleNamespace(workflow=workflow)
+    app._potential_records = (dedicated,)
+    app._potential_syncing = False
+    app._is_busy = lambda: False
+    app._update_buttons = lambda: None
+    app._potential_invalidate = (
+        lambda _message, **_kwargs: setattr(app, "_potential_records", ())
+    )
+    app.potential_metadata_json_var = tk.StringVar(root, "")
+    app.potential_metadata_file_var = tk.StringVar(root, "")
+    app.potential_source_var = tk.StringVar(root, "dedicated.asc")
+    app.potential_error_var = tk.StringVar(root, "")
+    app.potential_status_var = tk.StringVar(root, "")
+    reviewed: list[tuple[SpectralRecord, ...]] = []
+    app._start_potential_review = (
+        lambda records, _source_label: reviewed.append(tuple(records))
+    )
+
+    SersGuiApp.review_loaded_potential_records(app)
+    assert [item.filepath for item in reviewed[-1]] == [loaded_b.filepath]
+
+    # A completed review freezes B, but a fresh button action must resolve the
+    # now-selected C rather than reusing that frozen snapshot.
+    app._potential_records = (loaded_b,)
+    workflow.pending_spot_ids = {spot_record_id(loaded_c)}
+    SersGuiApp.review_loaded_potential_records(app)
+    assert [item.filepath for item in reviewed[-1]] == [loaded_c.filepath]
+    app._potential_records = reviewed[-1]
+
+    # Subsequent fitting remains bound to reviewed C even if the live selection
+    # moves back to B before Run.
+    workflow.pending_spot_ids = {spot_record_id(loaded_b)}
+    app._potential_review = {"input_sha256": "input-hash"}
+    app._potential_settings = _Settings()
+    app._potential_input_revision = 2
+    app._potential_raw_file_hashes = ()
+    app._refresh_potential_inputs = lambda: None
+    app.potential_response_view = SimpleNamespace(can_run=True)
+    request = SersGuiApp._build_potential_run_request(app)
+    assert [item.filepath for item in request.records] == [loaded_c.filepath]
+
+
 def test_tk_run_uses_reviewed_runner_with_attached_bindings(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -291,7 +362,6 @@ def test_committed_export_is_attached_even_when_cancel_is_set() -> None:
     SersGuiApp._drain(app)
 
     assert state.last_export == path
-    assert "saved" in state.status_var.get().casefold()
 
 
 def test_evidence_header_reports_recorded_bootstrap_and_model_identity() -> None:

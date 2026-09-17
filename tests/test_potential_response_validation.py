@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import sers_core.potential_response_validation as validation
+from sers_core.potential_response_uncertainty import sensitivity_helper
 
 _RUNNER_SPEC = importlib.util.spec_from_file_location(
     "potential_validation_runner",
@@ -245,6 +246,55 @@ def test_runner_scenario_construction_and_manual_protocol_contract() -> None:
     assert cn.bounds_cm1 == (2210.0, 2260.0)
     assert cn.origin == "manual"
     assert "no chemical assignment" in cn.rationale.casefold()
+
+
+def test_full_mode_sensitivity_clips_bounds_and_retains_validation_failures() -> None:
+    settings = _RUNNER._settings(seed=1, mode="full", model_id="RS")
+
+    def fake_fit(
+        _group: object, variant_settings: object, cancel_check: object = None
+    ) -> dict[str, object]:
+        return {
+            "window_cm1": list(variant_settings.window_cm1),
+            "bands": {
+                band.role: list(band.bounds_cm1) for band in variant_settings.bands
+            },
+        }
+
+    result = sensitivity_helper(
+        {},
+        settings,
+        fit_callable=fake_fit,
+        knot_spacings_cm1=(-1.0, 150.0),
+        baseline_penalties=(),
+        model_id="RS",
+    )
+    variants = {row["variant"]: row for row in result["variants"]}
+
+    invalid = variants["knot_spacing_-1"]
+    assert invalid["status"] == "failed"
+    assert "knot_spacing_cm1 must be positive" in invalid["reason"]
+    assert "FrozenInstanceError" not in invalid["reason"]
+    assert variants["knot_spacing_150"]["status"] == "available"
+
+    expanded = variants["bounds_plus_minus_50"]
+    assert expanded["status"] == "available"
+    assert expanded["payload"]["window_cm1"] == [1700.0, 2400.0]
+    audit = expanded["bounds_audit"]
+    assert audit["measurement_window_cm1"] == [1700.0, 2400.0]
+    by_role = {row["role"]: row for row in audit["bands"]}
+    assert by_role["CC_high"] == {
+        "role": "CC_high",
+        "candidate_id": "synthetic-cc-high",
+        "role_window": "cc_window_cm1",
+        "role_window_cm1": [1900.0, 2080.0],
+        "requested_bounds_cm1": [1990.0, 2130.0],
+        "effective_bounds_cm1": [1990.0, 2080.0],
+        "clipped": True,
+    }
+    assert expanded["payload"]["bands"]["CC_high"] == [1990.0, 2080.0]
+    original = next(band for band in settings.bands if band.role == "CC_high")
+    assert original.bounds_cm1 == (2040.0, 2080.0)
 
 
 def test_runner_generates_endpoint_preserving_native_index_gaps() -> None:
