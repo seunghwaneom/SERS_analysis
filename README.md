@@ -167,6 +167,8 @@ and evidence rather than treating them as disposable caches.
 - [`docs/PANEL_MIGRATION_PLAN.md`](docs/PANEL_MIGRATION_PLAN.md) - design study
   for replacing the marimo surface with Panel, including the counter-case for
   removing it without a replacement. A proposal, not an adopted plan.
+- [`docs/PANEL.md`](docs/PANEL.md) - setup and design contract for the Panel
+  browser console, which is currently a shell with no analysis wired to it.
 - [`GUI_TROUBLESHOOTING.md`](GUI_TROUBLESHOOTING.md) - when the desktop
   application misbehaves.
 - [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) - third-party notices.

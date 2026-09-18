@@ -1,0 +1,3 @@
+-r requirements.txt
+panel==1.9.4
+holoviews==1.23.2

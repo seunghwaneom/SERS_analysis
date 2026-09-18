@@ -2,10 +2,12 @@
   "include": [
     "sers_core",
     "sers_local_gui",
+    "sers_panel",
     "tests",
     "scripts",
     "SERS data analysis local.py",
-    "SERS data analysis marimo.py"
+    "SERS data analysis marimo.py",
+    "SERS data analysis panel.py"
   ],
   "exclude": [
     "**/__pycache__",
