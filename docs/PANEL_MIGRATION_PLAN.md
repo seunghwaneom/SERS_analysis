@@ -97,34 +97,44 @@ background/surface + text)뿐이라 이 프로젝트의 `border`·`signal`·`dan
 `accent_soft`를 덮지 못한다. 커스텀 `Design` 서브클래싱은 공개 API지만 how-to
 문서가 없어 소스를 보고 작업해야 한다.
 
-## 결정이 필요한 항목 — "Marimo"가 과학 해시 안에 있다
+## 해소된 항목 — 과학 해시 안의 표면 이름 (2026-09-18 정리 완료)
 
-이것이 이번 조사에서 가장 중요한 발견이다. 두 문자열이 `AnalysisPlanDraft`를
-거쳐 `analysis_plan_content_sha256`(`sers_core/config.py:476-486`)에 해시된다.
+이것이 이번 조사에서 가장 중요한 발견이었고, **지금은 정리되었다.** 두 문자열이
+`AnalysisPlanDraft`를 거쳐 `analysis_plan_content_sha256`
+(`sers_core/config.py:476-486`)에 해시되고 있었다.
 
-| 위치 | 현재 값 |
-| --- | --- |
-| `sers_core/marimo_workflow.py:643` | provenance 키 `"marimo_candidate_window"` |
-| `sers_core/marimo_workflow.py:727-728` | `override_reason="Marimo analyst explicitly selected {family}, {n} component(s), ..."` |
+| 위치 | 이전 값 | 현재 값 |
+| --- | --- | --- |
+| `sers_core/session_workflow.py` | provenance 키 `"marimo_candidate_window"` | `"candidate_window"` |
+| `sers_core/session_workflow.py` | `override_reason="Marimo analyst explicitly selected …"` | `"Analyst explicitly selected …"` |
+| `sers_panel/refit_audit.py` | 감사 스키마 `"sers-marimo-iterative-refit-audit/v1"` | `"sers-iterative-refit-audit/v1"` |
 
-**사라질 표면의 이름이 앞으로 내보낼 모든 과학 매니페스트에 박힌다.**
+### 해시 불연속 기록
 
-이름을 바꾸면 무엇이 깨지고 무엇이 안 깨지는지는 분명하다. 보관된 plan을 불러오는
-것은 영향받지 않는다. `sers_core/scenarios.py:967-996`은 임의의 provenance 키를
-허용하고 저장된 `content_sha256`을 저장된 payload에 대해 검증하며,
-`sers_core/pipeline.py:215-224`는 기대 키의 존재만 확인하고 다른 키가 없어야
-한다고 주장하지 않는다. 반대로 **동일 데이터에 대한 신규 실행의 plan 해시는
-한 번 달라진다.** 기존 산출물과 바이트 비교하면 다르다.
+**2026-09-18 이후의 신규 실행은 동일 자료에 대해서도 이전과 다른 plan
+`content_sha256`을 만든다.** 실측으로 확인했다. 같은 profile과 같은 scope로
+키 이름만 바꾼 draft의 digest는 다음과 같다.
 
-권고는 이름을 바꾸되 **별도 커밋으로 분리**하고 문서에 불연속을 기록하는 것이다.
-해시를 움직이는 커밋 하나만 따로 두면 감사하기 쉽다. 해시를 전혀 움직이고 싶지
-않다면 두 문자열을 "고정된 프로버넌스 문자열"이라는 주석과 함께 동결하는 것도
-방어 가능한 선택이며, 다만 미래의 독자가 정리해 버리지 않도록 코드에 명시해야
-한다.
+```
+marimo_candidate_window : edfd0033f571680a34dac514f43b3ab69c7f6c96e8c01e4cf7f50f2ba4a8c206
+candidate_window        : 5401ef4ad1672beb02a066e082230b60c457a462f18d282fdffb5f3565f8d75b
+```
 
-세 번째 marimo 문자열인 감사 스키마 `"sers-marimo-iterative-refit-audit/v1"`
-(`SERS data analysis marimo.py:89`)은 다운로드되는 JSON 안에만 있고 어떤 해시에도
-들어가지 않으므로 자유롭게 바꿀 수 있다.
+따라서 **이 날짜를 사이에 둔 두 산출물의 plan 해시를 바이트 비교하면 다르다.**
+자료나 분석이 달라져서가 아니라 provenance 키의 철자가 달라졌기 때문이다. 이
+사실을 모르고 비교하면 재현 실패로 오독할 수 있다.
+
+**보관된 산출물은 영향받지 않는다.** 로더는 저장된 `content_sha256`을 다시
+계산하지 않고 그대로 싣고(`sers_core/scenarios.py`), 파이프라인은 기대 키의
+존재만 확인하며 추가 키를 거부하지 않는다(`sers_core/pipeline.py:215-224`).
+`tests/test_provenance_key_rename.py`가 이 두 가지를 모두 고정한다. 옛 키를 가진
+plan이 그대로 불러와지는 것, 저장된 digest가 재계산되지 않는 것, 그리고 신규
+실행의 digest가 실제로 달라진다는 것까지 함께 검사한다.
+
+감사 스키마는 어떤 해시에도 들어가지 않으므로 이름만 바뀌었다. 버전은 v1 그대로
+두었다. 기록의 구조가 바뀐 것이 아니라 식별자 안의 표면 이름만 사라졌기
+때문이다. 2026-09-18 이전에 저장된 감사 파일은 옛 이름을 달고 있으며 내용 구조는
+동일하다.
 
 ## 이름 변경 방안
 

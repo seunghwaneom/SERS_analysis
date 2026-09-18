@@ -66,7 +66,7 @@ def test_the_refit_audit_is_downloadable_from_the_browser_surface():
         # No retry has happened, so there is nothing to offer yet.
         assert section.audit_download.disabled is True
         assert build_audit(None) is None
-        assert AUDIT_SCHEMA == "sers-marimo-iterative-refit-audit/v1"
+        assert AUDIT_SCHEMA == "sers-iterative-refit-audit/v1"
     finally:
         state.workflow.close()
 
@@ -226,7 +226,7 @@ def test_candidate_window_filters_full_domain_evidence_without_cropping_raw(tmp_
     assert candidates.search_range_cm1 == (2200, 2280)
     assert candidates.candidates
     assert all(2200 <= item.center_cm1 <= 2280 for item in candidates.candidates)
-    scope = dict(dict(workflow.draft.preprocessing_provenance)["marimo_candidate_window"])
+    scope = dict(dict(workflow.draft.preprocessing_provenance)["candidate_window"])
     assert scope["policy"] == "filter_full_domain_candidate_centers"
     assert scope["source_discovery_range_cm1"] == (1800, 2500)
     assert len(scope["excluded_candidate_ids"]) >= 2

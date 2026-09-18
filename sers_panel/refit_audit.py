@@ -6,8 +6,9 @@ retains the same audit inside its recovery snapshot and plan provenance, but
 has no download for it (docs/ITERATIVE_FIT_RECOVERY.md). Porting it here is
 what makes retiring the notebook lossless.
 
-The schema string is deliberately unchanged from the notebook's, so a file
-saved before this port and one saved after are the same kind of record.
+The record's shape is unchanged from the notebook's, so a file saved before
+this port and one saved after are the same kind of record; only the retired
+surface name inside the schema identifier is gone.
 """
 
 from __future__ import annotations
@@ -15,10 +16,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
-#: Unchanged from the surface this replaces. It names the record, not the
-#: surface that wrote it, and it appears only inside the downloaded file --
-#: never in a plan or report hash.
-AUDIT_SCHEMA = "sers-marimo-iterative-refit-audit/v1"
+#: Names the record, and appears only inside the downloaded file -- never in a
+#: plan or report hash, so renaming it moves nothing scientific. Audits saved
+#: before 2026-09-18 carry "sers-marimo-iterative-refit-audit/v1" instead; the
+#: payload beneath it is byte-for-byte the same shape, and the version stays at
+#: v1 because the record did not change, only the retired surface name in its
+#: identifier.
+AUDIT_SCHEMA = "sers-iterative-refit-audit/v1"
 
 
 def build_audit(draft: Any) -> dict[str, Any] | None:

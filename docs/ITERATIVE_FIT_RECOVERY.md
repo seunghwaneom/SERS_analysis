@@ -128,6 +128,11 @@ The browser console provides **반복 피팅 이력 JSON 저장**. Tk retains th
 audit in its recovery snapshot and plan/report provenance; it does not have that
 download button.
 
+The downloaded record carries `"schema": "sers-iterative-refit-audit/v1"`. Files
+saved before 2026-09-18 carry `"sers-marimo-iterative-refit-audit/v1"` instead;
+the structure beneath it is identical, and only the retired surface name in the
+identifier changed. The schema is not part of any plan or report hash.
+
 ## Digests and reuse
 
 The default schedule keeps its exact prior assessment digest, so existing

@@ -643,10 +643,12 @@ class SessionWorkflow:
             )
         included = tuple(item for item in candidates.candidates if low <= item.center_cm1 <= high)
         provenance = dict(discovered.preprocessing_provenance)
-        # Frozen provenance key.  It reaches analysis_plan_content_sha256, so
-        # renaming it moves the plan digest of every future run.  Do not "clean
-        # up" the surface name here; see docs/PANEL_MIGRATION_PLAN.md.
-        provenance["marimo_candidate_window"] = {
+        # This key reaches analysis_plan_content_sha256, so its spelling is part
+        # of the plan digest.  It was renamed once, on 2026-09-18, to drop a
+        # retired surface's name; archived plans keep the old spelling and still
+        # load, because the loader carries their stored digest rather than
+        # recomputing it.  Do not rename it again without the same deliberation.
+        provenance["candidate_window"] = {
             "policy": "filter_full_domain_candidate_centers",
             "range_cm1": (low, high),
             "source_discovery_range_cm1": candidates.search_range_cm1,
@@ -730,9 +732,10 @@ class SessionWorkflow:
     def decide(self, region_id: str, choice: ModelChoice):
         self._require_controller().decide(
             region_id, choice,
-            # Frozen provenance text, recorded on FinalRegionDecision and hashed
-            # with the plan.  Same caveat as the provenance key above.
-            override_reason=(f"Marimo analyst explicitly selected {choice.family}, "
+            # Recorded on FinalRegionDecision and hashed with the plan, so this
+            # wording is provenance rather than prose.  Same caveat as the key
+            # above: renamed once to drop a retired surface's name.
+            override_reason=(f"Analyst explicitly selected {choice.family}, "
                              f"{choice.component_count} component(s), from the eligible model checklist."),
         )
         self._invalidate_result()
