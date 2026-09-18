@@ -1,9 +1,9 @@
 # SERS Panel 콘솔
 
-브라우저에서 도는 분석 표면이다. 현재 **staged NIR 경로가 배선되어 있다.**
-자료 불러오기부터 후보 검토, 영역 지정, 모델 평가·확정, 최종 분석, 결과 그림,
-내보내기까지 노트북과 같은 순서로 동작한다. potential-response 경로는 아직
-없다. 기존 marimo 노트북과 Tk 데스크톱은 그대로 동작한다.
+브라우저에서 도는 분석 표면이다. **staged NIR 경로와 선택적
+potential-response 경로가 모두 배선되어 있다.** 자료 불러오기부터 후보 검토,
+영역 지정, 모델 평가·확정, 최종 분석, 결과 그림, 내보내기까지 노트북과 같은
+순서로 동작한다. 기존 marimo 노트북과 Tk 데스크톱은 그대로 동작한다.
 
 전환의 배경과 남은 단계는 [`PANEL_MIGRATION_PLAN.md`](PANEL_MIGRATION_PLAN.md)에
 있다.
@@ -63,6 +63,7 @@ bokeh 3.9.2 · holoviews 1.23.2 · param 2.4.2 · pandas 3.0.6이다. 3.12를 �
 | `sers_panel/sections/candidates.py` | 2단계: 후보 표, 영역 지정, 여유 범위, 수동 영역 |
 | `sers_panel/sections/models.py` | 3단계: 적격성 평가, 영역별 확정·반복 피팅·범위 확장 |
 | `sers_panel/sections/results.py` | 4·5단계: 최종 분석, 결과 그림, 내보내기 |
+| `sers_panel/sections/potential.py` | 선택 경로: potential-response 설정·검토·실행·부트스트랩·내보내기 |
 | `SERS data analysis panel.py` | 루트 진입점 |
 | `SERS panel.cmd` | Windows 런처 |
 
@@ -111,6 +112,37 @@ Tk 표면이 같은 결함을 갖고 있다가 고쳤다([`TK_WORKFLOW_REVIEW.md
 
 계산 중에는 원본 미리보기와 결과 그림 미리보기를 모두 쉰다. 부분적인 워커 결과는
 절대 렌더링하지 않는다.
+
+## 선택 경로 · potential-response
+
+staged NIR 분석과 분리된 경로이며 원 native counts를 쓴다. 관측 profile은
+보정되지 않고 2176 정체성은 후보 확인으로 확정되지 않는다. 콘솔에서 맨 마지막에
+놓았고, 워커 수명만 공유할 뿐 기록·검토·결과·내보내기를 staged 경로와 섞지
+않는다.
+
+**폼 제출은 설정 경계다.** 그리고 **작업 중 제출은 설정을 바꾸지 않는다.**
+실행 중인 피팅은 분석자가 지금 바꾼 값이 아니라 그 이전 값으로 시작되었으므로,
+그대로 두면 화면과 맞지 않는 결과가 남는다. 그래서 작업 중 제출은 그 generation을
+폐기하고 증거를 지운 뒤 재제출을 요구한다. 폐기 이후에는 검토·실행·검증·저장이
+모두 잠긴다.
+
+**승인은 제출된 스냅숏으로만 전달된다.** 제출한 뒤 승인 체크박스를 켜는 것으로는
+실행이 열리지 않는다. 그 체크박스가 가리키던 검토가 이미 교체되었을 수 있기
+때문이다. 승인하려면 다시 제출해야 한다.
+
+**부트스트랩 모델은 교집합으로 제시한다.** 한 group에만 적합된 모델은 전체
+집합에 대해 부트스트랩할 수 없으므로, 모든 group에 적합된 모델만 고른 뒤 설정에
+선언된 모델로 다시 좁힌다. 양의 정수 replicate 수와 그 목록 안의 모델이 있어야
+검증 버튼이 열린다.
+
+| 동작 | 활성화 조건 |
+| --- | --- |
+| source 검토 / 후보 탐색 | 폼을 제출했고 source가 있을 것 |
+| run (explicit confirmed bands) | 검토와 설정이 있고, 제출된 스냅숏이 승인일 것 |
+| Optional bootstrap validation | 결과가 있고, 양의 replicate 수와 적합된 모델일 것 |
+| report 저장 (no refit) | 결과가 있고 저장 폴더가 비어 있지 않을 것 |
+
+모든 조건에 `workflow.busy`와 `workflow.potential_form_blocked`가 함께 걸린다.
 
 ## 디자인 계약
 
@@ -162,9 +194,9 @@ Tk 표면에도 존재하는 조합이므로 별도 검토가 필요하다.**
 ## 검증
 
 ```powershell
-.\.venv-panel\Scripts\python.exe -m pytest tests/test_panel_staged.py tests/test_panel_app.py tests/test_panel_contrast.py tests/test_design_palette.py
+.\.venv-panel\Scripts\python.exe -m pytest tests/test_panel_staged.py tests/test_panel_potential.py tests/test_panel_app.py tests/test_panel_contrast.py tests/test_design_palette.py
 ```
 
-네 파일 모두 브라우저 없이 돈다. 셸을 실제 `SessionWorkflow`에 붙여 만들고,
+다섯 파일 모두 브라우저 없이 돈다. 셸을 실제 `SessionWorkflow`에 붙여 만들고,
 서비스 중인 세션과 같은 갱신 경로로 구동한다. 대비는 토큰 값에서 계산하므로
 어디서든 실행된다.

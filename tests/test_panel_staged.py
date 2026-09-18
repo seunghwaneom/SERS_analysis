@@ -243,8 +243,13 @@ def test_previews_are_suppressed_while_busy(session, tmp_path):
 
 
 def test_the_console_carries_every_stage(session):
+    """The staged path comes first and in analyst order.
+
+    The optional potential-response path is appended after it and is covered
+    separately; this asserts the staged order rather than the whole console.
+    """
     app = build_app(session)
-    assert list(app.sections) == ["source", "candidates", "models", "results"]
+    assert list(app.sections)[:4] == ["source", "candidates", "models", "results"]
 
 
 def test_stage_labels_match_the_surface_being_replaced(session):

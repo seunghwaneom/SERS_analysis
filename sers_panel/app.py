@@ -161,6 +161,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     """Build the console. Pass a state to drive it from a test."""
     from .sections.candidates import CandidateSection
     from .sections.models import ModelSection
+    from .sections.potential import PotentialResponseSection
     from .sections.results import ResultSection
     from .sections.source import SourceSection
 
@@ -175,6 +176,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         "candidates": CandidateSection(session),
         "models": ModelSection(session),
         "results": ResultSection(session),
+        # Opt-in and last: it shares only the worker lifecycle with the staged
+        # path, never its records, review, result or exporter.
+        "potential": PotentialResponseSection(session),
     }
 
     layout = shell.layout()
