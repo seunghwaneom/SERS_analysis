@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from sers_core.config import built_in_acquisition_profile
-from sers_core.marimo_workflow import MarimoWorkflow
+from sers_core.session_workflow import SessionWorkflow
 from sers_core.models import pseudo_voigt
 from sers_core.types import CandidateSet, PeakCandidate, PeakObservation
 
@@ -73,12 +73,12 @@ def test_padding_without_observed_width_records_center_fallback():
     assert audit["width_unavailable_candidate_ids"] == ["selected"]
 
 
-def test_marimo_padding_recovers_full_domain_neighbors_without_mutating_records(tmp_path):
+def test_session_padding_recovers_full_domain_neighbors_without_mutating_records(tmp_path):
     source = tmp_path / "A_0V.asc"
     x = np.linspace(1800, 2500, 1401)
     y = 80 + sum(pseudo_voigt(x, 160, center, 4, 0.45) for center in (2050, 2240, 2360))
     np.savetxt(source, np.c_[x, y])
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(str(source), 2200, 2280, baseline="endpoint")
     workflow.discover()
     narrow = workflow.draft.candidates
@@ -104,8 +104,8 @@ def test_marimo_padding_recovers_full_domain_neighbors_without_mutating_records(
         workflow.select_padded_candidates((selected.candidate_id,))
 
 
-def test_marimo_endpoint_leveling_is_explicit_and_defaults_off(tmp_path):
-    workflow = MarimoWorkflow()
+def test_session_endpoint_leveling_is_explicit_and_defaults_off(tmp_path):
+    workflow = SessionWorkflow()
     workflow.configure(str(tmp_path), 2200, 2280)
     assert workflow.config.endpoint_leveling_enabled is False
 

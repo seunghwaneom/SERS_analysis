@@ -26,15 +26,15 @@ def _():
         build_staged_assessment_table_html,
     )
     from sers_core.gallery_rendering import AnalysisGalleryRegistry, GallerySelection, GALLERY_CATEGORIES
-    from sers_core.marimo_workflow import MarimoWorkflow
-    from sers_core.marimo_views import raw_preview, gallery_preview
+    from sers_core.session_workflow import SessionWorkflow
+    from sers_core.preview_views import raw_preview, gallery_preview
     from sers_core.scenarios import analysis_plan_to_dict
     from sers_core.spot_combination import spot_record_id
     from sers_core.spot_summary import summary_cohort_id, summarize_spots, spot_summary_zip
     from sers_core.spot_summary_ui import summary_preview_png
 
     project = Path(__file__).resolve().parent
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     atexit.register(workflow.close)
     revision, set_revision = mo.state(0, allow_self_loops=True)
     notice, set_notice = mo.state("")

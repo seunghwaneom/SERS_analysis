@@ -10,7 +10,7 @@ import pytest
 
 from sers_core.explorer_redesign import build_staged_decision_cards
 from sers_core.io import InputAdmissionError
-from sers_core.marimo_workflow import MarimoWorkflow
+from sers_core.session_workflow import SessionWorkflow
 from sers_core.models import pseudo_voigt
 from sers_core.reporting import load_report_manifest
 from sers_core.types import ModelChoice
@@ -85,7 +85,7 @@ def wait_until_idle(workflow):
 
 
 def configured(tmp_path):
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(str(tmp_path), 2200, 2280)
     return workflow
 
@@ -210,7 +210,7 @@ def test_single_asc_source_does_not_admit_neighbor_files(tmp_path):
     x = np.linspace(2160, 2320, 321)
     np.savetxt(source, np.c_[x, 80 + pseudo_voigt(x, 160, 2240, 4, 0.45)])
     (tmp_path / "broken.asc").write_text("not a spectrum", encoding="utf-8")
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(str(source), 2200, 2280)
     workflow.discover()
     assert [record.filepath for record in workflow.records] == [str(source.resolve())]
@@ -223,7 +223,7 @@ def test_candidate_window_filters_full_domain_evidence_without_cropping_raw(tmp_
     y = 80 + sum(pseudo_voigt(x, 160, center, 4, 0.45) for center in (1960, 2240, 2360))
     np.savetxt(source, np.c_[x, y])
     original_hash = sha256(source.read_bytes()).hexdigest()
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(str(source), 2200, 2280)
     workflow.discover()
     candidates = workflow.draft.candidates
@@ -245,7 +245,7 @@ def test_candidate_window_outside_native_coverage_is_rejected(tmp_path, window):
     source = tmp_path / "A_0V.asc"
     x = np.linspace(1800, 2500, 1401)
     np.savetxt(source, np.c_[x, 80 + pseudo_voigt(x, 160, 2240, 4, 0.45)])
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(str(source), *window)
     workflow.start(workflow.discover, "Discover")
     wait_until_idle(workflow)
@@ -293,7 +293,7 @@ def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp
         intensity += rng.normal(0, 0.08, x.size)
         np.savetxt(source / f"sample_{voltage:+.1f}V.asc", np.c_[x, intensity])
     hashes = {path: sha256(path.read_bytes()).hexdigest() for path in source.glob("*.asc")}
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(str(source), 2200, 2280, "endpoint")
     workflow.discover()
     assert len(workflow.records) == 4

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sers_core.marimo_workflow import MarimoWorkflow
+from sers_core.session_workflow import SessionWorkflow
 from sers_core.models import pseudo_voigt
 from sers_core.potential_response_workflow import (
     load_potential_response_metadata_with_provenance,
@@ -132,7 +132,7 @@ def test_potential_review_output_is_new_path_and_atomic(tmp_path):
 def test_potential_workflow_configuration_invalidates_task_local_state(tmp_path):
     source = tmp_path / "sample.asc"
     source.write_text("2200 1\n2201 2\n", encoding="utf-8")
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure_potential_response(str(source))
     workflow._state.potential_review = _review()
     workflow._state.potential_result = object()  # type: ignore[assignment]
@@ -148,7 +148,7 @@ def test_applied_configuration_binds_metadata_bytes_before_review(tmp_path):
     source.write_text("2200 1\n2201 2\n", encoding="utf-8")
     metadata_path = tmp_path / "metadata.json"
     metadata_path.write_bytes(b'{"metal":"Au"}')
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure_potential_response(str(source), metadata_overrides=metadata_path)
     assert len(workflow.potential_ancillary_bindings) == 1
     metadata_path.write_bytes(b'{"metal":"Ag"}')
@@ -161,7 +161,7 @@ def test_applied_configuration_binds_metadata_bytes_before_review(tmp_path):
 def test_busy_form_submission_retires_generation_and_potential_result(tmp_path):
     source = tmp_path / "sample.asc"
     source.write_text("2200 1\n2201 2\n", encoding="utf-8")
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure_potential_response(str(source))
     workflow._state.potential_result = object()  # type: ignore[assignment]
     workflow.busy = True
@@ -176,7 +176,7 @@ def test_busy_form_submission_retires_generation_and_potential_result(tmp_path):
 def test_potential_workflow_cancelled_generation_does_not_publish(tmp_path):
     source = tmp_path / "sample.asc"
     source.write_text("2200 1\n2201 2\n", encoding="utf-8")
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure_potential_response(str(source))
     original = workflow.potential_source
     entered, release = Event(), Event()
@@ -208,7 +208,7 @@ def test_stale_potential_evidence_does_not_discard_staged_worker_state(tmp_path)
     np.savetxt(old_staged_source, np.c_[x, y])
     np.savetxt(new_staged_source, np.c_[x, y])
 
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(str(old_staged_source), 2200, 2280)
     workflow.configure_potential_response(str(potential_source))
     workflow._state.potential_review = _file_review(potential_source)
@@ -242,7 +242,7 @@ def test_stale_potential_evidence_does_not_discard_staged_worker_state(tmp_path)
 def test_stale_potential_worker_result_is_not_published(tmp_path, monkeypatch):
     source = tmp_path / "potential-A.asc"
     source.write_bytes(b"original potential source")
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure_potential_response(str(source))
     workflow._state.potential_review = _file_review(source)
     workflow._state.potential_records = (object(),)  # type: ignore[assignment]
@@ -255,7 +255,7 @@ def test_stale_potential_worker_result_is_not_published(tmp_path, monkeypatch):
         to_payload=lambda: {"status": "complete"}
     )
     monkeypatch.setattr(
-        "sers_core.marimo_workflow.run_reviewed_potential_response",
+        "sers_core.session_workflow.run_reviewed_potential_response",
         lambda *_args, **_kwargs: completed_result,
     )
 
@@ -276,7 +276,7 @@ def test_stale_potential_worker_result_is_not_published(tmp_path, monkeypatch):
 def test_potential_export_consumes_stored_result_without_refit(tmp_path, monkeypatch):
     source = tmp_path / "sample.asc"
     source.write_text("2200 1\n2201 2\n", encoding="utf-8")
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure_potential_response(str(source))
     result = SimpleNamespace(
         to_payload=lambda: {
@@ -301,7 +301,7 @@ def test_potential_export_consumes_stored_result_without_refit(tmp_path, monkeyp
 def test_potential_export_commit_survives_late_cancellation(tmp_path, monkeypatch):
     source = tmp_path / "sample.asc"
     source.write_text("2200 1\n2201 2\n", encoding="utf-8")
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure_potential_response(str(source))
     result = SimpleNamespace(
         to_payload=lambda: {
@@ -405,10 +405,10 @@ def test_notebook_uses_public_potential_controls_and_stable_producers():
             )
 
 
-def test_marimo_bootstrap_validation_passes_explicit_model_to_shared_helper(
+def test_session_bootstrap_validation_passes_explicit_model_to_shared_helper(
     monkeypatch,
 ):
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     calls = []
 
     class _Result:
@@ -424,7 +424,7 @@ def test_marimo_bootstrap_validation_passes_explicit_model_to_shared_helper(
         return result
 
     monkeypatch.setattr(
-        "sers_core.marimo_workflow.validate_potential_response_result", _validate
+        "sers_core.session_workflow.validate_potential_response_result", _validate
     )
     workflow.validate_potential_response(
         n_replicates=2,

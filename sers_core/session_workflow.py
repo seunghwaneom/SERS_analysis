@@ -1,8 +1,11 @@
-"""Native marimo adapter for the shared, scientifically guarded staged workflow.
+"""Front-end-agnostic adapter for the shared, scientifically guarded staged workflow.
 
 Long operations run on a private state snapshot. Only ``poll`` publishes that
 snapshot, so cancellation, reset and failed operations cannot replace UI state.
-This module deliberately has no marimo dependency.
+
+This module must never import a UI framework. It is named for the analyst
+session it represents, not for whichever surface happens to drive it, so that
+moving to another front end does not require renaming it again.
 """
 from __future__ import annotations
 
@@ -69,8 +72,8 @@ class _PotentialExportCommit:
 _WorkerTask = Literal["staged", "potential_response"]
 
 
-class MarimoWorkflow:
-    """One analyst session; call ``poll`` from the notebook's refresh cell.
+class SessionWorkflow:
+    """One analyst session; the surface calls ``poll`` on its own refresh tick.
 
     Staged NIR and direct potential-response state share only the worker
     lifecycle; their records, reviews, results, and exporters stay separate.
@@ -640,6 +643,9 @@ class MarimoWorkflow:
             )
         included = tuple(item for item in candidates.candidates if low <= item.center_cm1 <= high)
         provenance = dict(discovered.preprocessing_provenance)
+        # Frozen provenance key.  It reaches analysis_plan_content_sha256, so
+        # renaming it moves the plan digest of every future run.  Do not "clean
+        # up" the surface name here; see docs/PANEL_MIGRATION_PLAN.md.
         provenance["marimo_candidate_window"] = {
             "policy": "filter_full_domain_candidate_centers",
             "range_cm1": (low, high),
@@ -724,6 +730,8 @@ class MarimoWorkflow:
     def decide(self, region_id: str, choice: ModelChoice):
         self._require_controller().decide(
             region_id, choice,
+            # Frozen provenance text, recorded on FinalRegionDecision and hashed
+            # with the plan.  Same caveat as the provenance key above.
             override_reason=(f"Marimo analyst explicitly selected {choice.family}, "
                              f"{choice.component_count} component(s), from the eligible model checklist."),
         )
@@ -846,7 +854,7 @@ class MarimoWorkflow:
             invalidated = bool(self._local.potential_evidence_invalidated)
             self._events.put((generation, "complete", (*outcome, task, invalidated)))
 
-        self._worker = Thread(target=run, daemon=True, name="sers-marimo-workflow")
+        self._worker = Thread(target=run, daemon=True, name="sers-session-workflow")
         self._worker.start()
 
     def cancel(self) -> None:

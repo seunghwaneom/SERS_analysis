@@ -10,7 +10,7 @@ import pytest
 import sers_core.config as plan_config
 from sers_core.config import build_analysis_plan_draft, resolve_analysis_plan
 from sers_core.fitters import build_region_assessment_scope
-from sers_core.marimo_workflow import MarimoWorkflow
+from sers_core.session_workflow import SessionWorkflow
 from sers_core.pipeline import (
     ProjectBaselineProvider, _assessment_bundle_matches_current_inputs,
     _build_staged_region_input, _prepare_staged_working_records,
@@ -32,7 +32,7 @@ def _thaw(value):
 def _frozen_workflow(tmp_path):
     source, hashes = write_deep_cohort(tmp_path)
     assert source == tmp_path / "iterative-fit-cohort"
-    workflow = MarimoWorkflow()
+    workflow = SessionWorkflow()
     workflow.configure(
         str(source), 2200, 2248, "endpoint",
         assessment_fit_attempts=1, assessment_fit_maxfev=1,
@@ -143,7 +143,7 @@ def test_real_pipeline_recovery_audit_hash_and_final_reuse(tmp_path) -> None:
         recovered.preprocessing_provenance, changed_region,
     ) == 3
 
-    independent = MarimoWorkflow()
+    independent = SessionWorkflow()
     independent.configure(
         str(source), 2200, 2248, "endpoint",
         assessment_fit_attempts=1, assessment_fit_maxfev=1,
@@ -177,7 +177,7 @@ def test_real_pipeline_recovery_audit_hash_and_final_reuse(tmp_path) -> None:
     assert result.plan is not None and result.draft is None
 
 
-def test_marimo_cancel_refuses_refit_publication(tmp_path) -> None:
+def test_session_cancel_refuses_refit_publication(tmp_path) -> None:
     workflow, _, _ = _frozen_workflow(tmp_path)
     workflow.assess()
     original = workflow.draft
@@ -204,7 +204,7 @@ def test_marimo_cancel_refuses_refit_publication(tmp_path) -> None:
     assert not workflow.busy
 
 
-def test_marimo_stale_generation_refuses_refit_publication(tmp_path) -> None:
+def test_session_stale_generation_refuses_refit_publication(tmp_path) -> None:
     workflow, _, _ = _frozen_workflow(tmp_path)
     workflow.assess()
     entered, release = Event(), Event()
@@ -264,8 +264,8 @@ def test_source_and_profile_changes_drop_pending_recovery_scope(tmp_path) -> Non
     assert "iterative_refit" not in _thaw(workflow.draft.preprocessing_provenance)
 
 
-def test_marimo_default_screening_budget_is_preserved(tmp_path) -> None:
-    workflow = MarimoWorkflow()
+def test_session_default_screening_budget_is_preserved(tmp_path) -> None:
+    workflow = SessionWorkflow()
     workflow.configure(str(tmp_path), 2200, 2248)
     fitting = _thaw(workflow.draft.preprocessing_provenance)["fitting"]
     assert workflow.config.assessment_fit_attempts == fitting["assessment_fit_attempts"] == 2
@@ -273,8 +273,8 @@ def test_marimo_default_screening_budget_is_preserved(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("attempts,maxfev", [(0, 1), (1, 0), (True, 1), (1, 1.5)])
-def test_marimo_screening_budget_requires_positive_integers(tmp_path, attempts, maxfev) -> None:
-    workflow = MarimoWorkflow()
+def test_session_screening_budget_requires_positive_integers(tmp_path, attempts, maxfev) -> None:
+    workflow = SessionWorkflow()
     with pytest.raises(ValueError, match="positive integer"):
         workflow.configure(str(tmp_path), 2200, 2248, assessment_fit_attempts=attempts,
                            assessment_fit_maxfev=maxfev)
