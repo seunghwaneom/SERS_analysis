@@ -99,6 +99,30 @@ _COMPONENT_CLASSES = """
      This word is the non-colour carrier of the state, so it must be legible. */
   color: var(--sers-ink);
 }
+.sers-heading {
+  font-family: var(--sers-font-display);
+  font-size: 14px;
+  font-weight: bold;
+  color: var(--sers-ink);
+  margin: var(--sers-space-4) 0 var(--sers-space-2) 0;
+}
+.sers-muted-note {
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
+  /* muted on canvas is 4.28:1, under the 4.5:1 for normal text, so supporting
+     copy stays on ink and relies on size rather than colour to recede. */
+  color: var(--sers-ink);
+  margin: var(--sers-space-2) 0;
+}
+.sers-evidence {
+  font-family: var(--sers-font-data);
+  font-size: 12px;
+  color: var(--sers-ink);
+  background: var(--sers-surface-alt);
+  border: 1px solid var(--sers-border);
+  padding: var(--sers-space-2);
+  overflow-x: auto;
+}
 .sers-error {
   background: var(--sers-danger-soft);
   border: 1px solid var(--sers-danger);

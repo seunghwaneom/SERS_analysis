@@ -1,0 +1,263 @@
+"""The staged NIR path, driven through the Panel sections without a browser.
+
+Every gate asserted here is a contract the surface being replaced enforced.
+The sections are built against a real SessionWorkflow, so a gate that drifts
+from the core's own rules fails.
+"""
+from __future__ import annotations
+
+from threading import Event
+
+import numpy as np
+import pytest
+
+from sers_core.session_workflow import SessionWorkflow
+from sers_panel.app import build_app
+from sers_panel.sections.candidates import CandidateSection
+from sers_panel.sections.models import ModelSection
+from sers_panel.sections.results import ResultSection
+from sers_panel.sections.source import SourceSection
+from sers_panel.state import SessionState
+
+
+@pytest.fixture
+def session():
+    state = SessionState(SessionWorkflow())
+    yield state
+    state.workflow.close()
+
+
+def write_cohort(root, *, voltages=(-0.4, 0.0, 0.4)):
+    """A small readable cohort, enough to exercise discovery."""
+    grid = np.linspace(2150.0, 2330.0, 180)
+    for voltage in voltages:
+        peak = 900.0 * np.exp(-0.5 * ((grid - (2240.0 + 4.0 * voltage)) / 7.0) ** 2)
+        body = "\n".join(
+            f"{x:.3f}\t{y:.3f}" for x, y in zip(grid, peak + 120.0)
+        )
+        name = f"sample {voltage:+.2f}V".replace(".", "_") + ".asc"
+        (root / name).write_text(
+            "Date and Time:   Mon Jan 06 10:00:00 2026\n"
+            "Exposure Time: 5\nAccumulations: 3\n" + body + "\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+# -- stage 1: the submitted snapshot is what runs ----------------------
+
+
+def test_discovery_is_gated_until_the_form_is_submitted(session):
+    section = SourceSection(session)
+    assert section.discover_button.disabled is True
+    section.form._submit()
+    assert section.discover_button.disabled is False
+
+
+def test_discovery_uses_the_submitted_values_not_the_live_widgets(session, tmp_path):
+    """A live edit after submit must not silently change what runs."""
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form.widgets["low"].value = 2200.0
+    section.form.widgets["high"].value = 2280.0
+    section.form._submit()
+    submitted = section.form.value
+
+    section.form.widgets["low"].value = 1.0
+    section.form.widgets["high"].value = 2.0
+
+    assert section.form.value == submitted
+    assert section.form.value["low"] == 2200.0
+
+
+def test_a_failing_discovery_surfaces_its_reason_after_a_poll(session, tmp_path):
+    """Discovery runs on the worker, so its refusal arrives through poll."""
+    from sers_panel.app import ConsoleShell
+
+    shell = ConsoleShell(session)
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path / "missing")
+    section.form._submit()
+    section._on_discover(None)
+
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+    session.refresh(force=True)
+
+    assert session.workflow.error, "a rejected source must leave a readable reason"
+    assert shell.error.visible is True
+    assert 'role="alert"' in shell.error.object
+
+
+def test_a_synchronous_refusal_lands_in_the_notice(session):
+    """Actions that run inline report through the notice instead."""
+    from sers_panel.app import ConsoleShell
+
+    shell = ConsoleShell(session)
+    session.execute(
+        lambda: session.workflow.select_candidates(("nope",)),
+        "영역 선택", background=False,
+    )
+    assert session.notice
+    assert shell.error.visible is True
+    assert session.notice in shell.error.object
+
+
+# -- stage 2: selection identity ---------------------------------------
+
+
+def _rows(*ids):
+    return [{"candidate_id": name, "후보": name} for name in ids]
+
+
+def test_selection_is_remembered_by_candidate_id(session):
+    section = CandidateSection(session)
+    section._rows = _rows("a", "b", "c")
+    section.tracker.remember(section._rows, [0, 2])
+    assert section.selected_ids() == ("a", "c")
+
+
+def test_selection_never_slides_onto_another_candidate(session):
+    """A rebuild that drops a row must not hand its slot to a different peak."""
+    section = CandidateSection(session)
+    section._rows = _rows("a", "b", "c")
+    section.tracker.remember(section._rows, [0, 2])
+
+    rebuilt = _rows("b", "c")
+    assert section.tracker.indices_for(rebuilt) == [1]
+    assert section.tracker.selected_ids(rebuilt) == ("c",)
+
+
+def test_region_actions_need_a_selection(session):
+    section = CandidateSection(session)
+    assert section.select_button.disabled is True
+    assert section.padded_button.disabled is True
+    section._rows = _rows("a")
+    section.tracker.remember(section._rows, [0])
+    section._sync_buttons()
+    assert section.select_button.disabled is False
+    assert section.padded_button.disabled is False
+
+
+def test_manual_region_is_gated_until_prepared_and_a_draft_exists(session):
+    section = CandidateSection(session)
+    assert section.manual_button.disabled is True
+    section.manual_form._submit()
+    # Still gated: there is no draft to apply the bounds to.
+    assert section.manual_button.disabled is True
+
+
+# -- stage 3: assessment and decisions ---------------------------------
+
+
+def test_assessment_needs_a_region(session):
+    section = ModelSection(session)
+    assert section.assess_button.disabled is True
+
+
+def test_accept_recommendations_needs_recommendations(session):
+    section = ModelSection(session)
+    assert section.accept_button.disabled is True
+
+
+def test_no_decision_rows_without_a_draft(session):
+    section = ModelSection(session)
+    assert section.decisions.objects == []
+
+
+# -- stages 4 and 5: the final run and the export gate -----------------
+
+
+def test_final_run_needs_every_region_decided(session):
+    section = ResultSection(session)
+    assert section.final_button.disabled is True
+
+
+def test_export_is_blocked_until_a_result_carries_a_plan_and_no_draft(session):
+    section = ResultSection(session)
+    assert section._export_blocked() is True
+    assert section.export_button.disabled is True
+    assert section.publication_button.disabled is True
+
+
+def test_export_stays_blocked_when_a_result_still_carries_a_draft(session):
+    """A draft on the result means a later edit superseded it."""
+    section = ResultSection(session)
+
+    class Superseded:
+        plan = object()
+        draft = object()
+
+    session.workflow._published.result = Superseded()
+    assert section._export_blocked() is True
+
+
+# -- everything is suppressed while the worker runs --------------------
+
+
+def test_every_stage_is_gated_while_busy(session, tmp_path):
+    write_cohort(tmp_path)
+    source = SourceSection(session)
+    candidates = CandidateSection(session)
+    models = ModelSection(session)
+    results = ResultSection(session)
+
+    source.form.widgets["source"].value = str(tmp_path)
+    source.form._submit()
+    candidates._rows = _rows("a")
+    candidates.tracker.remember(candidates._rows, [0])
+
+    entered, release = Event(), Event()
+
+    def operation():
+        entered.set()
+        assert release.wait(5)
+
+    session.workflow.start(operation, "Working")
+    assert entered.wait(5)
+    session.refresh(force=True)
+
+    for button in (source.discover_button, candidates.select_button,
+                   candidates.padded_button, models.assess_button,
+                   models.accept_button, results.final_button,
+                   results.export_button, results.publication_button):
+        assert button.disabled is True, button.label
+
+    release.set()
+    session.workflow._worker.join(5)
+    session.refresh()
+
+
+def test_previews_are_suppressed_while_busy(session, tmp_path):
+    source = SourceSection(session)
+    results = ResultSection(session)
+    session.workflow.busy = True
+    source.render_preview()
+    results.render_preview()
+    assert "잠시 쉽니다" in source.preview.object
+    assert "잠시 쉽니다" in results.preview.object
+
+
+# -- assembly ----------------------------------------------------------
+
+
+def test_the_console_carries_every_stage(session):
+    app = build_app(session)
+    assert list(app.sections) == ["source", "candidates", "models", "results"]
+
+
+def test_stage_labels_match_the_surface_being_replaced(session):
+    app = build_app(session)
+    labels = {
+        app.sections["source"].discover_button.label,
+        app.sections["candidates"].select_button.label,
+        app.sections["models"].assess_button.label,
+        app.sections["results"].final_button.label,
+    }
+    assert labels == {
+        "1 · 자료 불러오기 / 후보 탐색",
+        "2 · 선택 후보로 영역 지정",
+        "3 · 모델 적격성 평가",
+        "4 · 최종 분석 실행",
+    }

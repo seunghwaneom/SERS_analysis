@@ -59,3 +59,15 @@ def test_spacing_scale_derives_from_four_pixels() -> None:
     """DESIGN.md section 4: all spacing derives from a 4 px base unit."""
     values = [int(v.removesuffix("px")) for v in SPACE.values()]
     assert values == [4, 8, 12, 16, 20, 24]
+
+
+def test_the_shared_preview_figure_uses_only_design_tokens() -> None:
+    """The preview is reusable UI code, so its colours come from the table."""
+    import re
+
+    from sers_core import preview_views
+
+    source = Path(preview_views.__file__).read_text(encoding="utf-8")
+    used = {m.upper() for m in re.findall(r"#[0-9A-Fa-f]{6}", source)}
+    allowed = {value.upper() for value in design_md_palette().values()}
+    assert used <= allowed, sorted(used - allowed)

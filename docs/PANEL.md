@@ -1,8 +1,9 @@
 # SERS Panel 콘솔
 
-브라우저에서 도는 분석 표면이다. 현재는 **Phase 1 골격**이며, 머리말·상태줄·
-취소·리셋·오류 알림만 있고 분석 배선은 아직 없다. 기존 marimo 노트북과 Tk
-데스크톱은 그대로 동작한다.
+브라우저에서 도는 분석 표면이다. 현재 **staged NIR 경로가 배선되어 있다.**
+자료 불러오기부터 후보 검토, 영역 지정, 모델 평가·확정, 최종 분석, 결과 그림,
+내보내기까지 노트북과 같은 순서로 동작한다. potential-response 경로는 아직
+없다. 기존 marimo 노트북과 Tk 데스크톱은 그대로 동작한다.
 
 전환의 배경과 남은 단계는 [`PANEL_MIGRATION_PLAN.md`](PANEL_MIGRATION_PLAN.md)에
 있다.
@@ -58,6 +59,10 @@ bokeh 3.9.2 · holoviews 1.23.2 · param 2.4.2 · pandas 3.0.6이다. 3.12를 �
 | `sers_panel/theme.py` | `DESIGN.md`의 22개 색 토큰, 3단 폰트, 4px 스페이싱을 CSS로 옮긴 것 |
 | `sers_panel/state.py` | `SessionWorkflow` 하나와 1초 폴링 틱 |
 | `sers_panel/app.py` | 콘솔 셸: 머리말, 상태줄, 취소·리셋, 오류 알림 |
+| `sers_panel/sections/source.py` | 1단계: 자료 경로·탐색 범위 폼, 후보 탐색, 원본 미리보기 |
+| `sers_panel/sections/candidates.py` | 2단계: 후보 표, 영역 지정, 여유 범위, 수동 영역 |
+| `sers_panel/sections/models.py` | 3단계: 적격성 평가, 영역별 확정·반복 피팅·범위 확장 |
+| `sers_panel/sections/results.py` | 4·5단계: 최종 분석, 결과 그림, 내보내기 |
 | `SERS data analysis panel.py` | 루트 진입점 |
 | `SERS panel.cmd` | Windows 런처 |
 
@@ -68,6 +73,44 @@ bokeh 3.9.2 · holoviews 1.23.2 · param 2.4.2 · pandas 3.0.6이다. 3.12를 �
 서버는 단일 스레드로 돈다(`pn.config.nthreads = 0`). 워크플로가 자기 워커
 스레드를 이미 소유하고, `sers_core/plotting.py`의 `MATPLOTLIB_LOCK`이 동시 렌더에
 안전하지 않기 때문이다.
+
+## 배선에서 지킨 계약 둘
+
+**폼은 제출해야 값이 넘어간다.** `SubmitForm`은 제출 전까지 `value`가 `None`이고,
+제출 순간의 스냅숏을 들고 있다. 제출 뒤에 위젯을 만져도 스냅숏은 바뀌지 않는다.
+탐색 범위와 배경 보정 선택은 분석 기록의 일부이므로, 버튼을 누른 순간 위젯에
+들어 있던 값이 아니라 **검토하고 제출한 값**으로 실행되어야 한다. 액션 핸들러는
+`form.value`를 읽고 `widget.value`를 읽지 않는다.
+
+**표 선택은 행 번호가 아니라 id로 기억한다.** 표는 상태가 공개될 때마다 다시
+그려지고, 위치 기반 선택은 그때 그 자리를 차지한 다른 후보를 가리키게 된다.
+Tk 표면이 같은 결함을 갖고 있다가 고쳤다([`TK_WORKFLOW_REVIEW.md`](TK_WORKFLOW_REVIEW.md) §1).
+`SelectionTracker`가 선택을 candidate id로 보관하고 재생성 뒤 위치를 다시
+구하므로, 사라진 후보의 선택이 옆 후보로 옮겨가지 않는다.
+
+## 단계별 활성화 조건
+
+노트북과 같은 조건을 그대로 옮겼다. 모든 조건에 `workflow.busy`가 함께 걸린다.
+
+| 동작 | 활성화 조건 |
+| --- | --- |
+| 1 · 자료 불러오기 / 후보 탐색 | 설정 폼을 제출했을 것 |
+| 2 · 선택 후보로 영역 지정 | 후보를 하나 이상 선택했을 것 |
+| 선택 피크 + 여유 범위 | 후보를 하나 이상 선택했을 것 |
+| 수동 영역 적용 | 수동 범위를 제출했고 draft가 있을 것 |
+| 3 · 모델 적격성 평가 | 피팅 영역이 하나 이상 있을 것 |
+| 모델 확정 · {영역} | 적격 모델 목록이 비어 있지 않을 것 |
+| 반복 피팅 · {영역} | `can_iterative_refit_region` |
+| 범위 확장 후 재평가 · {영역} | `can_widen_no_eligible_region` |
+| 권장 모델 모두 수락 | `can_accept_recommended_decisions` |
+| 4 · 최종 분석 실행 | 모든 선택 영역의 결정이 확정되었을 것 |
+| 분석 결과 저장 / 출판 패키지 저장 | 결과가 있고, plan이 있고, draft가 없을 것 |
+
+마지막 줄이 중요하다. 결과에 draft가 남아 있다는 것은 그 뒤의 편집이 결과를
+낡게 만들었다는 뜻이므로 내보내면 안 된다.
+
+계산 중에는 원본 미리보기와 결과 그림 미리보기를 모두 쉰다. 부분적인 워커 결과는
+절대 렌더링하지 않는다.
 
 ## 디자인 계약
 
@@ -87,6 +130,12 @@ transition과 `@keyframes`가 있다. 그래서 억제 CSS를 명시적으로 �
 `style="..."` 속성을 조기 종료시키고, 그 뒤 선언이 조용히 사라진다. 실제로
 머리말 부제가 이 방식으로 색을 잃었다. 모든 스타일은 의미 있는 클래스를 거친다.
 `tests/test_panel_app.py`가 이 실패 양식을 막는다.
+
+**공유 미리보기의 팔레트 이탈을 고쳤다.** `sers_core/preview_views.py`가 쓰던
+`#147d92`와 `#bd6b28`은 DESIGN.md 표에 없는 색이었다. 각각 `accent`와 `signal`로
+바꿨고 `tests/test_design_palette.py`가 이 파일의 색을 표와 대조한다. 출판 그림은
+`sers_core/plotting.py`의 Okabe–Ito 성분 색과 `publication_rc_context`에서 오므로
+영향받지 않는다.
 
 **팔레트에서 대비 부족 두 건을 발견했다.** 브라우저에서 실제 픽셀로 측정했다.
 
@@ -113,9 +162,9 @@ Tk 표면에도 존재하는 조합이므로 별도 검토가 필요하다.**
 ## 검증
 
 ```powershell
-.\.venv-panel\Scripts\python.exe -m pytest tests/test_panel_app.py tests/test_panel_contrast.py tests/test_design_palette.py
+.\.venv-panel\Scripts\python.exe -m pytest tests/test_panel_staged.py tests/test_panel_app.py tests/test_panel_contrast.py tests/test_design_palette.py
 ```
 
-세 파일 모두 브라우저 없이 돈다. 셸을 실제 `SessionWorkflow`에 붙여 만들고,
+네 파일 모두 브라우저 없이 돈다. 셸을 실제 `SessionWorkflow`에 붙여 만들고,
 서비스 중인 세션과 같은 갱신 경로로 구동한다. 대비는 토큰 값에서 계산하므로
 어디서든 실행된다.

@@ -1,0 +1,207 @@
+"""Stage 2: candidate review and the fitting regions built from it.
+
+Selection travels as candidate ids, not row numbers. The table is rebuilt on
+every published change, and a positional selection would then point at whatever
+now occupies that row. The desktop surface carried exactly that defect until it
+was fixed; this keeps the browser surface from repeating it.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pandas as pd
+import panel as pn
+
+from .. import theme
+from ..state import SelectionTracker, SessionState, SubmitForm
+
+
+class CandidateSection:
+    """Candidate table, region selection, padded window and manual bounds."""
+
+    def __init__(self, state: SessionState) -> None:
+        self.state = state
+        self.tracker = SelectionTracker("candidate_id")
+        self._rows: list[dict[str, Any]] = []
+        css = [theme.component_css()]
+
+        self.table = pn.widgets.Tabulator(
+            pd.DataFrame(columns=["candidate_id", "후보", "중심 (cm⁻¹)", "폭 (cm⁻¹)",
+                                  "검출 기록 수", "전체 기록 수", "경고"]),
+            selectable="checkbox",
+            hidden_columns=["candidate_id"],
+            show_index=False,
+            page_size=10,
+            disabled=True,
+            sizing_mode="stretch_width",
+            stylesheets=css,
+        )
+        self.table.param.watch(self._on_selection, "selection")
+
+        self.merge_checkbox = pn.widgets.Checkbox(
+            label="선택한 후보를 하나의 다중 피크 영역으로 묶기", stylesheets=css)
+
+        self.select_button = pn.widgets.Button(
+            label="2 · 선택 후보로 영역 지정", disabled=True, stylesheets=css,
+            description="후보를 하나 이상 선택해야 합니다.")
+        self.select_button.on_click(self._on_select)
+
+        self.padding_input = pn.widgets.FloatInput(
+            label="선택 피크 바깥 여유 (cm⁻¹)", value=200.0, start=0.0, stylesheets=css)
+        self.padded_button = pn.widgets.Button(
+            label="선택 피크 + 여유 범위로 global fitting 영역 준비",
+            disabled=True, stylesheets=css,
+            description="후보를 하나 이상 선택해야 합니다.")
+        self.padded_button.on_click(self._on_padded)
+
+        self.manual_form = SubmitForm(
+            {
+                "low": pn.widgets.FloatInput(label="영역 시작 (cm⁻¹)", value=2200.0,
+                                             stylesheets=css),
+                "high": pn.widgets.FloatInput(label="영역 끝 (cm⁻¹)", value=2240.0,
+                                              stylesheets=css),
+            },
+            submit_label="수동 범위 준비",
+            stylesheets=css,
+        )
+        self.manual_form.subscribe(self.render)
+        self.manual_button = pn.widgets.Button(
+            label="수동 영역 적용", disabled=True, stylesheets=css,
+            description="범위를 준비해야 활성화됩니다.")
+        self.manual_button.on_click(self._on_manual)
+
+        self.regions = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+
+        self.state.subscribe(self.render)
+        self.render()
+
+    # -- selection identity --------------------------------------------
+
+    def _on_selection(self, _event: Any) -> None:
+        self.tracker.remember(self._rows, list(self.table.selection or ()))
+        self._sync_buttons()
+
+    def selected_ids(self) -> tuple[str, ...]:
+        return self.tracker.selected_ids(self._rows)
+
+    # -- actions -------------------------------------------------------
+
+    def _on_select(self, _event: Any) -> None:
+        ids = self.selected_ids()
+        if not ids:
+            return
+        merge = bool(self.merge_checkbox.value)
+        self.state.execute(
+            lambda: self.state.workflow.select_candidates(ids, merge=merge),
+            "영역 선택", background=False,
+        )
+
+    def _on_padded(self, _event: Any) -> None:
+        ids = self.selected_ids()
+        if not ids:
+            return
+        padding = float(self.padding_input.value)
+        self.state.execute(
+            lambda: self.state.workflow.select_padded_candidates(ids, padding),
+            "넓은 피팅 영역 선택", background=False,
+        )
+
+    def _on_manual(self, _event: Any) -> None:
+        bounds = self.manual_form.value
+        if bounds is None:
+            return
+        self.state.execute(
+            lambda: self.state.workflow.select_manual_region(**bounds),
+            "수동 영역", background=False,
+        )
+
+    # -- rendering -----------------------------------------------------
+
+    def _candidate_rows(self) -> list[dict[str, Any]]:
+        from sers_core.explorer_redesign import build_staged_candidate_cards
+
+        draft = self.state.workflow.draft
+        if draft is None:
+            return []
+        cards = build_staged_candidate_cards(draft)
+        return [
+            {
+                "candidate_id": card.candidate_id,
+                "후보": f"후보 {index + 1}",
+                "중심 (cm⁻¹)": round(card.center_cm1, 3),
+                "폭 (cm⁻¹)": round(card.width_cm1, 3) if card.width_cm1 is not None else None,
+                "검출 기록 수": card.support_record_count,
+                "전체 기록 수": card.total_record_count,
+                "경고": ", ".join(card.flags),
+            }
+            for index, card in enumerate(cards)
+        ]
+
+    def render(self) -> None:
+        rows = self._candidate_rows()
+        if rows != self._rows:
+            self._rows = rows
+            self.table.value = pd.DataFrame(rows) if rows else pd.DataFrame(
+                columns=["candidate_id", "후보", "중심 (cm⁻¹)", "폭 (cm⁻¹)",
+                         "검출 기록 수", "전체 기록 수", "경고"])
+            # Re-derive positions from the remembered ids, so a rebuild never
+            # moves the selection onto a different candidate.
+            self.table.selection = self.tracker.indices_for(rows)
+
+        draft = self.state.workflow.draft
+        regions = draft.selected_regions if draft is not None else ()
+        if regions:
+            body = "".join(
+                f"<tr><td>{region.region_id}</td>"
+                f"<td>{region.bounds_cm1[0]:g}</td>"
+                f"<td>{region.bounds_cm1[1]:g}</td>"
+                f"<td>{len(region.candidate_ids)}</td></tr>"
+                for region in regions
+            )
+            self.regions.object = (
+                '<table class="sers-evidence"><caption>현재 피팅 영역</caption>'
+                "<thead><tr><th>영역</th><th>시작 (cm⁻¹)</th>"
+                "<th>끝 (cm⁻¹)</th><th>후보 수</th></tr></thead>"
+                f"<tbody>{body}</tbody></table>"
+            )
+        else:
+            self.regions.object = (
+                '<p class="sers-muted-note">아직 지정된 피팅 영역이 없습니다.</p>'
+            )
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        workflow = self.state.workflow
+        has_ids = bool(self.selected_ids())
+        self.select_button.disabled = workflow.busy or not has_ids
+        self.padded_button.disabled = workflow.busy or not has_ids
+        self.manual_button.disabled = (
+            self.manual_form.value is None or workflow.busy or workflow.draft is None
+        )
+
+    def layout(self) -> pn.Column:
+        css = [theme.component_css()]
+        return pn.Column(
+            pn.pane.HTML('<h2 class="sers-heading">2 · 후보와 피팅 영역</h2>',
+                         stylesheets=css),
+            self.table,
+            self.merge_checkbox,
+            self.select_button,
+            self.regions,
+            self.padding_input,
+            self.padded_button,
+            pn.pane.HTML(
+                '<p class="sers-muted-note">관측된 FWHM 구간에 여유를 더하고 '
+                '측정 범위에서 자릅니다. 들어온 이웃 피크도 함께 평가합니다. '
+                '±200 cm⁻¹는 시작 제안이며 서로 다른 범위의 AICc를 직접 '
+                '순위화하지 마세요.</p>', stylesheets=css),
+            pn.Accordion(("수동 영역 지정", pn.Column(
+                *self.manual_form.widgets.values(),
+                self.manual_form.submit_button,
+                self.manual_button,
+                stylesheets=css,
+            )), stylesheets=css, sizing_mode="stretch_width"),
+            sizing_mode="stretch_width",
+            stylesheets=css,
+        )

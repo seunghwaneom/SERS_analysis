@@ -37,14 +37,14 @@ _STATE_WORDS = {
 }
 
 
-def _state_word(workflow: Any) -> str:
-    if workflow.error:
+def _state_word(workflow: Any, notice: str = "") -> str:
+    if workflow.error or notice:
         return _STATE_WORDS["failed"]
     return _STATE_WORDS["busy"] if workflow.busy else _STATE_WORDS["ready"]
 
 
-def _dot_color(workflow: Any) -> str:
-    if workflow.error:
+def _dot_color(workflow: Any, notice: str = "") -> str:
+    if workflow.error or notice:
         return theme.COLORS["danger"]
     return theme.COLORS["signal"] if workflow.busy else theme.COLORS["accent"]
 
@@ -103,17 +103,18 @@ class ConsoleShell:
 
     def render(self) -> None:
         workflow = self.state.workflow
-        word = _state_word(workflow)
+        notice = self.state.notice
+        word = _state_word(workflow, notice)
         self.status.object = (
             '<div class="sers-status" role="status" aria-live="polite" '
             'aria-atomic="true">'
             '<span class="sers-status-dot" aria-hidden="true" '
-            f'style="background:{_dot_color(workflow)};"></span>'
+            f'style="background:{_dot_color(workflow, notice)};"></span>'
             f'<span class="sers-state-word">{word}</span>'
             f"<span>{workflow.status}</span></div>"
         )
 
-        message = workflow.error
+        message = self.state.notice or workflow.error
         self.error.visible = bool(message)
         if message:
             self.error.object = (
@@ -158,15 +159,38 @@ class ConsoleShell:
 
 def build_app(state: SessionState | None = None) -> pn.Column:
     """Build the console. Pass a state to drive it from a test."""
+    from .sections.candidates import CandidateSection
+    from .sections.models import ModelSection
+    from .sections.results import ResultSection
+    from .sections.source import SourceSection
+
     pn.config.raw_css = [*pn.config.raw_css, theme.root_css()]
     session = state if state is not None else SessionState()
     shell = ConsoleShell(session)
+
+    # Analyst order. Each section subscribes itself to the session, so a poll
+    # that publishes new state re-renders all of them from one tick.
+    sections = {
+        "source": SourceSection(session),
+        "candidates": CandidateSection(session),
+        "models": ModelSection(session),
+        "results": ResultSection(session),
+    }
+
     layout = shell.layout()
+    body = pn.Column(
+        *(section.layout() for section in sections.values()),
+        styles={"padding": theme.SPACE["space-4"]},
+        sizing_mode="stretch_width",
+        stylesheets=[theme.component_css()],
+    )
+    layout.append(body)
     layout.min_width = theme.MIN_VIEWPORT[0]
     session.start_polling()
-    # Kept so a caller and the tests can reach the shell without rebuilding.
+    # Kept so a caller and the tests can reach the parts without rebuilding.
     layout.shell = shell  # type: ignore[attr-defined]
     layout.session = session  # type: ignore[attr-defined]
+    layout.sections = sections  # type: ignore[attr-defined]
     return layout
 
 

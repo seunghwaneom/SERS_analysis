@@ -1,0 +1,147 @@
+"""Stage 3: model eligibility, the per-region decision, and recovery actions.
+
+Every gate here mirrors the surface this replaces: a model may only be
+confirmed from the eligible list, a same-range retry is offered only where the
+core says it is available, and widening is a separate offer again.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import panel as pn
+
+from .. import theme
+from ..state import SessionState
+
+
+class ModelSection:
+    """Assessment evidence, per-region confirmation, retry and widening."""
+
+    def __init__(self, state: SessionState) -> None:
+        self.state = state
+        css = [theme.component_css()]
+
+        self.assess_button = pn.widgets.Button(
+            label="3 · 모델 적격성 평가", disabled=True, stylesheets=css,
+            description="피팅 영역을 먼저 지정해야 합니다.")
+        self.assess_button.on_click(
+            lambda _e: self.state.execute(self.state.workflow.assess, "모델 평가"))
+
+        self.evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.decisions = pn.Column(sizing_mode="stretch_width", stylesheets=css)
+
+        self.accept_button = pn.widgets.Button(
+            label="권장 모델 모두 수락", disabled=True, stylesheets=css,
+            description="권장 모델이 있는 영역이 있어야 합니다.")
+        self.accept_button.on_click(lambda _e: self.state.execute(
+            self.state.workflow.accept_recommendations,
+            "권장 모델 수락", background=False))
+
+        self.state.subscribe(self.render)
+        self.render()
+
+    # -- rendering -----------------------------------------------------
+
+    def render(self) -> None:
+        from sers_core.config import (
+            can_accept_recommended_decisions,
+            can_iterative_refit_region,
+            can_widen_no_eligible_region,
+        )
+        from sers_core.explorer_redesign import (
+            build_staged_assessment_cards,
+            build_staged_assessment_table_html,
+            build_staged_decision_cards,
+        )
+
+        workflow = self.state.workflow
+        draft = workflow.draft
+        ready = draft is not None and bool(draft.selected_regions)
+        self.assess_button.disabled = workflow.busy or not ready
+
+        assessments = build_staged_assessment_cards(draft) if draft else ()
+        decision_cards = build_staged_decision_cards(draft) if draft else ()
+        self.evidence.object = (
+            build_staged_assessment_table_html(assessments, decision_cards)
+            if assessments else
+            '<p class="sers-muted-note">모델 적격성 평가를 실행하면 '
+            'AICc·BIC와 거부 사유가 표로 표시됩니다.</p>'
+        )
+
+        self.decisions.objects = [
+            self._decision_row(
+                card, draft,
+                can_iterative_refit_region(draft, card.region_id),
+                can_widen_no_eligible_region(draft, card.region_id),
+            )
+            for card in decision_cards
+        ]
+
+        self.accept_button.disabled = (
+            workflow.busy or draft is None
+            or not can_accept_recommended_decisions(draft)
+        )
+
+    def _decision_row(self, card: Any, draft: Any, can_refit: bool,
+                      can_widen: bool) -> pn.Row:
+        css = [theme.component_css()]
+        workflow = self.state.workflow
+        choices = {
+            f"{choice.family} · {choice.component_count}개 성분": choice
+            for choice in card.eligible_choices
+        }
+        chosen = card.decision.choice if card.decision else card.recommendation
+        default = next((c for c in choices.values() if c == chosen), None)
+
+        select = pn.widgets.Select(
+            label=f"{card.region_id} · 적격 모델", options=choices,
+            value=default, sizing_mode="stretch_width", stylesheets=css,
+        )
+
+        confirm = pn.widgets.Button(
+            label=f"모델 확정 · {card.region_id}",
+            disabled=workflow.busy or not choices, stylesheets=css,
+            description="적격 모델 목록에서 고른 모델만 확정할 수 있습니다.")
+
+        def on_confirm(_event: Any, control=select, region_id=card.region_id) -> None:
+            if control.value is None:
+                return
+            self.state.execute(
+                lambda: self.state.workflow.decide(region_id, control.value),
+                "모델 선택", background=False)
+
+        confirm.on_click(on_confirm)
+
+        refit = pn.widgets.Button(
+            label=f"반복 피팅 · {card.region_id}",
+            disabled=workflow.busy or not can_refit, stylesheets=css,
+            description="같은 범위에서 한 번만 재시도할 수 있는 영역에서만 활성화됩니다.")
+        refit.on_click(lambda _e, region_id=card.region_id: self.state.execute(
+            lambda: self.state.workflow.refit_region(region_id), "반복 피팅"))
+
+        widen = pn.widgets.Button(
+            label=f"범위 확장 후 재평가 · {card.region_id}",
+            disabled=workflow.busy or not can_widen, stylesheets=css,
+            description="적격 모델이 없는 영역에서만 활성화됩니다.")
+        widen.on_click(lambda _e, region_id=card.region_id: self.state.execute(
+            lambda: self.state.workflow.widen_region(region_id), "범위 확장 · 재평가"))
+
+        return pn.Row(select, confirm, refit, widen,
+                      sizing_mode="stretch_width", stylesheets=css)
+
+    def layout(self) -> pn.Column:
+        css = [theme.component_css()]
+        return pn.Column(
+            pn.pane.HTML('<h2 class="sers-heading">3 · 모델 비교와 선택</h2>',
+                         stylesheets=css),
+            self.assess_button,
+            self.evidence,
+            pn.pane.HTML(
+                '<p class="sers-muted-note">모델 확정 시 선택한 모델과 명시적 '
+                '사용자 선택 기록이 저장됩니다.</p>', stylesheets=css),
+            self.decisions,
+            self.accept_button,
+            sizing_mode="stretch_width",
+            stylesheets=css,
+        )

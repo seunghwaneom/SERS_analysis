@@ -10,7 +10,7 @@ never render from anything but the published attributes.
 from __future__ import annotations
 
 import atexit
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from sers_core.session_workflow import SessionWorkflow
 
@@ -28,6 +28,8 @@ class SessionState:
         self._subscribers: list[Callable[[], None]] = []
         self._periodic: Any = None
         self._last_revision = -1
+        #: A refusal from the last action, shown until the next one succeeds.
+        self.notice: str = ""
         if self._owns_workflow:
             atexit.register(self.close)
 
@@ -51,6 +53,31 @@ class SessionState:
         for callback in self._subscribers:
             callback()
         return changed
+
+    # -- running an action ---------------------------------------------
+
+    def execute(
+        self,
+        action: Callable[[], Any],
+        label: str,
+        *,
+        background: bool = True,
+    ) -> None:
+        """Run an analyst action and surface its refusal rather than raising.
+
+        The workflow refuses invalid requests by raising, and those refusals are
+        information the analyst needs, not crashes. They land in ``notice`` and
+        are rendered beside the workflow's own error.
+        """
+        try:
+            if background:
+                self.workflow.start(action, label)
+            else:
+                action()
+            self.notice = ""
+        except (ValueError, RuntimeError, OSError) as error:
+            self.notice = str(error)
+        self.refresh(force=True)
 
     # -- lifecycle -----------------------------------------------------
 
@@ -90,3 +117,101 @@ class SessionState:
             except Exception:
                 # Interpreter shutdown must not fail on a closed workflow.
                 pass
+
+class SubmitForm:
+    """Widget values reach an action only when the analyst submits them.
+
+    The surface this replaces used a form whose value stayed ``None`` until
+    submitted, and three scientific gates depend on that: an action must act on
+    what was reviewed and submitted, never on whatever a widget happens to hold
+    at the moment the button is pressed.  Panel widgets are live, so the
+    snapshot has to be taken explicitly.
+
+    Read ``form.value`` in an action handler.  Never read ``widget.value``.
+    """
+
+    def __init__(
+        self,
+        widgets: dict[str, Any],
+        *,
+        submit_label: str,
+        on_submit: Callable[[dict[str, Any]], None] | None = None,
+        stylesheets: list[str] | None = None,
+    ) -> None:
+        import panel as pn
+
+        self._widgets = dict(widgets)
+        self._value: dict[str, Any] | None = None
+        self._subscribers: list[Callable[[], None]] = []
+        self._on_submit = on_submit
+        self.submit_button = pn.widgets.Button(
+            label=submit_label, color="primary",
+            stylesheets=stylesheets or [],
+        )
+        self.submit_button.on_click(self._submit)
+
+    @property
+    def value(self) -> dict[str, Any] | None:
+        """The submitted snapshot, or ``None`` before the first submit."""
+        return None if self._value is None else dict(self._value)
+
+    @property
+    def widgets(self) -> dict[str, Any]:
+        return dict(self._widgets)
+
+    def subscribe(self, callback: Callable[[], None]) -> None:
+        self._subscribers.append(callback)
+
+    def _submit(self, _event: Any = None) -> None:
+        self._value = {name: widget.value for name, widget in self._widgets.items()}
+        if self._on_submit is not None:
+            self._on_submit(dict(self._value))
+        for callback in self._subscribers:
+            callback()
+
+    def invalidate(self) -> None:
+        """Drop the snapshot, so a dependent action is gated again."""
+        self._value = None
+        for callback in self._subscribers:
+            callback()
+
+
+class SelectionTracker:
+    """Table selection that survives a rebuild, because it travels as ids.
+
+    A table is rebuilt whenever published state moves, and a row-index
+    selection then points at whatever now occupies that position.  The desktop
+    surface carried the same defect in its candidate list until it was fixed by
+    keying the highlight on candidate id; this keeps the browser surface from
+    repeating it.  An id that disappears is simply dropped rather than handed
+    to a different row.
+    """
+
+    def __init__(self, id_column: str = "candidate_id") -> None:
+        self.id_column = id_column
+        self._ids: tuple[str, ...] = ()
+
+    def remember(self, rows: Sequence[Mapping[str, Any]], indices: Sequence[int]) -> None:
+        self._ids = tuple(
+            str(rows[index][self.id_column])
+            for index in indices
+            if 0 <= index < len(rows)
+        )
+
+    def indices_for(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        wanted = set(self._ids)
+        return [
+            index for index, row in enumerate(rows)
+            if str(row[self.id_column]) in wanted
+        ]
+
+    def selected_ids(self, rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+        """Only the ids still present, in the table's current order."""
+        wanted = set(self._ids)
+        return tuple(
+            str(row[self.id_column]) for row in rows
+            if str(row[self.id_column]) in wanted
+        )
+
+    def clear(self) -> None:
+        self._ids = ()
