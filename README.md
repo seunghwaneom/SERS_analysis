@@ -162,6 +162,11 @@ and evidence rather than treating them as disposable caches.
   of frontend options, agent skills, MCP servers, and spectroscopy open source.
   It records options and their evidence; it is not an adopted decision, and its
   version and license facts are a 2026-09-17 snapshot.
+- [`docs/TK_WORKFLOW_REVIEW.md`](docs/TK_WORKFLOW_REVIEW.md) - measured review of
+  the Tk staged workflow: what was changed, and what still needs a decision.
+- [`docs/PANEL_MIGRATION_PLAN.md`](docs/PANEL_MIGRATION_PLAN.md) - design study
+  for replacing the marimo surface with Panel, including the counter-case for
+  removing it without a replacement. A proposal, not an adopted plan.
 - [`GUI_TROUBLESHOOTING.md`](GUI_TROUBLESHOOTING.md) - when the desktop
   application misbehaves.
 - [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) - third-party notices.
