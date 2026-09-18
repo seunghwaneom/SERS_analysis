@@ -50,7 +50,7 @@ records the targets, achieved levels, scale, window and tolerance.
 This is display normalization, not Raman-shift calibration, baseline
 estimation, or a correction applied to Stark-slope inference. Raman-shift
 calibration requires an appropriate reference; no arbitrary axis warp is
-performed. In marimo, optional endpoint linear-tilt subtraction is a separate,
+performed. In the browser console, optional endpoint linear-tilt subtraction is a separate,
 explicit preprocessing checkbox and is off by default.
 
 ## Padded global-fitting regions
@@ -62,7 +62,7 @@ and this limitation is recorded. Bounds are clipped to the shared native
 measurement domain. Discovered neighboring peaks within the expanded region
 remain candidates for the model assessment.
 
-The marimo candidate-search display may be narrower than the measured domain.
+The browser console's candidate-search display may be narrower than the measured domain.
 Padding uses the preserved full-domain discovery evidence, not a clipped copy
 of that display. Preparing the region clears old model decisions and results.
 Continue through model assessment, explicit model confirmation, and final
@@ -96,7 +96,7 @@ acceptance criterion and does not widen the validated support envelope. See
 
 ## Interfaces and exports
 
-- **marimo:** load the source, select the acquisition folder under the SPOT
+- **Browser console:** load the source, select the acquisition folder under the SPOT
   summary section, check the SPOTs, select display processing, and build the
   mean. Download the export bundle from the resulting figure.
 - **Tk:** load SPOTs and open the SPOT mean workspace. Choose the folder,
@@ -104,8 +104,8 @@ acceptance criterion and does not widen the validated support envelope. See
 - Both interfaces expose an adjustable padded-region action. Summary
   contributor choices and normalization do not change fit inputs.
 - Both interfaces expose the same-range iterative refit for eligible regions
-  (Tk **Iterative refit (same range)**, marimo **반복 피팅 · {region_id}**).
-  marimo downloads the audit as JSON; Tk retains it in recovery and plan/report
+  (Tk **Iterative refit (same range)**, console **반복 피팅 · {region_id}**).
+  The console downloads the audit as JSON; Tk retains it in recovery and plan/report
   provenance.
 
 The summary bundle contains a 600 dpi PNG, vector PDF and SVG, a CSV of the

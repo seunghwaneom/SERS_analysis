@@ -2,11 +2,12 @@
 /*
 !/sers_core/
 !/sers_local_gui/
+!/sers_panel/
 !/tests/
 !/scripts/
 !/docs/
 !/SERS data analysis local.py
-!/SERS data analysis marimo.py
+!/SERS data analysis panel.py
 
 # The allowlisted trees may contain fixtures or generated evidence.
 **/__pycache__/

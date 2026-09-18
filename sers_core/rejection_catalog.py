@@ -2,7 +2,7 @@
 
 Every string that ``sers_core.fitters`` can put into
 ``ModelAssessment.rejection_reasons`` or ``ResidualDiagnostics.flags`` has one
-entry here. Surfaces (Tk, marimo, HTML reports) render from this table instead
+entry here. Surfaces (Tk, Panel, HTML reports) render from this table instead
 of showing the raw code, so a user sees the same label, explanation and
 suggested action everywhere.
 

@@ -2,7 +2,7 @@
 
 This module is intentionally independent of the staged NIR analysis plan.  It
 contains the small amount of adapter logic shared by the command line and
-marimo surfaces: strict JSON loading, candidate-review binding, cancellation-
+browser surfaces: strict JSON loading, candidate-review binding, cancellation-
 safe review publication, and finite scalar status summaries.  Numerical work
 is delegated to :mod:`sers_core.potential_response`; report generation is
 performed by :mod:`sers_core.potential_response_reporting`.

@@ -83,16 +83,17 @@ integers, default 2 starting points and 1200 evaluations. They are analyst
 compute-effort settings recorded in the fitting provenance and hashed into the
 assessment digest, not scientific criteria.
 
-## Using it in marimo
+## Using it in the browser console
 
 Each no-eligible-model region card shows a **반복 피팅 · {region_id}** button
 next to the widen action, disabled while the workflow is busy or while the
-predicate fails. It dispatches `MarimoWorkflow.refit_region(region_id)` in the
+predicate fails. It dispatches `SessionWorkflow.refit_region(region_id)` in the
 background, and the status line reports `Iterative refit complete: {outcome}`.
 
 The settings form exposes the same compute-effort values as **선별 시작점 수**
-and **선별 평가 한도**, wired into `MarimoWorkflow.configure(...,
-assessment_fit_attempts=2, assessment_fit_maxfev=1200)`.
+and **선별 평가 한도**, wired into `SessionWorkflow.configure(...,
+assessment_fit_attempts=2, assessment_fit_maxfev=1200)`. The form is
+submit-gated, so those values reach the run as the analyst submitted them.
 
 There's no extra modal. Explicit confirmation remains the existing **모델 확정**
 step, and Final readiness stays false until then. Cancellation leaves the last
@@ -123,8 +124,9 @@ Outcomes are bounded and honest:
   every matrix being classified `unrecoverable`. Per-matrix histories record
   the actual rounds and termination reasons.
 
-marimo provides **반복 피팅 이력 JSON 저장**. Tk retains the same audit in its
-recovery snapshot and plan/report provenance; it does not have that download button.
+The browser console provides **반복 피팅 이력 JSON 저장**. Tk retains the same
+audit in its recovery snapshot and plan/report provenance; it does not have that
+download button.
 
 ## Digests and reuse
 

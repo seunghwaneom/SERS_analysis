@@ -31,6 +31,18 @@ class ModelSection:
         self.evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.decisions = pn.Column(sizing_mode="stretch_width", stylesheets=css)
 
+        # The recovery history as a file the analyst can keep. The desktop app
+        # holds the same audit but offers no download for it, so this is what
+        # makes retiring the notebook surface lossless.
+        self.audit_summary = pn.pane.HTML(sizing_mode="stretch_width",
+                                          stylesheets=css)
+        self.audit_download = pn.widgets.FileDownload(
+            label="반복 피팅 이력 JSON 저장",
+            filename="sers-iterative-refit-audit.json",
+            callback=self._audit_bytes,
+            disabled=True, stylesheets=css,
+        )
+
         self.accept_button = pn.widgets.Button(
             label="권장 모델 모두 수락", disabled=True, stylesheets=css,
             description="권장 모델이 있는 영역이 있어야 합니다.")
@@ -81,6 +93,31 @@ class ModelSection:
         self.accept_button.disabled = (
             workflow.busy or draft is None
             or not can_accept_recommended_decisions(draft)
+        )
+        self._render_audit(draft)
+
+    def _audit_bytes(self) -> Any:
+        import io
+
+        from ..refit_audit import build_audit, to_json_bytes
+
+        audit = build_audit(self.state.workflow.draft)
+        return io.BytesIO(to_json_bytes(audit) if audit is not None else b"{}")
+
+    def _render_audit(self, draft: Any) -> None:
+        from ..refit_audit import build_audit, summarize, to_json_bytes
+
+        audit = build_audit(draft)
+        if audit is None:
+            self.audit_summary.object = ""
+            self.audit_download.disabled = True
+            return
+        self.audit_download.disabled = bool(self.state.workflow.busy)
+        self.audit_summary.object = (
+            f'<pre class="sers-evidence">{summarize(audit)}</pre>'
+            "<details><summary>반복 피팅 전체 이력</summary>"
+            f'<pre class="sers-evidence">{to_json_bytes(audit).decode("utf-8")}</pre>'
+            "</details>"
         )
 
     def _decision_row(self, card: Any, draft: Any, can_refit: bool,
@@ -141,6 +178,8 @@ class ModelSection:
                 '<p class="sers-muted-note">모델 확정 시 선택한 모델과 명시적 '
                 '사용자 선택 기록이 저장됩니다.</p>', stylesheets=css),
             self.decisions,
+            self.audit_summary,
+            self.audit_download,
             self.accept_button,
             sizing_mode="stretch_width",
             stylesheets=css,

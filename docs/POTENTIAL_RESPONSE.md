@@ -149,7 +149,7 @@ SPOT 제외는 영향도·이전성 진단이다.
   `--potential-bootstrap-seed`, `--potential-bootstrap-model`로 요청한다. 기본 N은
   0이다. `--potential-bootstrap-shared`는 명시적 선택이며 native grid가 같은지
   검사한다. 실패 반복을 성공 분모로 바꾸거나 calibrated CI를 자동 승인하지 않는다.
-- Tk의 Potential response와 marimo의 Optional observed potential response는 같은
+- Tk의 Potential response와 브라우저 콘솔의 Optional observed potential response는 같은
   core/workflow를 사용한다. 자료·역할 검토, 실행, bootstrap, export는 별도 동작이다.
   원자료 또는 적용된 source/settings/metadata가 달라진 결과를 재사용하지 않는다.
 - 보고서는 동결된 결과에서만 만들며 다시 적합하지 않는다. JSON/CSV/HTML과 7종
@@ -180,7 +180,7 @@ optimizer+noise 수렴 수, qualified/failed 수는 서로 다른 상태 축이�
 Use the public workflow boundary for application integrations:
 `review_potential_response_records(records, window_cm1=...)`, followed by
 `run_reviewed_potential_response(records, settings, review)`. CLI, Tk and
-marimo use this same boundary. A review alone never starts fitting.
+the browser console use this same boundary. A review alone never starts fitting.
 
 Candidate discovery applies the same complete native-window admission as
 fitting. Records missing either requested boundary remain in the raw source
@@ -188,7 +188,7 @@ audit and input hash, but are excluded before shared candidate discovery.
 An empty usable cohort is an input error, not an internal discovery failure.
 
 Tk's loaded-record review resolves the current workflow selection afresh;
-running still consumes the detached, reviewed cohort. In marimo, stale
+running still consumes the detached, reviewed cohort. In the browser console, stale
 optional potential-response evidence is cleared without discarding a
 successful staged configure/discover result.
 

@@ -4,6 +4,12 @@
 
 이 문서의 모든 버전·릴리스 날짜·라이선스 사실은 **2026-09-17(UTC)** 시점에 PyPI JSON API, npm 레지스트리 JSON, GitHub API, 그리고 code.claude.com 공식 문서에서 직접 읽은 값이다. 조사 환경에서 다수의 벤더 문서 사이트(panel.holoviz.org, docs.marimo.io, plotly.com, tauri.app, ui.shadcn.com, react.dev, help.figma.com, dash.plotly.com, readthedocs.io 등)가 프록시에 의해 차단되었으므로, 그 경우 동일 문서의 GitHub 원본 파일이나 검색 결과 요약을 사용했고 본문에 그 사실을 명시했다.
 
+> **현재 상태(2026-09-18).** 이 문서가 검토 대상으로 삼은 marimo 노트북 표면은
+> 이후 [`PANEL.md`](PANEL.md)의 브라우저 콘솔로 대체되어 저장소에 더 이상
+> 존재하지 않는다. 아래 본문은 그 결정을 내리던 시점의 기록이므로 marimo를
+> 현행 표면처럼 읽지 말 것. 결정의 근거와 경과는
+> [`PANEL_MIGRATION_PLAN.md`](PANEL_MIGRATION_PLAN.md)에 있다.
+
 **표기 규칙** — (사실) 1차 출처에서 직접 확인. (추론) 확인된 사실로부터 도출한 판단. (가정) 검증하지 않은 전제. (미확인) 조사에서 확인에 실패했거나 2차 출처(검색 스니펫)뿐인 항목. 표 안에서는 `※` 뒤에 반론·검증 위험을 적었다. 라이선스 표기는 원문 그대로 보존한다(BSD-3-Clause, MIT, GPL-2.0, GPL-3.0, LGPL-3.0, Apache-2.0, PolyForm-Noncommercial-1.0.0, CeCILL-B, CC BY 4.0, CC-BY-NC-SA-4.0).
 
 ---

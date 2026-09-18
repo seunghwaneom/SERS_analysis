@@ -64,7 +64,6 @@ ignored_paths:
 - "!/scripts/"
 - "!/docs/"
 - "!/SERS data analysis local.py"
-- "!/SERS data analysis marimo.py"
 - "!/SERS data analysis panel.py"
 - "**/__pycache__/"
 - "**/fixtures/"

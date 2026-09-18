@@ -7,7 +7,7 @@ summarizes spots, and then fits peaks on the native spectra rather than on a
 resampled display grid.
 
 The same analysis core is reachable from three separate surfaces: a command-line
-entry point, a Tk desktop application, and a marimo notebook workflow. They share
+entry point, a Tk desktop application, and a Panel browser console. They share
 `sers_core` and the same scientific contracts. The opt-in potential-response
 task is a separate raw-source review/run/export path, not a staged-NIR or
 calibrated-CC alias.
@@ -63,8 +63,9 @@ the guides are the versioned source of truth for them.
 | `tests/` | Test suite and fixtures. |
 | `docs/` | Feature and tooling guides linked throughout this file. |
 | [`SERS data analysis local.py`](SERS%20data%20analysis%20local.py) | Root CLI and Tk entry point. |
-| [`SERS data analysis marimo.py`](SERS%20data%20analysis%20marimo.py) | marimo notebook workflow. |
-| [`SERS marimo.cmd`](SERS%20marimo.cmd) | Windows launcher for the marimo workflow. |
+| `sers_panel/` | Panel browser console layer. |
+| [`SERS data analysis panel.py`](SERS%20data%20analysis%20panel.py) | Panel browser console entry point. |
+| [`SERS panel.cmd`](SERS%20panel.cmd) | Windows launcher for the browser console. |
 
 Local directories such as `.omc/` and `.gitnexus/` hold workstation state,
 caches, and derived graphs. They aren't shipped documentation and aren't part of
@@ -110,23 +111,29 @@ CPA analysis is also available as a Python API call,
 `run_cpa_band_analysis(records, output_dir)`. That one is an API surface, not a
 CLI flag.
 
-## Optional: marimo notebook
+## Optional: Panel browser console
 
-marimo is optional UI tooling on top of the base requirements, and it lives in
-its own separately named environment so an existing Tk or Jupyter runtime stays
-untouched:
+The browser console is optional UI tooling on top of the base requirements, and
+it lives in its own separately named environment so an existing Tk or Jupyter
+runtime stays untouched:
 
 ```powershell
-python -m venv --system-site-packages .venv-marimo
-.\.venv-marimo\Scripts\python.exe -m pip install -r requirements-marimo.txt
-& "./SERS marimo.cmd"
+python -m venv --system-site-packages .venv-panel
+.\.venv-panel\Scripts\python.exe -m pip install -r requirements-panel-lock.txt
+& "./SERS panel.cmd"
 ```
 
-[`requirements-marimo.txt`](requirements-marimo.txt) includes
-[`requirements.txt`](requirements.txt) and adds `marimo==0.24.0`. You can drop
-`--system-site-packages` if you'd rather the environment share nothing. Setup
-details, including what the launcher opens, are in
-[`docs/MARIMO.md`](docs/MARIMO.md).
+[`requirements-panel.txt`](requirements-panel.txt) includes
+[`requirements.txt`](requirements.txt) and adds Panel and HoloViews;
+[`requirements-panel-lock.txt`](requirements-panel-lock.txt) pins those direct
+dependencies exactly. The stack installs on Python 3.11 as well as 3.12. You can
+drop `--system-site-packages` if you'd rather the environment share nothing.
+Setup details, the enabling conditions for each stage, and the design contract
+are in [`docs/PANEL.md`](docs/PANEL.md).
+
+A marimo notebook occupied this place until it was replaced by the console; the
+reasoning, including the case for removing it without a replacement, is in
+[`docs/PANEL_MIGRATION_PLAN.md`](docs/PANEL_MIGRATION_PLAN.md).
 
 ## Navigating the code
 
@@ -164,9 +171,9 @@ and evidence rather than treating them as disposable caches.
   version and license facts are a 2026-09-17 snapshot.
 - [`docs/TK_WORKFLOW_REVIEW.md`](docs/TK_WORKFLOW_REVIEW.md) - measured review of
   the Tk staged workflow: what was changed, and what still needs a decision.
-- [`docs/PANEL_MIGRATION_PLAN.md`](docs/PANEL_MIGRATION_PLAN.md) - design study
-  for replacing the marimo surface with Panel, including the counter-case for
-  removing it without a replacement. A proposal, not an adopted plan.
+- [`docs/PANEL_MIGRATION_PLAN.md`](docs/PANEL_MIGRATION_PLAN.md) - the design
+  study behind that replacement, including the counter-case for removing the
+  notebook without a replacement. Kept as the record of why, now carried out.
 - [`docs/PANEL.md`](docs/PANEL.md) - setup and design contract for the Panel
   browser console, which is currently a shell with no analysis wired to it.
 - [`GUI_TROUBLESHOOTING.md`](GUI_TROUBLESHOOTING.md) - when the desktop

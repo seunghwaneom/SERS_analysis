@@ -374,35 +374,60 @@ def test_ancillary_json_binding_rejects_same_path_byte_changes(tmp_path):
         verify_potential_response_ancillary_bindings((binding,))
 
 
-def test_notebook_uses_public_potential_controls_and_stable_producers():
-    notebook = (ROOT / "SERS data analysis marimo.py").read_text(encoding="utf-8")
-    import ast
+def test_potential_controls_survive_a_refresh_as_the_same_instances():
+    """A poll must never replace a control the analyst is part-way through.
 
-    tree = ast.parse(notebook)
-    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    names.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
-    assert "_potential_form" not in names
-    assert "_bootstrap_replicates" not in names
-    assert {
-        "potential_form",
-        "potential_bootstrap_replicates",
-        "potential_export_path",
-    } <= names
-    for cell in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
-        stores = {
-            node.id
-            for node in ast.walk(cell)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-        }
-        if stores & {"potential_bootstrap_replicates", "potential_export_path"}:
-            assert "revision" not in {arg.arg for arg in cell.args.args}
-        if "potential_export_path" in stores:
-            assert any(
-                isinstance(node, ast.Expr)
-                and isinstance(node.value, ast.Name)
-                and node.value.id == "potential_export_path"
-                for node in cell.body
-            )
+    The surface this replaces had to keep widget-producing cells out of the
+    poll path to achieve this. Here the controls are built once, so the
+    contract becomes: refreshing does not swap them, and an entered value
+    survives.
+    """
+    from sers_panel.sections.potential import PotentialResponseSection
+    from sers_panel.state import SessionState
+    from sers_core.session_workflow import SessionWorkflow
+
+    state = SessionState(SessionWorkflow())
+    try:
+        section = PotentialResponseSection(state)
+        before = (
+            section.form.widgets["source"],
+            section.replicates,
+            section.export_path,
+        )
+        section.export_path.value = "/tmp/keep-me"
+        section.replicates.value = 7
+
+        for _ in range(3):
+            state.refresh(force=True)
+
+        after = (
+            section.form.widgets["source"],
+            section.replicates,
+            section.export_path,
+        )
+        assert all(a is b for a, b in zip(before, after))
+        assert section.export_path.value == "/tmp/keep-me"
+        assert section.replicates.value == 7
+    finally:
+        state.workflow.close()
+
+
+def test_potential_controls_are_reachable_by_public_names():
+    """Controls are attributes of the section, not private locals."""
+    from sers_panel.sections.potential import PotentialResponseSection
+    from sers_panel.state import SessionState
+    from sers_core.session_workflow import SessionWorkflow
+
+    state = SessionState(SessionWorkflow())
+    try:
+        section = PotentialResponseSection(state)
+        for name in ("form", "replicates", "block_size", "seed", "model",
+                     "shared", "export_path", "review_button", "run_button",
+                     "validate_button", "export_button"):
+            assert hasattr(section, name), name
+            assert not name.startswith("_")
+    finally:
+        state.workflow.close()
 
 
 def test_session_bootstrap_validation_passes_explicit_model_to_shared_helper(

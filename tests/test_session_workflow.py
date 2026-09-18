@@ -17,62 +17,58 @@ from sers_core.types import ModelChoice
 from tests.test_explorer_staged import _candidate_set, _recommendation
 
 
-NOTEBOOK = Path(__file__).resolve().parents[1] / "SERS data analysis marimo.py"
+def test_screening_budget_defaults_are_preserved_by_the_browser_surface():
+    """The two screening-budget fields keep their documented defaults.
+
+    They are computational settings, not scientific thresholds, but they are
+    recorded in the analysis history and the assessment hash, so a surface must
+    not quietly start from different numbers.
+    """
+    from sers_panel.sections.source import SourceSection
+    from sers_panel.state import SessionState
+
+    state = SessionState(SessionWorkflow())
+    try:
+        widgets = SourceSection(state).form.widgets
+        assert widgets["assessment_fit_attempts"].value == 2
+        assert widgets["assessment_fit_maxfev"].value == 1200
+    finally:
+        state.workflow.close()
 
 
-def test_notebook_wires_iterative_refit_budget_action_and_audit_serializer():
-    tree = ast.parse(NOTEBOOK.read_text(encoding="utf-8"), filename=str(NOTEBOOK))
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
-    batch_mappings = [
-        node.args[1]
-        for node in calls
-        if isinstance(node.func, ast.Attribute)
-        and node.func.attr == "batch"
-        and len(node.args) >= 2
-        and isinstance(node.args[1], ast.Dict)
-    ]
-    fields = {
-        key.value: value
-        for mapping in batch_mappings
-        for key, value in zip(mapping.keys, mapping.values)
-        if isinstance(key, ast.Constant) and isinstance(key.value, str)
-    }
-    for key, default in (
-        ("assessment_fit_attempts", 2),
-        ("assessment_fit_maxfev", 1200),
-    ):
-        widget = fields[key]
-        assert isinstance(widget, ast.Call)
-        assert isinstance(widget.func, ast.Attribute) and widget.func.attr == "number"
-        values = {item.arg: item.value for item in widget.keywords}
-        assert isinstance(values["value"], ast.Constant)
-        assert values["value"].value == default
+def test_recovery_is_offered_before_widening_on_a_decision_row():
+    """Same-range retry comes first; widening is the later, separate offer."""
+    import inspect
 
-    configure = next(
-        node for node in calls
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "configure"
-    )
-    assert any(item.arg is None and isinstance(item.value, ast.Name)
-               and item.value.id == "settings" for item in configure.keywords)
+    from sers_panel.sections import models
 
-    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    attributes = {
-        node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
-    }
-    assert "can_iterative_refit_region" in names
-    assert "analysis_plan_to_dict" in names
-    assert "refit_region" in attributes
-    assert "download" in attributes
+    source = inspect.getsource(models.ModelSection._decision_row)
+    assert source.index("refit_region") < source.index("widen_region")
+    assert source.index("반복 피팅") < source.index("범위 확장")
 
-    refit_line = min(
-        node.lineno for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and node.attr == "refit_region"
-    )
-    widen_line = min(
-        node.lineno for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and node.attr == "widen_region"
-    )
-    assert refit_line < widen_line
+
+def test_the_refit_audit_is_downloadable_from_the_browser_surface():
+    """The one capability the desktop app lacks must survive the notebook.
+
+    docs/ITERATIVE_FIT_RECOVERY.md records that the desktop app keeps the same
+    audit but has no download for it, so this download is what makes retiring
+    the notebook lossless rather than a quiet capability loss.
+    """
+    from sers_panel.refit_audit import AUDIT_SCHEMA, build_audit
+    from sers_panel.sections.models import ModelSection
+    from sers_panel.state import SessionState
+
+    state = SessionState(SessionWorkflow())
+    try:
+        section = ModelSection(state)
+        assert section.audit_download.label == "반복 피팅 이력 JSON 저장"
+        assert section.audit_download.filename == "sers-iterative-refit-audit.json"
+        # No retry has happened, so there is nothing to offer yet.
+        assert section.audit_download.disabled is True
+        assert build_audit(None) is None
+        assert AUDIT_SCHEMA == "sers-marimo-iterative-refit-audit/v1"
+    finally:
+        state.workflow.close()
 
 
 def wait_until_idle(workflow):
