@@ -102,6 +102,33 @@ def test_component_jacobian_at_optimizer_bounds_uses_interior_derivative(family,
     np.testing.assert_allclose(jacobian, expected, rtol=5e-5, atol=3e-6)
 
 
+@pytest.mark.parametrize(
+    "sigma, eta, asymmetry",
+    ((2e-8, 0.37, -0.8), (7e-9, 1.2, 1.1)),
+)
+def test_asymmetric_jacobian_respects_local_width_and_parameter_clipping(
+    sigma, eta, asymmetry,
+):
+    # The first shape clips only its narrowed tail; the second also clips
+    # the base width, eta and asymmetry. These chain-rule branches differ.
+    x = np.asarray([-4.0, -1.7, -0.4, 0.2, 0.7, 2.0, 5.0]) * 1e-8
+    parameters = np.asarray([2.0, 0.0, sigma, eta, asymmetry])
+    family = "asymmetric_pseudo_voigt"
+    observed, jacobian = _pseudo_voigt_value_and_jacobian(
+        x, parameters, family=family,
+    )
+
+    def model(values):
+        return composite_pseudo_voigt(x, values, family=family, component_count=1)
+
+    numerical = approx_derivative(
+        model, parameters, method="3-point",
+        abs_step=np.asarray([1e-5, 1e-13, 1e-13, 1e-5, 1e-5]),
+    )
+    np.testing.assert_allclose(observed, model(parameters), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(jacobian, numerical, rtol=5e-5, atol=1e-6)
+
+
 @pytest.mark.parametrize("family", ("pseudo_voigt", "asymmetric_pseudo_voigt"))
 @pytest.mark.parametrize("count", (1, 2, 3, 5))
 def test_fitted_centers_objective_and_uncertainty_preserve_numerical_reference(family, count):

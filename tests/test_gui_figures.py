@@ -165,7 +165,7 @@ class GuiFigureLifecycleTests(unittest.TestCase):
         self.app.root = _FakeRoot()
         self.app.core = _Core()
         self.app.state = SimpleNamespace(python_figures=[], running=False, cancelling=False)
-        self.app.worker_events = queue.SimpleQueue()
+        self.app.events = queue.SimpleQueue()
         self.app.output = _Output()
         self.app.cancel_event = threading.Event()
         self.app.worker_thread = None

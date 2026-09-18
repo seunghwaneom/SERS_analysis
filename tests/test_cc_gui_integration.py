@@ -185,13 +185,14 @@ def test_unrelated_selected_peak_is_audited_without_requiring_deselection() -> N
     audit = selection.audit_payload()
     assert audit["assigned_candidate_ids"] == ["peak-1", "peak-2", "peak-3"]
     assert audit["unassigned_selected_candidate_ids"] == ["peak-4"]
-    assert "Only the three assigned roles" in audit["scope_policy"]
+    assert audit["comparison_pair_candidate_ids"] == ["peak-1", "peak-2"]
+    assert audit["center_constraint_policy"] == "disjoint"
 
 
 def test_cc_role_validation_rejects_duplicates_order_and_overlapping_center_bounds() -> None:
     draft = _selected_peak_draft()
     duplicate = _assignments() | {"upper_cc": "peak-1"}
-    with pytest.raises(ValueError, match="three distinct peaks"):
+    with pytest.raises(ValueError, match="distinct"):
         build_cc_peak_selection(draft, duplicate)
 
     reversed_roles = _assignments() | {

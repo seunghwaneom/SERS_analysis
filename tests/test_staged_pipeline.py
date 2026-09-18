@@ -1205,6 +1205,7 @@ def test_assessment_bundle_reuse_requires_exact_input_hash(
         recommendations=(recommendation,),
         final_decisions=(SimpleNamespace(region_id=region.region_id, choice=choice),),
         acquisition_profile=profile,
+        preprocessing_provenance=freeze_json_mapping({}),
     )
     assert pipeline._assessment_bundle_matches_current_inputs(
         plan, {region.region_id: inputs}, records, config

@@ -546,11 +546,11 @@ class PotentialResponseView:
             for child in tuple(self.figure_host.winfo_children()):
                 try:
                     child.destroy()
-                except Exception:
+                except self._tk.TclError:
                     continue
             try:
                 self.notebook.forget(self.figure_shell)
-            except Exception:
+            except self._tk.TclError:
                 return
 
     def _show_payload(self, payload: Mapping[str, Any]) -> None:

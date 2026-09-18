@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 import re
 from typing import Final
@@ -119,7 +120,11 @@ def parse_acquisition_settings(path: Path) -> AcquisitionSettings:
         if key == "exposure time":
             evidence.append(ConditionEvidence("exposure_time", "asc_header", line.strip(), f"{_number_text(value)} s"))
         if key in {"accumulations", "number of accumulations"}:
-            evidence.append(ConditionEvidence("accumulation_count", "asc_header", line.strip(), int(_number_text(value))))
+            number = Decimal(value) if _NUMBER_RE.fullmatch(value) else None
+            accumulation_value = (
+                int(number) if number is not None and number == number.to_integral_value() else value
+            )
+            evidence.append(ConditionEvidence("accumulation_count", "asc_header", line.strip(), accumulation_value))
         if key == "laser power":
             evidence.append(ConditionEvidence("laser_power", "asc_header", line.strip(), f"{_number_text(value)} mW"))
         if key == "objective":
@@ -143,8 +148,9 @@ def parse_acquisition_settings(path: Path) -> AcquisitionSettings:
         for field in _CORE_FIELDS
         if len({item.value for item in frozen_evidence if item.field == field}) > 1
     )
-    missing = tuple(field for field in _CORE_FIELDS if selected[field] is None)
     accumulation_value = selected["accumulation_count"]
+    selected["accumulation_count"] = accumulation_value if isinstance(accumulation_value, int) else None
+    missing = tuple(field for field in _CORE_FIELDS if selected[field] is None)
     return AcquisitionSettings(
         exposure_time=selected["exposure_time"] if isinstance(selected["exposure_time"], str) else None,
         accumulation_count=accumulation_value if isinstance(accumulation_value, int) else None,

@@ -2,6 +2,7 @@ import unittest
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 import pytest
@@ -99,6 +100,150 @@ def test_component_linearity_reports_counts_with_a_supported_trend() -> None:
     assert linearity["sample_count"] == 3
     assert linearity["distinct_voltage_level_count"] == 3
     assert linearity["r2"] == 1.0
+
+
+def test_constant_centers_do_not_report_perfect_linearity() -> None:
+    from sers_core.analysis import _center_trend_diagnostic, summarize_group
+
+    voltages = np.asarray([0.0, 1.0, 2.0])
+    centers = np.full(3, 2230.0)
+    summary = summarize_group([
+        _trend_fit_result(str(index), voltage, center)
+        for index, (voltage, center) in enumerate(zip(voltages, centers))
+    ])
+    linearity = summary["components"]["component-0-candidate-1"]["linearity"]
+    diagnostic = _center_trend_diagnostic(voltages, centers, None, None)
+    assert np.isnan(linearity["r2"])
+    assert np.isnan(diagnostic["r2"])
+    assert linearity["slope"] == pytest.approx(0.0, abs=1e-10)
+    assert linearity["rank"] == 2
+
+
+def test_linearity_exposes_numerically_rank_deficient_voltages() -> None:
+    from sers_core.analysis import summarize_group
+
+    summary = summarize_group([
+        _trend_fit_result(str(index), 1e16 + 2.0 * index, 2230.0 + index)
+        for index in range(3)
+    ])
+    linearity = summary["components"]["component-0-candidate-1"]["linearity"]
+    assert linearity["distinct_voltage_level_count"] == 3
+    assert linearity["rank"] < 2
+    assert np.isnan(linearity["slope"])
+    assert np.isnan(linearity["r2"])
+
+
+def test_weighted_linearity_needs_two_effective_voltage_levels() -> None:
+    from sers_core.analysis import _linear_fit_with_scores
+
+    scores = _linear_fit_with_scores(
+        np.asarray([0.0, 1.0, 2.0]),
+        np.asarray([2230.0, 2231.0, 2232.0]),
+        weights=np.asarray([0.0, 0.0, 1.0]),
+    )
+    assert scores["rank"] == 1
+    assert np.isnan(scores["slope"])
+    assert np.isnan(scores["r2"])
+
+
+def test_loader_potential_states_feed_only_three_applied_levels_to_regression(tmp_path: Path) -> None:
+    from sers_core.analysis import summarize_group
+    from sers_core.io import load_spectral_data
+    from sers_core.nir_publication_protocol import read_protocol_json
+    from sers_core.nir_publication_protocol_fields import mapping
+    from sers_core.pipeline import _with_staged_record_metadata
+    from sers_core.types import canonical_json_bytes
+
+    filenames = (
+        "unknown.asc",
+        "mixed OCV 0_25V.asc",
+        "sample OCV.asc",
+        "sample -1V.asc",
+        "sample 0V.asc",
+        "sample +1V.asc",
+    )
+    for filename in filenames:
+        _ = (tmp_path / filename).write_text("2200 1\n2201 2\n", encoding="utf-8")
+    records = load_spectral_data(str(tmp_path)).require_complete().records
+    fits = [
+        _with_staged_record_metadata(
+            _trend_fit_result(record.filepath, record.voltage, 2230.0 + record.voltage),
+            record,
+        )
+        for record in records
+    ]
+
+    summary_path = tmp_path / "summary.json"
+    _ = summary_path.write_bytes(canonical_json_bytes(summarize_group(fits)))
+    summary, _ = read_protocol_json(summary_path, "summary")
+    components = mapping(summary["components"], "summary.components")
+    component = mapping(components["component-0-candidate-1"], "summary.component")
+    linearity = mapping(component["linearity"], "summary.linearity")
+
+    assert linearity["sample_count"] == 3
+    assert linearity["distinct_voltage_level_count"] == 3
+    assert linearity["r2"] == 1.0
+    assert {
+        Path(fit.filepath).name: (fit.voltage_label, fit.is_voltage_applied)
+        for fit in fits
+    } == {
+        "unknown.asc": ("unknown", False),
+        "mixed OCV 0_25V.asc": ("ambiguous", False),
+        "sample OCV.asc": ("OCV", False),
+        "sample -1V.asc": ("-1.00V", True),
+        "sample 0V.asc": ("0.00V", True),
+        "sample +1V.asc": ("1.00V", True),
+    }
+
+
+def test_staged_plan_consumer_refuses_every_changed_loader_identity(tmp_path: Path) -> None:
+    from copy import deepcopy
+    from sers_core.candidate_discovery import record_content_digests
+    from sers_core.config import build_analysis_plan_draft, built_in_acquisition_profile
+    from sers_core.io import load_spectral_data
+    from sers_core.pipeline import _validate_staged_record_identity
+    from sers_core.types import CandidateSet
+
+    profile = built_in_acquisition_profile()
+    cases = (
+        ("tokenless.asc", (0.0, 0, "none", "OCV", False), True),
+        ("mixed OCV 0_10V.asc", (0.0, 0, "ocv", "OCV", False), True),
+        ("different 0_10V 0_20V.asc", (0.1, 0, "applied", "0.10V", True), True),
+        ("suffix -0_10V1 -0_10V2.asc", (-0.1, 1, "applied", "-0.10V", True), True),
+        ("repeat -0_10V2 -0.10V2.asc", (-0.1, 2, "applied", "-0.10V", True), False),
+    )
+    for filename, _, _ in cases:
+        _ = (tmp_path / filename).write_text("2200 1\n2201 2\n", encoding="utf-8")
+    records = {Path(record.filepath).name: record for record in load_spectral_data(str(tmp_path)).records}
+
+    for filename, baseline, stale in cases:
+        current = records[filename]
+        value, suffix, kind, label, applied = baseline
+        old_metadata = deepcopy(current.metadata)
+        old_metadata.update(
+            voltage_kind=kind,
+            voltage_label=label,
+            voltage_type="V" if applied else "OCV",
+            is_voltage_applied=applied,
+        )
+        old_metadata.pop("potential_tokens")
+        old = replace(current, voltage=value, suffix=suffix, metadata=old_metadata)
+        plan = build_analysis_plan_draft(
+            lifecycle="discovered",
+            acquisition_profile=profile,
+            candidates=CandidateSet(
+                search_range_cm1=profile.region_search.search_range_cm1,
+                candidates=(),
+                config=profile.discovery,
+                record_ids=(current.filepath,),
+                record_digests=record_content_digests([old]),
+            ),
+        )
+        if stale:
+            with pytest.raises(ValueError, match="candidate evidence"):
+                _validate_staged_record_identity([current], plan)
+        else:
+            _validate_staged_record_identity([current], plan)
 
 
 _SLOPE_MATRIX_ID = "a" * 64
@@ -1184,7 +1329,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
         self.assertEqual(fallback.candidate_ids, ())
         self.assertEqual(
             fallback.bounds_cm1,
-            profile.region_search.fallback_region_cm1,
+            (2200.0, 2280.0),
         )
         self.assertEqual(result.region_results, ())
 

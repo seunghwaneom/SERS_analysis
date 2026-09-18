@@ -15,6 +15,8 @@ __pycache__/
 /.omc/
 /.omo/
 /.omx/
+/.hermes/
+/.playwright-mcp/
 /AGENTS.md
 /CLAUDE.md
 /.debug-journal*
@@ -26,6 +28,8 @@ __pycache__/
 /output/
 /runs/
 /final-gates/
+/reports/
+/graphify-out/
 /20260908/
 /config/workspace_states/
 /diagnostic-*.png
@@ -37,6 +41,8 @@ __pycache__/
 *.orig
 *.bak
 *.bak-*
+*.py.lock/
+~$*
 /tmp_bak_cells/
 /sers_core/*.lock*
 /nul

@@ -47,6 +47,9 @@ from .types import (
     ResolvedAnalysisPlan,
     SelectedRegion,
     freeze_json_mapping,
+    _canonical_json_value,
+    _FrozenJsonArray,
+    _is_frozen_json_mapping,
 )
 
 from .visuals import DEFAULT_PRESET, DEFAULT_THEME, normalize_preset, normalize_theme
@@ -353,8 +356,10 @@ def _staged_plain(value: object) -> object:
             for item in value.__dataclass_fields__.values()
             if item.name != "candidate_filter_cm1" or getattr(value, item.name) is not None
         }
+    if _is_frozen_json_mapping(value) or isinstance(value, _FrozenJsonArray):
+        return _canonical_json_value(value)
     if isinstance(value, tuple):
-        if type(value).__name__ == "_FrozenJsonObject" or (
+        if (
             bool(value)
             and all(
                 isinstance(item, tuple)

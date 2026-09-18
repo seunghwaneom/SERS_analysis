@@ -71,21 +71,19 @@ def observed_pseudo_voigt_unit_area(
 
     delta = x_values - center
 
-    def branch(width: float) -> tuple[np.ndarray, float]:
+    def branch(width: float) -> np.ndarray:
         sigma = width / (2.0 * np.sqrt(2.0 * np.log(2.0)))
         gamma = width / 2.0
         gaussian_unit = np.exp(-0.5 * (delta / sigma) ** 2) / (
             sigma * np.sqrt(2.0 * np.pi)
         )
         lorentzian_unit = gamma / (np.pi * (delta**2 + gamma**2))
-        value = (1.0 - eta_value) * gaussian_unit + eta_value * lorentzian_unit
-        apex = (1.0 - eta_value) / (sigma * np.sqrt(2.0 * np.pi)) + eta_value / (np.pi * gamma)
-        return value, apex
+        return (1.0 - eta_value) * gaussian_unit + eta_value * lorentzian_unit
 
     if left == right:
-        return branch(left)[0]
-    left_values, left_apex = branch(left)
-    right_values, right_apex = branch(right)
+        return branch(left)
+    left_values = branch(left)
+    right_values = branch(right)
     # The left and right half-integrals are respectively ΓL/(ΓL+ΓR) and
     # ΓR/(ΓL+ΓR).  Multiplying each unit half-profile by 2Γside/sum makes the
     # apex continuous while preserving full area exactly. The resulting

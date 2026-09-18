@@ -457,10 +457,6 @@ def _run_case_cohort(
                                 for item in region_result.recommendation.assessments
                                 if item.choice == region_result.final_decision.choice
                             )
-                            candidate_by_id = {
-                                item.candidate_id: item
-                                for item in final.plan.candidates.candidates
-                            }
                             support_observation = build_general_sers_support_observation(
                                 fit,
                                 quantities,
@@ -1670,8 +1666,6 @@ def run_general_sers_validation(output: str | Path) -> JsonObject:
         holdout_by_id = {
             cast(str, row["case_id"]): row for row in holdout_rows
         }
-        holdout_control = holdout_by_id["holdout-estimator-control"]
-        holdout_realistic = holdout_by_id["holdout-realistic-core"]
         holdout_null = holdout_by_id["holdout-flat-null"]
         holdout_pass = (
             all(

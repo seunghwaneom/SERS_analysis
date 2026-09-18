@@ -182,7 +182,7 @@ def _validate_hash_bindings(payload: Mapping[str, Any]) -> None:
             "Potential-response payload requires settings."
         )
     try:
-        settings = PotentialResponseSettings.from_dict(settings_payload)
+        PotentialResponseSettings.from_dict(settings_payload)
     except (TypeError, ValueError, KeyError, OverflowError) as error:
         raise PotentialResponseReportError(
             f"Potential-response settings do not match PotentialResponseSettings schema: {error}"

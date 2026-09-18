@@ -202,7 +202,7 @@ class PublicationReviewWorker:
                 PublicationRenderReady(generation, selected, tuple(previews)),
             ):
                 built = ()
-        except Exception as error:  # noqa: BROAD_EXCEPT_OK - worker boundary reports to Tk
+        except Exception as error:  # Worker boundary reports failures to Tk.
             self._publish(
                 generation,
                 PublicationReviewFailure(generation, "render", str(error)),
@@ -221,7 +221,7 @@ class PublicationReviewWorker:
         try:
             manifest = plotting.export_nir_publication_figures(assets, destination)
             self._publish(generation, PublicationExportReady(generation, manifest))
-        except Exception as error:  # noqa: BROAD_EXCEPT_OK - worker boundary reports to Tk
+        except Exception as error:  # Worker boundary reports failures to Tk.
             self._publish(
                 generation,
                 PublicationReviewFailure(generation, "export", str(error)),
@@ -241,7 +241,7 @@ class PublicationReviewWorker:
                 generation,
                 PublicationBatchExportReady(generation, result),
             )
-        except Exception as error:  # noqa: BROAD_EXCEPT_OK - worker boundary reports to Tk
+        except Exception as error:  # Worker boundary reports failures to Tk.
             self._publish(
                 generation,
                 PublicationReviewFailure(generation, "batch_export", str(error)),

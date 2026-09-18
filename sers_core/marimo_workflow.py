@@ -18,7 +18,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 from .config import AnalysisConfig, build_analysis_plan_draft, built_in_acquisition_profile, derive_acquisition_profile
 from .explorer_redesign import StagedExplorerController, _analysis_config
 from .fit_window_review import padded_peak_region
-from .io import AdmissionEntry, AdmissionResult, InputAdmissionError, load_spectral_data, load_spectral_record
+from .io import AdmissionEntry, AdmissionResult, InputAdmissionError, load_spectral_data, load_spectral_record, partial_parse_warnings
 from .pipeline import run_analysis_on_records
 from .potential_response_types import PotentialResponseResult, PotentialResponseSettings
 from .potential_response_workflow import (
@@ -29,10 +29,12 @@ from .potential_response_workflow import (
     review_potential_response_records,
     run_reviewed_potential_response,
     validate_potential_response_result,
+    validate_potential_response_settings,
     verify_potential_response_ancillary_bindings,
     verify_potential_response_source_current,
 )
-from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SpectralRecord, freeze_json_mapping
+from .spot_summary import summary_cohort_id
+from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SpectralRecord, canonical_sha256, freeze_json_mapping
 
 
 @dataclass
@@ -41,6 +43,8 @@ class _WorkflowState:
     controller: StagedExplorerController | None = None
     config: AnalysisConfig | None = None
     records: list[SpectralRecord] = field(default_factory=list)
+    native_admission: AdmissionResult | None = None
+    native_cohort_id: str | None = None
     full_candidates: CandidateSet | None = None
     warnings: tuple[str, ...] = ()
     result: AnalysisResult | None = None
@@ -52,12 +56,15 @@ class _WorkflowState:
     potential_metadata: dict[str, Any] = field(default_factory=dict)
     potential_ancillary_bindings: tuple[PotentialJSONFileBinding, ...] = ()
     potential_window_cm1: tuple[float, float] = (1700.0, 2400.0)
+    potential_intake_records: tuple[SpectralRecord, ...] = ()
+    potential_experiment_id: str | None = None
     potential_records: tuple[SpectralRecord, ...] = ()
     potential_review: dict[str, Any] | None = None
     potential_settings: PotentialResponseSettings | None = None
     potential_result: PotentialResponseResult | None = None
     potential_last_export: Path | None = None
     potential_warnings: tuple[str, ...] = ()
+    potential_approval_identity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +118,21 @@ class MarimoWorkflow:
         return self._state.records
 
     @property
+    def native_admission(self) -> AdmissionResult | None:
+        return self._state.native_admission
+
+    @property
+    def native_cohort_id(self) -> str | None:
+        return self._state.native_cohort_id
+
+    @property
+    def native_cohorts(self) -> tuple[str, ...]:
+        admission = self._state.native_admission
+        if admission is None:
+            return ()
+        return tuple(sorted({summary_cohort_id(record) for record in admission.records}))
+
+    @property
     def warnings(self):
         return self._state.warnings
 
@@ -149,6 +171,17 @@ class MarimoWorkflow:
         return self._state.potential_records
 
     @property
+    def potential_experiment_id(self) -> str | None:
+        return self._state.potential_experiment_id
+
+    @property
+    def potential_experiments(self) -> tuple[str, ...]:
+        return tuple(sorted({
+            summary_cohort_id(record)
+            for record in self._state.potential_intake_records
+        }))
+
+    @property
     def potential_review(self) -> Mapping[str, Any] | None:
         return self._state.potential_review
 
@@ -172,6 +205,27 @@ class MarimoWorkflow:
     def potential_form_blocked(self) -> bool:
         """Whether a form submission was rejected while a worker was busy."""
         return self._potential_form_blocked
+
+    @property
+    def potential_approved(self) -> bool:
+        identity = self._potential_approval_identity()
+        return identity is not None and identity == self._state.potential_approval_identity
+
+    def _potential_approval_identity(self) -> str | None:
+        state = self._state
+        if (not state.potential_records or state.potential_review is None
+                or state.potential_settings is None):
+            return None
+        return canonical_sha256({
+            "source": state.potential_source,
+            "experiment_id": state.potential_experiment_id,
+            "metadata": state.potential_metadata,
+            "review": state.potential_review,
+            "settings_sha256": state.potential_settings.settings_hash,
+            "ancillary_bindings": [
+                binding.to_dict() for binding in state.potential_ancillary_bindings
+            ],
+        })
 
     def _guard(self) -> None:
         if self._closed:
@@ -272,6 +326,8 @@ class MarimoWorkflow:
             potential_metadata=deepcopy(prior.potential_metadata),
             potential_ancillary_bindings=tuple(prior.potential_ancillary_bindings),
             potential_window_cm1=prior.potential_window_cm1,
+            potential_intake_records=tuple(prior.potential_intake_records),
+            potential_experiment_id=prior.potential_experiment_id,
             potential_records=tuple(prior.potential_records),
             potential_review=(
                 None if prior.potential_review is None else deepcopy(prior.potential_review)
@@ -280,6 +336,7 @@ class MarimoWorkflow:
             potential_result=prior.potential_result,
             potential_last_export=prior.potential_last_export,
             potential_warnings=prior.potential_warnings,
+            potential_approval_identity=prior.potential_approval_identity,
         )
         state.config = _analysis_config(state.source, profile, source_kind="ui_override",
                                         provenance=controller.draft.preprocessing_provenance)
@@ -304,21 +361,27 @@ class MarimoWorkflow:
     def _invalidate_potential_evidence(self) -> None:
         if hasattr(self._local, "state"):
             self._local.potential_evidence_invalidated = True
+        self._state.potential_intake_records = ()
+        self._state.potential_experiment_id = None
         self._state.potential_records = ()
         self._state.potential_review = None
         self._state.potential_result = None
         self._state.potential_last_export = None
         self._state.potential_warnings = ()
+        self._state.potential_approval_identity = None
 
     @staticmethod
     def _without_potential_evidence(state: _WorkflowState) -> _WorkflowState:
         return replace(
             state,
+            potential_intake_records=(),
+            potential_experiment_id=None,
             potential_records=(),
             potential_review=None,
             potential_result=None,
             potential_last_export=None,
             potential_warnings=(),
+            potential_approval_identity=None,
         )
 
     def configure_potential_response(
@@ -372,12 +435,15 @@ class MarimoWorkflow:
             potential_metadata=dict(metadata),
             potential_ancillary_bindings=bindings,
             potential_window_cm1=potential_window,
+            potential_intake_records=(),
+            potential_experiment_id=None,
             potential_records=(),
             potential_review=None,
             potential_settings=potential_settings,
             potential_result=None,
             potential_last_export=None,
             potential_warnings=(),
+            potential_approval_identity=None,
         )
         if hasattr(self._local, "state"):
             self._local.state = state
@@ -386,6 +452,73 @@ class MarimoWorkflow:
         if not hasattr(self._local, "state"):
             self._potential_form_blocked = False
         self._changed("Potential-response source configured; review candidates next.")
+
+    def load_potential_response_records(self) -> tuple[SpectralRecord, ...]:
+        """Load all task-local raw records without candidate discovery."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        if not self._state.potential_source:
+            raise ValueError("Configure a potential-response source before loading records.")
+        self._check_cancel()
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+            from .potential_response_inputs import (
+                load_potential_response_records as load_records,
+            )
+
+            records = load_records(
+                self._state.potential_source,
+                dict(self._state.potential_metadata),
+                cancel_check=self._check_cancel,
+            )
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except (OSError, InputAdmissionError, ValueError):
+            self._invalidate_potential_evidence()
+            raise
+        self._state.potential_intake_records = tuple(records)
+        self._state.potential_experiment_id = None
+        self._state.potential_records = ()
+        self._state.potential_review = None
+        self._state.potential_result = None
+        self._state.potential_last_export = None
+        self._state.potential_warnings = ()
+        self._state.potential_approval_identity = None
+        self._changed(f"Loaded {len(records)} potential-response native spectra; select an experiment.")
+        return self._state.potential_intake_records
+
+    def select_potential_response_experiment(
+        self, experiment_id: str,
+    ) -> tuple[SpectralRecord, ...]:
+        """Select one navigational experiment from retained task-local intake."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        if not self._state.potential_intake_records:
+            raise ValueError("Load potential-response records before selecting an experiment.")
+        available = self.potential_experiments
+        selected_id = experiment_id
+        if not selected_id and len(available) == 1:
+            selected_id = available[0]
+        if selected_id not in available:
+            raise ValueError("Select one available potential-response experiment explicitly.")
+        selected = tuple(
+            record for record in self._state.potential_intake_records
+            if summary_cohort_id(record) == selected_id
+        )
+        self._state.potential_experiment_id = selected_id
+        self._state.potential_records = selected
+        self._state.potential_review = None
+        self._state.potential_result = None
+        self._state.potential_last_export = None
+        self._state.potential_warnings = ()
+        self._state.potential_approval_identity = None
+        self._changed(f"Selected {len(selected)} potential-response spectra.")
+        return selected
 
     def review_potential_response(
         self,
@@ -397,7 +530,12 @@ class MarimoWorkflow:
         self._mark_worker_task("potential_response")
         if not self._state.potential_source:
             raise ValueError("Configure a potential-response source before review.")
-        self._check_cancel()
+        if not self._state.potential_intake_records:
+            self.load_potential_response_records()
+        if self._state.potential_experiment_id is None:
+            self.select_potential_response_experiment("")
+        records = self._state.potential_records
+        settings = self._state.potential_settings
         try:
             verify_potential_response_ancillary_bindings(
                 self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
@@ -407,14 +545,6 @@ class MarimoWorkflow:
         except ValueError:
             self._invalidate_potential_evidence()
             raise
-        from .potential_response_inputs import load_potential_response_records
-
-        records = load_potential_response_records(
-            self._state.potential_source,
-            dict(self._state.potential_metadata),
-            cancel_check=self._check_cancel,
-        )
-        settings = self._state.potential_settings
         selected_window = (
             tuple(float(value) for value in settings.window_cm1)
             if settings is not None
@@ -450,11 +580,80 @@ class MarimoWorkflow:
         self._state.potential_warnings = warnings
         self._state.potential_result = None
         self._state.potential_last_export = None
+        self._state.potential_approval_identity = None
         self._changed(
             f"Potential-response review complete; {len(records)} native spectra and "
             f"{len(review.get('candidate_set', {}).get('candidates', ())) if isinstance(review.get('candidate_set'), Mapping) else 0} candidates reviewed."
         )
         return self._state.potential_review
+
+    def apply_reviewed_potential_response_settings(
+        self,
+        settings: PotentialResponseSettings | Mapping[str, Any],
+    ) -> PotentialResponseSettings:
+        """Validate and bind guided settings to the current candidate review."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        if not self._state.potential_records or self._state.potential_review is None:
+            raise ValueError("Review potential-response candidates before applying settings.")
+        if isinstance(settings, PotentialResponseSettings):
+            candidate = settings
+        elif isinstance(settings, Mapping):
+            candidate = PotentialResponseSettings.from_dict(settings)
+        else:
+            raise TypeError("Reviewed settings must be PotentialResponseSettings or a mapping.")
+        review_hash = self._state.potential_review.get("input_sha256")
+        if not isinstance(review_hash, str) or len(review_hash) != 64:
+            raise ValueError("Potential-response review is missing a valid input hash.")
+        if candidate.review_input_sha256 is None:
+            payload = candidate.to_dict()
+            payload["review_input_sha256"] = review_hash
+            candidate = PotentialResponseSettings.from_dict(payload)
+        elif candidate.review_input_sha256 != review_hash:
+            raise ValueError("Settings review_input_sha256 does not match the current source review.")
+        validate_potential_response_settings(candidate, self._state.potential_review)
+        current = self._state.potential_settings
+        if current is not None and current.to_dict() == candidate.to_dict():
+            return current
+        self._state.potential_settings = candidate
+        self._state.potential_result = None
+        self._state.potential_last_export = None
+        self._state.potential_approval_identity = None
+        self._changed("Reviewed potential-response settings applied; approval is required.")
+        return candidate
+
+    def approve_potential_response(self) -> None:
+        """Approve the current source, review, settings, metadata, and file identities."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        identity = self._potential_approval_identity()
+        if identity is None or self._state.potential_review is None or self._state.potential_settings is None:
+            raise ValueError("Apply reviewed potential-response settings before approval.")
+        validate_potential_response_settings(
+            self._state.potential_settings, self._state.potential_review
+        )
+        try:
+            verify_potential_response_ancillary_bindings(
+                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
+            )
+            verify_potential_response_source_current(
+                self._state.potential_review, cancel_check=self._check_cancel,
+            )
+        except CancelledError:
+            raise
+        except (OSError, ValueError):
+            self._invalidate_potential_evidence()
+            raise
+        self._state.potential_approval_identity = identity
+        self._changed("Current potential-response inputs approved.")
+
+    def run_approved_potential_response(self) -> PotentialResponseResult:
+        """Run through the existing direct API only while current approval holds."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        if not self.potential_approved:
+            raise ValueError("Approve the current potential-response inputs before running.")
+        return self.run_potential_response()
 
     def run_potential_response(self) -> PotentialResponseResult:
         """Fit reviewed native records only after explicit bands and hash confirmation."""
@@ -654,7 +853,8 @@ class MarimoWorkflow:
             preprocessing_provenance=provenance,
         )
 
-    def discover(self):
+    def load_native_records(self) -> AdmissionResult:
+        """Load a complete native admission ledger without candidate discovery."""
         controller = self._require_controller()
         self._check_cancel()
         if Path(self._state.source).is_file():
@@ -663,12 +863,66 @@ class MarimoWorkflow:
             entry = AdmissionEntry(self._state.source, record=record)
             admission = AdmissionResult((self._state.source,), (entry,), ())
         else:
-            admission = load_spectral_data(self._state.source, cancel_check=self._check_cancel)
-        warnings = tuple(f"{item.filepath}: {item.reason}" for item in admission.skipped)
-        if warnings:
-            raise InputAdmissionError("Some ASC files could not be admitted:\n" + "\n".join(warnings))
+            admission = load_spectral_data(
+                self._state.source, cancel_check=self._check_cancel
+            )
+        controller.invalidate_for_source_change((self._state.source,))
+        self._state.native_admission = admission
+        self._state.native_cohort_id = None
+        self._state.records = []
+        self._state.full_candidates = None
+        self._state.warnings = tuple(
+            f"{item.filepath}: {item.reason}" for item in admission.skipped
+        )
+        self._invalidate_result()
+        self._changed(f"Loaded admission ledger for {len(admission.discovered)} native files.")
+        return admission
+
+    def select_native_cohort(self, cohort_id: str) -> tuple[SpectralRecord, ...]:
+        """Select one summary cohort from the retained native admission ledger."""
+        controller = self._require_controller()
+        admission = self._state.native_admission
+        if admission is None:
+            raise ValueError("Load native records before selecting a cohort.")
         admission.require_complete()
-        self._state.records = list(admission.records)
+        available = self.native_cohorts
+        selected_id = cohort_id
+        if not selected_id and len(available) == 1:
+            selected_id = available[0]
+        if selected_id not in available:
+            raise ValueError("Select one available native cohort explicitly.")
+        selected = tuple(
+            record for record in admission.records
+            if summary_cohort_id(record) == selected_id
+        )
+        controller.invalidate_for_source_change((self._state.source,))
+        self._state.native_cohort_id = selected_id
+        self._state.records = list(selected)
+        self._state.full_candidates = None
+        self._state.warnings = partial_parse_warnings(selected)
+        self._invalidate_result()
+        self._changed(f"Selected {len(selected)} native spectra from one cohort.")
+        return selected
+
+    def discover(self):
+        controller = self._require_controller()
+        self._check_cancel()
+        if self._state.native_admission is None:
+            self.load_native_records()
+        admission = self._state.native_admission
+        if admission is None:
+            raise RuntimeError("Native admission was not retained.")
+        skipped = tuple(
+            f"{item.filepath}: {item.reason}" for item in admission.skipped
+        )
+        if skipped:
+            raise InputAdmissionError(
+                "Some ASC files could not be admitted:\n" + "\n".join(skipped)
+            )
+        if self._state.native_cohort_id is None:
+            self.select_native_cohort("")
+        admission.require_complete()
+        warnings = partial_parse_warnings(self._state.records)
         controller.preview((self._state.source,))
         self._state.warnings = warnings + controller.draft.candidates.warnings
         self._state.result = None

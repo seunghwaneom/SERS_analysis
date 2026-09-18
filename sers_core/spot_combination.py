@@ -70,6 +70,18 @@ def spot_record_id(record: SpectralRecord) -> str:
     return parent + "::" + unicodedata.normalize("NFC", name)
 
 
+def spot_cohort_id(record: SpectralRecord) -> str:
+    """Group sibling SPOT folders without changing persisted spot identities.
+
+    This is a navigation boundary; acquisition metadata and condition coverage
+    are checked separately before any spectra can be combined.
+    """
+    parent = Path(record.filepath).resolve().parent
+    if re.fullmatch(r"spot[\s_-]*[a-z0-9]+", parent.name, flags=re.IGNORECASE):
+        parent = parent.parent
+    return parent.as_posix().casefold()
+
+
 def _condition(record: SpectralRecord) -> tuple[str, bool, float]:
     applied = record.metadata.get("is_voltage_applied", True)
     kind = record.metadata.get("voltage_kind", "applied" if applied else "none")
@@ -87,7 +99,7 @@ def combine_spot_records(records: Sequence[SpectralRecord], spot_ids: Collection
     if not selected or len(selected) != len(spot_ids) or set(selected) - catalogue:
         raise ValueError(f"Empty, duplicate or unknown spot selection: {selected}")
     members = sorted((r for r in records if spot_record_id(r) in selected), key=lambda r: (spot_record_id(r), r.filepath))
-    if len({Path(r.filepath).resolve().parent.as_posix().casefold() for r in members}) != 1:
+    if len({spot_cohort_id(r) for r in members}) != 1:
         raise ValueError(f"Mixed canonical parents: {selected}")
     if len({Path(r.filepath).resolve().as_posix().casefold() for r in members}) != len(members):
         raise ValueError(f"Duplicate physical source paths: {selected}")
@@ -97,6 +109,8 @@ def combine_spot_records(records: Sequence[SpectralRecord], spot_ids: Collection
             raise ValueError(f"Conflicting acquisition metadata: {key}")
     groups: dict[tuple[str, bool, float], dict[str, SpectralRecord]] = {}
     for record in members:
+        if record.metadata.get("voltage_label") == "ambiguous":
+            raise ValueError(f"Ambiguous potential: {record.filepath}")
         if "spot_combination" in record.metadata:
             raise ValueError(f"Nested synthetic input: {record.filepath}")
         group = groups.setdefault(_condition(record), {})
@@ -152,7 +166,14 @@ def combine_spot_records(records: Sequence[SpectralRecord], spot_ids: Collection
                       "grid_sha256": sha256(grid.astype("<f8").tobytes()).hexdigest(),
                       "output_sha256": sha256(combined.astype("<f8").tobytes()).hexdigest()}
         metadata = {key: deepcopy(sources[0].metadata[key]) for key in shared if key in sources[0].metadata}
-        metadata.update(voltage_kind=condition[0], is_voltage_applied=condition[1], spot_combination=provenance)
+        voltage_label = f"{condition[2]:.2f}V" if condition[1] else ("OCV" if condition[0] == "ocv" else "unknown")
+        metadata.update(
+            voltage_kind=condition[0],
+            voltage_label=voltage_label,
+            voltage_type="V" if condition[1] else voltage_label,
+            is_voltage_applied=condition[1],
+            spot_combination=provenance,
+        )
         path = Path(sources[0].filepath).resolve().parent / ("__combined_" + canonical_sha256(provenance) + ".asc")
         results.append(SpectralRecord(str(path), None, condition[2], 0, name, name, grid, combined, metadata))
     return tuple(results)

@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import time
+import traceback
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -15,20 +16,19 @@ from typing import Any, Callable, Mapping, Sequence
 
 import matplotlib
 import numpy as np
-from sers_core.run_spec import normalize_analysis_modality
-from sers_core.types import CancelCheck
+from sers_core.run_spec import NIRRunSpec, RunSpec, normalize_analysis_modality
+from sers_core.types import AnalysisPlanDraft, CancelCheck, ResolvedAnalysisPlan
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_ROOT = Path(
-    os.environ.get("SERS_DATA_ROOT", "G:/\ub0b4 \ub4dc\ub77c\uc774\ube0c/KAIST/_CCM/SERS/NIR")
+    os.environ.get("SERS_DATA_ROOT", str(Path.cwd()))
 )
 DEFAULT_NIR_DATA_ROOT = DEFAULT_DATA_ROOT
 DEFAULT_UVVIS_DATA_ROOT = Path(
     os.environ.get("SERS_UVVIS_DATA_ROOT", str(DEFAULT_NIR_DATA_ROOT.parent / "UV Vis"))
 )
 UVVIS_FILE_EXTENSIONS = (".asc", ".csv", ".tsv", ".txt")
-GUI_INITIAL_TASK = "peak"
 @dataclass(frozen=True, slots=True)
 class NIRSpeedProfile:
     fit_attempts: int
@@ -398,11 +398,12 @@ def _profile_from_staged_json(value: object):
 def _load_staged_acquisition_profile(source: str):
     from sers_core.config import (
         BUILT_IN_ACQUISITION_PROFILE_ID,
+        STABLE_ACQUISITION_PROFILE_ID,
         built_in_acquisition_profile,
     )
 
     source_text = str(source).strip()
-    if source_text == BUILT_IN_ACQUISITION_PROFILE_ID:
+    if source_text in {BUILT_IN_ACQUISITION_PROFILE_ID, STABLE_ACQUISITION_PROFILE_ID}:
         return built_in_acquisition_profile(source_text), "built_in"
     path = Path(source_text).expanduser()
     if not path.is_file():
@@ -425,7 +426,7 @@ def _load_staged_acquisition_profile(source: str):
             path.read_text(encoding="utf-8"),
             object_pairs_hook=reject_duplicate_keys,
         )
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise CLIUsageError(
             f"Could not read acquisition profile JSON {path}: {exc}"
         ) from exc
@@ -478,7 +479,8 @@ def _staged_arpls_baseline(template, max_iter: int):
     parameters = _thaw_staged_json(active.parameters)
     if not isinstance(parameters, dict):
         raise CLIUsageError("arPLS baseline parameters are invalid.")
-    parameters["max_iter"] = int(max_iter)
+    if "stability_comparison_max_iter" not in parameters:
+        parameters["max_iter"] = int(max_iter)
     return BaselineSpec(
         method="arpls",
         parameters=freeze_json_mapping(parameters),
@@ -562,6 +564,11 @@ def _resolve_new_staged_profile(args: argparse.Namespace):
     )
 
     search_overrides = {
+        "candidate_filter_cm1": (
+            None
+            if args.search_range is None
+            else tuple(float(item) for item in args.search_range)
+        ),
         "search_range_cm1": (
             None
             if args.search_range is None
@@ -758,12 +765,14 @@ def _build_staged_spec(
         raise CLIUsageError(str(exc)) from exc
 
 
-def _staged_provenance_for_spec(spec) -> dict[str, object]:
+def _staged_provenance_for_spec(spec: RunSpec) -> dict[str, object]:
     from sers_core.pipeline import _staged_preprocessing_provenance
     from sers_core.run_spec import nir_run_spec_to_analysis_config
 
+    if not isinstance(spec, NIRRunSpec):
+        raise CLIUsageError("Staged preprocessing requires NIR/SERS input.")
     return {
-        **_staged_preprocessing_provenance(nir_run_spec_to_analysis_config(spec)),
+        **_staged_preprocessing_provenance(nir_run_spec_to_analysis_config(spec, base_dir=spec.source_paths[0])),
         "speed_profile": spec.speed_profile,
         "refinement_iterations": spec.refinement_iterations,
     }
@@ -1004,7 +1013,7 @@ def load_records_from_dirs(
     *,
     cancel_check: CancelCheck | None = None,
 ) -> tuple[list[Any], dict[str, int]]:
-    from sers_core.io import InputAdmissionError, NoReadableSpectraError, load_spectral_data
+    from sers_core.io import InputAdmissionError, NoReadableSpectraError, load_spectral_data, partial_parse_warnings
 
     if cancel_check is not None:
         cancel_check()
@@ -1053,6 +1062,8 @@ def load_records_from_dirs(
     )
     if cancel_check is not None:
         cancel_check()
+    for warning in partial_parse_warnings(records):
+        print(warning)
     return records, counts
 
 
@@ -1254,6 +1265,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frozen-protocol", default=None, metavar="JSON")
     parser.add_argument("--discover-only", action="store_true")
     parser.add_argument(
+        "--decide", nargs=3, action="append", default=None,
+        metavar=("REGION_ID", "FAMILY", "COMPONENT_COUNT"),
+        help="Select an eligible model from a saved assessment; repeat per region.",
+    )
+    parser.add_argument("--decision-reason", default=None, metavar="TEXT")
+    parser.add_argument("--decided-by", default=None, metavar="NAME")
+    parser.add_argument(
         "--region",
         nargs=2,
         type=float,
@@ -1272,6 +1290,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         metavar=("START_CM1", "END_CM1"),
         default=None,
+        help="Keep candidate centers in this interval after full-range discovery; does not crop spectra.",
     )
     parser.add_argument(
         "--fallback-region",
@@ -1362,6 +1381,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--save-diagnostics", default=None)
     parser.add_argument("--matplotlib-backend", default=None)
     parser.add_argument("--gui", action="store_true")
+    parser.add_argument(
+        "--debug", action="store_true",
+        help="Show a traceback for unexpected runtime failures.",
+    )
     return parser
 
 
@@ -1380,8 +1403,8 @@ def run_uvvis_from_args(
     data_root = Path(args.data_root).expanduser().resolve()
     analysis_paths = resolve_analysis_paths(args, data_root)
     wavelength_range = tuple(float(value) for value in args.uvvis_wavelength_range)
-    if wavelength_range[0] >= wavelength_range[1]:
-        raise ValueError("UV/Vis wavelength range must be (start, end) with start < end.")
+    if not all(np.isfinite(value) for value in wavelength_range) or wavelength_range[0] >= wavelength_range[1]:
+        raise CLIUsageError("UV/Vis wavelength range must be finite with start < end.")
 
     load_started = time.perf_counter()
     records, path_counts, load_warnings = load_uvvis_records_from_paths(
@@ -1409,7 +1432,7 @@ def run_uvvis_from_args(
         print(f"UVVIS_LOAD_WARNING: {warning}")
 
     if not records:
-        raise FileNotFoundError(
+        raise CLIUsageError(
             "No readable UV/Vis ASC/CSV/TSV/TXT files found under selected paths. "
             "Choose a UV/Vis file/folder, or pass --base-dir."
         )
@@ -1612,6 +1635,149 @@ def _staged_outcome_exit_code(
     return 3
 
 
+def _preflight_decision_mode(args: argparse.Namespace) -> None:
+    supplied = any(
+        getattr(args, name, None) is not None
+        for name in ("decide", "decision_reason", "decided_by")
+    )
+    if supplied and (
+        getattr(args, "gui", False)
+        or normalize_analysis_type(getattr(args, "analysis_type", "nir")) == "uvvis"
+        or getattr(args, "publication_phase", None) is not None
+    ):
+        raise CLIUsageError("Decision options require the staged NIR/SERS CLI.")
+
+
+def _apply_staged_decisions(
+    args: argparse.Namespace, plan: ResolvedAnalysisPlan | AnalysisPlanDraft | None,
+) -> ResolvedAnalysisPlan | AnalysisPlanDraft | None:
+    from sers_core.config import (
+        build_analysis_plan_draft, build_decision_reason, validate_analysis_plan_draft,
+    )
+    from sers_core.types import FinalRegionDecision, ModelChoice
+
+    _preflight_decision_mode(args)
+    requests: list[list[str]] | None = getattr(args, "decide", None)
+    reason: str | None = getattr(args, "decision_reason", None)
+    decided_by: str | None = getattr(args, "decided_by", None)
+    if requests is None:
+        if reason is not None or decided_by is not None:
+            raise CLIUsageError("--decision-reason and --decided-by require --decide.")
+        return plan
+    for name, value in (("--decision-reason", reason), ("--decided-by", decided_by)):
+        if value is not None and not value.strip():
+            raise CLIUsageError(f"{name} must be nonblank when supplied.")
+    geometry = (
+        "region", "search_range", "fallback_region", "region_width", "roi_step",
+        "minimum_separation_cm1", "minimum_width_cm1", "maximum_width_cm1",
+        "aggregation_tolerance_cm1", "minimum_support_fraction",
+        "minimum_support_records", "smoothing_window_cm1",
+    )
+    if getattr(args, "discover_only", False) or any(
+        getattr(args, name, None) not in (None, []) for name in geometry
+    ):
+        raise CLIUsageError("--decide cannot change discovery or region geometry.")
+    if not isinstance(plan, AnalysisPlanDraft) or plan.lifecycle not in {
+        "assessed", "awaiting_decisions",
+    }:
+        raise CLIUsageError("--decide requires an authenticated assessed or awaiting-decisions draft.")
+    validate_analysis_plan_draft(plan)
+    recommendations = {item.region_id: item for item in plan.recommendations}
+    decisions = {item.region_id: item for item in plan.partial_decisions}
+    seen: set[str] = set()
+    reason_consumed = False
+    changed = False
+    for request in requests:
+        if len(request) != 3:
+            raise CLIUsageError("--decide requires REGION_ID FAMILY COMPONENT_COUNT.")
+        region_id, family, count_text = request
+        if region_id in seen:
+            raise CLIUsageError(f"Duplicate decision region: {region_id}")
+        seen.add(region_id)
+        recommendation = recommendations.get(region_id)
+        if recommendation is None:
+            raise CLIUsageError(f"Unknown assessed region: {region_id}")
+        try:
+            if family == "pseudo_voigt" or family == "asymmetric_pseudo_voigt":
+                choice = ModelChoice(family, int(count_text))
+            else:
+                raise ValueError("family must be pseudo_voigt or asymmetric_pseudo_voigt.")
+        except (TypeError, ValueError) as exc:
+            raise CLIUsageError(f"Invalid model choice for {region_id}: {exc}") from exc
+        assessment = next(
+            (item for item in recommendation.assessments if item.choice == choice), None,
+        )
+        if (
+            recommendation.assessment_operation != "ready"
+            or recommendation.assessment_input_sha256 is None
+            or recommendation.status == "no_eligible_model"
+            or assessment is None or not assessment.eligible
+            or assessment.fit_status != "fit_success"
+        ):
+            raise CLIUsageError(f"Choice is not eligible in authenticated assessment: {region_id} {family} {count_text}")
+        existing = decisions.get(region_id)
+        if existing is not None:
+            if existing.choice != choice:
+                raise CLIUsageError(f"A different partial decision already exists for {region_id}.")
+            if decided_by is not None and existing.decided_by != decided_by:
+                raise CLIUsageError(f"Conflicting --decided-by for {region_id}.")
+            if reason is not None:
+                if existing.origin != "analyst_override" or existing.override_reason != reason:
+                    raise CLIUsageError(f"Conflicting --decision-reason for {region_id}.")
+                reason_consumed = True
+            continue
+        accept = (
+            recommendation.status == "recommended"
+            and recommendation.recommendation == choice
+        )
+        if accept:
+            origin = "analyst_accept"
+            decision_reason = build_decision_reason(
+                recommendation, f"{family}_{choice.component_count}", origin,
+            )
+        else:
+            if reason is None:
+                raise CLIUsageError(f"Override for {region_id} requires --decision-reason.")
+            origin = "analyst_override"
+            decision_reason = reason
+            reason_consumed = True
+        decisions[region_id] = FinalRegionDecision(
+            region_id=region_id, choice=choice, origin=origin,
+            override_reason=decision_reason, decided_by=decided_by, decided_at=None,
+        )
+        changed = True
+    if reason is not None and not reason_consumed:
+        raise CLIUsageError("--decision-reason was not consumed by an analyst override.")
+    if not changed:
+        return plan
+    ordered = tuple(decisions[item.region_id] for item in plan.selected_regions if item.region_id in decisions)
+    return build_analysis_plan_draft(
+        lifecycle="assessed" if len(ordered) == len(plan.selected_regions) else "awaiting_decisions",
+        acquisition_profile=plan.acquisition_profile, candidates=plan.candidates,
+        suggested_regions=plan.suggested_regions, selected_regions=plan.selected_regions,
+        recommendations=plan.recommendations, partial_decisions=ordered,
+        preprocessing_provenance=plan.preprocessing_provenance,
+    )
+
+
+def _preflight_staged_targets(args: argparse.Namespace) -> None:
+    paths = [
+        Path(value).expanduser().resolve()
+        for name in ("write_analysis_plan", "save_diagnostics", "report_output")
+        if (value := getattr(args, name, None))
+    ]
+    keys = [os.path.normcase(str(path)) for path in paths]
+    if len(keys) != len(set(keys)):
+        raise CLIUsageError("Analysis plan, diagnostics and report targets must be distinct paths.")
+    for path in paths:
+        if path.exists():
+            raise CLIUsageError(f"Output target already exists; choose a new path: {path}")
+        if any(other != path and other in path.parents for other in paths):
+            raise CLIUsageError("Output targets must not contain one another.")
+        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+            raise CLIUsageError(f"Output target parent is not a directory: {path}")
+
+
 def _serialize_staged_outputs(
     args: argparse.Namespace,
     outcome: CLIOutcome,
@@ -1719,6 +1885,151 @@ def _serialize_staged_outputs(
         artifact.unlink(missing_ok=True)
 
 
+def _print_staged_summary(args: argparse.Namespace, outcome: CLIOutcome) -> None:
+    from sers_core.candidate_discovery import decode_baseline_execution
+
+    plan = outcome.analysis_plan
+    result = outcome.result
+    diagnostics = getattr(result, "diagnostics", {})
+    lifecycle = getattr(plan, "lifecycle", "unavailable")
+    sources = tuple(getattr(outcome.run_spec, "source_paths", ()))
+    regions = tuple(getattr(plan, "selected_regions", ()))
+    recommendations = {item.region_id: item for item in getattr(plan, "recommendations", ())}
+    decisions = {
+        item.region_id: item
+        for item in getattr(plan, "final_decisions", getattr(plan, "partial_decisions", ()))
+    }
+    paths = {
+        name: str(Path(value).expanduser().resolve()) if value else None
+        for name, value in (
+            ("plan_path", getattr(args, "write_analysis_plan", None)),
+            ("diagnostics_path", getattr(args, "save_diagnostics", None)),
+            ("report_path", getattr(args, "report_output", None)),
+        )
+    }
+    shown = regions[:8] if paths["plan_path"] else regions
+    candidates = getattr(plan, "candidates", None)
+    warnings = tuple(
+        value for value in getattr(candidates, "warnings", ())
+        if not value.startswith("baseline_execution:")
+    )
+
+    def emit(prefix: str, **fields: object) -> None:
+        print(prefix + ": " + json.dumps(fields, ensure_ascii=False, sort_keys=True, allow_nan=False))
+
+    emit(
+        "STAGED_SUMMARY", lifecycle=lifecycle, exit_code=outcome.exit_code,
+        source_count=len(sources),
+        record_count=diagnostics.get("record_count", len(getattr(result, "raw_records", ()))),
+        region_count=len(regions), shown_regions=len(shown), total_regions=len(regions),
+        omitted_regions=len(regions) - len(shown),
+        shown_warnings=min(3, len(warnings)), total_warnings=len(warnings),
+        omitted_warnings=max(0, len(warnings) - 3),
+        **{f"warning_{index + 1}": value for index, value in enumerate(warnings[:3])},
+        **paths,
+    )
+    for region in shown:
+        recommendation = recommendations.get(region.region_id)
+        decision = decisions.get(region.region_id)
+        choice = getattr(decision, "choice", None)
+        emit(
+            "STAGED_REGION", row_kind="region", region_id=region.region_id,
+            status=getattr(recommendation, "status", lifecycle),
+            selected_family=getattr(choice, "family", None),
+            selected_component_count=getattr(choice, "component_count", None),
+        )
+        for assessment in getattr(recommendation, "assessments", ()):
+            if assessment.eligible:
+                emit(
+                    "STAGED_REGION", row_kind="eligible_choice", region_id=region.region_id,
+                    family=assessment.choice.family,
+                    component_count=assessment.choice.component_count,
+                )
+    profile = getattr(plan, "acquisition_profile", None)
+    if profile is not None:
+        evidence = decode_baseline_execution(candidates, profile)
+        for method in evidence.methods:
+            emit(
+                "STAGED_BASELINE", role=method.role, method=method.method, state=method.state,
+                requested_count=method.requested_count, completed_count=method.completed_count,
+                usable_count=method.usable_count, failure_count=method.failure_count,
+            )
+        if not evidence.challengers:
+            emit(
+                "STAGED_BASELINE", role="challenger", method=None,
+                state=evidence.challenger_state,
+                requested_count=0, completed_count=0, usable_count=0, failure_count=0,
+            )
+
+    def next_action(
+        action: str, reason: str, region_id: str | None = None,
+        argv: Sequence[str] | None = None,
+    ) -> None:
+        fields = dict(
+            action=action, region_id=region_id, plan_path=paths["plan_path"],
+            reason=reason, runnable=argv is not None,
+        )
+        if argv is not None:
+            fields["command"] = "& " + " ".join(
+                "'" + str(value).replace("'", "''") + "'" for value in argv
+            )
+        emit("STAGED_NEXT_ACTION", **fields)
+
+    invalidation = diagnostics.get("assessment_invalidation_reason")
+    empty_reason = diagnostics.get("region_suggestion_empty_reason")
+    if lifecycle == "resolved":
+        next_action("inspect_artifacts", "Final analysis completed.")
+    elif invalidation:
+        next_action("review_or_refit", invalidation)
+    elif empty_reason:
+        next_action("review_range", empty_reason)
+    elif lifecycle in {"assessed", "awaiting_decisions"}:
+        for region in shown:
+            recommendation = recommendations.get(region.region_id)
+            if recommendation is None or region.region_id in decisions:
+                continue
+            if recommendation.status == "no_eligible_model":
+                next_action("review_or_refit", recommendation.rationale, region.region_id)
+                continue
+            if paths["plan_path"] is None:
+                next_action(
+                    "persist_assessment", "Rerun with --write-analysis-plan at a new path to retain this assessment.",
+                    region.region_id,
+                )
+                continue
+            argv = None
+            choice = recommendation.recommendation
+            reason = "Select an eligible model; overrides require your --decision-reason."
+            if recommendation.status == "recommended" and choice is not None and len(sources) == 1:
+                output = Path(paths["plan_path"])
+                output = output.with_name(output.stem + ".decided.json")
+                if not output.exists():
+                    argv = [
+                        sys.executable, str(Path(__file__).resolve()), "--base-dir", sources[0],
+                        "--analysis-plan", paths["plan_path"], "--decide", region.region_id,
+                        choice.family, str(choice.component_count),
+                        "--write-analysis-plan", str(output), "--plot-scope", "none",
+                    ]
+                    reason = "Accept the eligible recommended model."
+            next_action("decide", reason, region.region_id, argv)
+    elif lifecycle == "regions_selected":
+        argv = None
+        if paths["plan_path"] and len(sources) == 1:
+            output = Path(paths["plan_path"])
+            output = output.with_name(output.stem + ".assessed.json")
+            if not output.exists():
+                argv = [
+                    sys.executable, str(Path(__file__).resolve()), "--base-dir", sources[0],
+                    "--analysis-plan", paths["plan_path"], "--write-analysis-plan", str(output),
+                    "--plot-scope", "none",
+                ]
+        next_action("run_assessment", "Assess the selected regions.", argv=argv)
+    elif lifecycle == "discovered":
+        next_action("review_range", "Review discovered candidates and select regions.")
+    else:
+        next_action("review_or_refit", f"Review the {lifecycle} checkpoint.")
+
+
 def _complete_staged_outcome(
     args: argparse.Namespace,
     *,
@@ -1762,6 +2073,7 @@ def _complete_staged_outcome(
                 ) from error
             report_kind = "no_eligible"
 
+    _preflight_staged_targets(args)
     _serialize_staged_outputs(args, outcome, cancel_check=cancel_check)
     if independent:
         print(
@@ -1792,7 +2104,9 @@ def _complete_staged_outcome(
 
         publication = write_assessment_report(result, destination, cancel_check=cancel_check)
         print(f"ASSESSMENT_REPORT: {publication.output_dir}")
+    _print_staged_summary(args, outcome)
     return outcome
+
 
 
 def _is_potential_response_task(args: argparse.Namespace) -> bool:
@@ -1933,6 +2247,7 @@ def run_potential_response_from_args(
         review_potential_response_records,
         run_reviewed_potential_response,
         validate_potential_response_result,
+        validate_potential_response_settings,
         verify_potential_response_ancillary_bindings,
         verify_potential_response_source_current,
         write_potential_response_review,
@@ -1946,9 +2261,12 @@ def run_potential_response_from_args(
     if getattr(args, "potential_settings", None):
         # Parse settings before source admission so the fitting window is
         # frozen before review and all fields use the closed core schema.
-        settings, settings_binding = load_potential_response_settings_with_provenance(
-            args.potential_settings
-        )
+        try:
+            settings, settings_binding = load_potential_response_settings_with_provenance(
+                args.potential_settings
+            )
+        except (TypeError, ValueError, OSError) as exc:
+            raise CLIUsageError(f"Invalid potential-response settings: {exc}") from exc
         settings_payload = settings.to_dict()
         if getattr(args, "potential_bootstrap", 0) > 0:
             bootstrap_model = getattr(args, "potential_bootstrap_model", None)
@@ -1956,9 +2274,12 @@ def run_potential_response_from_args(
                 raise CLIUsageError("--potential-bootstrap-model is required when fitting multiple models.")
             if bootstrap_model is not None and bootstrap_model not in settings.models:
                 raise CLIUsageError("--potential-bootstrap-model must be among the selected fit models.")
-    metadata, metadata_binding = load_potential_response_metadata_with_provenance(
-        getattr(args, "potential_metadata", None)
-    )
+    try:
+        metadata, metadata_binding = load_potential_response_metadata_with_provenance(
+            getattr(args, "potential_metadata", None)
+        )
+    except (TypeError, ValueError, OSError) as exc:
+        raise CLIUsageError(f"Invalid potential-response metadata: {exc}") from exc
     ancillary_bindings = tuple(
         binding for binding in (settings_binding, metadata_binding) if binding is not None
     )
@@ -1968,14 +2289,27 @@ def run_potential_response_from_args(
     source_value = getattr(args, "base_dir", None)
     if not source_value or not str(source_value).strip():
         raise CLIUsageError("--task potential_response requires --base-dir SOURCE.")
-    source = Path(str(source_value).strip()).expanduser().resolve(strict=True)
+    try:
+        source = Path(str(source_value).strip()).expanduser().resolve(strict=True)
+    except (OSError, ValueError) as exc:
+        raise CLIUsageError(f"Invalid potential-response source: {exc}") from exc
     if source.is_file() and source.suffix.lower() != ".asc":
         raise CLIUsageError("Potential-response source must be an ASC file or directory.")
-    from sers_core.potential_response_inputs import load_potential_response_records
+    from sers_core.potential_response_inputs import (
+        PotentialResponseInputError,
+        load_potential_response_records,
+    )
+    from sers_core.io import InputAdmissionError
 
-    records = load_potential_response_records(str(source), metadata, cancel_check=_cancel)
+    try:
+        records = load_potential_response_records(str(source), metadata, cancel_check=_cancel)
+    except (InputAdmissionError, OSError, TypeError, ValueError) as exc:
+        raise CLIUsageError(f"Invalid potential-response input: {exc}") from exc
     window = settings.window_cm1 if settings is not None else _potential_settings_window(settings_payload)
-    review = review_potential_response_records(records, window_cm1=window, cancel_check=_cancel)
+    try:
+        review = review_potential_response_records(records, window_cm1=window, cancel_check=_cancel)
+    except PotentialResponseInputError as exc:
+        raise CLIUsageError(f"Invalid potential-response input: {exc}") from exc
     verify_potential_response_ancillary_bindings(
         ancillary_bindings, cancel_check=_cancel
     )
@@ -1994,6 +2328,10 @@ def run_potential_response_from_args(
         _print_potential_response_summary(summary)
         return CLIOutcome(0, review, None, None, None)
 
+    try:
+        validate_potential_response_settings(settings, review)
+    except (TypeError, ValueError) as exc:
+        raise CLIUsageError(f"Invalid potential-response settings: {exc}") from exc
     verify_potential_response_ancillary_bindings(
         ancillary_bindings, cancel_check=_cancel
     )
@@ -2034,7 +2372,6 @@ def run_potential_response_from_args(
     _print_potential_response_summary(summary)
     return CLIOutcome(exit_code, result, None, None, None)
 
-
 def run_from_args(
     args: argparse.Namespace,
     *,
@@ -2048,6 +2385,11 @@ def run_from_args(
         return run_potential_response_from_args(
             args, progress_callback=progress_callback, cancel_check=cancel_check,
         )
+    _preflight_decision_mode(args)
+    if getattr(args, "decision_reason", None) is not None or getattr(args, "decided_by", None) is not None:
+        if getattr(args, "decide", None) is None:
+            raise CLIUsageError("--decision-reason and --decided-by require --decide.")
+    _preflight_staged_targets(args)
     ensure_project_on_path()
     if getattr(args, "publication_phase", None) == "prepare-validation":
         if normalize_analysis_type(getattr(args, "analysis_type", "nir")) != "nir":
@@ -2139,6 +2481,7 @@ def run_from_args(
         args,
         source_paths=candidate_sources,
     )
+    requested_plan = _apply_staged_decisions(args, requested_plan)
     config = nir_run_spec_to_analysis_config(
         run_spec,
         base_dir=candidate_sources[0],
@@ -2167,6 +2510,7 @@ def run_from_args(
             args,
             source_paths=actual_sources,
         )
+        requested_plan = _apply_staged_decisions(args, requested_plan)
         config = nir_run_spec_to_analysis_config(
             run_spec,
             base_dir=actual_sources[0],
@@ -2179,7 +2523,7 @@ def run_from_args(
     if cancel_check is not None:
         cancel_check()
     if not records:
-        raise FileNotFoundError(
+        raise CLIUsageError(
             "No readable .asc files found under selected staged NIR paths."
         )
     print(
@@ -2232,34 +2576,36 @@ def run_from_args(
         discover_only=args.discover_only,
         cancel_check=cancel_check,
     )
-    print(
-        "STAGED_DIAGNOSTICS: "
-        + json.dumps(
-            json_safe(getattr(result, "diagnostics", {})),
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-    )
     return outcome
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
+    if not argv:
+        args.gui = True
     try:
+        _preflight_decision_mode(args)
+        if args.matplotlib_backend:
+            try:
+                backend = matplotlib.rcsetup.validate_backend(args.matplotlib_backend)
+            except ValueError as exc:
+                raise CLIUsageError(f"Invalid --matplotlib-backend: {exc}") from exc
+            if args.gui and backend.casefold() != "tkagg":
+                raise CLIUsageError("--gui requires --matplotlib-backend TkAgg.")
         if args.gui:
-            global GUI_INITIAL_TASK
             if _is_potential_response_task(args):
                 _preflight_potential_response_task(args)
-                GUI_INITIAL_TASK = "potential_response"
+                initial_task = "potential_response"
             else:
-                GUI_INITIAL_TASK = "peak"
-            return run_gui()
+                initial_task = "peak"
+            return run_gui(initial_task=initial_task)
         if args.matplotlib_backend:
-            matplotlib.use(args.matplotlib_backend)
+            matplotlib.use(backend)
         elif args.plot_scope == "none":
             matplotlib.use("Agg")
         outcome = run_from_args(args)
-    except CancelledError as exc:
+    except (CancelledError, KeyboardInterrupt) as exc:
         sys.stdout.flush()
         print(f"CANCELLED: {exc}", file=sys.stderr)
         return 130
@@ -2267,19 +2613,25 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.flush()
         print(f"ERROR: {exc}", file=sys.stderr)
         return 5
-    except (FileNotFoundError, OSError, CLIUsageError, ValueError) as exc:
+    except CLIUsageError as exc:
         sys.stdout.flush()
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        sys.stdout.flush()
+        print(f"ERROR: Unexpected {type(exc).__name__}: {exc}", file=sys.stderr)
+        if args.debug:
+            traceback.print_exc()
+        return 1
     return outcome.exit_code
 
 
-def run_gui() -> int:
+def run_gui(*, initial_task: str = "peak") -> int:
     ensure_project_on_path()
     from sers_local_gui import run_gui as run_gui_impl
 
-    return run_gui_impl(sys.modules[__name__])
+    return run_gui_impl(sys.modules[__name__], initial_task=initial_task)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_gui() if len(sys.argv) == 1 else main())
+    raise SystemExit(main())

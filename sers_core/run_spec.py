@@ -423,6 +423,10 @@ def nir_run_spec_to_analysis_config(
 ) -> Any:
     from .config import AnalysisConfig
 
+    if base_dir is None and len(spec.source_paths) != 1:
+        raise RunSpecValidationError([
+            FieldError("source_paths", f"An explicit base_dir is required for {len(spec.source_paths)} sources.")
+        ])
     return AnalysisConfig(
         base_dir=base_dir if base_dir is not None else spec.source_paths[0],
         acquisition_profile=spec.acquisition_profile,

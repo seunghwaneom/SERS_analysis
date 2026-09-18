@@ -2,6 +2,11 @@
 
 `SERS marimo.cmd`를 더블클릭하면 로컬 브라우저에서 시작합니다. 서버가 실행 중인 창을 닫거나 Ctrl+C로 종료합니다.
 
+The researcher-facing A/B/C task guide is [USER_WORKFLOW.md](USER_WORKFLOW.md):
+peak analysis, descriptive SPOT summaries and reviewed observed potential response.
+It distinguishes ordinary frozen-result saving from additional publication-review
+calculations and explains the guided form and current-review approval boundaries.
+
 ## 설치와 실행
 
 프로젝트 폴더에서 처음 한 번:
@@ -22,7 +27,12 @@ python -m venv --system-site-packages .venv-marimo
 
 ## 분석 순서
 
-1. ASC 파일 또는 데이터 폴더, 탐색 범위, 배경 보정을 입력하고 **설정 적용** 후 **자료 불러오기 / 후보 탐색**을 누릅니다. 기본 경로는 `SERS_DATA_ROOT` 환경 변수, 없으면 프로젝트의 `Data`입니다.
+1. In workspace A, enter the local ASC source, search range and background.
+   Submit **설정 적용 · 자료 불러오기**, inspect the admission ledger, then use
+   **선택한 코호트 적용** and **2 · 선택 코호트에서 후보 탐색**. Workspace B
+   shares intake and cohort selection but does not require candidate discovery.
+   The default source comes from `SERS_DATA_ROOT`, or the project's `Data`
+   directory when the environment variable is absent.
 2. 표의 체크박스로 피크를 선택합니다. 겹친 후보는 **선택한 후보를 하나의 다중 피크 영역으로 묶기**로 묶은 뒤 영역을 지정합니다. 수동 영역도 지정할 수 있습니다.
 3. **모델 적격성 평가** 후 영역마다 적격 모델을 명시적으로 확정합니다. 수치적 이유로 적격 모델이 없으면 **반복 피팅 · {region_id}**로 같은 범위와 후보를 유지한 채 최대 6라운드까지 재평가할 수 있습니다. 기본 자동 평가는 3라운드이며, 반복 복구는 범위·전처리·원본 배열·판정 기준을 바꾸거나 모델을 자동 확정하지 않습니다. 기존 범위 확장은 별도의 선택지로 남습니다. **반복 피팅 이력 JSON 저장**으로 실제 이력을 내려받을 수 있습니다. 상세 조건은 `docs/ITERATIVE_FIT_RECOVERY.md`를 참고하세요.
 
@@ -34,7 +44,8 @@ python -m venv --system-site-packages .venv-marimo
 
 ## 현재 자료로 시작하기
 
-제공받은 NIR 폴더 안에서 실제 화면 검증에 사용한 자료는 다음과 같습니다.
+The following is historical measured-data UI evidence, not a fresh numerical
+regression run for the current UX change:
 
 - 폴더: `D:/Google/KAIST/_CCM/SERS/NIR/20260826/Au/CPA/SPOTA1`
 - ASC 9개, 전위 −0.40~+0.40 V, 탐색 및 공통 피팅 영역 1960~2060 cm⁻¹.
@@ -56,7 +67,10 @@ python -m venv --system-site-packages .venv-marimo
 
 분석 도중 공용 엔진 코드를 수정하면 출판 내보내기가 코드 해시 변경을 감지해 저장을 거부할 수 있습니다. 코드 수정이 끝난 뒤 서버를 다시 시작하고 분석을 재실행하세요. 검증용 고정 사본과 출판 산출물의 위치는 검증 기록에 남겼습니다.
 
-이 화면은 SERS staged 분석용입니다. 다른 Python 프로세스의 실행 중인 메모리 상태를 가져오지 않으므로 Tk/Jupyter와 같은 자료 경로를 선택해 분석을 시작합니다.
+The three workspaces reuse the staged, descriptive SPOT and observed-profile
+adapters. Calibrated CC, CPA and UV/Vis retain their separate existing contracts.
+Marimo does not import another Python process's live memory; select the same
+source path explicitly when moving from Tk or Jupyter.
 
 ## 구현 근거
 

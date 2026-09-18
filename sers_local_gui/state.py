@@ -163,18 +163,18 @@ def build_source_quality_snapshot(
 
     parsed = tuple(item for _, item in settings)
     declared_conflicts = {
-        field for item in parsed for field in item.conflicting_fields
+        field_name for item in parsed for field_name in item.conflicting_fields
     }
     conditions: list[SourceConditionRow] = []
-    for field, label in SOURCE_CONDITION_FIELDS:
+    for field_name, label in SOURCE_CONDITION_FIELDS:
         values = tuple(
             dict.fromkeys(
-                str(getattr(item, field))
+                str(getattr(item, field_name))
                 for item in parsed
-                if getattr(item, field) is not None
+                if getattr(item, field_name) is not None
             )
         )
-        conflicting = len(values) > 1 or field in declared_conflicts
+        conflicting = len(values) > 1 or field_name in declared_conflicts
         if not values:
             value_text = NOT_RECORDED_TEXT
         elif len(values) == 1:
@@ -183,7 +183,7 @@ def build_source_quality_snapshot(
             value_text = " | ".join(sorted(values))
         conditions.append(
             SourceConditionRow(
-                field=field,
+                field=field_name,
                 label=label,
                 value_text=value_text,
                 recorded=bool(values),
@@ -322,6 +322,8 @@ class GuiState:
     status_var: tk.StringVar
     last_error_var: tk.StringVar
     effective_settings_var: tk.StringVar
+    fit_effort_var: tk.StringVar | None = field(default=None, kw_only=True)
+    fit_summary_var: tk.StringVar | None = field(default=None, kw_only=True)
     workflow: TkWorkflowState
     publication_review_status_var: tk.StringVar = field(kw_only=True)
     analysis_dirs: list[str] = field(default_factory=list)
@@ -349,6 +351,8 @@ def create_gui_state(root: tk.Tk, default_data_root: str) -> GuiState:
         status_var=tk.StringVar(root, "Ready"),
         last_error_var=tk.StringVar(root, ""),
         effective_settings_var=tk.StringVar(root, "nir-cn-v1"),
+        fit_effort_var=tk.StringVar(root, "accurate"),
+        fit_summary_var=tk.StringVar(root, ""),
         workflow=create_tk_workflow_state(root),
         publication_review_status_var=tk.StringVar(
             root,

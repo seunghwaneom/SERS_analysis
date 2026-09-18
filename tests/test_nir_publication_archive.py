@@ -64,6 +64,80 @@ def test_archive_replays_full_domain_and_covers_mixed_availability(
     }
 
 
+def test_archive_consumer_refuses_all_changed_frozen_potential_identities(tmp_path: Path) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+    from sers_core.config import AnalysisConfig, acquisition_profile_sha256
+    from sers_core.io import load_spectral_record
+    from sers_core.nir_publication_archive_cohorts import prepare_archive_cohorts
+    from sers_core.nir_publication_archive_evidence import read_archive_evidence
+    from sers_core.nir_publication_archive_types import PublicationArchiveError, PublicationArchiveFitRequest
+    from sers_core.nir_publication_identity import acquisition_identity, cohort_id, identity_projection
+
+    fixture_root, diagnostic, protocol, _, _ = build_archive_fixture(tmp_path / "baseline")
+    baseline_evidence = read_archive_evidence(PublicationArchiveFitRequest(
+        source_root=fixture_root,
+        diagnostic_path=diagnostic,
+        protocol_path=protocol,
+        corpus_manifest_sha256="c" * 64,
+    ))
+    profile = built_in_acquisition_profile()
+    config = AnalysisConfig(
+        base_dir=str(tmp_path),
+        acquisition_profile=profile,
+        acquisition_profile_sha256=acquisition_profile_sha256(profile),
+        profile_source_kind="built_in",
+        profile_base_id=profile.profile_id,
+    )
+    cases = (
+        ("tokenless.asc", (0.0, 0, "none", "OCV", False)),
+        ("mixed OCV 0_10V.asc", (0.0, 0, "ocv", "OCV", False)),
+        ("different 0_10V 0_20V.asc", (0.1, 0, "applied", "0.10V", True)),
+        ("suffix -0_10V1 -0_10V2.asc", (-0.1, 1, "applied", "-0.10V", True)),
+    )
+    for index, (filename, baseline) in enumerate(cases):
+        path = tmp_path / f"case-{index}" / "SPOTA1" / filename
+        path.parent.mkdir(parents=True)
+        _ = path.write_text("2200 1\n2201 2\n", encoding="utf-8")
+        current = load_spectral_record(str(path))
+        current_identity = acquisition_identity(tmp_path, current)
+        value, suffix, kind, label, applied = baseline
+        old_metadata = deepcopy(current.metadata)
+        old_metadata.update(
+            voltage_kind=kind,
+            voltage_label=label,
+            voltage_type="V" if applied else "OCV",
+            is_voltage_applied=applied,
+        )
+        old_metadata.pop("potential_tokens")
+        old = replace(current, voltage=value, suffix=suffix, metadata=old_metadata)
+        relative = current_identity.archive_relative_path
+        frozen_cohort = cohort_id(current_identity)
+        evidence = replace(
+            baseline_evidence,
+            config=config,
+            record_rows=(
+                {
+                    "path": relative,
+                    "cohort_id": frozen_cohort,
+                    "identity": identity_projection(acquisition_identity(tmp_path, old)),
+                    "diagnostic_state": "fit_evidence",
+                },
+            ),
+            cohorts=(
+                {
+                    "cohort_id": frozen_cohort,
+                    "record_paths": [relative],
+                    "warnings": [],
+                },
+            ),
+        )
+
+        with pytest.raises(PublicationArchiveError) as raised:
+            _ = prepare_archive_cohorts(tmp_path, evidence)
+        assert raised.value.reason == "identity_mismatch"
+
+
 def test_archive_continues_after_one_explicit_region_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

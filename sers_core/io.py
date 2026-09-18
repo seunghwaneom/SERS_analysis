@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+from collections.abc import Iterable, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 
 from .constants import DATE_DIR_RE as _DATE_DIR_RE, METAL_DIR_RE as _METAL_DIR_RE
+from .nir_publication_types import JsonObject
 from .types import CancelCheck, SpectralRecord
 
 _DATE_TIME_RE = re.compile(r"Date and Time:\s+(.*)")
@@ -269,7 +272,7 @@ def parse_metadata(
     voltage_kind: str,
     voltage_label: str,
     is_voltage_applied: bool,
-) -> dict:
+) -> JsonObject:
     lowered = filename.lower()
     nm_match = re.search(r"(\d+)nm", lowered)
     stem = _normalize_stem(filename)
@@ -374,6 +377,12 @@ def load_spectral_record(filepath: str) -> SpectralRecord:
         is_voltage_applied=is_voltage_applied,
     )
     metadata["encoding"] = encoding
+    metadata["asc_parse"] = {
+        "data_rows": counts.data_rows,
+        "valid_points": counts.valid_points,
+        "malformed_rows": counts.malformed_rows,
+        "non_finite_rows": counts.non_finite_rows,
+    }
 
     return SpectralRecord(
         filepath=filepath,
@@ -385,6 +394,41 @@ def load_spectral_record(filepath: str) -> SpectralRecord:
         wavenumbers=wavenumbers,
         intensities=intensities,
         metadata=metadata,
+    )
+
+
+def partial_parse_warnings(records: Iterable[SpectralRecord]) -> tuple[str, ...]:
+    rows: list[JsonObject] = []
+    for record in sorted(records, key=lambda item: item.filepath):
+        counts: object = record.metadata.get("asc_parse")
+        match counts:
+            case None:
+                continue
+            case {"data_rows": int(data_rows), "valid_points": int(valid_points),
+                  "malformed_rows": int(malformed_rows), "non_finite_rows": int(non_finite_rows)} if all(
+                      type(value) is int for value in (data_rows, valid_points, malformed_rows, non_finite_rows)
+                  ):
+                if malformed_rows or non_finite_rows:
+                    rows.append({
+                        "filepath": record.filepath,
+                        "data_rows": data_rows,
+                        "valid_points": valid_points,
+                        "malformed_rows": malformed_rows,
+                        "non_finite_rows": non_finite_rows,
+                    })
+            case _:
+                raise MalformedSpectrumError(f"Invalid ASC row-count metadata: {record.filepath}")
+    if not rows:
+        return ()
+    shown = rows[:3]
+    summary = {
+        "affected_records": len(rows),
+        "shown_records": len(shown),
+        "omitted_records": len(rows) - len(shown),
+    }
+    return (
+        "ASC_ROW_LOSS: " + json.dumps(summary, sort_keys=True),
+        *("ASC_ROW_LOSS_RECORD: " + json.dumps(row, ensure_ascii=False, sort_keys=True) for row in shown),
     )
 
 

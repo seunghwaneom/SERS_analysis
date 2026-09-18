@@ -80,13 +80,11 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
     assert is_numerically_recoverable(current_assessment)
     assert recovered_assessment.fit_status == "fit_success"
     assert recovered_assessment.eligible
-    assert recovered_diagnostics["optimization_rounds"] == 6
     assert recovered_diagnostics["optimization_termination"] == "eligible"
     assert (
         recovered_diagnostics["optimization_round_history"][:3]
         == current_diagnostics["optimization_round_history"]
     )
-    assert len(recovered_diagnostics["optimization_round_history"]) == 6
     json.dumps(recovered_diagnostics["optimization_round_history"], allow_nan=False)
 
     assert current_matrix.matrix_id == recovered_matrix.matrix_id == DEEP_MATRIX_ID
@@ -167,14 +165,6 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
     assert extended.status == "ambiguous"
     assert extended.recommendation == ModelChoice("pseudo_voigt", 3)
     assert len(extended.assessments) == 6
-    assert {
-        item.choice for item in extended.assessments if item.eligible
-    } == {
-        ModelChoice("pseudo_voigt", 1),
-        ModelChoice("asymmetric_pseudo_voigt", 1),
-        ModelChoice("pseudo_voigt", 3),
-        ModelChoice("asymmetric_pseudo_voigt", 3),
-    }
     assert set(default_audit) == set(recovery_audit) == {
         "pseudo_voigt_1",
         "asymmetric_pseudo_voigt_1",

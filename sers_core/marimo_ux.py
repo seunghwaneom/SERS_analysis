@@ -1,0 +1,1130 @@
+"""Presentation helpers for the marimo workspaces.
+
+This module is deliberately free of marimo, workflow state and numerical
+validation.  It only reshapes existing evidence (admission ledgers, reviews,
+summaries) into rows a notebook cell can render, and it reads presentation
+defaults from the installed dataclasses so the UI can never invent its own
+scientific defaults.  The sole settings/band validator remains
+``PotentialResponseSettings.from_dict``/``BandRole.from_dict``.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+from .potential_response_types import BandRole, PotentialResponseSettings
+from .marimo_potential_response_form import (
+    parse_potential_response_form,
+    potential_response_form_from_settings,
+)
+from .spot_summary import summary_cohort_id
+
+# ---------------------------------------------------------------------------
+# Design tokens (DESIGN.md section 2 and 4; no component may invent a colour)
+# ---------------------------------------------------------------------------
+
+UX_TOKENS: dict[str, str] = {
+    "canvas": "#F2F0E9",
+    "surface": "#FBFAF6",
+    "surface_alt": "#E9EEE9",
+    "ink": "#173034",
+    "muted": "#647477",
+    "border": "#C8D0C8",
+    "header": "#123638",
+    "header_muted": "#B9CECB",
+    "accent": "#087F78",
+    "accent_dark": "#075F5B",
+    "accent_soft": "#D6EAE6",
+    "signal": "#E4A13A",
+    "danger": "#A9473F",
+    "danger_soft": "#F4DEDA",
+    "danger_hover": "#E9C7C1",
+    "white": "#FFFFFF",
+    "disabled": "#A6AFAC",
+    "header_accent": "#7ED7CF",
+    "trace_grid": "#2B5556",
+    "trace_grid_dark": "#20494A",
+    "trace_line": "#65D7CE",
+    "trace_muted": "#8BB2AF",
+}
+
+UX_SPACE: dict[str, str] = {
+    "space-1": "4px",
+    "space-2": "8px",
+    "space-3": "12px",
+    "space-4": "16px",
+    "space-5": "20px",
+    "space-6": "24px",
+}
+
+UX_FONTS: dict[str, str] = {
+    "display": "Georgia, serif",
+    "ui": "Bahnschrift, 'Segoe UI', sans-serif",
+    "data": "'Cascadia Mono', Consolas, monospace",
+}
+
+
+def token(name: str) -> str:
+    """Return one design-system colour; unknown names fail loudly."""
+    return UX_TOKENS[name]
+
+
+def design_tokens_css() -> str:
+    """Emit the DESIGN.md palette/spacing as CSS custom properties."""
+    lines = [f"  --sers-{name.replace('_', '-')}: {value};"
+             for name, value in UX_TOKENS.items()]
+    lines += [f"  --sers-{name}: {value};" for name, value in UX_SPACE.items()]
+    lines += [f"  --sers-font-{name}: {value};" for name, value in UX_FONTS.items()]
+    body = "\n".join(lines)
+    return (
+        "<style>\n:root {\n" + body + "\n}\n"
+        ".sers-card { border: 1px solid var(--sers-border);"
+        " border-radius: var(--sers-space-1);"
+        " padding: var(--sers-space-4);"
+        " margin-bottom: var(--sers-space-3);"
+        " background: var(--sers-surface); }\n"
+        ".sers-overline { font-family: var(--sers-font-data);"
+        " font-size: 0.75rem; letter-spacing: 0.08em; text-transform: uppercase;"
+        " color: var(--sers-muted); }\n"
+        ".sers-evidence { font-family: var(--sers-font-data);"
+        " font-size: 0.82rem; color: var(--sers-ink);"
+        " background: var(--sers-surface-alt);"
+        " border-left: var(--sers-space-1) solid var(--sers-accent);"
+        " padding: var(--sers-space-2); overflow-wrap: anywhere; }\n"
+        ".sers-blocked { font-family: var(--sers-font-ui);"
+        " color: var(--sers-danger); }\n"
+        "</style>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Installed dataclass defaults (never hand-copied into the notebook)
+# ---------------------------------------------------------------------------
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    raise TypeError(f"Unsupported presentation default: {type(value).__name__}")
+
+
+def settings_field_defaults() -> dict[str, Any]:
+    """Return every non-band ``PotentialResponseSettings`` default, JSON-safe.
+
+    A future field without a default fails here instead of silently vanishing
+    from the guided form.
+    """
+    defaults: dict[str, Any] = {}
+    for field in dataclasses.fields(PotentialResponseSettings):
+        if field.name == "bands":
+            continue
+        if field.default is not dataclasses.MISSING:
+            value = field.default
+        elif field.default_factory is not dataclasses.MISSING:
+            value = field.default_factory()
+        else:
+            raise ValueError(
+                f"PotentialResponseSettings.{field.name} has no default; the guided "
+                "form cannot represent it without dropping data"
+            )
+        defaults[field.name] = _json_safe(value)
+    return defaults
+
+
+MODEL_CATALOG: dict[str, str] = {
+    "R": "CC 중심 기울기 0 · 재분배 자유 · 로그폭 기울기 0",
+    "S": "CC 중심 기울기 내부 쌍 mA / high mB · 재분배 0 · 로그폭 기울기 0",
+    "RS": "CC 중심 기울기 내부 쌍 mA / high mB · 재분배 자유 · 로그폭 기울기 0",
+    "R_W": "CC 중심 기울기 0 · 재분배 자유 · 성분별 자유 로그폭",
+    "RS_W": "CC 중심 기울기 내부 쌍 mA / high mB · 재분배 자유 · 성분별 자유 로그폭",
+    "E3": "세 성분별 독립 중심 · record별 자유 면적 · 상수폭 대조",
+}
+
+CC_ROLES: tuple[str, ...] = ("CC_low", "CC_mid", "CC_high")
+
+ROLE_CATALOG: tuple[tuple[str, str], ...] = (
+    ("CN", "선택 · CN 영역 밴드 (검색/보고용 이름이며 화학종 배정이 아님)"),
+    ("CC_low", "CC 삼중항 · 낮은 성분 (셋 모두 필요)"),
+    ("CC_mid", "CC 삼중항 · 가운데 성분 (셋 모두 필요)"),
+    ("CC_high", "CC 삼중항 · 높은 성분 (셋 모두 필요)"),
+    ("band_2090", "선택 · 2090 부근 nuisance 밴드"),
+    ("band_2176", "선택 · 2176 부근 밴드 (정체성은 확정되지 않음)"),
+    ("auxiliary", "선택 · 그 외 보조 nuisance 밴드"),
+)
+
+OPTIONAL_ROLES: tuple[str, ...] = tuple(
+    role for role, _ in ROLE_CATALOG if role not in CC_ROLES
+)
+
+# The ordinary (non-advanced) role row must be able to name a band the candidate
+# engine did not discover — the synthetic C fixture finds ~1950/2040/2170/2175/
+# 2235 cm-1 but no ~1998 cm-1 CC_mid.  Manual identity therefore lives in the
+# basic row: candidate ID, bounds, reviewer, origin and rationale, no JSON.
+BASIC_ROLE_FIELDS: tuple[str, ...] = (
+    "use", "candidate", "use_candidate_bounds", "low", "high", "confirmed_by",
+    "origin", "manual_candidate", "rationale",
+)
+ADVANCED_ROLE_FIELDS: tuple[str, ...] = ("center_mode", "width_mode")
+ROLE_CONTROL_FIELDS: tuple[str, ...] = (*BASIC_ROLE_FIELDS, *ADVANCED_ROLE_FIELDS)
+
+CENTER_MODES: tuple[str, ...] = ("linear", "quadratic", "free")
+WIDTH_MODES: tuple[str, ...] = (
+    "constant", "loglinear", "split_constant", "split_loglinear",
+)
+ORIGINS: tuple[str, ...] = ("automatic", "manual")
+
+BACKGROUND_MODES: tuple[str, ...] = ("spline", "polynomial", "polynomial_cubic")
+NOISE_MODELS: tuple[str, ...] = ("white", "ar1")
+
+
+# ---------------------------------------------------------------------------
+# Lossless band rows
+# ---------------------------------------------------------------------------
+
+
+def band_row_payload(
+    *,
+    role: str,
+    candidate_id: str,
+    bounds_cm1: Sequence[float],
+    confirmed_by: str,
+    center_mode: str = "linear",
+    width_mode: str = "constant",
+    origin: str = "automatic",
+    rationale: str = "",
+) -> dict[str, Any]:
+    """Build one complete ``BandRole`` payload; no field is ever omitted."""
+    low, high = (float(value) for value in bounds_cm1)
+    return {
+        "role": str(role).strip(),
+        "candidate_id": str(candidate_id).strip(),
+        "bounds_cm1": [low, high],
+        "confirmed_by": str(confirmed_by).strip(),
+        "center_mode": str(center_mode),
+        "width_mode": str(width_mode),
+        "origin": str(origin).strip(),
+        "rationale": str(rationale),
+    }
+
+
+def guided_band_row(
+    *,
+    role: str,
+    candidate_value: Any,
+    manual_candidate: str,
+    origin: str,
+    rationale: str,
+    use_candidate_bounds: bool,
+    candidate_bounds: Mapping[str, Any],
+    low: Any,
+    high: Any,
+    confirmed_by: str,
+    center_mode: str,
+    width_mode: str,
+) -> dict[str, Any]:
+    """Build one guided row from the ordinary controls.
+
+    A manual identity keeps its own ID, bounds and rationale; nothing is ever
+    borrowed from, or silently substituted by, a nearby discovered candidate.
+    ``BandRole.from_dict`` remains the only validator.
+    """
+    manual = str(origin).strip().casefold() == "manual"
+    typed = str(manual_candidate or "").strip()
+    candidate_id = typed if manual and typed else (candidate_value or "")
+    if not candidate_id:
+        raise ValueError(
+            f"{role}: 검토된 후보를 선택하거나 origin=manual과 manual candidate_id를 입력하세요. "
+            "가까운 후보를 대신 배정하지 않습니다."
+        )
+    reviewed = candidate_bounds.get(str(candidate_id))
+    if use_candidate_bounds:
+        if not reviewed:
+            raise ValueError(
+                f"{role}: 검토된 bounds가 없는 후보입니다({candidate_id}). "
+                "다른 후보의 bounds를 빌려 쓰지 않으므로 하한·상한(cm⁻¹)을 직접 입력하세요."
+            )
+        bounds = reviewed
+    else:
+        if low is None or high is None:
+            raise ValueError(f"{role}: 하한과 상한(cm⁻¹)을 직접 입력하세요.")
+        bounds = (low, high)
+    payload = band_row_payload(
+        role=role, candidate_id=str(candidate_id), bounds_cm1=bounds,
+        confirmed_by=confirmed_by, center_mode=center_mode, width_mode=width_mode,
+        origin=origin, rationale=rationale,
+    )
+    BandRole.from_dict(payload)
+    return payload
+
+
+def parse_extra_band_rows(text: str) -> tuple[dict[str, Any], ...]:
+    """Parse the advanced custom-role editor, rejecting anything unusable.
+
+    Custom role labels and manual origin/rationale survive here instead of
+    being dropped by the guided rows.
+    """
+    if text is None:
+        return ()
+    body = str(text).strip()
+    if not body:
+        return ()
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"추가 역할 행 JSON을 읽을 수 없습니다: {error}") from error
+    if not isinstance(payload, list):
+        raise ValueError("추가 역할 행은 JSON 배열이어야 합니다.")
+    rows: list[dict[str, Any]] = []
+    for index, item in enumerate(payload):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"추가 역할 행 {index + 1}은 객체여야 합니다.")
+        row = {str(key): value for key, value in item.items()}
+        # The core loader is the only validator; it rejects unknown or missing
+        # fields, so nothing can be silently dropped here.
+        BandRole.from_dict(row)
+        rows.append(row)
+    return tuple(rows)
+
+
+def json_payload(text: str) -> dict[str, Any]:
+    """Parse one imported guided-form payload; anything else is rejected."""
+    try:
+        payload = json.loads(str(text))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"설정 JSON을 읽을 수 없습니다: {error}") from error
+    if not isinstance(payload, Mapping):
+        raise ValueError("설정 JSON은 최상위 객체여야 합니다.")
+    return {str(key): value for key, value in payload.items()}
+
+
+def parse_settings_import(
+    text: str, *, review_input_sha256: str | None = None,
+) -> PotentialResponseSettings:
+    """Accept existing core settings JSON or the lossless UI form wrapper."""
+    payload = json_payload(text)
+    if "schema_version" not in payload:
+        payload = potential_response_form_from_settings(
+            PotentialResponseSettings.from_dict(payload)
+        )
+    return parse_potential_response_form(
+        payload, review_input_sha256=review_input_sha256
+    )
+
+
+def band_rows_to_form(
+    settings_payload: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
+    *, schema: str,
+) -> dict[str, Any]:
+    """Assemble the versioned guided-form payload without touching validation."""
+    return {
+        "schema_version": schema,
+        "settings": dict(settings_payload),
+        "bands": [dict(row) for row in rows],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Guided form hydration: applied settings -> control values -> full payload
+# ---------------------------------------------------------------------------
+
+BLANK_ROLE_VALUES: dict[str, Any] = {
+    "use": False,
+    "candidate": None,
+    "use_candidate_bounds": False,
+    "low": None,
+    "high": None,
+    "confirmed_by": "",
+    "origin": "automatic",
+    "manual_candidate": "",
+    "rationale": "",
+    "center_mode": "linear",
+    "width_mode": "constant",
+}
+
+WIDGET_OWNED_SETTINGS: tuple[str, ...] = (
+    "models", "background", "knot_spacing_cm1", "baseline_penalty", "noise_model",
+    "starts", "max_nfev", "seed", "noise_max_iterations", "noise_tolerance",
+    "minimum_points", "eta", "fit_eta", "asymmetry", "fit_asymmetry",
+)
+
+
+def potential_input_key(workflow: Any) -> tuple[Any, ...]:
+    """Identity of the reviewed C input and the task-local intake choice.
+
+    The guided role creator is keyed by this value alone. Applying settings or
+    approving deliberately leaves it unchanged, so entered role input is never
+    rebuilt under the analyst; a new source, window, review digest, experiment
+    list or experiment choice does rebuild it.
+    """
+    review = workflow.potential_review or {}
+    return (
+        workflow.potential_source,
+        tuple(workflow.potential_window_cm1),
+        review.get("input_sha256"),
+        tuple(workflow.potential_experiments),
+        workflow.potential_experiment_id,
+        tuple(id(record) for record in workflow.potential_records),
+    )
+
+
+SOURCE_MODES: dict[str, str] = {
+    "직접 입력 경로": "text",
+    "파일 브라우저 선택 (서버 로컬)": "browser",
+}
+
+
+def browsed_path(values: Mapping[str, Any], key: str = "browse") -> str:
+    """Return a server-local path chosen with the file browser, if any.
+
+    The file browser lists the analysis server's own disk; it is not a browser
+    upload, so only its path is used.
+    """
+    for item in values.get(key) or ():
+        path = getattr(item, "path", None)
+        if path is None and isinstance(item, Mapping):
+            path = item.get("path")
+        if path:
+            return str(path)
+    return ""
+
+
+def same_source(submitted: str, loaded: str) -> bool:
+    """Whether two source strings name the same path.
+
+    The intake form keeps whatever the analyst typed (often forward slashes)
+    while the workflow stores the resolved path, so the pending/loaded state
+    must compare normalized resolved paths rather than raw text.
+    """
+    if not str(submitted).strip() or not str(loaded).strip():
+        return False
+    try:
+        left = Path(str(submitted).strip()).expanduser().resolve(strict=False)
+        right = Path(str(loaded).strip()).expanduser().resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    return os.path.normcase(str(left)) == os.path.normcase(str(right))
+
+
+def source_selection(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve the submitted source from the explicitly chosen input mode.
+
+    The mode decides: a previous file-browser selection can never override a
+    newly typed path, and an empty choice fails with its own reason instead of
+    silently falling back to the other control.
+    """
+    mode = str(values.get("source_mode") or "text")
+    typed = str(values.get("source") or "").strip()
+    browsed = browsed_path(values)
+    if mode == "browser":
+        if len(values.get("browse") or ()) > 1:
+            return {
+                "path": "",
+                "mode": "browser",
+                "origin": "파일 브라우저 선택 (서버 로컬 경로 · 업로드 아님)",
+                "error": "ASC 파일 또는 폴더 하나만 선택하세요. 여러 경로를 자동으로 합치지 않습니다.",
+            }
+        return {
+            "path": browsed,
+            "mode": "browser",
+            "origin": "파일 브라우저 선택 (서버 로컬 경로 · 업로드 아님)",
+            "error": None if browsed else
+            "파일 브라우저 모드입니다. 서버 로컬 파일/폴더를 선택하거나 직접 입력 모드로 바꾸세요.",
+        }
+    return {
+        "path": typed,
+        "mode": "text",
+        "origin": "직접 입력 경로",
+        "error": None if typed else
+        "직접 입력 모드입니다. 경로를 입력하거나 파일 브라우저 모드로 바꾸세요.",
+    }
+
+
+def warning_digest(warnings: Sequence[str], *, limit: int = 120) -> dict[str, Any]:
+    """Keep every warning visible; fold only each one's verbose tail."""
+    headlines: list[str] = []
+    abbreviated = False
+    for warning in warnings:
+        text = str(warning)
+        headline = text.split(":{", 1)[0] if ":{" in text else text
+        if len(headline) > limit:
+            headline = headline[:limit].rstrip() + "…"
+        if headline != text:
+            abbreviated = True
+        headlines.append(headline)
+    return {
+        "headlines": tuple(headlines),
+        "abbreviated": abbreviated,
+        "count": len(headlines),
+    }
+
+
+def model_choice_labels(model_ids: Sequence[str]) -> dict[str, str]:
+    """Option map built from the installed IDs, described by the catalogue."""
+    return {
+        f"{model} · {MODEL_CATALOG.get(model, '설명 미등록')}": str(model)
+        for model in model_ids
+    }
+
+
+def _settings_payload(settings: Any) -> dict[str, Any] | None:
+    if settings is None:
+        return None
+    payload = settings.to_dict() if hasattr(settings, "to_dict") else dict(settings)
+    return dict(payload)
+
+
+def settings_form_values(settings: Any) -> dict[str, Any]:
+    """Initial values for the advanced controls, hydrated from applied settings."""
+    payload = _settings_payload(settings) or settings_field_defaults()
+    values = {key: payload[key] for key in WIDGET_OWNED_SETTINGS}
+    values["models"] = list(payload["models"])
+    values["cc_window_low"] = float(payload["cc_window_cm1"][0])
+    values["cc_window_high"] = float(payload["cc_window_cm1"][1])
+    u0 = payload.get("u0")
+    values["u0"] = "" if u0 is None else f"{float(u0):g}"
+    reference = payload.get("reference_record_id")
+    values["reference_record_id"] = "" if reference is None else str(reference)
+    return values
+
+
+def settings_payload_from_values(
+    values: Mapping[str, Any],
+    *,
+    retained: Any,
+    window_cm1: Sequence[float],
+) -> dict[str, Any]:
+    """Merge control values onto the retained payload; nothing else is reset.
+
+    Fields no widget owns (all bound pairs, eta/asymmetry bounds, hidden or
+    future settings) survive a guided re-apply exactly as imported.
+    """
+    payload = _settings_payload(retained) or settings_field_defaults()
+    payload.pop("bands", None)
+    for key in WIDGET_OWNED_SETTINGS:
+        if key not in values:
+            raise ValueError(f"설정 컨트롤 값이 없습니다: {key}")
+        payload[key] = values[key]
+    payload["models"] = [str(model) for model in values["models"]]
+    payload["cc_window_cm1"] = [float(values["cc_window_low"]),
+                                float(values["cc_window_high"])]
+    for key in ("knot_spacing_cm1", "baseline_penalty", "noise_tolerance",
+                "eta", "asymmetry"):
+        payload[key] = float(payload[key])
+    u0 = str(values.get("u0", "")).strip()
+    payload["u0"] = float(u0) if u0 else None
+    reference = str(values.get("reference_record_id", "")).strip()
+    payload["reference_record_id"] = reference or None
+    payload["window_cm1"] = [float(value) for value in window_cm1]
+    payload["review_input_sha256"] = None
+    return payload
+
+
+def role_form_values(settings: Any, candidate_ids: Iterable[str]) -> dict[str, Any]:
+    """Split applied bands into guided rows, retained extras and their order.
+
+    A row is guided only when its role label is exactly a catalogue role and its
+    identity is representable now: manual origin, or a candidate still present
+    in the current review. Everything else — alias labels, custom roles, bands
+    whose candidate left the review — is retained verbatim for the advanced row
+    editor instead of being dropped or silently rewritten.
+    """
+    values = {role: dict(BLANK_ROLE_VALUES) for role, _ in ROLE_CATALOG}
+    payload = _settings_payload(settings)
+    if payload is None:
+        return {"values": values, "extras": (), "order": ()}
+    known = set(values)
+    available = {str(item) for item in candidate_ids}
+    extras: list[dict[str, Any]] = []
+    order: list[str] = []
+    for band in payload.get("bands", ()) or ():
+        row = {str(key): value for key, value in dict(band).items()}
+        role = str(row.get("role", ""))
+        manual = str(row.get("origin", "automatic")).strip().casefold() == "manual"
+        candidate_id = str(row.get("candidate_id", ""))
+        representable = (
+            role in known
+            and not values[role]["use"]
+            and (manual or candidate_id in available)
+        )
+        if not representable:
+            order.append(f"#{len(extras)}")
+            extras.append(row)
+            continue
+        low, high = (float(value) for value in row["bounds_cm1"])
+        values[role] = {
+            "use": True,
+            "candidate": None if manual else candidate_id,
+            "use_candidate_bounds": False,
+            "low": low,
+            "high": high,
+            "confirmed_by": str(row.get("confirmed_by", "")),
+            "origin": str(row.get("origin", "automatic")),
+            "manual_candidate": candidate_id if manual else "",
+            "rationale": str(row.get("rationale", "")),
+            "center_mode": str(row.get("center_mode", "linear")),
+            "width_mode": str(row.get("width_mode", "constant")),
+        }
+        order.append(role)
+    return {"values": values, "extras": tuple(extras), "order": tuple(order)}
+
+
+def assemble_band_rows(
+    guided: Mapping[str, Mapping[str, Any]],
+    extras: Sequence[Mapping[str, Any]],
+    order: Sequence[str] = (),
+) -> tuple[dict[str, Any], ...]:
+    """Emit rows in the hydrated order, then any new rows in catalogue order."""
+    rows: list[dict[str, Any]] = []
+    used_roles: set[str] = set()
+    used_extras: set[int] = set()
+    for token in order:
+        if token.startswith("#"):
+            index = int(token[1:])
+            if 0 <= index < len(extras) and index not in used_extras:
+                rows.append(dict(extras[index]))
+                used_extras.add(index)
+        elif token in guided and token not in used_roles:
+            rows.append(dict(guided[token]))
+            used_roles.add(token)
+    for role, _ in ROLE_CATALOG:
+        if role in guided and role not in used_roles:
+            rows.append(dict(guided[role]))
+            used_roles.add(role)
+    for role, row in guided.items():
+        if role not in used_roles:
+            rows.append(dict(row))
+            used_roles.add(role)
+    for index, row in enumerate(extras):
+        if index not in used_extras:
+            rows.append(dict(row))
+    return tuple(rows)
+
+
+# ---------------------------------------------------------------------------
+# Intake ledger
+# ---------------------------------------------------------------------------
+
+
+class _PathRecord:
+    """Reuse ``summary_cohort_id`` for a discovered path without a record."""
+
+    def __init__(self, filepath: str) -> None:
+        self.filepath = filepath
+
+
+def _cohort_of(filepath: str) -> str:
+    return summary_cohort_id(_PathRecord(filepath))
+
+
+def _coverage(record: Any) -> str:
+    values = getattr(record, "wavenumbers", None)
+    if values is None or len(values) == 0:
+        return "unavailable"
+    return f"{float(min(values)):g}–{float(max(values)):g}"
+
+
+def _voltage_label(record: Any) -> str:
+    metadata = getattr(record, "metadata", {}) or {}
+    label = metadata.get("voltage_label")
+    if isinstance(label, str) and label.strip():
+        return label
+    voltage = getattr(record, "voltage", None)
+    if voltage is None:
+        return "unavailable"
+    return f"{float(voltage):g} V"
+
+
+def _metadata_note(record: Any) -> str:
+    metadata = getattr(record, "metadata", {}) or {}
+    parts = []
+    for key in ("metal_group_path", "metal", "sam_compound", "intensity_units",
+                "electrode_id", "reference_electrode"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip() and value.strip().lower() not in {
+            "unknown", "none",
+        }:
+            parts.append(f"{key}={value}")
+    conflicts = metadata.get("metadata_conflicts")
+    if conflicts:
+        parts.append(f"conflicts={len(conflicts)}")
+    overrides = metadata.get("user_overrides")
+    if overrides:
+        parts.append(f"user_overrides={len(overrides)}")
+    return " · ".join(parts) if parts else "기록된 추가 메타데이터 없음"
+
+
+def admission_ledger_rows(admission: Any) -> tuple[dict[str, Any], ...]:
+    """Row per discovered file: admitted records and excluded sources alike."""
+    if admission is None:
+        return ()
+    rows: list[dict[str, Any]] = []
+    for entry in getattr(admission, "loaded", ()):  # admitted
+        record = entry.record
+        rows.append({
+            "file": Path(entry.filepath).name,
+            "status": "admitted",
+            "cohort": _cohort_of(entry.filepath),
+            "spot": getattr(record, "spot_folder", "") or "unavailable",
+            "voltage": _voltage_label(record),
+            "coverage_cm1": _coverage(record),
+            "metadata": _metadata_note(record),
+            "reason": "",
+            "path": entry.filepath,
+        })
+    for entry in getattr(admission, "skipped", ()):  # excluded
+        rows.append({
+            "file": Path(entry.filepath).name,
+            "status": "excluded",
+            "cohort": _cohort_of(entry.filepath),
+            "spot": "unavailable",
+            "voltage": "unavailable",
+            "coverage_cm1": "unavailable",
+            "metadata": "unavailable",
+            "reason": entry.reason or "excluded",
+            "path": entry.filepath,
+        })
+    rows.sort(key=lambda row: (row["status"] != "admitted", row["path"]))
+    return tuple(rows)
+
+
+def admission_counts(admission: Any) -> dict[str, Any]:
+    if admission is None:
+        return {"discovered": 0, "admitted": 0, "excluded": 0, "complete": False}
+    discovered = len(getattr(admission, "discovered", ()))
+    loaded = len(getattr(admission, "loaded", ()))
+    skipped = len(getattr(admission, "skipped", ()))
+    return {
+        "discovered": discovered,
+        "admitted": loaded,
+        "excluded": skipped,
+        "complete": bool(loaded) and not skipped,
+    }
+
+
+def cohort_choices(records: Iterable[Any]) -> dict[str, Any]:
+    """Group records by the existing navigational cohort identity."""
+    counts: dict[str, int] = {}
+    for record in records:
+        cohort = summary_cohort_id(record)
+        counts[cohort] = counts.get(cohort, 0) + 1
+    ids = tuple(sorted(counts))
+    labels = {
+        f"{Path(cohort).name or cohort} · {counts[cohort]}개 · {cohort}": cohort
+        for cohort in ids
+    }
+    return {
+        "ids": ids,
+        "labels": labels,
+        "counts": counts,
+        "mixed": len(ids) > 1,
+        "default": ids[0] if len(ids) == 1 else None,
+    }
+
+
+def spot_rows(records: Iterable[Any], spot_record_id) -> tuple[dict[str, Any], ...]:
+    """SPOT rows inside one cohort; identity only, never a combination."""
+    counts: dict[str, int] = {}
+    voltages: dict[str, set[str]] = {}
+    for record in records:
+        key = spot_record_id(record)
+        counts[key] = counts.get(key, 0) + 1
+        voltages.setdefault(key, set()).add(_voltage_label(record))
+    return tuple({
+        "spot_id": key,
+        "SPOT": key.rsplit("::", 1)[-1],
+        "원 스펙트럼 수": counts[key],
+        "전위 수": len(voltages[key]),
+    } for key in sorted(counts))
+
+
+def common_coverage(records: Iterable[Any]) -> tuple[float, float] | None:
+    """Return the native range every selected record measures, or None."""
+    low = -float("inf")
+    high = float("inf")
+    seen = False
+    for record in records:
+        values = getattr(record, "wavenumbers", None)
+        if values is None or len(values) == 0:
+            return None
+        seen = True
+        low = max(low, float(min(values)))
+        high = min(high, float(max(values)))
+    if not seen or not low < high:
+        return None
+    return low, high
+
+
+def voltage_ledger(records: Iterable[Any]) -> dict[str, Any]:
+    """Separate applied potentials from OCV without reinterpreting either."""
+    applied: list[str] = []
+    ocv: list[str] = []
+    applied_records = 0
+    ocv_records = 0
+    for record in records:
+        metadata = getattr(record, "metadata", {}) or {}
+        label = _voltage_label(record)
+        if str(metadata.get("voltage_kind", "")).casefold() == "ocv":
+            ocv_records += 1
+            if label not in ocv:
+                ocv.append(label)
+        else:
+            applied_records += 1
+            if label not in applied:
+                applied.append(label)
+    return {
+        "applied": tuple(sorted(applied)),
+        "ocv": tuple(sorted(ocv)),
+        "applied_records": applied_records,
+        "ocv_records": ocv_records,
+    }
+
+
+def metal_groups(records: Iterable[Any]) -> tuple[dict[str, Any], ...]:
+    """Separate Au/Ag (or unknown) coverage; mixed metals are never pooled."""
+    groups: dict[str, dict[str, Any]] = {}
+    for record in records:
+        metadata = getattr(record, "metadata", {}) or {}
+        metal = metadata.get("metal_group_path") or metadata.get("metal") or "unknown"
+        metal = str(metal).strip() or "unknown"
+        values = getattr(record, "wavenumbers", None)
+        low = float(min(values)) if values is not None and len(values) else float("nan")
+        high = float(max(values)) if values is not None and len(values) else float("nan")
+        group = groups.setdefault(metal, {"metal": metal, "records": 0,
+                                          "low": low, "high": high})
+        group["records"] += 1
+        group["low"] = min(group["low"], low)
+        group["high"] = max(group["high"], high)
+    return tuple({
+        "metal": group["metal"],
+        "records": group["records"],
+        "coverage_cm1": (group["low"], group["high"]),
+    } for _, group in sorted(groups.items()))
+
+
+# ---------------------------------------------------------------------------
+# Potential-response review rows
+# ---------------------------------------------------------------------------
+
+
+def candidate_rows(review: Mapping[str, Any] | None) -> tuple[dict[str, Any], ...]:
+    """Candidate ID, centre, derived bounds and flags from one review payload."""
+    if not isinstance(review, Mapping):
+        return ()
+    candidate_set = review.get("candidate_set")
+    candidates = (
+        candidate_set.get("candidates", ())
+        if isinstance(candidate_set, Mapping) else ()
+    )
+    rows: list[dict[str, Any]] = []
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        center = candidate.get("center_cm1")
+        width = candidate.get("width_cm1")
+        bounds: tuple[float, float] | None = None
+        if isinstance(center, (int, float)) and isinstance(width, (int, float)):
+            half = float(width) / 2.0
+            bounds = (float(center) - half, float(center) + half)
+        rows.append({
+            "candidate_id": candidate.get("candidate_id"),
+            "center_cm1": center,
+            "width_cm1": width,
+            "bounds_cm1": bounds,
+            "support": candidate.get("support_record_count"),
+            "total": candidate.get("total_record_count"),
+            "flags": ", ".join(candidate.get("flags", ()) or ()),
+        })
+    return tuple(rows)
+
+
+def candidate_choice_labels(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Dropdown labels that always show candidate ID and centre together."""
+    labels: dict[str, str] = {}
+    for row in rows:
+        candidate_id = row.get("candidate_id")
+        if not candidate_id:
+            continue
+        center = row.get("center_cm1")
+        center_text = f"{float(center):g} cm⁻¹" if isinstance(center, (int, float)) else "중심 미상"
+        labels[f"{candidate_id} · {center_text}"] = str(candidate_id)
+    return labels
+
+
+def source_review_rows(review: Mapping[str, Any] | None) -> tuple[dict[str, Any], ...]:
+    """Per-record source evidence: voltage, coverage, calibration and conflicts."""
+    if not isinstance(review, Mapping):
+        return ()
+    source_review = review.get("source_review")
+    if not isinstance(source_review, Mapping):
+        return ()
+    rows: list[dict[str, Any]] = []
+    for row in source_review.get("records", ()) or ():
+        if not isinstance(row, Mapping):
+            continue
+        evidence = row.get("metadata_evidence", {})
+        evidence = evidence if isinstance(evidence, Mapping) else {}
+        conflicts = evidence.get("conflicts", ())
+        unverified = evidence.get("unverified", ())
+        voltage = row.get("voltage")
+        rows.append({
+            "record": Path(str(row.get("record_id", ""))).name,
+            "voltage": "OCV" if row.get("ocv") else (
+                f"{float(voltage):g} V" if isinstance(voltage, (int, float)) else "unavailable"
+            ),
+            "calibration": evidence.get("calibration_status", "observed_profile_uncalibrated"),
+            "conflicts": len(conflicts) if isinstance(conflicts, (list, tuple)) else str(conflicts),
+            "unverified": ", ".join(unverified) if isinstance(unverified, (list, tuple)) else str(unverified),
+            "raw_file_sha256": row.get("raw_file_sha256"),
+        })
+    for row in source_review.get("exclusions", ()) or ():
+        if not isinstance(row, Mapping):
+            continue
+        rows.append({
+            "record": Path(str(row.get("record_id", ""))).name,
+            "voltage": "제외",
+            "calibration": row.get("stage", "excluded"),
+            "conflicts": 0,
+            "unverified": str(row.get("reason", "excluded")),
+            "raw_file_sha256": row.get("raw_file_sha256"),
+        })
+    return tuple(rows)
+
+
+# ---------------------------------------------------------------------------
+# Optional acquisition metadata (only fields the override schema already keeps)
+# ---------------------------------------------------------------------------
+
+METADATA_OVERRIDE_FIELDS: dict[str, str] = {
+    "electrode_id": "text",
+    "reference_electrode": "text",
+    "laser_power_mw": "number",
+    "integration_time_s": "number",
+    "intensity_units": "text",
+    "sam_compound": "text",
+    "batch_id": "text",
+    "sweep_id": "text",
+    "acquisition_cohort": "text",
+}
+
+
+def metadata_override_payload(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Build an explicit ``{"*": {...}}`` override from entered fields only.
+
+    Blank fields are omitted: the UI never fabricates acquisition metadata.
+    """
+    entered: dict[str, Any] = {}
+    for key, value in values.items():
+        if key not in METADATA_OVERRIDE_FIELDS:
+            raise ValueError(f"지원하지 않는 메타데이터 필드입니다: {key}")
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if METADATA_OVERRIDE_FIELDS[key] == "number":
+            try:
+                entered[key] = float(text)
+            except ValueError as error:
+                raise ValueError(f"{key}는 숫자여야 합니다: {text!r}") from error
+        else:
+            entered[key] = text
+    return {"*": entered} if entered else {}
+
+
+# ---------------------------------------------------------------------------
+# Approval and blocked-action reasons
+# ---------------------------------------------------------------------------
+
+
+def approval_summary(value: Any) -> dict[str, Any]:
+    """Normalize whatever the workflow exposes as current approval evidence."""
+    if value is None or value is False:
+        return {"approved": False}
+    if value is True:
+        return {"approved": True}
+    summary: dict[str, Any] = {"approved": True}
+    for name in ("review_input_sha256", "settings_sha256",
+                 "ancillary_bindings_sha256", "input_revision", "token"):
+        if hasattr(value, name):
+            summary[name] = getattr(value, name)
+    return summary
+
+
+def intake_blocked_reason(*, busy: bool, submitted: Any) -> str | None:
+    if busy:
+        return "계산이 끝나거나 취소된 뒤에 자료를 불러올 수 있습니다."
+    if submitted is None:
+        return "먼저 위 폼에서 «설정 적용 · 자료 불러오기»를 제출하세요."
+    return None
+
+
+def discover_blocked_reason(*, busy: bool, admission: Any, cohort_id: Any) -> str | None:
+    if busy:
+        return "계산이 끝나거나 취소된 뒤에 후보를 탐색할 수 있습니다."
+    if admission is None:
+        return "먼저 자료를 불러와 admission ledger를 확인하세요."
+    if not cohort_id:
+        return "후보 탐색 전에 실험 폴더(cohort)를 명시적으로 선택하세요."
+    return None
+
+
+def review_blocked_reason(*, busy: bool, form_blocked: bool, source: Any,
+                          experiment_id: Any) -> str | None:
+    if busy:
+        return "계산이 끝나거나 취소된 뒤에 원자료를 검토할 수 있습니다."
+    if form_blocked:
+        return "계산 중 설정이 바뀌어 근거가 폐기되었습니다. 설정을 다시 제출하세요."
+    if not source:
+        return "먼저 potential-response source를 적용하세요."
+    if not experiment_id:
+        return "후보 검토 전에 실험(experiment)을 명시적으로 선택하세요."
+    return None
+
+
+def apply_blocked_reason(*, busy: bool, form_blocked: bool, review: Any) -> str | None:
+    if busy:
+        return "계산이 끝나거나 취소된 뒤에 역할을 적용할 수 있습니다."
+    if form_blocked:
+        return "계산 중 설정이 바뀌어 근거가 폐기되었습니다. 설정을 다시 제출하세요."
+    if review is None:
+        return "역할 적용 전에 원자료·후보 검토를 먼저 실행하세요."
+    return None
+
+
+def approve_blocked_reason(*, busy: bool, form_blocked: bool, review: Any,
+                           settings: Any) -> str | None:
+    reason = apply_blocked_reason(busy=busy, form_blocked=form_blocked, review=review)
+    if reason is not None:
+        return reason
+    if settings is None:
+        return "승인 전에 역할·설정을 적용하세요."
+    return None
+
+
+def run_blocked_reason(*, busy: bool, form_blocked: bool, review: Any,
+                       settings: Any, approved: Any) -> str | None:
+    reason = approve_blocked_reason(
+        busy=busy, form_blocked=form_blocked, review=review, settings=settings,
+    )
+    if reason is not None:
+        return reason
+    if not approved:
+        return "실행 전에 현재 source·review·역할/설정을 명시적으로 승인하세요."
+    return None
+
+
+def export_blocked_reason(*, busy: bool, result: Any, destination: str) -> str | None:
+    if busy:
+        return "계산이 끝나거나 취소된 뒤에 저장할 수 있습니다."
+    if result is None:
+        return "저장할 결과가 없습니다. 먼저 분석을 실행하세요."
+    if not str(destination or "").strip():
+        return "새 저장 폴더 경로를 입력하세요."
+    return None
+
+
+def validate_blocked_reason(*, busy: bool, result: Any, replicates: Any,
+                            model_id: Any, valid_models: Sequence[str]) -> str | None:
+    if busy:
+        return "계산이 끝나거나 취소된 뒤에 bootstrap을 실행할 수 있습니다."
+    if result is None:
+        return "bootstrap 전에 potential-response 결과가 필요합니다."
+    if not (isinstance(replicates, (int, float)) and not isinstance(replicates, bool)
+            and int(replicates) == replicates and replicates > 0):
+        return "복제 수는 1 이상의 정수여야 합니다."
+    if model_id not in tuple(valid_models):
+        return "현재 결과에 적합된 모형을 선택하세요."
+    return None
+
+
+__all__ = [
+    "ADVANCED_ROLE_FIELDS", "BACKGROUND_MODES", "BASIC_ROLE_FIELDS",
+    "BLANK_ROLE_VALUES", "CC_ROLES", "CENTER_MODES", "METADATA_OVERRIDE_FIELDS",
+    "MODEL_CATALOG", "NOISE_MODELS", "OPTIONAL_ROLES", "ORIGINS", "ROLE_CATALOG",
+    "ROLE_CONTROL_FIELDS", "SOURCE_MODES", "UX_FONTS", "UX_SPACE", "UX_TOKENS",
+    "WIDGET_OWNED_SETTINGS", "WIDTH_MODES",
+    "admission_counts", "admission_ledger_rows", "applied_settings_rows",
+    "approval_summary", "approve_blocked_reason", "apply_blocked_reason",
+    "assemble_band_rows", "band_row_payload", "band_rows_to_form",
+    "candidate_choice_labels", "candidate_rows", "cohort_choices",
+    "browsed_path", "common_coverage", "design_tokens_css",
+    "discover_blocked_reason", "export_blocked_reason", "guided_band_row",
+    "intake_blocked_reason", "json_payload", "metadata_override_payload",
+    "metal_groups", "model_choice_labels", "parse_extra_band_rows",
+    "parse_settings_import", "potential_input_key", "potential_model_rows",
+    "review_blocked_reason", "role_form_values", "run_blocked_reason",
+    "settings_field_defaults", "settings_form_values",
+    "same_source", "settings_payload_from_values", "source_review_rows",
+    "source_selection",
+    "spot_rows", "summary_status", "token", "validate_blocked_reason",
+    "voltage_ledger", "warning_digest",
+]
+
+
+def summary_status(provenance: Mapping[str, Any]) -> dict[str, Any]:
+    """Descriptive-summary status: inclusion counts and SD availability."""
+    n_spots = int(provenance.get("n_spots", 0) or 0)
+    selected = provenance.get("selected_spot_ids", ()) or ()
+    excluded = provenance.get("excluded_spot_ids", ()) or ()
+    coverage = provenance.get("coverage_cm1", ()) or ()
+    return {
+        "n_spots": n_spots,
+        "sd_available": n_spots > 1,
+        "included_spots": len(selected),
+        "excluded_spots": len(excluded),
+        "included_records": int(provenance.get("n_selected_records", 0) or 0),
+        "cohort_records": int(provenance.get("n_cohort_records", 0) or 0),
+        "display_mode": str(provenance.get("display_mode", "raw")),
+        "units": str(provenance.get("intensity_units", "units unknown")),
+        "coverage_cm1": tuple(float(value) for value in coverage) if coverage else (),
+        "uncertainty": str(provenance.get("uncertainty", "")),
+        "unverified": tuple(provenance.get("unverified_metadata", ()) or ()),
+        "cohort": str(provenance.get("cohort", "")),
+        "summary_sha256": provenance.get("summary_sha256"),
+    }
+
+
+def applied_settings_rows(settings: Any) -> tuple[dict[str, Any], ...]:
+    """Flatten applied settings/bands for a compact evidence table."""
+    if settings is None:
+        return ()
+    payload = settings.to_dict() if hasattr(settings, "to_dict") else dict(settings)
+    rows = [
+        {"항목": key, "값": json.dumps(value, ensure_ascii=False, allow_nan=False)}
+        for key, value in sorted(payload.items())
+        if key != "bands"
+    ]
+    for index, band in enumerate(payload.get("bands", ()) or ()):
+        rows.append({
+            "항목": f"bands[{index}]",
+            "값": json.dumps(band, ensure_ascii=False, sort_keys=True, allow_nan=False),
+        })
+    return tuple(rows)
+
+
+def potential_model_rows(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    """Expose recorded model states without inferring eligibility or uncertainty."""
+    return tuple(
+        {
+            "group_id": group["group_id"],
+            "model_id": model_id,
+            "status": model.get("status", "unavailable"),
+            "fit_records": len(model.get("records", ())),
+            "covariance_available": model.get("covariance") is not None,
+            "flags": ", ".join(model.get("flags", ())),
+        }
+        for group in payload.get("groups", ())
+        for model_id, model in group.get("models", {}).items()
+    )

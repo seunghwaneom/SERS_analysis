@@ -26,7 +26,6 @@ def tk_app():
     app.state = create_gui_state(root, "D:/data")
     app.state.base_dir_var.set("D:/data")
     app.cancel_event = threading.Event()
-    app._completed_configs = {}
     yield app
     del app, root
     gc.collect()  # Finalize Tcl variables on their owner thread.
@@ -87,7 +86,6 @@ def test_tk_setting_change_cancels_and_clears_stale_discovery_fit_export(tk_app,
     workflow.selected_candidate_ids.add("peak-a")
     workflow.merged_candidate_groups.append(("peak-a", "peak-b"))
     workflow.manual_bounds_var.set("2200,2250")
-    tk_app._completed_configs[1] = object()
     cleared = []
     tk_app.output = SimpleNamespace(clear_output=lambda: cleared.append(True))
     tk_app.active_thread = SimpleNamespace(is_alive=lambda: True)
@@ -105,7 +103,7 @@ def test_tk_setting_change_cancels_and_clears_stale_discovery_fit_export(tk_app,
     assert not workflow.selected_candidate_ids and not workflow.merged_candidate_groups
     assert workflow.manual_bounds_var.get() == ""
     assert state.last_result is None and state.last_config is None and state.last_export is None
-    assert not tk_app._completed_configs and cleared == [True]
+    assert cleared == [True]
     assert tk_app.cancel_event.is_set() and state.running and state.cancelling
     config = tk_app._config()
     assert config.despike_enabled is despike

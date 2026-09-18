@@ -98,6 +98,29 @@ def test_applied_zero_ocv_and_unknown_remain_separate() -> None:
     # Then
     assert len(combined) == 3
     assert {r.metadata["voltage_kind"] for r in combined} == {"applied", "ocv", "none"}
+    assert {
+        (r.metadata["voltage_kind"], r.metadata["voltage_label"], r.metadata["voltage_type"])
+        for r in combined
+    } == {
+        ("applied", "0.00V", "V"),
+        ("ocv", "OCV", "OCV"),
+        ("none", "unknown", "unknown"),
+    }
+
+
+def test_rejects_ambiguous_contributor_before_grouping() -> None:
+    from sers_core import spot_combination as core
+    records = spot_records()[:2]
+    records[0].metadata.update(
+        voltage_kind="none",
+        voltage_label="ambiguous",
+        voltage_type="ambiguous",
+        is_voltage_applied=False,
+        potential_tokens=["OCV", "0_10V"],
+    )
+
+    with pytest.raises(ValueError, match="Ambiguous potential"):
+        _ = core.combine_spot_records(records, [core.spot_record_id(record) for record in records])
 
 
 def test_rejects_same_physical_path_under_two_spot_names() -> None:

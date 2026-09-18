@@ -217,7 +217,9 @@ def test_tk_independent_final_export_never_approves_global_and_input_changes_cle
 
     monkeypatch.setattr(voltage_independent_reporting, 'write_voltage_independent_report', write_report)
     monkeypatch.setattr('sers_local_gui.app.export_and_record_nir', lambda *_: pytest.fail('No resolved/global export'))
-    assert app.export_result(tmp_path) == tmp_path / 'index.html'
+    assert app.export_result(
+        tmp_path, result=app.state.last_result, source=str(tmp_path),
+    ) == tmp_path / 'index.html'
     assert calls[0].voltage_independent_results == result.voltage_independent_results
     assert calls[0].voltage_independent_results is result.voltage_independent_results
     if invalidate == 'source':
@@ -227,7 +229,7 @@ def test_tk_independent_final_export_never_approves_global_and_input_changes_cle
     assert app.state.last_result is None
     assert app.state.last_export is None
     with pytest.raises(ValueError):
-        app.export_result(tmp_path)
+        app.export_result(tmp_path, result=app.state.last_result, source=str(tmp_path))
 
 
 def test_notebook_controller_keeps_independent_assessment_and_invalidates_on_source_change():
@@ -359,7 +361,7 @@ def _exercise_tk_recovered_independent(tmp_path):
             assert not app.controls.assess_button.instate(('disabled',))
             assert app.controls.run_button.instate(('disabled',))
 
-            def rebuild(plan, *, assessment_only=False):
+            def rebuild(plan, *, assessment_only=False, **_snapshot):
                 assert assessment_only
                 assert plan is app.state.workflow.draft
                 rebuilt.set()

@@ -28,12 +28,15 @@ from .types import (
     SelectedRegion,
     canonical_sha256,
     freeze_json_mapping,
+    _canonical_json_value,
+    _FrozenJsonArray,
     _is_frozen_json_mapping,
     is_numerically_recoverable,
 )
 
 
 BUILT_IN_ACQUISITION_PROFILE_ID = "nir-cn-v1"
+STABLE_ACQUISITION_PROFILE_ID = "nir-cn-stable-v2"
 _ASSESSMENT_ORDER = (
     ("pseudo_voigt", 1),
     ("asymmetric_pseudo_voigt", 1),
@@ -43,19 +46,7 @@ _ASSESSMENT_ORDER = (
 
 
 def _thaw_frozen_json(value: object) -> object:
-    if isinstance(value, tuple):
-        if type(value).__name__ == "_FrozenJsonObject" or (
-            bool(value)
-            and all(
-                isinstance(item, tuple)
-                and len(item) == 2
-                and isinstance(item[0], str)
-                for item in value
-            )
-        ):
-            return {item[0]: _thaw_frozen_json(item[1]) for item in value}
-        return [_thaw_frozen_json(item) for item in value]
-    return value
+    return _canonical_json_value(value)
 
 
 def _semantic_value(value: object, *, omit_plan_hash: bool = False) -> object:
@@ -85,8 +76,10 @@ def _semantic_value(value: object, *, omit_plan_hash: bool = False) -> object:
                 omit_plan_hash=omit_plan_hash,
             )
         return result
+    if _is_frozen_json_mapping(value) or isinstance(value, _FrozenJsonArray):
+        return _canonical_json_value(value)
     if isinstance(value, tuple):
-        if type(value).__name__ == "_FrozenJsonObject" or (
+        if (
             bool(value)
             and all(
                 isinstance(item, tuple)
@@ -124,13 +117,26 @@ def acquisition_profile_sha256(profile: AcquisitionProfile) -> str:
 def built_in_acquisition_profile(
     profile_id: str = BUILT_IN_ACQUISITION_PROFILE_ID,
 ) -> AcquisitionProfile:
-    if profile_id != BUILT_IN_ACQUISITION_PROFILE_ID:
+    if profile_id not in {
+        BUILT_IN_ACQUISITION_PROFILE_ID,
+        STABLE_ACQUISITION_PROFILE_ID,
+    }:
         raise ValueError(f"Unknown acquisition profile: {profile_id!r}.")
+    baseline_parameters: dict[str, object] = {
+        "lam": 1e5,
+        "tol": 1e-6,
+        "max_iter": 50,
+        "diff_order": 2,
+    }
+    if profile_id == STABLE_ACQUISITION_PROFILE_ID:
+        baseline_parameters.update({
+            "max_iter": 200,
+            "stability_comparison_max_iter": 400,
+            "stability_max_difference_noise_ratio": 0.1,
+        })
     baseline = BaselineSpec(
         method="arpls",
-        parameters=freeze_json_mapping(
-            {"lam": 1e5, "tol": 1e-6, "max_iter": 50, "diff_order": 2}
-        ),
+        parameters=freeze_json_mapping(baseline_parameters),
         context_pad_cm1=25.0,
         provider="pybaselines",
         provider_version="1.2.1",
@@ -227,10 +233,33 @@ def _validate_baseline_parameters(baseline: BaselineSpec) -> None:
         return
     if baseline.method == "arpls":
         required = {"lam", "tol", "max_iter", "diff_order"}
-        if keys != required:
-            raise ValueError("arpls baseline parameters must be lam/tol/max_iter/diff_order.")
+        stability = {
+            "stability_comparison_max_iter",
+            "stability_max_difference_noise_ratio",
+        }
+        if keys not in {frozenset(required), frozenset(required | stability)}:
+            raise ValueError(
+                "arpls baseline parameters must be lam/tol/max_iter/diff_order "
+                "with both optional stability policy parameters."
+            )
         _validate_numeric_parameter("arpls", parameters, "lam")
         _validate_numeric_parameter("arpls", parameters, "tol")
+        if stability.issubset(keys):
+            _validate_numeric_parameter(
+                "arpls", parameters, "stability_comparison_max_iter", integer=True,
+            )
+            _validate_numeric_parameter(
+                "arpls", parameters, "stability_max_difference_noise_ratio",
+            )
+            if (
+                parameters["max_iter"] != 200
+                or parameters["stability_comparison_max_iter"] != 400
+                or float(parameters["stability_max_difference_noise_ratio"]) != 0.1
+            ):
+                raise ValueError(
+                    "arpls output stability policy requires fixed 200/400 iterations "
+                    "and a 0.1 noise-sigma maximum difference."
+                )
     else:
         full = {"lam", "p", "max_iter", "tol", "diff_order"}
         legacy_review = {"lam", "tol", "max_iter", "diff_order"}
@@ -987,6 +1016,8 @@ def candidate_region_bounds(
     candidates: tuple[PeakCandidate, ...],
     search_range_cm1: tuple[float, float],
 ) -> tuple[float, float]:
+    if not candidates:
+        raise ValueError("Candidate region bounds require at least one peak candidate.")
     default_half_width = profile.region_search.suggested_region_width_cm1 / 2.0
     windows: list[tuple[float, float]] = []
     for candidate in candidates:

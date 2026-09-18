@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable
 
 from .constants import DATE_DIR_RE, METAL_DIR_RE, SPOT_DIR_RE
-from .io import load_spectral_record
 
 GUI_VERSION = "2026-08-28-staged-explorer-v2"
 
@@ -265,26 +263,6 @@ def _iter_selected_asc_paths(path_text: str) -> list[str]:
     return []
 
 
-def _load_records_from_paths(paths: Iterable[str]) -> list:
-    records_map = {}
-    for path_text in paths:
-        path = Path(path_text)
-        if path.is_file():
-            if path.suffix.lower() != ".asc":
-                continue
-            try:
-                record = load_spectral_record(str(path))
-            except Exception:
-                continue
-            records_map[record.filepath] = record
-            continue
-
-        if path.is_dir():
-            admission = load_spectral_data(str(path)).require_complete()
-            for record in admission.records:
-                records_map[record.filepath] = record
-
-    return sorted(records_map.values(), key=lambda record: (record.voltage, record.suffix, record.filepath))
 
 
 def _safe_relative(path_text: str, base_root: str) -> str:

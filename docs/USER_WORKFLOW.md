@@ -1,0 +1,190 @@
+# Researcher workflow in Marimo
+
+Run the existing local application from the repository root:
+
+```powershell
+.\.venv-marimo\Scripts\python.exe -m marimo run "SERS data analysis marimo.py" --host 127.0.0.1
+```
+
+The Windows launcher `SERS marimo.cmd` opens the same application. The normal
+workflow uses forms and buttons; editing notebook code or JSON is not required.
+Use the installed environment described in [MARIMO.md](MARIMO.md).
+
+## Choose the task
+
+| Workspace | Input and purpose | Completion |
+| --- | --- | --- |
+| A: peak analysis | Native ASC records; select candidates, regions and an eligible model | Final fits, potential slopes, diagnostic figures and saved results |
+| B: SPOT summary | One acquisition cohort; choose contributing physical SPOTs | Existing descriptive mean/comparison figures and downloadable archive |
+| C: potential response | Reviewed raw counts; explicit candidate roles and model settings | Uncalibrated observed-profile results and an immutable report |
+
+Changing a workspace, view, table order or basic/advanced section is a display
+operation, not approval and not a request to fit. Return to earlier steps to
+review their evidence. Source, range, preprocessing, role or model changes have
+different consequences: applying relevant input changes invalidates dependent
+confirmation, results and save readiness.
+
+Calibrated CC comparison, CPA and UV/Vis retain their existing entry points and
+requirements. Workspace C is not a shortcut around calibrated CC requirements.
+
+## Paths and input review
+
+A path names a file or directory on the computer running Marimo. A server-local
+file browser selects from that computer; it is not a browser upload. Use a
+directory containing ASC files, or one ASC file. Typing is not execution:
+submit the source/settings form to apply and load the entered values.
+
+In the file browser, clicking a folder name navigates into it. To select the
+folder itself, hover over its row and click the checkbox, or focus the row and
+press Space. Select one ASC file or one folder; multiple submitted paths are
+rejected rather than silently reduced to the first path.
+
+Before proceeding, check:
+
+- The applied source, admitted file count, physical SPOT count and cohort.
+- Applied potentials separately from OCV. OCV is not applied 0 V.
+- Common measured wavenumber coverage and the requested observation/search
+  window. No extrapolation is used to make a missing range available.
+- Admission warnings, rejected files, duplicate sources and missing/conflicting
+  metadata. Expand details for the complete evidence, not to find a hidden
+  mandatory warning.
+
+When several experiments are present, select the intended acquisition cohort.
+Identical SPOT names in different source folders do not mean one physical SPOT.
+Folder grouping is navigation, not proof that acquisition conditions are
+scientifically comparable.
+
+| Blocker | Action |
+| --- | --- |
+| Empty folder or no usable ASC records | Select the actual acquisition folder and check the rejected-file details |
+| Duplicate source or conflicting identity | Correct the input selection/metadata rather than merging records by name |
+| Requested range outside common native coverage | Inspect coverage and explicitly choose an observed range |
+| Missing/conflicting acquisition metadata | Supply only independently known values and review the resulting evidence |
+| Multiple cohorts | Select one cohort before candidate discovery or summary construction |
+| Calculation still running | Wait for completion, or request cancellation and wait for cancellation to finish |
+
+An output belongs to the applied configuration that created it, not to unsaved
+text currently being edited. Apply intended input changes before rerunning.
+
+## A. Peak analysis
+
+1. Choose the source, candidate search range and background policy, then apply
+   and load them together. Inspect the admission evidence and select a cohort.
+2. Check the applied settings. To change them, resubmit the intake form and
+   select the cohort again before discovery. Advanced optimizer settings retain
+   their existing values; revealing them does not change them.
+3. Discover candidates. Select rows while checking their locations on the raw
+   spectrum. Prepare individual regions or group overlapping candidates into
+   a multi-peak region.
+4. Review the fitting bounds. Padding and manual bounds remain available.
+   A padding preset such as 200 cm-1 is a starting proposal, not a scientifically
+   correct range. Check common measured coverage and included neighboring peaks.
+   Search, display and fitting ranges have different purposes.
+5. Assess models. Numerical eligibility, the software recommendation and your
+   explicit model confirmation are separate. Inspect residuals, bounds,
+   covariance and identifiability details before confirming each region.
+6. Run final analysis only after every required model is explicitly confirmed.
+7. Inspect summary, fitted/native spectra, residuals and potential trends.
+   Save the current result to a new path, or download the displayed figure.
+
+No eligible model means there is no valid ordinary final run yet. Inspect the
+recorded reasons and the available recovery actions. Same-range iterative retry
+keeps the range and candidates, while widening changes the observation range;
+they are separate actions with existing limits. Neither automatically confirms
+a model or relaxes eligibility. Do not directly rank scores computed from
+different records, windows or objectives.
+
+See [ITERATIVE_FIT_RECOVERY.md](ITERATIVE_FIT_RECOVERY.md) for recovery policy.
+
+## B. SPOT summary
+
+Load native records and select a cohort; fitting and candidate discovery are
+not prerequisites for this descriptive task. Select the physical SPOTs to
+include, choose the existing display processing, and explicitly build the
+summary.
+
+Replicates are averaged within a SPOT and condition first. SPOT means then
+receive equal weight. Review included/excluded counts and condition coverage.
+Between-SPOT SD is not SEM or a confidence interval; with one SPOT, SD is
+unavailable. Multiple SPOTs do not prove multiple independently fabricated
+electrodes.
+
+Keep these actions distinct:
+
+- Display selection controls what a figure shows.
+- Mean inclusion controls the descriptive SPOT summary.
+- Analysis exclusion would change quantitative input and requires its own
+  supported exclusion/reason/invalidation procedure.
+
+SPOT display processing and interpolation never replace native quantitative
+fit input. Missing-SPOT and partial-aggregation policies remain those of the
+specific existing engine. Download the supplied figure/data/provenance archive.
+See [SCIENTIFIC_SPOT_REVIEW.md](SCIENTIFIC_SPOT_REVIEW.md).
+
+## C. Observed potential response
+
+1. Apply the raw source, observation window and any explicitly known acquisition
+   metadata. Click **C · 원자료 불러오기 (후보 탐색 없음)**, then select and apply
+   the experiment before candidate review.
+2. Review the admitted raw records and discover candidate evidence. Check source
+   identities, potential labels, exclusions and metadata warnings first.
+3. Use the guided role controls to choose candidate IDs and review their
+   observed centers and bounds. Enter the actual confirmer information.
+   CN, the observed band near 2176 cm-1 and auxiliary roles are not compulsory
+   merely because their controls exist. If any CC component is selected,
+   the existing schema requires CC_low, CC_mid and CC_high together.
+   For a genuinely observed band that discovery missed, use `origin=manual`,
+   enter a unique `manual candidate_id`, explicit bounds and a meaningful
+   `manual rationale`. Do not assign an unrelated candidate just to fill a role.
+4. Select supported models by ID and description. Apply the role/model settings.
+   The same existing validator handles form and advanced JSON input.
+5. Explicitly approve the current reviewed source, metadata and applied settings.
+   Approval is not preselected before review. Applying different relevant inputs
+   invalidates approval; navigating to another view does not.
+6. Explicitly run observed-profile analysis, then inspect model status,
+   native/model/residual figures, potential trends and uncertainty availability.
+7. Save the frozen result to a new report directory. Optional bootstrap is a
+   separate, explicit calculation; zero replicates means it is not requested.
+
+The summary separates execution completion from each model's numerical status,
+covariance availability and warning flags. A `qualified` or non-converged model
+does not become scientifically validated because a report was saved. The Au/Ag
+table displays the existing full ranges, interval overlap and actual common
+measured potentials separately; an unavailable comparison remains unavailable.
+
+The model list is taken from the current settings definition. In the current
+definition, R models redistribution; S models center response; RS permits both;
+R_W and RS_W add width response; E3 is the independent three-component control.
+Read the detailed nuisance and comparison rules in
+[POTENTIAL_RESPONSE.md](POTENTIAL_RESPONSE.md).
+
+Advanced JSON import/export remains available. Supported settings and all role
+fields, including candidate identity, bounds, confirmer, manual rationale and
+nuisance modes, must survive a form/settings/form round trip. Unsupported fields
+are rejected or explicitly retained, never silently dropped.
+Import accepts both existing core settings JSON and the versioned form wrapper.
+Use **기존 CLI·Tk용 설정 JSON 내려받기** for the existing command-line/desktop
+settings format; the form download additionally retains its UI wrapper.
+
+## Interpret and save results
+
+Component location, envelope apex, centroid, rigid shift, area and FWHM are
+different observables. A potential slope in cm-1/V is not a field-normalized
+Stark tuning rate without electric-field calibration. Role labels and model
+scores do not establish chemical species, adsorption sites or a Fermi mechanism;
+the 2176 band is not automatically assigned to CN or cyanide.
+
+For Au/Ag comparisons distinguish each full potential range, their interval
+intersection and the actual jointly measured potentials. Missing uncertainty
+remains unavailable, not zero. Uncalibrated observed-profile results do not
+establish calibrated inference or experimental reproducibility.
+
+Ordinary result/report saving reuses the current frozen result. Publication
+review packages may run additional sensitivity calculations and are labeled
+separately. Choose a new directory: existing output directories, even empty
+ones where the exporter forbids them, are not overwritten. Inspect the reported
+destination, files and success/failure reason. A stale or invalid result must
+be regenerated from reviewed current inputs before export.
+
+Figure resolution is an output-quality property, not scientific validation or
+a guarantee of publication.

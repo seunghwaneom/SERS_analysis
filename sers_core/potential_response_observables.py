@@ -582,11 +582,10 @@ def _record_observables(
     record: Mapping[str, Any], settings: Any, model: Mapping[str, Any]
 ) -> dict[str, Any]:
     x = np.asarray(record.get("x", []), dtype=float)
-    y = np.asarray(record.get("y", []), dtype=float)
     roles = _role_ids(settings)
     candidates = _candidate_ids(settings)
     try:
-        matrix = _component_matrix(record.get("components", []), x.size, len(roles))
+        _component_matrix(record.get("components", []), x.size, len(roles))
     except ValueError as exc:
         return {
             "record_id": record.get("record_id"),
@@ -596,9 +595,6 @@ def _record_observables(
         }
     centers = np.asarray(
         record.get("centers_cm1", [math.nan] * len(roles)), dtype=float
-    ).reshape(-1)
-    widths = np.asarray(
-        record.get("fwhm_cm1", [math.nan] * len(roles)), dtype=float
     ).reshape(-1)
     areas = np.asarray(
         record.get("areas", [math.nan] * len(roles)), dtype=float
@@ -623,11 +619,6 @@ def _record_observables(
         center = (
             float(centers[index])
             if index < centers.size and np.isfinite(centers[index])
-            else None
-        )
-        width = (
-            float(widths[index])
-            if index < widths.size and np.isfinite(widths[index])
             else None
         )
         detection = record.get("detection", {}).get(role_id, {})

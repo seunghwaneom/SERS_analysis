@@ -147,8 +147,6 @@ def _intake_app(data_root: str = "D:/data"):
     app.active_thread = None
     app.cancel_event = threading.Event()
     app.events = queue.SimpleQueue()
-    app._completed_configs = {}
-    app._source_quality_snapshots = {}
     app._publication_reviews = []
     app.output = _RecordingOutput()
     app._refresh_workflow_controls = lambda: None
@@ -336,11 +334,13 @@ def test_unreadable_admitted_source_keeps_every_row_with_an_unavailable_digest(
     removed = str(source / "beta.asc")
     Path(removed).unlink()
 
-    snapshot = app._capture_source_evidence(admission, config)
+    quality = app._capture_source_evidence(
+        admission, config, generation=app.state.workflow.generation,
+    )
+    snapshot = quality.source_snapshot
 
     assert snapshot.digest_unavailable_paths == (removed,)
     assert snapshot.digest_for(removed) is None
-    quality = app._source_quality_snapshots[app.state.workflow.generation]
     assert len(quality.rows) == 3
     rows = {row.filename: row for row in quality.rows}
     assert rows["beta.asc"].sha256 is None

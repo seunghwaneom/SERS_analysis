@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from math import ceil
-from typing import Mapping
+import json
+from typing import Mapping, cast
 
 import numpy as np
 from scipy.signal import find_peaks, peak_widths, savgol_filter
@@ -42,6 +43,248 @@ _ACQUISITION_METADATA_FIELDS = (
     "sam_compound",
     "voltage_label",
 )
+
+
+_BASELINE_EXECUTION_PREFIX = "baseline_execution:v1:"
+_BASELINE_NOT_RUN_REASONS = {"insufficient_context_points", "insufficient_search_points"}
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineExecutionReceipt:
+    role: str
+    method: str
+    record_id: str
+    state: str
+    convergence: bool | None
+    termination: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineMethodEvidence:
+    role: str
+    method: str
+    state: str
+    requested_record_ids: tuple[str, ...]
+    completed_record_ids: tuple[str, ...] = ()
+    usable_record_ids: tuple[str, ...] = ()
+    unusable_record_ids: tuple[str, ...] = ()
+    not_run_record_ids: tuple[str, ...] = ()
+    reported_failure_record_ids: tuple[str, ...] = ()
+    reasons: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def requested_count(self) -> int:
+        return len(self.requested_record_ids)
+
+    @property
+    def completed_count(self) -> int:
+        return len(self.completed_record_ids)
+
+    @property
+    def usable_count(self) -> int:
+        return len(self.usable_record_ids)
+
+    @property
+    def failure_count(self) -> int:
+        return len(set(self.unusable_record_ids) | set(self.reported_failure_record_ids))
+
+    @property
+    def not_run_count(self) -> int:
+        return len(self.not_run_record_ids)
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineExecutionEvidence:
+    record_ids: tuple[str, ...]
+    primary: BaselineMethodEvidence
+    challengers: tuple[BaselineMethodEvidence, ...]
+    challenger_state: str
+    qualifications: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
+
+    @property
+    def methods(self) -> tuple[BaselineMethodEvidence, ...]:
+        return (self.primary, *self.challengers)
+
+
+def _baseline_completion_reason(
+    method: str, convergence: bool | None, termination: str,
+) -> str | None:
+    if convergence is True:
+        return None
+    if convergence is False:
+        return f"nonconverged:{termination}"
+    if method in {"endpoint", "snip", "rolling_ball"}:
+        return None if termination == method else f"termination_unverified:{termination}"
+    return "convergence_unavailable"
+
+
+def _baseline_execution_warning(receipt: BaselineExecutionReceipt) -> str:
+    return _BASELINE_EXECUTION_PREFIX + json.dumps(
+        {"role": receipt.role, "method": receipt.method, "record_id": receipt.record_id,
+         "state": receipt.state, "convergence": receipt.convergence,
+         "termination": receipt.termination, "reason": receipt.reason},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+
+
+def _unique_receipt_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate execution receipt field")
+        result[key] = value
+    return result
+
+
+def _decode_execution_receipt(warning: str) -> BaselineExecutionReceipt:
+    if not warning.startswith(_BASELINE_EXECUTION_PREFIX):
+        raise ValueError("unsupported execution receipt schema")
+    raw_payload = cast(object, json.loads(
+        warning[len(_BASELINE_EXECUTION_PREFIX):], object_pairs_hook=_unique_receipt_object,
+    ))
+    if not isinstance(raw_payload, dict):
+        raise ValueError("invalid execution receipt object")
+    payload = cast(dict[str, object], raw_payload)
+    if set(payload) != {
+        "role", "method", "record_id", "state", "convergence", "termination", "reason",
+    }:
+        raise ValueError("invalid execution receipt fields")
+    role, method, record_id, state = (payload[key] for key in ("role", "method", "record_id", "state"))
+    convergence, termination, reason = (payload[key] for key in ("convergence", "termination", "reason"))
+    if not isinstance(role, str) or role not in {"primary", "challenger"}:
+        raise ValueError("invalid execution role")
+    if not isinstance(method, str) or not method:
+        raise ValueError("invalid execution method")
+    if not isinstance(record_id, str) or not record_id:
+        raise ValueError("invalid execution record ID")
+    if not isinstance(state, str) or state not in {"not_run", "completed"}:
+        raise ValueError("invalid execution state")
+    if convergence is not None and not isinstance(convergence, bool):
+        raise ValueError("invalid execution convergence")
+    if termination is not None and (not isinstance(termination, str) or not termination.strip()):
+        raise ValueError("invalid execution termination")
+    if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise ValueError("invalid execution reason")
+    if state == "not_run":
+        if convergence is not None or termination is not None or reason not in _BASELINE_NOT_RUN_REASONS:
+            raise ValueError("inconsistent unexecuted receipt")
+    elif termination is None or reason != _baseline_completion_reason(method, convergence, termination):
+        raise ValueError("inconsistent completed receipt")
+    if state == "completed" and (
+        convergence is True and termination in {
+            "iteration_limit", "fixed_iteration_limit", "insufficient_negative_residuals",
+        }
+        or convergence is False and termination == "converged"
+    ):
+        raise ValueError("contradictory execution convergence")
+    return BaselineExecutionReceipt(role, method, record_id, state, convergence, termination, reason)
+
+
+def _reported_baseline_failures(
+    warnings: tuple[str, ...], method: str, record_ids: tuple[str, ...],
+) -> tuple[tuple[str, str], ...]:
+    failures: set[tuple[str, str]] = set()
+    prefix = f"baseline:{method}:"
+    for warning in warnings:
+        if warning.startswith(prefix) and ":nonconverged:" in warning[len(prefix):]:
+            record_id, termination = warning[len(prefix):].rsplit(":nonconverged:", 1)
+            if record_id in record_ids and termination:
+                failures.add((record_id, f"nonconverged:{termination}"))
+    return tuple(sorted(failures))
+
+
+def _baseline_population_state(requested: int, completed: int, usable: int) -> str:
+    if not requested or not completed:
+        return "not_run"
+    if not usable:
+        return "unusable"
+    return "usable" if usable == requested else "partial"
+
+
+def decode_baseline_execution(
+    candidates: CandidateSet | None, profile: AcquisitionProfile,
+) -> BaselineExecutionEvidence:
+    record_ids = () if candidates is None else candidates.record_ids
+    warnings = () if candidates is None else candidates.warnings
+    methods = (("primary", profile.discovery.baseline.method),) + tuple(
+        ("challenger", method) for method in profile.discovery.challengers.methods
+        if profile.discovery.challengers.enabled
+    )
+    expected = {(role, method, record_id) for role, method in methods for record_id in record_ids}
+    issues: set[str] = set()
+    if len(set(record_ids)) != len(record_ids):
+        issues.add("duplicate_retained_record_id")
+    if candidates is not None and candidates.config != profile.discovery:
+        issues.add("discovery_config_mismatch")
+    receipts: dict[tuple[str, str, str], BaselineExecutionReceipt] = {}
+    for warning in warnings:
+        if not warning.startswith("baseline_execution:"):
+            continue
+        try:
+            receipt = _decode_execution_receipt(warning)
+        except (ValueError, TypeError, RecursionError):
+            issues.add("malformed_execution_receipt")
+            continue
+        key = receipt.role, receipt.method, receipt.record_id
+        if key not in expected:
+            issues.add("execution_population_mismatch")
+        if key in receipts:
+            issues.add("duplicate_execution_receipt")
+        receipts[key] = receipt
+    if set(receipts) != expected:
+        issues.add("missing_execution_receipts" if not receipts else "execution_population_mismatch")
+    legacy_failures = {
+        (role, method): _reported_baseline_failures(warnings, method, record_ids)
+        for role, method in methods
+    }
+    for (role, method), failures in legacy_failures.items():
+        for record_id, reason in failures:
+            receipt = receipts.get((role, method, record_id))
+            if receipt is not None and (receipt.state != "completed" or receipt.reason != reason):
+                issues.add("inconsistent_failure_receipt")
+    rows: list[BaselineMethodEvidence] = []
+    for role, method in methods:
+        failures = legacy_failures[(role, method)]
+        reported_ids = tuple(sorted({record_id for record_id, _ in failures}))
+        if issues:
+            rows.append(BaselineMethodEvidence(
+                role, method, "evidence_unavailable", record_ids,
+                reported_failure_record_ids=reported_ids, reasons=failures,
+            ))
+            continue
+        population = tuple(receipts[(role, method, record_id)] for record_id in record_ids)
+        completed = tuple(item.record_id for item in population if item.state == "completed")
+        usable = tuple(item.record_id for item in population if item.state == "completed" and item.reason is None)
+        unusable = tuple(item.record_id for item in population if item.state == "completed" and item.reason is not None)
+        not_run = tuple(item.record_id for item in population if item.state == "not_run")
+        reasons = tuple(sorted({(item.record_id, item.reason) for item in population if item.reason is not None}))
+        rows.append(BaselineMethodEvidence(
+            role, method, _baseline_population_state(len(record_ids), len(completed), len(usable)),
+            record_ids, completed, usable, unusable, not_run, reported_ids, reasons,
+        ))
+    challengers = tuple(rows[1:])
+    if not profile.discovery.challengers.enabled:
+        challenger_state = "disabled"
+    elif issues:
+        challenger_state = "evidence_unavailable"
+    else:
+        challenger_state = _baseline_population_state(
+            sum(row.requested_count for row in challengers),
+            sum(row.completed_count for row in challengers),
+            sum(row.usable_count for row in challengers),
+        )
+    qualifications: set[str] = set() if candidates is None else {
+        flag for candidate in candidates.candidates for flag in candidate.flags
+        if flag in {"baseline_sensitive", "width_unavailable"}
+    }
+    if any(warning.startswith("challenge:") and ":withheld" in warning for warning in warnings):
+        qualifications.add("challenger_evidence_withheld")
+    return BaselineExecutionEvidence(
+        record_ids, rows[0], challengers, challenger_state,
+        tuple(sorted(qualifications)), tuple(sorted(issues)),
+    )
 
 
 @dataclass(slots=True)
@@ -381,6 +624,8 @@ def _record_observations(
     spec: BaselineSpec,
     warnings: list[str],
     cancel_check: CancelCheck | None,
+    *,
+    role: str,
 ) -> list[PeakObservation]:
     _check_cancel(cancel_check)
     search_low, search_high = profile.region_search.search_range_cm1
@@ -390,6 +635,9 @@ def _record_observations(
     search_indices = np.flatnonzero((record.x >= search_low) & (record.x <= search_high))
     if context_indices.size < 2:
         warnings.append(f"record:{record.record_id}:insufficient_context_points")
+        warnings.append(_baseline_execution_warning(BaselineExecutionReceipt(
+            role, spec.method, record.record_id, "not_run", None, None, "insufficient_context_points",
+        )))
         return []
     required_points = max(
         3,
@@ -397,6 +645,9 @@ def _record_observations(
     )
     if search_indices.size < required_points:
         warnings.append(f"record:{record.record_id}:insufficient_search_points")
+        warnings.append(_baseline_execution_warning(BaselineExecutionReceipt(
+            role, spec.method, record.record_id, "not_run", None, None, "insufficient_search_points",
+        )))
         return []
 
     x_context = record.x[context_indices].copy()
@@ -425,6 +676,16 @@ def _record_observations(
         raise RuntimeError("Baseline provider returned an unexpected shape.")
     if not np.all(np.isfinite(result.baseline)) or not np.all(np.isfinite(result.corrected)):
         raise RuntimeError("Baseline provider returned non-finite values.")
+    convergence = cast(object, result.converged)
+    termination = cast(object, result.termination)
+    if convergence is not None and not isinstance(convergence, bool):
+        raise RuntimeError("Baseline provider returned invalid convergence evidence.")
+    if not isinstance(termination, str) or not termination.strip():
+        raise RuntimeError("Baseline provider returned invalid termination evidence.")
+    warnings.append(_baseline_execution_warning(BaselineExecutionReceipt(
+        role, spec.method, record.record_id, "completed", convergence, termination,
+        _baseline_completion_reason(spec.method, convergence, termination),
+    )))
     if result.converged is False:
         warnings.append(
             f"baseline:{spec.method}:{record.record_id}:nonconverged:{result.termination}"
@@ -528,7 +789,6 @@ def _record_observations(
             flags.add("plateau")
             plateau_width_cm1 = float(x_search[plateau_right] - x_search[plateau_left])
             plateau_values = raw_search[plateau_left : plateau_right + 1]
-            plateau_top = float(np.max(plateau_values))
             ceiling_saturation = (
                 ceiling is not None
                 and bool(
@@ -538,11 +798,14 @@ def _record_observations(
                     )
                 )
             )
-            top_tolerance = 0.005 * max(
-                abs(record_max),
-                np.finfo(np.float64).eps,
+            exact_left, exact_right = _plateau_bounds(
+                raw_search, peak_index, 0.0,
             )
-            if ceiling_saturation or record_max - plateau_top <= top_tolerance:
+            repeated_maximum = (
+                raw_search[peak_index] == record_max
+                and exact_right - exact_left + 1 >= discovery.plateau_minimum_samples
+            )
+            if ceiling_saturation or repeated_maximum:
                 flags.add("possible_saturation")
 
         left_base_index = int(left_bases[local_index])
@@ -825,6 +1088,8 @@ def _discover_for_spec(
     spec: BaselineSpec,
     warnings: list[str],
     cancel_check: CancelCheck | None,
+    *,
+    role: str,
 ) -> tuple[PeakCandidate, ...]:
     observations: list[PeakObservation] = []
     for record in records:
@@ -836,6 +1101,7 @@ def _discover_for_spec(
                 spec,
                 warnings,
                 cancel_check,
+                role=role,
             )
         )
     return _aggregate_candidates(
@@ -1089,6 +1355,7 @@ def discover_peak_candidates(
         effective_profile.discovery.baseline,
         warnings,
         cancel_check,
+        role="primary",
     )
     challengers = effective_profile.discovery.challengers
     if challengers.enabled:
@@ -1101,6 +1368,7 @@ def discover_peak_candidates(
                 _challenger_spec(method, effective_profile),
                 warnings,
                 cancel_check,
+                role="challenger",
             )
             primary = _apply_challenger_evidence(
                 primary,

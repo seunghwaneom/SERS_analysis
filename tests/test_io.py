@@ -1,8 +1,10 @@
+from copy import deepcopy
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
 
-from sers_core.io import extract_voltage_info, load_spectral_data, load_spectral_record, parse_voltage
+from sers_core.io import extract_voltage_info, load_spectral_data, load_spectral_record, parse_metadata, parse_voltage
 
 
 class IOTests(unittest.TestCase):
@@ -20,6 +22,90 @@ class IOTests(unittest.TestCase):
         self.assertEqual(extract_voltage_info("sample_OCV_sig.asc")[2], "ocv")
         self.assertFalse(extract_voltage_info("sample_OCV_sig.asc")[4])
         self.assertEqual(extract_voltage_info("CuSAc 633nm plate 1200.asc")[2], "none")
+
+    def test_metadata_parser_preserves_existing_call_contract(self) -> None:
+        metadata = parse_metadata(
+            "C:/fixture/sample 0_10V.asc",
+            "sample 0_10V.asc",
+            "applied",
+            "0.10V",
+            True,
+        )
+
+        self.assertEqual(metadata["potential_tokens"], ["0_10V"])
+        self.assertEqual(metadata["voltage_label"], "0.10V")
+        self.assertEqual(metadata["voltage_type"], "V")
+
+    def test_loader_retains_ordered_potential_tokens_and_authoritative_state(self) -> None:
+        cases: tuple[tuple[str, list[str], tuple[float, int, str, str, bool]], ...] = (
+            ("sample.asc", [], (0.0, 0, "none", "unknown", False)),
+            ("sample OCV ocv.asc", ["OCV", "ocv"], (0.0, 0, "ocv", "OCV", False)),
+            ("sample OCV -0_10V.asc", ["OCV", "-0_10V"], (0.0, 0, "none", "ambiguous", False)),
+            ("sample 0_10V OCV.asc", ["0_10V", "OCV"], (0.0, 0, "none", "ambiguous", False)),
+            ("sample 0_10V 0_20V.asc", ["0_10V", "0_20V"], (0.0, 0, "none", "ambiguous", False)),
+            ("sample -0_10V1 -0_10V2.asc", ["-0_10V1", "-0_10V2"], (0.0, 0, "none", "ambiguous", False)),
+            ("sample -0_10V2 -0.10V2.asc", ["-0_10V2", "-0.10V2"], (-0.1, 2, "applied", "-0.10V", True)),
+            ("sample -0V -0_00V.asc", ["-0V", "-0_00V"], (-0.0, 0, "applied", "-0.00V", True)),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for index, (filename, _, _) in enumerate(cases):
+                _ = (root / f"{index:02d} {filename}").write_text("2200 1\n2201 2\n", encoding="utf-8")
+
+            records = {Path(record.filepath).name[3:]: record for record in load_spectral_data(str(root)).records}
+
+            for filename, tokens, expected in cases:
+                record = records[filename]
+                actual = (
+                    record.voltage,
+                    record.suffix,
+                    record.metadata["voltage_kind"],
+                    record.metadata["voltage_label"],
+                    record.metadata["is_voltage_applied"],
+                )
+                self.assertEqual(record.metadata["potential_tokens"], tokens)
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    record.metadata["voltage_type"],
+                    "V" if expected[4] else expected[3],
+                )
+
+    def test_changed_potential_categories_invalidate_content_and_archive_identities(self) -> None:
+        from sers_core.candidate_discovery import record_content_digests
+        from sers_core.nir_publication_identity import acquisition_identity, identity_projection
+
+        cases = (
+            ("tokenless.asc", (0.0, 0, "none", "OCV", False), True),
+            ("mixed OCV 0_10V.asc", (0.0, 0, "ocv", "OCV", False), True),
+            ("different 0_10V 0_20V.asc", (0.1, 0, "applied", "0.10V", True), True),
+            ("suffix -0_10V1 -0_10V2.asc", (-0.1, 1, "applied", "-0.10V", True), True),
+            ("repeat -0_10V2 -0.10V2.asc", (-0.1, 2, "applied", "-0.10V", True), False),
+            ("repeat OCV ocv.asc", (0.0, 0, "ocv", "OCV", False), False),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for filename, _, _ in cases:
+                _ = (root / filename).write_text("2200 1\n2201 2\n", encoding="utf-8")
+            records = {Path(record.filepath).name: record for record in load_spectral_data(str(root)).records}
+
+            for filename, baseline, changed in cases:
+                current = records[filename]
+                value, suffix, kind, label, applied = baseline
+                old_metadata = deepcopy(current.metadata)
+                old_metadata.update(
+                    voltage_kind=kind,
+                    voltage_label=label,
+                    voltage_type="V" if applied else "OCV",
+                    is_voltage_applied=applied,
+                )
+                old_metadata.pop("potential_tokens")
+                old = replace(current, voltage=value, suffix=suffix, metadata=old_metadata)
+                current_digest = record_content_digests([current])[0].sha256
+                old_digest = record_content_digests([old])[0].sha256
+                current_identity = identity_projection(acquisition_identity(root, current))
+                old_identity = identity_projection(acquisition_identity(root, old))
+                self.assertEqual(current_digest != old_digest, changed)
+                self.assertEqual(current_identity != old_identity, changed)
 
     def test_load_spectral_data_parses_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

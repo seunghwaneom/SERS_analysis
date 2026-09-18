@@ -80,7 +80,7 @@ def test_fresh_nir_despiking_defaults_and_explicit_saved_values() -> None:
         assert settings.despike_max_width_cm1 == 2.0
 
     saved = build_run_spec("nir", nir_inputs())
-    saved_config = nir_run_spec_to_analysis_config(saved)
+    saved_config = nir_run_spec_to_analysis_config(saved, base_dir="C:/data/a")
     assert saved_config.despike_enabled is False
     assert saved_config.despike_max_width_cm1 == 1.0
 
@@ -122,7 +122,7 @@ def test_profile_hash_and_config_translation_follow_derived_snapshot() -> None:
             profile_source_kind="ui_override",
         ),
     )
-    config = nir_run_spec_to_analysis_config(spec)
+    config = nir_run_spec_to_analysis_config(spec, base_dir="C:/data/a")
     assert isinstance(config, AnalysisConfig)
     assert config.acquisition_profile == first
     assert config.acquisition_profile_sha256 == acquisition_profile_sha256(first)
@@ -165,7 +165,7 @@ def test_nir_inputs_spec_and_config_preserve_fitting_limits_and_seed() -> None:
             random_seed=17,
         ),
     )
-    config = nir_run_spec_to_analysis_config(spec)
+    config = nir_run_spec_to_analysis_config(spec, base_dir="C:/data/a")
 
     assert spec.fit_maxfev == 4321
     assert spec.random_seed == 17
@@ -290,7 +290,7 @@ def test_saved_decision_requires_pool_bound_global_eligibility_and_assessment_ha
 def test_native_count_normalization_survives_run_spec_translation() -> None:
     spec = build_run_spec("nir", nir_inputs(normalization="none"))
     assert isinstance(spec, NIRRunSpec)
-    config = nir_run_spec_to_analysis_config(spec)
+    config = nir_run_spec_to_analysis_config(spec, base_dir="C:/data/a")
     assert spec.normalization == config.spectrum_normalization == "none"
 
 
