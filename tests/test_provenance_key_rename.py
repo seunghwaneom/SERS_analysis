@@ -11,6 +11,7 @@ import pytest
 
 from sers_core.config import (
     analysis_plan_content_sha256,
+    validate_analysis_plan_draft,
     build_analysis_plan_draft,
     built_in_acquisition_profile,
 )
@@ -62,11 +63,36 @@ def test_an_unknown_provenance_key_is_not_rejected_on_load():
 
 
 @pytest.mark.parametrize("key", [RETIRED_KEY, CURRENT_KEY, "some_future_key"])
-def test_a_stored_digest_is_never_recomputed_on_load(key):
-    """Recomputing would silently invalidate every archive on any rename."""
+def test_an_archived_plan_still_validates_whatever_key_it_carries(key):
+    """The rename changed what new runs write, not how any payload hashes.
+
+    Validation does recompute the digest from the payload. An archived plan
+    survives because its payload is carried verbatim and therefore hashes to
+    the value it was stored with, not because the check is skipped.
+    """
     archived = analysis_plan_to_dict(draft_with(key))
-    archived_digest = archived["content_sha256"]
-    assert analysis_plan_from_dict(archived).content_sha256 == archived_digest
+    restored = analysis_plan_from_dict(archived)
+
+    assert analysis_plan_content_sha256(restored) == archived["content_sha256"]
+    validate_analysis_plan_draft(restored)
+
+
+def test_a_doctored_plan_is_rejected():
+    """The corollary, and the reason a plan cannot be patched by hand.
+
+    Adding a field to a stored plan makes the recomputed digest disagree with
+    the stored one, so the plan is refused. Anything that needs a field the
+    surface did not write has to re-run rather than edit the artifact.
+    """
+    archived = analysis_plan_to_dict(draft_with(CURRENT_KEY))
+    archived["preprocessing_provenance"] = {
+        **dict(archived["preprocessing_provenance"]),
+        "speed_profile": "balanced",
+    }
+
+    # Refused on the way in, before anything can act on it.
+    with pytest.raises(ValueError, match="content_sha256 mismatch"):
+        analysis_plan_from_dict(archived)
 
 
 def test_the_retired_surface_name_is_gone_from_what_new_runs_write():

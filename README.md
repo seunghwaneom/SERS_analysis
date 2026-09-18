@@ -174,8 +174,10 @@ and evidence rather than treating them as disposable caches.
 - [`docs/PANEL_MIGRATION_PLAN.md`](docs/PANEL_MIGRATION_PLAN.md) - the design
   study behind that replacement, including the counter-case for removing the
   notebook without a replacement. Kept as the record of why, now carried out.
-- [`docs/PANEL.md`](docs/PANEL.md) - setup and design contract for the Panel
-  browser console, which is currently a shell with no analysis wired to it.
+- [`docs/PANEL.md`](docs/PANEL.md) - setup, stage gates, and design contract for
+  the Panel browser console.
+- [`docs/VERIFY_PANEL_OUTPUT.md`](docs/VERIFY_PANEL_OUTPUT.md) - how to check the
+  console's exports against an archived result on real acquisitions.
 - [`GUI_TROUBLESHOOTING.md`](GUI_TROUBLESHOOTING.md) - when the desktop
   application misbehaves.
 - [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) - third-party notices.
