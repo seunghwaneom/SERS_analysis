@@ -2344,6 +2344,163 @@ def test_tk_committed_candidate_has_persistent_visual_marker_not_cursor_selectio
     assert listbox.selected == set()
 
 
+class _FocusListbox:
+    """Fake listbox that reports a cursor selection, like the real Tk widget."""
+
+    def __init__(self) -> None:
+        self.items: list[str] = []
+        self.selected: set[int] = set()
+        self.styles: dict[int, dict[str, str]] = {}
+        self.seen: list[int] = []
+
+    def configure(self, **_kwargs) -> None:
+        return None
+
+    def delete(self, _start, _end) -> None:
+        self.items.clear()
+        self.selected.clear()
+        self.styles.clear()
+
+    def insert(self, _end, value: str) -> None:
+        self.items.append(value)
+
+    def curselection(self) -> tuple[int, ...]:
+        return tuple(sorted(self.selected))
+
+    def selection_set(self, index: int) -> None:
+        self.selected.add(index)
+
+    def see(self, index: int) -> None:
+        self.seen.append(index)
+
+    def itemconfigure(self, index: int, **kwargs: str) -> None:
+        self.styles[index] = kwargs
+
+
+def _multi_candidate_draft(count: int):
+    profile = built_in_acquisition_profile()
+    candidates = CandidateSet(
+        search_range_cm1=profile.region_search.search_range_cm1,
+        candidates=tuple(
+            PeakCandidate(
+                candidate_id=f"candidate-{index}",
+                center_cm1=2200.0 + index * 10.0,
+                prominence=10.0,
+                width_cm1=None,
+                support_record_count=1,
+                total_record_count=1,
+                support_fraction=1.0,
+                observations=(),
+                flags=(),
+            )
+            for index in range(1, count + 1)
+        ),
+        config=profile.discovery,
+        record_ids=("sample.asc",),
+    )
+    return build_analysis_plan_draft(
+        lifecycle="discovered",
+        acquisition_profile=profile,
+        candidates=candidates,
+        preprocessing_provenance={},
+    )
+
+
+def _focus_app(draft, listbox):
+    class Label:
+        def configure(self, **_kwargs) -> None:
+            return None
+
+    root = tk.Tcl()
+    state = create_gui_state(root, "D:/data")  # type: ignore[arg-type]
+    state.workflow.draft = draft
+    app = object.__new__(SersGuiApp)
+    app.state = state
+    app.controls = SimpleNamespace(
+        candidate_listbox=listbox,
+        candidate_hint_label=Label(),
+    )
+    app.options = None
+    app.workflow_header = None
+    return app
+
+
+def test_tk_candidate_highlight_survives_a_repaint() -> None:
+    """Include/Exclude repaint the list; the analyst's highlight must not vanish.
+
+    Every curation action rebuilds the rows, so losing the cursor selection
+    forces the analyst to re-pick the same peaks before each next action.
+    """
+    listbox = _FocusListbox()
+    app = _focus_app(_multi_candidate_draft(3), listbox)
+
+    app._refresh_workflow_controls()
+    assert len(listbox.items) == 3
+    listbox.selected = {0, 2}
+
+    app._refresh_workflow_controls()
+
+    assert listbox.curselection() == (0, 2)
+    assert app._visible_candidate_ids == (
+        "candidate-1",
+        "candidate-2",
+        "candidate-3",
+    )
+
+
+def test_tk_candidate_highlight_follows_identity_not_row_number() -> None:
+    """A highlighted peak that is merged away never hands its row to another peak."""
+    listbox = _FocusListbox()
+    app = _focus_app(_multi_candidate_draft(3), listbox)
+
+    app._refresh_workflow_controls()
+    listbox.selected = {0, 2}
+
+    app.state.workflow.merged_candidate_groups[:] = [("candidate-1",)]
+    app._refresh_workflow_controls()
+
+    assert app._visible_candidate_ids == ("candidate-2", "candidate-3")
+    assert listbox.curselection() == (1,)
+
+
+def test_tk_merged_group_highlight_survives_a_repaint() -> None:
+    """Undo targets the highlighted group, so a repaint must not move that target."""
+    candidate_listbox = _FocusListbox()
+    merged_listbox = _FocusListbox()
+    app = _focus_app(_multi_candidate_draft(4), candidate_listbox)
+
+    class Label:
+        def configure(self, **_kwargs) -> None:
+            return None
+
+        def grid(self, **_kwargs) -> None:
+            return None
+
+        def grid_remove(self) -> None:
+            return None
+
+    merged_listbox.grid = lambda **_kwargs: None  # type: ignore[method-assign]
+    merged_listbox.grid_remove = lambda: None  # type: ignore[method-assign]
+    app.controls = SimpleNamespace(
+        candidate_listbox=candidate_listbox,
+        candidate_hint_label=Label(),
+        merged_label=Label(),
+        merged_listbox=merged_listbox,
+    )
+    app.state.workflow.merged_candidate_groups[:] = [
+        ("candidate-1",),
+        ("candidate-2",),
+    ]
+
+    app._refresh_workflow_controls()
+    assert len(merged_listbox.items) == 2
+    merged_listbox.selected = {1}
+
+    app._refresh_workflow_controls()
+
+    assert merged_listbox.curselection() == (1,)
+
+
 @pytest.mark.parametrize("peak_count", (3, 5))
 def test_tk_n_peak_group_preserves_existing_groups_and_confirms_one_joint_region(
     monkeypatch, peak_count,

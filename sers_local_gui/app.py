@@ -3244,6 +3244,55 @@ class SersGuiApp:
                 else:
                     widget.grid()
 
+    def _highlighted_candidate_ids(self, candidate_listbox: Any) -> tuple[str, ...]:
+        """Candidate ids the analyst has highlighted, read before a repaint.
+
+        Identity travels as candidate ids rather than row numbers because a
+        repaint can reorder or remove rows; an id that disappears simply stops
+        being restored instead of silently highlighting a different peak.
+        """
+        curselection = getattr(candidate_listbox, "curselection", None)
+        if curselection is None:
+            return ()
+        visible_ids = getattr(self, "_visible_candidate_ids", ())
+        return tuple(
+            visible_ids[int(index)]
+            for index in curselection()
+            if int(index) < len(visible_ids)
+        )
+
+    def _restore_candidate_highlight(
+        self, candidate_listbox: Any, candidate_ids: tuple[str, ...]
+    ) -> None:
+        """Re-highlight surviving rows so curation keeps the analyst's place.
+
+        Include, Exclude, Group and Undo each repaint the whole list, so without
+        this the highlight is lost after every action and a multi-step selection
+        has to be rebuilt by hand before the next one.
+        """
+        selection_set = getattr(candidate_listbox, "selection_set", None)
+        if not candidate_ids or selection_set is None:
+            return
+        wanted = frozenset(candidate_ids)
+        restored = tuple(
+            index
+            for index, candidate_id in enumerate(self._visible_candidate_ids)
+            if candidate_id in wanted
+        )
+        for index in restored:
+            selection_set(index)
+        see = getattr(candidate_listbox, "see", None)
+        if restored and see is not None:
+            see(restored[0])
+
+    def _highlighted_merged_index(self, merged_listbox: Any) -> int | None:
+        """The merged group the analyst had highlighted, read before a repaint."""
+        curselection = getattr(merged_listbox, "curselection", None)
+        if curselection is None:
+            return None
+        selected = tuple(int(index) for index in curselection())
+        return selected[0] if selected else None
+
     def _refresh_workflow_controls(self) -> None:
         controls = getattr(self, "controls", None)
         candidate_listbox = getattr(controls, "candidate_listbox", None)
@@ -3262,6 +3311,7 @@ class SersGuiApp:
             set(self.state.workflow.selected_candidate_ids)
             | committed_candidate_ids
         )
+        retained_candidate_focus = self._highlighted_candidate_ids(candidate_listbox)
         visible_candidates = tuple(
             candidate
             for candidate in candidate_values
@@ -3294,12 +3344,16 @@ class SersGuiApp:
                         background=COLORS["accent_soft"],
                         foreground=COLORS["accent_dark"],
                     )
+            self._restore_candidate_highlight(
+                candidate_listbox, retained_candidate_focus
+            )
             if not visible_candidates:
                 candidate_listbox.configure(state="disabled")
 
         merged_label = getattr(controls, "merged_label", None)
         merged_listbox = getattr(controls, "merged_listbox", None)
         if merged_label is not None and merged_listbox is not None:
+            retained_merged_focus = self._highlighted_merged_index(merged_listbox)
             merged_listbox.configure(state="normal")
             merged_listbox.delete(0, tk.END)
             candidate_map = {
@@ -3328,7 +3382,12 @@ class SersGuiApp:
             if merged_groups:
                 merged_label.grid()
                 merged_listbox.grid()
-                merged_listbox.selection_set(0)
+                merged_listbox.selection_set(
+                    retained_merged_focus
+                    if retained_merged_focus is not None
+                    and retained_merged_focus < len(merged_groups)
+                    else 0
+                )
                 candidate_listbox.configure(height=2)
             else:
                 merged_label.grid_remove()
@@ -4376,6 +4435,11 @@ class SersGuiApp:
             else _candidate_id_from_display(str(candidate_listbox.get(index)))
             for index in candidate_listbox.curselection()
         )
+        if not candidate_ids:
+            self.state.status_var.set(
+                "Include needs highlighted rows; select candidates first"
+            )
+            return
         self.controller.select_candidate_ids(candidate_ids)
         self.state.status_var.set(f"{len(candidate_ids)} candidate(s) included")
         self._refresh_workflow_controls()
@@ -4388,6 +4452,11 @@ class SersGuiApp:
             else _candidate_id_from_display(str(candidate_listbox.get(index)))
             for index in candidate_listbox.curselection()
         )
+        if not candidate_ids:
+            self.state.status_var.set(
+                "Exclude needs highlighted rows; select candidates first"
+            )
+            return
         self.controller.deselect_candidate_ids(candidate_ids)
         self.state.status_var.set(f"{len(candidate_ids)} candidate(s) excluded")
         self._refresh_workflow_controls()

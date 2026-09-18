@@ -151,6 +151,9 @@ class OptionsWidgets:
     setup_scrollbar: ttk.Scrollbar
     setup_frame: ttk.LabelFrame
     spots_frame: ttk.LabelFrame
+    spot_body: ttk.Frame
+    spot_status_label: ttk.Label
+    spot_toggle_button: ttk.Button
     workspace_notebook: ttk.Notebook
     analysis_type_buttons: tuple[ttk.Radiobutton, ttk.Radiobutton]
     analysis_mode_buttons: tuple[ttk.Radiobutton, ...]
@@ -1336,22 +1339,40 @@ def build_options_frame(
     spots = ttk.LabelFrame(setup_content, text="  RAW SPOT COMBINATION  ", style="Card.TLabelframe")
     spots.grid(row=2, column=0, sticky="ew", pady=(6, 0))
     spots.columnconfigure(0, weight=1)
-    load_spots_button = ttk.Button(spots, text="Load spots", command=handlers.load_spots)
+    # Raw spot combination is a separate task from peak curation, and expanded it
+    # asks for more height than the whole control column has.  It opens on demand
+    # so the candidate list keeps the room the staged workflow actually needs.
+    spot_body = ttk.Frame(spots)
+    spot_body.grid(row=1, column=0, sticky="ew")
+    spot_body.columnconfigure(0, weight=1)
+    spot_toggle_button = ttk.Button(spots, text="Raw spot combination", style="Quiet.TButton")
+    spot_toggle_button.grid(row=0, column=0, sticky="ew")
+
+    def _toggle_spot_body() -> None:
+        if spot_body.winfo_manager():
+            spot_body.grid_remove()
+            spot_toggle_button.configure(text="Raw spot combination")
+        else:
+            spot_body.grid()
+            spot_toggle_button.configure(text="Hide raw spot combination")
+
+    spot_toggle_button.configure(command=_toggle_spot_body)
+    load_spots_button = ttk.Button(spot_body, text="Load spots", command=handlers.load_spots)
     load_spots_button.grid(row=0, column=0, sticky="ew")
-    ttk.Label(spots, text="Cohort / parent folder (one experiment)", style="Muted.TLabel").grid(row=1, column=0, sticky="w")
-    spot_cohort_combo = ttk.Combobox(spots, textvariable=state.workflow.spot_cohort_var, state="readonly")
+    ttk.Label(spot_body, text="Cohort / parent folder (one experiment)", style="Muted.TLabel").grid(row=1, column=0, sticky="w")
+    spot_cohort_combo = ttk.Combobox(spot_body, textvariable=state.workflow.spot_cohort_var, state="readonly")
     spot_cohort_combo.grid(row=2, column=0, sticky="ew")
     spot_cohort_combo.bind("<<ComboboxSelected>>", handlers._refresh_spot_list)
-    spot_listbox = tk.Listbox(spots, selectmode=tk.EXTENDED, exportselection=False, height=5)
+    spot_listbox = tk.Listbox(spot_body, selectmode=tk.EXTENDED, exportselection=False, height=5)
     spot_listbox.grid(row=3, column=0, sticky="ew")
     spot_listbox.bind("<<ListboxSelect>>", handlers._on_spot_selection)
     spot_listbox.bind("<Control-Up>", lambda event: _listbox_control_key(event, -1))
     spot_listbox.bind("<Control-Down>", lambda event: _listbox_control_key(event, 1))
     spot_listbox.bind("<Control-space>", _listbox_control_key)
-    spot_xscroll = ttk.Scrollbar(spots, orient="horizontal", command=spot_listbox.xview)
+    spot_xscroll = ttk.Scrollbar(spot_body, orient="horizontal", command=spot_listbox.xview)
     spot_xscroll.grid(row=4, column=0, sticky="ew")
     spot_listbox.configure(xscrollcommand=spot_xscroll.set)
-    spot_modes = ttk.Frame(spots)
+    spot_modes = ttk.Frame(spot_body)
     spot_modes.grid(row=5, column=0, sticky="ew")
     spot_controls = [load_spots_button, spot_listbox]
     for mode in ("sum", "mean"):
@@ -1365,10 +1386,14 @@ def build_options_frame(
         ("Preview raw full-total sum", handlers.preview_total_spot_sum),
         ("Export raw full-total sum...", handlers.save_total_spot_sum),
     )):
-        button = ttk.Button(spots, text=label, command=callback)
+        button = ttk.Button(spot_body, text=label, command=callback)
         button.grid(row=6 + index, column=0, sticky="ew", pady=2)
         spot_controls.append(button)
-    ttk.Label(spots, textvariable=state.workflow.spot_status_var, wraplength=320, style="Muted.TLabel").grid(row=11, column=0, sticky="ew")
+    # A committed combination is an analysis input, so its state stays on the card
+    # even while the editor is closed rather than disappearing with the controls.
+    spot_status_label = ttk.Label(spots, textvariable=state.workflow.spot_status_var, wraplength=320, style="Muted.TLabel")
+    spot_status_label.grid(row=2, column=0, sticky="ew")
+    spot_body.grid_remove()
 
     decision = ttk.LabelFrame(
         decision_host,
@@ -1540,6 +1565,9 @@ def build_options_frame(
         source_condition_labels=source_condition_labels,
         source_conflict_label=source_conflict_label,
         source_missing_label=source_missing_label,
+        spot_body=spot_body,
+        spot_status_label=spot_status_label,
+        spot_toggle_button=spot_toggle_button,
         spot_cohort_combo=spot_cohort_combo,
         spot_listbox=spot_listbox,
         spot_controls=tuple(spot_controls),

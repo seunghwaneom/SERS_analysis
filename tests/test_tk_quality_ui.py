@@ -683,3 +683,83 @@ def test_real_tk_source_qc_exposes_the_whole_skip_reason_horizontally() -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
+
+
+def test_real_tk_raw_spot_combination_opens_on_demand_and_keeps_every_control() -> None:
+    """The secondary spot task must not spend the control column's height by default.
+
+    Expanded it asks for more room than the whole scrolling control column has,
+    which is what squeezes the candidate list the staged workflow depends on.
+    """
+    result = subprocess.run(
+        [sys.executable, "-"],
+        input=dedent("""
+            import tkinter as tk
+
+            import matplotlib
+            matplotlib.use("Agg", force=True)
+
+            import sers_core as core
+            from sers_local_gui.app import SersGuiApp
+
+            try:
+                root = tk.Tk()
+            except tk.TclError as error:
+                print(error)
+                raise SystemExit(77)
+            try:
+                root.geometry("1160x900+0+0")
+                app = SersGuiApp(core, root)
+                root.update_idletasks()
+                root.update()
+
+                body = app.options.spot_body
+                toggle = app.options.spot_toggle_button
+
+                # Collapsed by default, and the toggle says what it will open.
+                assert not body.winfo_manager(), "raw spot combination must start collapsed"
+                assert toggle.cget("text") == "Raw spot combination"
+
+                # A committed combination is an analysis input, so its state must
+                # stay readable while the editor is closed.
+                assert app.options.spot_status_label.winfo_ismapped()
+
+                def column_height():
+                    widget = app.controls.candidate_listbox
+                    chain = []
+                    while widget is not None and widget is not root:
+                        chain.append(widget)
+                        widget = widget.master
+                    return chain[5].winfo_height()
+
+                collapsed_height = column_height()
+
+                toggle.invoke()
+                root.update_idletasks()
+                root.update()
+                assert body.winfo_manager(), "toggle must reveal the spot controls"
+                assert toggle.cget("text") == "Hide raw spot combination"
+
+                # Every control the task needs is still there once opened.
+                assert app.options.spot_listbox.winfo_ismapped()
+                assert app.options.spot_cohort_combo.winfo_ismapped()
+                for control in app.options.spot_controls:
+                    assert control.winfo_exists()
+
+                expanded_height = column_height()
+                assert expanded_height > collapsed_height, (
+                    collapsed_height, expanded_height,
+                )
+
+                toggle.invoke()
+                root.update_idletasks()
+                assert not body.winfo_manager(), "toggle must close it again"
+                assert toggle.cget("text") == "Raw spot combination"
+            finally:
+                root.destroy()
+        """),
+        capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode == 77:
+        pytest.skip(f"Tk display unavailable: {result.stdout}")
+    assert result.returncode == 0, result.stdout + result.stderr
