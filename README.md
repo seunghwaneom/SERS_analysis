@@ -158,6 +158,10 @@ and evidence rather than treating them as disposable caches.
 - [`BACKGROUND_NORMALIZATION.md`](BACKGROUND_NORMALIZATION.md) - background and
   normalization behavior.
 - [`DESIGN.md`](DESIGN.md) - design notes.
+- [`docs/FRONTEND_TECH_SURVEY.md`](docs/FRONTEND_TECH_SURVEY.md) - dated survey
+  of frontend options, agent skills, MCP servers, and spectroscopy open source.
+  It records options and their evidence; it is not an adopted decision, and its
+  version and license facts are a 2026-09-17 snapshot.
 - [`GUI_TROUBLESHOOTING.md`](GUI_TROUBLESHOOTING.md) - when the desktop
   application misbehaves.
 - [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) - third-party notices.
