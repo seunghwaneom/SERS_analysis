@@ -105,8 +105,6 @@ def test_cancelled_cc_operation_stays_busy_until_its_stale_generation_event_drai
     app.cancel_event = threading.Event()
     app.events = queue.SimpleQueue()
     app.cc_comparison_view = view
-    app._completed_configs = {}
-    app._source_quality_snapshots = {}
     app._update_buttons = lambda: None
 
     app.cancel()
@@ -120,6 +118,7 @@ def test_cancelled_cc_operation_stays_busy_until_its_stale_generation_event_drai
     # but it still owns the worker and must be drained before busy clears.
     state.workflow.generation += 1
     app.events.put(("error", generation, CancelledError()))
+    app.active_thread = SimpleNamespace(is_alive=lambda: False, join=lambda **_kwargs: None)
     app._drain()
 
     assert not app._is_busy()
@@ -390,8 +389,9 @@ def test_immutable_run_clears_prior_evidence_and_publishes_exact_request(
     outcome = pending[0][1]()
     assert isinstance(outcome, CCRunOutcome)
     assert outcome.request is request
-    assert outcome.result is new_result
-    assert outcome.payload == {"new": "evidence"}
+    assert new_result.to_payload() == {"new": "evidence"}
+    assert outcome.payload == {"new": "evidence", "gui_selection": request.audit_payload()}
+    assert outcome.result.to_payload() == outcome.payload
     paths, settings, kwargs = captured[1]
     assert paths == request.source_paths
     assert settings is request.settings
@@ -403,7 +403,7 @@ def test_immutable_run_clears_prior_evidence_and_publishes_exact_request(
     view.scores_tab = object()
     view.notebook = SimpleNamespace(select=lambda tab: captured.append(("tab", tab)))
     assert view.present_result(outcome)
-    assert published == [(request, new_result, outcome.payload)]
+    assert published == [(request, outcome.result, outcome.payload)]
     assert view._request is request
-    assert view.result is new_result
+    assert view.result is outcome.result
     assert view.payload is outcome.payload

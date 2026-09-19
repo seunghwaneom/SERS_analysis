@@ -17,12 +17,29 @@ from .types import CancelCheck
 
 _MODEL_IDS = ("S-free", "E-ratio", "F-dark")
 _BRANCHES = ("CC low", "CC high", "CN nuisance")
+_COMPONENT_COLORS = ("#087f78", "#e4a13a", "#6854a2", "#b54949", "#4278a4", "#a46a9b", "#687d40", "#81634a")
 
 
 def _csv_value(value: Any) -> Any:
     if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return value
+
+
+def _component_labels(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    labels = payload.get("component_labels", _BRANCHES)
+    if (not isinstance(labels, (list, tuple)) or len(labels) < 2
+            or any(not isinstance(label, str) or not label.strip() for label in labels)
+            or len(set(labels)) != len(labels)):
+        raise ValueError("CC report requires distinct labels for each selected component.")
+    labels = tuple(labels)
+    settings = payload.get("settings", {})
+    bounds = settings.get("center_bounds_cm1")
+    if bounds is not None and len(bounds) != len(labels):
+        raise ValueError("CC report components must match the declared center bounds.")
+    if settings.get("component_labels") is not None and tuple(settings["component_labels"]) != labels:
+        raise ValueError("CC report component labels must match the declared settings.")
+    return labels
 
 
 def _validated_payload(result: Any) -> dict[str, Any]:
@@ -32,6 +49,7 @@ def _validated_payload(result: Any) -> dict[str, Any]:
     models = payload.get("models", [])
     if len(models) != 3 or {m.get("model_id") for m in models} != set(_MODEL_IDS):
         raise ValueError("A CC comparison report requires all three competing models.")
+    component_count = len(_component_labels(payload))
     source_records: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
     provenance = payload.get("provenance", {})
     if "records" in provenance:
@@ -87,11 +105,11 @@ def _validated_payload(result: Any) -> dict[str, Any]:
                         or not np.array_equal(source_y[indices], np.asarray(record["y"]))):
                     raise ValueError("CC report native_indices do not reference the displayed source observations.")
             components = np.asarray(record["components"], dtype=float)
-            if components.shape != (3, x.size) or not np.isfinite(components).all():
-                raise ValueError("CC report requires three finite component curves.")
+            if components.shape != (component_count, x.size) or not np.isfinite(components).all():
+                raise ValueError("CC report requires one finite curve per declared component.")
             for name in ("centers_cm1", "areas", "fwhm_cm1"):
                 value = np.asarray(record[name], dtype=float)
-                if value.shape != (3,) or not np.isfinite(value).all():
+                if value.shape != (component_count,) or not np.isfinite(value).all():
                     raise ValueError(f"Invalid CC report component {name}.")
             if not np.allclose(np.asarray(record["baseline"]) + components.sum(axis=0), record["fitted"], rtol=1e-8, atol=1e-8):
                 raise ValueError("CC report component curves do not reconstruct the fit.")
@@ -113,13 +131,24 @@ def _validated_payload(result: Any) -> dict[str, Any]:
 
 def _html_document(payload: Mapping[str, Any]) -> str:
     provenance = payload.get("provenance", {})
+    review = payload.get("gui_selection", {}).get("peak_selection", {}).get("candidate_review", {})
+    candidate_review = (
+        "Candidate review: required; local support unavailable / not remeasured."
+        if review.get("status") == "review_required" else "Candidate review: not recorded."
+    )
     identity = html.escape(f"{provenance.get('metal', '')} / {provenance.get('spot', '')}")
     status = html.escape(str(payload.get("status", "unknown")))
     notes = "".join(f"<li>{html.escape(str(note))}</li>" for note in payload.get("notes", []))
     assumptions = "".join(f"<li>{html.escape(str(note))}</li>" for note in provenance.get("assumptions", []))
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c").replace("&", "\\u0026")
-    values = {"IDENTITY": identity, "STATUS": status, "NOTES": notes, "ASSUMPTIONS": assumptions, "DATA": data}
-    return re.sub(r"__(IDENTITY|STATUS|NOTES|ASSUMPTIONS|DATA)__", lambda match: values[match[1]], _REPORT_HTML)
+    component_legend = "".join(
+        f'<span style="--c:{_COMPONENT_COLORS[index % len(_COMPONENT_COLORS)]}">{html.escape(label)}</span>'
+        for index, label in enumerate(_component_labels(payload))
+    )
+    values = {"IDENTITY": identity, "STATUS": status, "NOTES": notes, "ASSUMPTIONS": assumptions,
+              "DATA": data, "COMPONENT_LEGEND": component_legend,
+              "CANDIDATE_REVIEW": html.escape(candidate_review)}
+    return re.sub(r"__(IDENTITY|STATUS|NOTES|ASSUMPTIONS|DATA|COMPONENT_LEGEND|CANDIDATE_REVIEW)__", lambda match: values[match[1]], _REPORT_HTML)
 
 
 def _file_stamp(value: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -184,7 +213,7 @@ def save_cc_mechanism_report(
             writer.writerow(("model_id", "record_id", "voltage_V", "branch", "center_cm1", "full_line_area", "fwhm_cm1"))
             for model in payload["models"]:
                 for record in model.get("records", []):
-                    for index, branch in enumerate(_BRANCHES):
+                    for index, branch in enumerate(_component_labels(payload)):
                         writer.writerow(tuple(_csv_value(value) for value in (
                             model["model_id"], record["record_id"], record["voltage"], branch,
                             record["centers_cm1"][index], record["areas"][index], record["fwhm_cm1"][index],
@@ -229,16 +258,17 @@ _REPORT_HTML = r'''<!doctype html>
 :root{color-scheme:light;--ink:#163a37;--muted:#526965;--accent:#087f78;--orange:#e4a13a;--border:#cbd9d5}
 *{box-sizing:border-box}body{margin:0;background:#f3f7f5;color:var(--ink);font:15px/1.5 system-ui,sans-serif}header{background:#163a37;color:white;padding:24px 4vw}header p{color:#b9cecb;margin:6px 0}main{max-width:1400px;margin:auto;padding:20px}section{background:white;border:1px solid var(--border);border-radius:6px;margin-bottom:18px;padding:20px}h1{margin:0;font-size:27px}h2{font-size:20px;margin:0 0 14px}h3{font-size:16px}a{color:var(--accent)}.warning{border-left:5px solid var(--orange)}.muted{color:var(--muted)}.controls{display:flex;gap:20px;flex-wrap:wrap;align-items:end;margin:12px 0}label{display:flex;flex-direction:column;gap:5px}select{font:inherit;padding:7px;max-width:min(650px,85vw);border:1px solid var(--border);background:white;color:var(--ink)}table{border-collapse:collapse;width:100%;font-size:14px}th,td{padding:9px;text-align:left;border-bottom:1px solid var(--border)}.scroll{overflow:auto}svg{display:block;width:100%;height:auto;border:1px solid #e0e8e4;background:white}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:420px;overflow:auto}.pill{display:inline-block;padding:3px 10px;background:#d6eae6;border-radius:4px}.legend{display:flex;flex-wrap:wrap;gap:18px;font-size:13px}.legend span:before{content:"";display:inline-block;width:16px;height:3px;background:var(--c);vertical-align:middle;margin-right:5px}@media(max-width:800px){main{padding:10px}section{padding:12px}}
 </style></head><body><header><h1>CC mechanism comparison</h1><p>__IDENTITY__ · Native-spectrum joint fitting</p></header>
-<main><section class="warning"><h2>Interpretation: <span class="pill">__STATUS__</span></h2><p>This is a comparison of declared spectral models, not a molecular assignment. F-dark estimates are conditional on a dark combination state, constant coupling and constant relative optical response. Empirical areas are not adsorption populations.</p><ul>__NOTES__</ul><p><a href="comparison.json">Full JSON evidence</a> · <a href="models.csv">Model scores CSV</a> · <a href="components.csv">Components CSV</a></p></section>
+<main><section class="warning"><h2>Interpretation: <span class="pill">__STATUS__</span></h2><p id="candidate-review-status">__CANDIDATE_REVIEW__</p><p>This is a comparison of declared spectral models, not a molecular assignment. F-dark estimates are conditional on a dark combination state, constant coupling and constant relative optical response. Empirical areas are not adsorption populations.</p><ul>__NOTES__</ul><p><a href="comparison.json">Full JSON evidence</a> · <a href="models.csv">Model scores CSV</a> · <a href="components.csv">Components CSV</a></p></section>
 <section><h2>Competing models</h2><p id="preference"></p><div class="scroll"><table id="scores"><thead><tr><th>Model</th><th>Status</th><th>n / k</th><th>χ²</th><th>AICc</th><th>BIC</th><th>Flags</th></tr></thead><tbody></tbody></table></div><p class="muted">Scores refer to found solutions on identical observations and noise. Convergence and basin reproducibility must be assessed before comparing small score differences.</p></section>
-<section><h2>Native fit and residuals</h2><div class="controls"><label>Model<select id="model"></select></label><label>Record<select id="record"></select></label></div><p id="record-info" class="muted"></p><svg id="spectrum" viewBox="0 0 1000 360" role="img" aria-label="Native spectrum, fitted sum, background and three components"></svg><div class="legend"><span style="--c:#83918e">Observed</span><span style="--c:#163a37">Fitted</span><span style="--c:#aa8370">Background</span><span style="--c:#087f78">CC low</span><span style="--c:#e4a13a">CC high</span><span style="--c:#6854a2">CN nuisance</span></div><svg id="residual" viewBox="0 0 1000 200" role="img" aria-label="Standardized residuals on measured native points"></svg></section>
+<section><h2>Native fit and residuals</h2><div class="controls"><label>Model<select id="model"></select></label><label>Record<select id="record"></select></label></div><p id="record-info" class="muted"></p><svg id="spectrum" viewBox="0 0 1000 360" role="img" aria-label="Native spectrum, fitted sum, background and selected components"></svg><div class="legend"><span style="--c:#83918e">Observed</span><span style="--c:#163a37">Fitted</span><span style="--c:#aa8370">Background</span>__COMPONENT_LEGEND__</div><svg id="residual" viewBox="0 0 1000 200" role="img" aria-label="Standardized residuals on measured native points"></svg></section>
 <section><h2>Voltage response</h2><label>Quantity<select id="quantity"><option value="centers_cm1">Centers (cm⁻¹)</option><option value="areas">Full-line areas</option><option value="fwhm_cm1">FWHM (cm⁻¹)</option><option value="ratio">Observed high/low area ratio</option></select></label><svg id="trend" viewBox="0 0 1000 330" role="img" aria-label="Fitted branch properties versus applied voltage"></svg><p class="muted">Lines are model predictions through fitted records, not independent estimates of chemical identity or experimental reproducibility.</p></section>
 <section><h2>Coupling and optical-response profile</h2><p id="profile-status"></p><svg id="profile" viewBox="0 0 900 400" role="img" aria-label="Joint g and log kappa profile with nuisance refitted"></svg><p class="muted">Contours use a nominal two-parameter likelihood reference, not calibrated coverage. Open boundaries, failed nodes and degeneracies require identification to be withheld. Hover over a cell for its conditional refit result.</p><details><summary>Full profile refit evidence</summary><pre id="profile-detail"></pre></details></section>
 <section><h2>Assumptions and provenance</h2><ul>__ASSUMPTIONS__</ul><details><summary>Declared settings and input provenance</summary><pre id="settings"></pre></details><details><summary>Parameters and deterministic starts</summary><pre id="starts"></pre></details></section></main>
 <script id="cc-data" type="application/json">__DATA__</script><script>
 'use strict';
 const data=JSON.parse(document.getElementById('cc-data').textContent), ns='http://www.w3.org/2000/svg';
-const colors=['#087f78','#e4a13a','#6854a2'];
+const palette=['#087f78','#e4a13a','#6854a2','#b54949','#4278a4','#a46a9b','#687d40','#81634a'];
+const colors=(data.component_labels||['CC low','CC high','CN nuisance']).map((_,i)=>palette[i%palette.length]);
 const byId=id=>document.getElementById(id), fmt=v=>typeof v==='number'&&Number.isFinite(v)?Number(v.toPrecision(7)).toString():'unavailable';
 function element(tag,attrs={},text){const e=document.createElementNS(ns,tag);Object.entries(attrs).forEach(([k,v])=>e.setAttribute(k,String(v)));if(text!==undefined)e.textContent=text;return e;}
 function text(svg,x,y,value,attrs={}){svg.append(element('text',{x,y,fill:'#526965','font-size':12,...attrs},value));}
@@ -263,6 +293,6 @@ byId('starts').textContent=JSON.stringify({model:model.model_id,parameters:model
 const profile=data.profile||{};byId('profile-status').textContent=[profile.status||'not available',...(profile.flags||[]),'Cells show sampled parameter pairs at equal display spacing, not an interpolated confidence region.'].join(' · ');byId('profile-detail').textContent=JSON.stringify(profile,null,2);
 const svg=byId('profile'),gs=profile.g_grid||[],ks=profile.log_kappa_grid||[],zs=profile.delta_chi2||[];
 if(gs.length&&ks.length&&zs.length){const cw=700/ks.length,ch=280/gs.length,ref=profile.reference_delta_chi2||5.991464547107979;gs.forEach((g,i)=>ks.forEach((k,j)=>{const z=zs[i]?.[j],valid=Number.isFinite(z),within=valid&&z<=ref;const fill=!valid?'#e1e4e3':within?'#087f78':'#e9bf77';const cell=element('rect',{x:110+j*cw,y:25+i*ch,width:cw-2,height:ch-2,fill});cell.append(element('title',{},`g=${g} cm⁻¹, κ=${Math.exp(k)}, Δχ²=${fmt(z)}`));svg.append(cell);if(cw>65&&ch>25)text(svg,110+(j+.5)*cw,25+(i+.55)*ch,fmt(z),{'text-anchor':'middle',fill:within?'white':'#163a37'});}));gs.forEach((g,i)=>text(svg,100,25+(i+.6)*ch,fmt(g),{'text-anchor':'end'}));ks.forEach((k,j)=>text(svg,110+(j+.5)*cw,330,fmt(Math.exp(k)),{'text-anchor':'middle'}));text(svg,465,365,'Relative response κ (grid uniformity is not assumed)',{'text-anchor':'middle'});text(svg,10,18,'g (cm⁻¹)');}else{text(svg,35,55,'Joint profile not run or unavailable: identification withheld');}
-byId('settings').textContent=JSON.stringify({settings:data.settings,provenance:data.provenance,voltage_reference:data.voltage_reference},null,2);
+byId('settings').textContent=JSON.stringify({gui_selection:data.gui_selection,settings:data.settings,provenance:data.provenance,voltage_reference:data.voltage_reference},null,2);
 byId('model').addEventListener('change',updateRecords);byId('record').addEventListener('change',render);byId('quantity').addEventListener('change',render);updateRecords();
 </script></body></html>'''

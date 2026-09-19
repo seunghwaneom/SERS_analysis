@@ -1,0 +1,40 @@
+[tool.ruff]
+target-version = "py314"
+include = [
+    "sers_core/**/*.py",
+    "sers_local_gui/**/*.py",
+    "scripts/**/*.py",
+    "SERS data analysis local.py",
+    "SERS data analysis panel.py",
+    "sers_panel/**/*.py",
+    "tests/conftest.py",
+]
+extend-exclude = [
+    ".claude",
+    ".codegraph",
+    ".gjc",
+    ".gitnexus",
+    ".hermes",
+    ".omc",
+    ".omo",
+    ".omx",
+    ".playwright-mcp",
+    ".serena",
+    ".pytest*",
+    ".tmp*",
+    ".venv*",
+    "artifacts",
+    "runs",
+    "reports",
+    "graphify-out",
+    "output",
+    "final-gates",
+    "**/*snapshot*/**",
+    "task-*",
+    "task12-*",
+    "tmp_bak_cells",
+    "*.lock",
+]
+
+[tool.ruff.lint]
+select = ["F821", "F841", "F402"]

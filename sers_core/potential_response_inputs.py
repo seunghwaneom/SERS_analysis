@@ -352,7 +352,7 @@ def review_records(
     for record in records:
         _check(cancel_check)
         if record.filepath in seen_ids:
-            raise ValueError(f"duplicate record ID: {record.filepath}")
+            raise PotentialResponseInputError(f"duplicate record ID: {record.filepath}")
         seen_ids.add(record.filepath)
         try:
             row = _snapshot(record, cancel_check)
@@ -374,7 +374,7 @@ def review_records(
             )
             continue
         if row["source_id"] in seen_sources:
-            raise ValueError(f"duplicate source path: {record.filepath}")
+            raise PotentialResponseInputError(f"duplicate source path: {record.filepath}")
         seen_sources.add(row["source_id"])
         snapshots.append(row)
         digest = row["raw_file_sha256"]

@@ -14,6 +14,7 @@ from sers_core.config import (
     analysis_plan_content_sha256,
     build_analysis_plan_draft,
     built_in_acquisition_profile,
+    candidate_region_bounds,
     can_widen_no_eligible_region,
     replace_migration_baseline,
     resolve_analysis_plan,
@@ -83,6 +84,33 @@ def test_builder_default_provenance_is_a_canonical_empty_object() -> None:
     payload = analysis_plan_to_dict(draft)
     assert payload["preprocessing_provenance"] == {}
     assert analysis_plan_from_dict(payload) == draft
+
+
+def test_frozen_pair_arrays_preserve_duplicates_and_plan_identity() -> None:
+    provenance = {
+        "reasons": [["same", "first"], ["same", "second"]],
+        "nested": {"empty_array": [], "empty_object": {}},
+    }
+    original = build_analysis_plan_draft(
+        lifecycle="needs_discovery",
+        acquisition_profile=profile(),
+        preprocessing_provenance=provenance,
+    )
+    payload = analysis_plan_to_dict(original)
+    assert payload["preprocessing_provenance"] == provenance
+    restored = analysis_plan_from_dict(payload)
+    assert restored == original
+    collapsed = build_analysis_plan_draft(
+        lifecycle="needs_discovery",
+        acquisition_profile=profile(),
+        preprocessing_provenance={**provenance, "reasons": {"same": "second"}},
+    )
+    assert original.content_sha256 != collapsed.content_sha256
+
+
+def test_candidate_bounds_reject_an_empty_selection() -> None:
+    with pytest.raises(ValueError, match="candidate"):
+        candidate_region_bounds(profile(), (), (2200.0, 2280.0))
 
 
 def test_builder_still_rejects_explicit_noncanonical_provenance() -> None:

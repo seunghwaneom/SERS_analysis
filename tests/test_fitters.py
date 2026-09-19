@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from scipy.optimize import curve_fit
 from scipy.sparse import csr_matrix
 
 from sers_core.config import acquisition_profile_sha256, built_in_acquisition_profile
@@ -20,6 +21,9 @@ from sers_core.fitters import (
     RegionModelInput,
     StagedRegionFitter,
     _alternative_evidence,
+    _component_fwhm_cm1,
+    _compute_fit_metrics,
+    _count_unresolved_residual_peaks,
     _global_voltage_center_covariance_values,
     _global_voltage_record_covariances,
     build_voltage_matrices,
@@ -159,6 +163,91 @@ def _global_voltage_input(
         ),
         records_by_id,
     )
+
+
+def test_reduced_chi_square_requires_independent_noise() -> None:
+    y = np.asarray([0.0, 2.0, -1.0, 4.0, 1.0])
+    prediction = np.zeros_like(y)
+    assert _compute_fit_metrics(y, prediction, n_params=1)[2] is None
+    assert _compute_fit_metrics(y * 100.0, prediction, n_params=1)[2] is None
+    sigma = np.full_like(y, 2.0)
+    assert _compute_fit_metrics(y, prediction, sigma, n_params=1)[2] == pytest.approx(
+        np.sum((y / sigma) ** 2) / 4.0
+    )
+
+
+@pytest.mark.parametrize("family", ("pseudo_voigt", "asymmetric_pseudo_voigt"))
+def test_optimizer_sigma_bounds_enclose_profile_fwhm_shapes(family: str) -> None:
+    region, _, _ = _global_voltage_input()
+    profile = built_in_acquisition_profile()
+    profile = replace(
+        profile,
+        discovery=replace(profile.discovery, minimum_width_cm1=3.0, maximum_width_cm1=12.0),
+    )
+    fitter = StagedRegionFitter(region, profile)
+    lower, upper = fitter._bounds(ModelChoice(family, 1))
+    asymmetries = (None,) if family == "pseudo_voigt" else (-0.85, -0.4, 0.0, 0.4, 0.85)
+    factors = [
+        _component_fwhm_cm1(1.0, eta, asymmetry)
+        for eta in (0.0, 0.3, 1.0)
+        for asymmetry in asymmetries
+    ]
+    for factor in factors:
+        assert lower[2] <= 3.0 / factor + 1e-12
+        assert upper[2] >= 12.0 / factor - 1e-12
+    assert lower[2] * max(factors) == pytest.approx(3.0)
+    assert upper[2] * min(factors) == pytest.approx(12.0)
+
+
+@pytest.mark.parametrize("voltage_sets", (False, True))
+def test_profile_without_maximum_width_keeps_fits_finite(voltage_sets: bool) -> None:
+    region, inputs, records = _global_voltage_input()
+    profile = built_in_acquisition_profile()
+    profile = replace(
+        profile, discovery=replace(profile.discovery, maximum_width_cm1=None)
+    )
+    fitter = StagedRegionFitter(region, profile, fit_attempts=1)
+    choice = ModelChoice("pseudo_voigt", 2)
+    assert np.isposinf(fitter._bounds(choice)[1][2])
+    results = (
+        fitter.fit_voltage_sets(inputs, choice, records)
+        if voltage_sets else fitter.fit(inputs, choice)
+    )
+    assert all(result.success for result in results)
+    for result in results:
+        np.testing.assert_allclose(
+            result.fitted_y, result.y_roi, atol=0.03, rtol=0.0,
+        )
+
+
+@pytest.mark.parametrize("invalid_covariance", (np.inf, np.nan))
+def test_record_fit_rejects_unavailable_optimizer_covariance(invalid_covariance: float) -> None:
+    region, inputs, _ = _global_voltage_input()
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=1)
+
+    def fit_without_covariance(*args, **kwargs):
+        parameters, covariance = curve_fit(*args, **kwargs)
+        # Numerical optimizers may return valid parameters without estimable
+        # uncertainty. Inject that external failure after a real converged fit.
+        covariance[:] = invalid_covariance
+        return parameters, covariance
+
+    with patch("sers_core.fitters.curve_fit", fit_without_covariance):
+        detail = fitter._fit_record(
+            inputs, 0, ModelChoice("pseudo_voigt", 2), cancel_check=None,
+        )
+    assert not detail.result.success
+    assert detail.result.covariance is None
+
+
+def test_unresolved_features_include_both_residual_polarities() -> None:
+    x = np.linspace(-30.0, 30.0, 601)
+    feature = np.maximum(1.0 - np.abs((x + 12.0) / 3.0), 0.0) ** 2
+    trough = np.maximum(1.0 - np.abs((x - 12.0) / 3.0), 0.0) ** 2
+    profile = built_in_acquisition_profile()
+    assert _count_unresolved_residual_peaks(x, feature, profile) == 1
+    assert _count_unresolved_residual_peaks(x, -feature, profile) == 1
+    assert _count_unresolved_residual_peaks(x, feature - trough, profile) == 2
 
 
 def test_region_fitter_fits_voltage_set_with_shared_shape_parameters() -> None:
@@ -664,6 +753,77 @@ def test_voltage_matrix_orders_rows_and_masks_padding_without_interpolation() ->
     assert matrix.active_mask.sum(axis=1).tolist() == [5, 7]
     assert np.all(np.isnan(matrix.x[0, 5:])) and not np.any(matrix.active_mask[0, 5:])
     np.testing.assert_array_equal(matrix.x[0, :5], inputs.x_values[1])
+
+
+def test_loader_potential_states_reach_matrix_and_objective_without_non_applied_rows(tmp_path: Path) -> None:
+    from sers_core.fitters import _validated_voltage_matrix_input_indices
+    from sers_core.io import load_spectral_data
+
+    folder = tmp_path / "SPOTA1"
+    folder.mkdir()
+    x = np.linspace(100.0, 110.0, 41)
+    filenames = (
+        "unknown.asc",
+        "mixed OCV 0_25V.asc",
+        "sample OCV.asc",
+        "sample -1V.asc",
+        "sample 0V.asc",
+        "sample +1V.asc",
+    )
+    for index, filename in enumerate(filenames):
+        y = pseudo_voigt(x, 8.0, 105.0 + index * 0.02, 1.0, 0.5)
+        np.savetxt(folder / filename, np.column_stack((x, y)))
+    records = list(load_spectral_data(str(tmp_path)).require_complete().records)
+    candidate = PeakCandidate("candidate", 105.0, 8.0, 2.0, len(records), len(records), 1.0, (), ())
+    inputs = RegionModelInput(
+        tuple(record.filepath for record in records),
+        tuple(record.filepath for record in records),
+        tuple(record.wavenumbers for record in records),
+        tuple(record.intensities for record in records),
+        tuple(np.ones(record.wavenumbers.size, dtype=bool) for record in records),
+        tuple(np.full(record.wavenumbers.size, 0.2) for record in records),
+        tuple(np.zeros(record.wavenumbers.size) for record in records),
+        (candidate,),
+        freeze_json_mapping({"method": "loader-contract"}),
+    )
+    region = SelectedRegion("region-loader-contract", (100.0, 110.0), (candidate.candidate_id,), "cli_plan", "fixture")
+
+    matrix = build_voltage_matrices(
+        region,
+        inputs,
+        {record.filepath: record for record in records},
+    )[0]
+    objective_indices = _validated_voltage_matrix_input_indices(matrix, region, inputs)
+
+    assert matrix.status == "global_eligible"
+    assert {
+        Path(record.filepath).name: (
+            record.metadata["voltage_kind"],
+            record.metadata["voltage_label"],
+            record.metadata["is_voltage_applied"],
+        )
+        for record in records
+    } == {
+        "unknown.asc": ("none", "unknown", False),
+        "mixed OCV 0_25V.asc": ("none", "ambiguous", False),
+        "sample OCV.asc": ("ocv", "OCV", False),
+        "sample -1V.asc": ("applied", "-1.00V", True),
+        "sample 0V.asc": ("applied", "0.00V", True),
+        "sample +1V.asc": ("applied", "1.00V", True),
+    }
+    assert {Path(inputs.record_ids[index]).name for index in objective_indices} == {
+        "sample -1V.asc", "sample 0V.asc", "sample +1V.asc",
+    }
+    assert {
+        Path(row.record_id).name: row.row_status for row in matrix.rows
+    } == {
+        "sample -1V.asc": "included_global",
+        "sample 0V.asc": "included_global",
+        "sample +1V.asc": "included_global",
+        "unknown.asc": "individual_only_non_applied",
+        "mixed OCV 0_25V.asc": "individual_only_non_applied",
+        "sample OCV.asc": "individual_only_non_applied",
+    }
 
 
 def test_voltage_matrix_row_and_qc_classification_precedence_is_total() -> None:

@@ -399,10 +399,11 @@ def test_no_eligible_unsupported_stale_cancelled_and_failed_states_never_start_f
 
     stale = _peak_first_recommendation(assessment_hash="a" * 64)
     stale_plan = SimpleNamespace(
-        selected_regions=(SimpleNamespace(region_id="peak-first-region", candidate_ids=("peak-0",)),),
+        selected_regions=(SelectedRegion("peak-first-region", (2210.0, 2250.0), ("peak-0",), "cli_plan", "Stale-input fixture."),),
         recommendations=(stale,),
         final_decisions=(_peak_first_decision(choice),),
         acquisition_profile=object(),
+        preprocessing_provenance={},
     )
     with patch.object(
         pipeline_module,
@@ -1425,3 +1426,83 @@ def test_terminal_error_follows_stdout_context_in_merged_subprocess_log(tmp_path
 
     assert completed.returncode == 2
     assert completed.stdout.index("ANALYSIS_TYPE:") < completed.stdout.index("ERROR:")
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_fitting_value_error_is_runtime_failure_with_opt_in_traceback(
+    runner, tmp_path, capsys, debug,
+) -> None:
+    argv = [
+        "--base-dir", str(tmp_path), "--baseline-method", "endpoint",
+        "--plot-scope", "none",
+    ]
+    if debug:
+        argv.append("--debug")
+    with (
+        patch.object(runner, "load_records_from_dirs", return_value=([object()], {})),
+        patch("sers_core.pipeline.run_analysis_on_records", side_effect=ValueError("fit exploded")),
+    ):
+        assert runner.main(argv) == 1
+    error = capsys.readouterr().err
+    assert "ValueError" in error
+    assert "fit exploded" in error
+    assert ("Traceback (most recent call last)" in error) is debug
+
+
+def test_unexpected_output_io_failure_is_not_usage_error(runner, capsys) -> None:
+    with patch.object(runner, "run_from_args", side_effect=OSError("output disk failed")):
+        assert runner.main(["--plot-scope", "none"]) == 1
+    error = capsys.readouterr().err
+    assert "output disk failed" in error
+    assert "Traceback" not in error
+
+
+@pytest.mark.parametrize("error", [CancelledError("cancelled"), KeyboardInterrupt()])
+def test_cli_cancellation_keeps_interrupt_status(runner, capsys, error) -> None:
+    with patch.object(runner, "run_from_args", side_effect=error):
+        assert runner.main(["--plot-scope", "none", "--debug"]) == 130
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--fit-attempts", "0"],
+        ["--search-range", "2300", "2200"],
+        ["--analysis-type", "uvvis", "--uvvis-wavelength-range", "900", "300"],
+        ["--analysis-type", "uvvis", "--uvvis-wavelength-range", "nan", "900"],
+        ["--matplotlib-backend", "not-a-real-backend"],
+    ],
+)
+def test_invalid_cli_values_are_usage_errors_before_analysis(runner, tmp_path, capsys, options):
+    with patch("sers_core.pipeline.run_analysis_on_records") as pipeline:
+        assert runner.main(["--base-dir", str(tmp_path), "--plot-scope", "none", *options]) == 2
+    pipeline.assert_not_called()
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_data_root_uses_cwd_then_environment_then_explicit_override(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SERS_DATA_ROOT", raising=False)
+    local = load_local_runner_module()
+    args = local.build_parser().parse_args([])
+    assert local.resolve_analysis_dirs(args, Path(args.data_root)) == [tmp_path.resolve()]
+
+    environment_root = tmp_path / "environment"
+    monkeypatch.setenv("SERS_DATA_ROOT", str(environment_root))
+    local = load_local_runner_module()
+    args = local.build_parser().parse_args([])
+    assert local.resolve_analysis_dirs(args, Path(args.data_root)) == [environment_root.resolve()]
+
+    explicit_root = tmp_path / "explicit"
+    args = local.build_parser().parse_args(["--data-root", str(explicit_root)])
+    assert local.resolve_analysis_dirs(args, Path(args.data_root)) == [explicit_root.resolve()]
+
+
+def test_invalid_profile_encoding_is_a_usage_error(runner, tmp_path, capsys):
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_bytes(b"\xff")
+    assert runner.main([
+        "--acquisition-profile", str(profile_path), "--plot-scope", "none",
+    ]) == 2
+    assert "Traceback" not in capsys.readouterr().err

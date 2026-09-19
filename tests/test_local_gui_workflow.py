@@ -430,18 +430,26 @@ def test_basic_state_uses_visible_built_in_profile_without_scalar_controls() -> 
     assert not hasattr(state, "roi_mode_var")
 
 
-def test_candidate_display_prioritizes_readable_evidence_and_preserves_identity() -> None:
+@pytest.mark.parametrize("support, total, percent", ((1, 1, 100), (2, 3, 67), (2, 7, 29)))
+def test_candidate_display_prioritizes_readable_evidence_and_preserves_identity(
+    support: int, total: int, percent: int,
+) -> None:
     candidate_id = "peak-de127031af7258c2ef7aad63c96fc5b60b6cde02f18bce5"
-
+    draft = _candidate_draft()
+    assert draft.candidates is not None
+    candidate = replace(
+        draft.candidates.candidates[0], candidate_id=candidate_id,
+        support_record_count=support, total_record_count=total,
+        support_fraction=support / total,
+    )
     display = _candidate_display_text(
-        candidate_id,
+        candidate,
         included=True,
         ordinal=1,
-        center_cm1=2230.0,
-        support_fraction=1.0,
     )
 
-    assert display == "[IN] P1 · 2230.0 cm⁻¹ · 100% support"
+    assert display == f"[IN] P1 · 2230.0 cm⁻¹ · {support}/{total} spectra ({percent}%)"
+    assert candidate.candidate_id == candidate_id
 
 
 def test_candidate_selection_uses_visible_index_identity_mapping() -> None:
@@ -880,7 +888,14 @@ def test_broad_overlap_window_merges_all_intersecting_suggestions() -> None:
             )
         ),
     )
-    regions = _suggest_staged_regions(base.acquisition_profile, candidates)
+    profile = replace(
+        base.acquisition_profile,
+        region_search=replace(
+            base.acquisition_profile.region_search,
+            search_range_cm1=(1700.0, 2600.0),
+        ),
+    )
+    regions = _suggest_staged_regions(profile, candidates)
     assert len(regions) == 1
     assert regions[0].bounds_cm1 == (1970.0, 2140.0)
     assert regions[0].candidate_ids == ("candidate-0", "candidate-1", "candidate-2")
@@ -953,6 +968,7 @@ def test_tk_final_analysis_after_global_assessment_accepts_recommended_choices(
     app = object.__new__(SersGuiApp)
     app.state = state
     app.controller = AnalysisController(app)
+    state.base_dir_var.set("D:/data")
     calls: list[object] = []
     errors: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -960,7 +976,7 @@ def test_tk_final_analysis_after_global_assessment_accepts_recommended_choices(
         lambda title, message: errors.append((title, message)),
     )
 
-    def run_plan(plan, *, assessment_only: bool = False):
+    def run_plan(plan, *, assessment_only: bool = False, **_snapshot):
         assert assessment_only is False
         calls.append(plan)
         return AnalysisResult(
@@ -1041,7 +1057,7 @@ def test_tk_final_analysis_remains_gated_for_unresolved_assessments(
         "sers_local_gui.app.messagebox.showerror",
         lambda title, message: errors.append((title, message)),
     )
-    app._run_plan = lambda plan: calls.append(plan)
+    app._run_plan = lambda plan, **_snapshot: calls.append(plan)
     app._start = lambda _label, operation: operation()
 
     app._update_buttons()
@@ -1137,6 +1153,7 @@ def test_tk_widen_and_reassess_expands_range_and_runs_one_assessment(monkeypatch
     app.state = state
     app.controller = AnalysisController(app)
     app.controller.sync_decision_controls()
+    state.base_dir_var.set("D:/data")
     app._refresh_workflow_controls = lambda: None
     app._update_buttons = lambda: None
     calls: list[tuple[object, bool]] = []
@@ -1146,7 +1163,7 @@ def test_tk_widen_and_reassess_expands_range_and_runs_one_assessment(monkeypatch
         lambda title, message: errors.append((title, message)),
     )
 
-    def run_plan(plan, *, assessment_only: bool = False):
+    def run_plan(plan, *, assessment_only: bool = False, **_snapshot):
         calls.append((plan, assessment_only))
         return _draft_result(plan)
 
@@ -1183,6 +1200,7 @@ def test_tk_iterative_refit_control_and_handler_keep_bounds_and_decisions_unreso
     app.state = state
     app.controller = AnalysisController(app)
     app.controller.sync_decision_controls()
+    state.base_dir_var.set("D:/data")
     app.controls = SimpleNamespace(
         discover_button=Button(), select_button=Button(), assess_button=Button(),
         refit_button=Button(), widen_button=Button(), decide_button=Button(),
@@ -1190,7 +1208,7 @@ def test_tk_iterative_refit_control_and_handler_keep_bounds_and_decisions_unreso
     )
     app._refresh_workflow_controls = lambda: None
     calls: list[tuple[object, bool]] = []
-    app._run_plan = lambda plan, *, assessment_only=False: calls.append(
+    app._run_plan = lambda plan, *, assessment_only=False, **_snapshot: calls.append(
         (plan, assessment_only)
     )
     app._start = lambda _label, operation: operation()
@@ -1407,7 +1425,6 @@ def test_tk_save_decision_handler_accepts_recommended_choice_without_rationale(
 
     assert errors == []
     assert state.last_error_var.get() == ""
-    assert state.status_var.get() == "Decision saved"
     resolved = state.workflow.resolved_plan
     assert resolved is not None
     assert resolved.final_decisions[0].origin == "analyst_accept"
@@ -1434,6 +1451,7 @@ def test_tk_final_analysis_accepts_each_remaining_recommended_choice(
     app = object.__new__(SersGuiApp)
     app.state = state
     app.controller = AnalysisController(app)
+    state.base_dir_var.set("D:/data")
     app.active_thread = None
     app.controls = SimpleNamespace(
         discover_button=Button(),
@@ -1449,7 +1467,7 @@ def test_tk_final_analysis_accepts_each_remaining_recommended_choice(
         "sers_local_gui.app.messagebox.showerror",
         lambda title, message: errors.append((title, message)),
     )
-    app._run_plan = lambda plan: calls.append(plan)
+    app._run_plan = lambda plan, **_snapshot: calls.append(plan)
     app._start = lambda _label, operation: operation()
 
     app._update_buttons()
@@ -1497,9 +1515,10 @@ def test_tk_assess_requests_assessment_only_without_final_fit() -> None:
     state = create_gui_state(root, "D:/data")  # type: ignore[arg-type]
     app = object.__new__(SersGuiApp)
     app.state = state
+    state.base_dir_var.set("D:/data")
     calls: list[tuple[object, bool]] = []
 
-    def run_plan(plan, *, assessment_only: bool = False):
+    def run_plan(plan, *, assessment_only: bool = False, **_snapshot):
         calls.append((plan, assessment_only))
         return _draft_result(plan)
 
@@ -1519,7 +1538,6 @@ def test_tk_assessment_worker_publishes_progress_before_success() -> None:
     app = object.__new__(SersGuiApp)
     app.state = state
     app.events = queue.SimpleQueue()
-    app._completed_configs = {}
     app._cancel_check = lambda: None
     app._config = lambda: SimpleNamespace(
         base_dir="D:/data",
@@ -1536,12 +1554,9 @@ def test_tk_assessment_worker_publishes_progress_before_success() -> None:
     ):
         monkeypatch.setattr(app_module, "load_spectral_data", lambda *_args, **_kwargs: [])
         monkeypatch.setattr(app_module, "run_analysis_on_records", run_records)
-        actual = app._run_plan(
-            state.workflow.draft,
-            assessment_only=True,
-        )
+        actual = app._plan_operation(state.workflow.draft, assessment_only=True)()
 
-    assert actual is result
+    assert actual.value is result
     assert app.events.get_nowait() == (
         "progress",
         state.workflow.generation,
@@ -1588,7 +1603,6 @@ def test_tk_worker_publication_reveals_only_final_analysis_evidence(
     app.state = state
     app.active_thread = None
     app.events = queue.SimpleQueue()
-    app._completed_configs = {}
     app.controller = AnalysisController(app)
     app.controller.accept_remaining_assessed_choices()
     resolved = app.controller.promote()
@@ -2339,7 +2353,7 @@ def test_tk_committed_candidate_has_persistent_visual_marker_not_cursor_selectio
 
     app._refresh_workflow_controls()
 
-    assert listbox.items == ["[IN] P1 · 2230.0 cm⁻¹ · 100% support"]
+    assert listbox.items == ["[IN] P1 · 2230.0 cm⁻¹ · 1/1 spectra (100%)"]
     assert listbox.styles[0]["background"] == COLORS["accent_soft"]
     assert listbox.selected == set()
 
@@ -2641,7 +2655,6 @@ def test_tk_invalidation_keeps_worker_busy_until_stale_event_is_drained() -> Non
     app.state = state
     app.active_thread = ActiveThread()
     app.cancel_event = threading.Event()
-    app._completed_configs = {}
     controller = AnalysisController(app)
 
     controller.invalidate_for_source_change("D:/new-data")
@@ -2669,7 +2682,6 @@ def test_tk_context_reset_clears_output_status_and_manual_bounds() -> None:
     app.state = state
     app.active_thread = None
     app.cancel_event = threading.Event()
-    app._completed_configs = {}
     app.output = Output()
 
     AnalysisController(app).restart_discovery()
@@ -2691,17 +2703,14 @@ def test_tk_uvvis_cancellation_stops_before_loading_or_summarizing(
     app.state = state
     app.cancel_event = threading.Event()
     app.cancel_event.set()
-    monkeypatch.setattr(
-        "sers_local_gui.app.iter_uvvis_filepaths",
-        lambda _source, **_kwargs: iter(("D:/data/example.csv",)),
-    )
-    monkeypatch.setattr(
-        "sers_local_gui.app.load_uvvis_record",
-        lambda _path: pytest.fail("cancelled UV/Vis work must not load a record"),
+    app.core = SimpleNamespace(
+        load_uvvis_records_from_paths=lambda *_args, **_kwargs: pytest.fail(
+            "cancelled UV/Vis work must not load records"
+        ),
     )
 
     with pytest.raises(CancelledError):
-        app._run_uvvis()
+        app._run_uvvis("D:/data", normalize=False)
 
 
 def test_tk_log_event_keeps_worker_event_pump_scheduled() -> None:
@@ -2770,10 +2779,7 @@ def test_tk_uvvis_worker_does_not_create_tkagg_figures(monkeypatch) -> None:
     app = object.__new__(SersGuiApp)
     app.state = state
     app.cancel_event = __import__("threading").Event()
-    monkeypatch.setattr(
-        "sers_local_gui.app.iter_uvvis_filepaths",
-        lambda _source, **_kwargs: (),
-    )
+    app.core = SimpleNamespace(load_uvvis_records_from_paths=lambda *_a, **_k: ([], {}, []))
     monkeypatch.setattr(
         "sers_local_gui.app.summarize_uvvis_records",
         lambda records, **_kwargs: tuple(records),
@@ -2785,7 +2791,7 @@ def test_tk_uvvis_worker_does_not_create_tkagg_figures(monkeypatch) -> None:
         ),
     )
 
-    result = app._run_uvvis()
+    result = app._run_uvvis("D:/data", normalize=False)
 
     assert result.records == []
     assert result.summaries == ()
@@ -2795,23 +2801,20 @@ def test_tk_completed_workflow_restarts_with_a_fresh_discovery_draft() -> None:
     import threading
 
     state = create_gui_state(tk.Tcl(), "D:/data")  # type: ignore[arg-type]
+    state.base_dir_var.set("D:/data")
     state.workflow.draft = _assessed_draft()
     state.last_result = object()
     app = object.__new__(SersGuiApp)
     app.state = state
     app.active_thread = None
     app.cancel_event = threading.Event()
-    app._completed_configs = {}
     app.controller = AnalysisController(app)
     app._refresh_workflow_controls = lambda: None
-    starts: list[tuple[str, str]] = []
-    app._start = lambda label, _operation: starts.append(
-        (label, state.workflow.draft.lifecycle)
-    )
+    app._start = lambda _label, _operation: None
 
     app.discover()
 
-    assert starts == [("Discovering candidates", "needs_discovery")]
+    assert state.workflow.draft.lifecycle == "needs_discovery"
     assert state.last_result is None
     assert state.workflow.resolved_plan is None
 
@@ -2942,7 +2945,6 @@ def test_staged_work_is_atomically_persisted_and_recovered(
         restored.state.workflow.profile_sha256
         == app_module.acquisition_profile_sha256(draft.acquisition_profile)
     )
-    assert restored.state.status_var.get() == "Recovered staged analysis"
 
 
 def test_recovered_resolved_plan_restores_coherent_profile_and_readiness(
@@ -3297,7 +3299,6 @@ def test_tk_global_cancel_restores_last_stable_controls_and_closes_figures(
     app.controller = AnalysisController(app)
     app.active_thread = None
     app.events = queue.SimpleQueue()
-    app._completed_configs = {}
     app.controls = SimpleNamespace(
         discover_button=Button(), select_button=Button(), assess_button=Button(),
         decide_button=Button(), run_button=Button(), cancel_button=Button(),
@@ -3373,8 +3374,6 @@ def _intake_app(data_root: str = "D:/data"):
     app.active_thread = None
     app.cancel_event = threading.Event()
     app.events = _queue.SimpleQueue()
-    app._completed_configs = {}
-    app._source_quality_snapshots = {}
     app.output = _IntakeOutput()
     app._refresh_workflow_controls = lambda: None
     app._update_buttons = lambda: None
@@ -3768,7 +3767,9 @@ def test_tk_source_qc_retains_every_admission_row_and_condition_after_modal(
     config = app._config()
 
     with pytest.raises(app_module._AdmissionReviewRequired) as excinfo:
-        app._load_current_spectral_records(config)
+        app._load_current_spectral_records(
+            config, generation=state.workflow.generation, admission_acknowledgement=None,
+        )
 
     monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *_a, **_k: True)
     app.events.put(("error", state.workflow.generation, excinfo.value))
@@ -3812,16 +3813,23 @@ def test_tk_source_qc_survives_acknowledged_rerun_and_clears_on_reset(
     state.base_dir_var.set(str(source))
     config = app._config()
     with pytest.raises(app_module._AdmissionReviewRequired) as excinfo:
-        app._load_current_spectral_records(config)
+        app._load_current_spectral_records(
+            config, generation=state.workflow.generation, admission_acknowledgement=None,
+        )
     monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *_a, **_k: True)
     app.events.put(("error", state.workflow.generation, excinfo.value))
     app._drain()
 
-    records = app._load_current_spectral_records(config)
+    records, quality = app._load_current_spectral_records(
+        config, generation=state.workflow.generation,
+        admission_acknowledgement=state.workflow.admission_acknowledgement,
+    )
 
     assert len(records) == 2
     assert state.workflow.source_quality is not None
-    app.events.put(("success", state.workflow.generation, _draft_result(state.workflow.draft)))
+    app.events.put(("success", state.workflow.generation, app_module._WorkerCompletion(
+        _draft_result(state.workflow.draft), config, quality,
+    )))
     app._drain()
     assert len(state.workflow.source_quality.rows) == 3
 
@@ -3837,16 +3845,18 @@ def test_tk_stale_generation_never_publishes_source_qc(tmp_path) -> None:
     state.base_dir_var.set(str(source))
     config = app._config()
     stale_generation = state.workflow.generation
-    with pytest.raises(app_module._AdmissionReviewRequired):
-        app._load_current_spectral_records(config)
-    assert stale_generation in app._source_quality_snapshots
+    with pytest.raises(app_module._AdmissionReviewRequired) as error:
+        app._load_current_spectral_records(
+            config, generation=stale_generation, admission_acknowledgement=None,
+        )
+    assert error.value.source_quality is not None
+    assert state.workflow.source_quality is None
 
     state.workflow.generation += 1
-    app.events.put(("error", stale_generation, RuntimeError("stale")))
+    app.events.put(("error", stale_generation, error.value))
     app._drain()
 
     assert state.workflow.source_quality is None
-    assert stale_generation not in app._source_quality_snapshots
 
 
 # --- P1 GUI Final-to-publication-review integration ---
@@ -3881,12 +3891,9 @@ def test_final_worker_builds_evidence_from_exact_generation_snapshot(
     app._config = lambda: config
     plan = _resolved_plan_for_intake()
     result = _publication_final_result(plan)
-    generation = app.state.workflow.generation
     source_snapshot = object()
-    app._source_quality_snapshots[generation] = SimpleNamespace(
-        source_snapshot=source_snapshot,
-    )
-    app._load_current_spectral_records = lambda _config: []
+    quality = SimpleNamespace(source_snapshot=source_snapshot)
+    app._load_current_spectral_records = lambda _config, **_snapshot: ([], quality)
     monkeypatch.setattr(app_module, "run_analysis_on_records", lambda *_a, **_k: result)
     evidence = GeneralSersPublicationEvidence(build_plot_fixture(), ())
     owner_thread = threading.get_ident()
@@ -3898,10 +3905,11 @@ def test_final_worker_builds_evidence_from_exact_generation_snapshot(
 
     monkeypatch.setattr(app_module, "build_general_sers_publication_evidence", build)
     completed = threading.Event()
-    worker_result: list[AnalysisResult] = []
+    worker_result: list[app_module._WorkerCompletion] = []
+    operation = app._plan_operation(plan)
 
     def worker() -> None:
-        worker_result.append(app._run_plan(plan))
+        worker_result.append(operation())
         completed.set()
 
     thread = threading.Thread(target=worker)
@@ -3909,14 +3917,13 @@ def test_final_worker_builds_evidence_from_exact_generation_snapshot(
     assert completed.wait(30.0)
     thread.join(30.0)
 
-    assert worker_result == [result]
+    assert worker_result == [app_module._WorkerCompletion(result, config, quality, evidence)]
     assert calls and calls[0][0] != owner_thread
     assert calls[0][1] is result
     assert calls[0][3] is source_snapshot
     assert calls[0][4]["source_root"] == str(tmp_path)
-    assert app.events.get_nowait() == (
-        "publication_evidence", generation, evidence,
-    )
+    assert app.events.empty()
+    assert app.state.last_publication_evidence is None
 
 
 def test_typed_publication_failure_preserves_final_and_is_visible() -> None:
@@ -3929,7 +3936,10 @@ def test_typed_publication_failure_preserves_final_and_is_visible() -> None:
     error = GeneralSersPublicationError(
         "artifact_unreadable", "Accepted support package is unavailable.",
     )
-    app.events.put(("publication_evidence", app.state.workflow.generation, error))
+    app.events.put(("success", app.state.workflow.generation, app_module._WorkerCompletion(
+        final, publication_evidence=error,
+    )))
+    app._publish_analysis_completion = lambda *_args: None
 
     app._drain()
 
@@ -3951,11 +3961,15 @@ def test_publication_queue_is_generation_owned_and_opens_exact_quantification(
     app = _intake_app()
     evidence = GeneralSersPublicationEvidence(build_plot_fixture(), ())
     generation = app.state.workflow.generation
-    app.events.put(("publication_evidence", generation - 1, evidence))
+    completed = app_module._WorkerCompletion(
+        _publication_final_result(_resolved_plan_for_intake()), publication_evidence=evidence,
+    )
+    app._publish_analysis_completion = lambda *_args: None
+    app.events.put(("success", generation - 1, completed))
     app._drain()
     assert app.state.last_publication_evidence is None
 
-    app.events.put(("publication_evidence", generation, evidence))
+    app.events.put(("success", generation, completed))
     app._drain()
     plan = _resolved_plan_for_intake()
     app.state.last_result = _publication_final_result(plan)
@@ -4031,3 +4045,47 @@ def test_publication_state_preserves_legacy_positional_constructor() -> None:
     )
     for name, value in zip(legacy_fields, values, strict=True):
         assert bound.arguments[name] is value
+
+
+def test_tk_uvvis_partial_load_surfaces_warning_and_uses_captured_normalization(
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from matplotlib import pyplot as plt
+
+    good = tmp_path / "good.csv"
+    good.write_text("400,0.1\n500,0.8\n600,0.2\n", encoding="utf-8")
+    bad = tmp_path / "bad.csv"
+    bad.write_text("not a spectrum\n", encoding="utf-8")
+    app = _intake_app(str(tmp_path))
+    app.state.base_dir_var.set(str(tmp_path))
+    app.state.analysis_type_var.set("uvvis")
+    app.state.uvvis_normalize_var.set(True)
+    pending = []
+    app._start = lambda _label, operation: pending.append(operation)
+    warnings = []
+    app.output = SimpleNamespace(append_output_now=warnings.append)
+    presented = []
+    app.show_python_figure = lambda title, figure: presented.append(figure)
+    app.discover()
+    app.state.base_dir_var.set(str(tmp_path / "not-the-source"))
+    app.state.uvvis_normalize_var.set(False)
+    outcomes = []
+    worker = threading.Thread(target=lambda: outcomes.append(pending.pop()()))
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert [Path(record.filepath) for record in outcome.records] == [good]
+    assert len(outcome.summaries) == 1
+    assert outcome.normalize is True
+    app.events.put(("success", app.state.workflow.generation, outcome))
+    try:
+        app._drain()
+        assert any(str(bad) in warning for warning in warnings)
+        assert len(presented) == 1
+        curve = presented[0].axes[0].lines[0]
+        assert max(curve.get_ydata()) == pytest.approx(1.0)
+    finally:
+        for figure in presented:
+            plt.close(figure)

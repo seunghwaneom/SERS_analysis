@@ -21,8 +21,8 @@ from scipy.optimize import brentq, minimize, nnls
 from scipy.signal import find_peaks
 from scipy.special import expit, voigt_profile, wofz
 
+from .spectral_projection import project_sign_free_background_nnls
 from .types import CancelCheck, SpectralRecord
-
 
 # Computational tolerances, not empirically validated scientific cutoffs.
 NUMERICS = {
@@ -60,8 +60,14 @@ def _pair(value: Any, name: str) -> tuple[float, float]:
 
 @dataclass(frozen=True)
 class CCFitSettings:
+    """The first two components form the model pair; later components are nuisances.
+
+    Additional components have free affine centers and independent nonnegative
+    areas in every model. The ordered policy constrains the declared CC index
+    sequence at each observed voltage without narrowing any center interval.
+    """
     windows_cm1: tuple[tuple[float, float], ...]
-    center_bounds_cm1: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+    center_bounds_cm1: tuple[tuple[float, float], ...]
     instrument_sigma_cm1: float
     noise_sigma_counts: float
     starts: int = 6
@@ -77,8 +83,14 @@ class CCFitSettings:
     profile_delta_chi2: float = 5.991464547107979
     basin_delta_chi2: float = 1.0
     selection_delta_ic: float = 2.0
+    cc_center_constraint_policy: str = "disjoint"
+    component_labels: tuple[str, ...] | None = None
+    cc_ordered_component_indices: tuple[int, ...] | None = None
+    noise_sigma_basis: str = "known"
 
     def __post_init__(self) -> None:
+        if self.noise_sigma_basis not in ("known", "estimated"):
+            raise ValueError("Noise sigma basis must be known or estimated")
         for name in ("starts", "max_nfev", "random_seed", "profile_points", "profile_starts"):
             value = getattr(self, name)
             if type(value) is not int:
@@ -102,10 +114,42 @@ class CCFitSettings:
         if not windows or any(a[1] >= b[0] for a, b in zip(windows, windows[1:])):
             raise ValueError("Windows must be nonempty, disjoint and non-touching")
         centers = tuple(_pair(b, "center bound") for b in self.center_bounds_cm1)
-        if len(centers) != 3:
-            raise ValueError("Provide lower CC, upper CC and CN center bounds")
-        if centers[0][1] > centers[1][0]:
+        if len(centers) < 2:
+            raise ValueError("Provide at least the lower and upper CC center bounds")
+        labels = self.component_labels
+        if labels is None:
+            if len(centers) > 3:
+                raise ValueError("Explicit component labels are required for additional CC peaks")
+            labels = ("CC low", "CC high", "CN nuisance")[:len(centers)]
+        if (not isinstance(labels, (tuple, list)) or len(labels) != len(centers)
+                or any(not isinstance(label, str) or not label.strip() for label in labels)
+                or len(set(labels)) != len(labels)):
+            raise ValueError("Component labels must be distinct nonempty names, one per center bound")
+        labels = tuple(labels)
+        if "CN nuisance" in labels and (len(labels) < 3 or labels[-1] != "CN nuisance"):
+            raise ValueError("The optional CN nuisance must follow all selected CC components")
+        ordered = self.cc_ordered_component_indices
+        if ordered is None:
+            ordered = (0, 1)
+        if (not isinstance(ordered, (tuple, list)) or len(ordered) < 2
+                or any(type(index) is not int or index < 0 or index >= len(centers) for index in ordered)
+                or len(set(ordered)) != len(ordered) or 0 not in ordered or 1 not in ordered
+                or ordered.index(0) > ordered.index(1)
+                or any(labels[index] == "CN nuisance" for index in ordered)):
+            raise ValueError("CC ordering requires distinct CC indices including lower then upper model-pair indices")
+        ordered = tuple(ordered)
+        object.__setattr__(self, "component_labels", labels)
+        object.__setattr__(self, "cc_ordered_component_indices", ordered)
+        if self.cc_center_constraint_policy not in ("disjoint", "ordered"):
+            raise ValueError("CC center constraint policy must be disjoint or ordered")
+        if self.cc_center_constraint_policy == "disjoint" and centers[0][1] > centers[1][0]:
             raise ValueError("Lower and upper CC center bounds must be ordered and nonoverlapping")
+        order = ordered if self.cc_center_constraint_policy == "ordered" else (0, 1)
+        lowest_feasible = -np.inf
+        for index in order:
+            lowest_feasible = max(lowest_feasible, centers[index][0])
+            if lowest_feasible > centers[index][1]:
+                raise ValueError("CC center bounds cannot satisfy lower-to-upper ordering")
         for lo, hi in centers:
             if not any(wlo <= lo < hi <= whi for wlo, whi in windows):
                 raise ValueError("Every center bound must be contained in one observed window")
@@ -245,19 +289,33 @@ def _admit(records: Sequence[SpectralRecord], settings: CCFitSettings, cancel: C
     return observations, {"input_sha256": sha256(encoded).hexdigest(), "records": fingerprint,
                           "metal": fingerprint[0]["metal"], "spot": fingerprint[0]["spot_folder"],
                           "source_spot_id": fingerprint[0]["source_spot_id"],
-                          "noise_model": "independent known homoscedastic Gaussian counts",
+                          "noise_model": (
+                              "independent known homoscedastic Gaussian counts"
+                              if settings.noise_sigma_basis == "known" else
+                              "independent homoscedastic Gaussian counts with fixed plug-in noise estimate"
+                          ),
                           "noise_sigma_counts": settings.noise_sigma_counts,
+                          "noise_sigma_basis": settings.noise_sigma_basis,
                           "instrument_sigma_cm1": settings.instrument_sigma_cm1,
                           "assumptions": [
                               "One metal/spot; finite applied voltages; native points only, no interpolation.",
-                              "Instrument Gaussian sigma and independent Gaussian noise sigma are caller-declared known calibrations.",
+                              "Instrument Gaussian sigma is a caller-declared known calibration.",
+                              ("Independent Gaussian noise sigma is a caller-declared known calibration."
+                               if settings.noise_sigma_basis == "known" else
+                               "Noise sigma is estimated from selected original counts and held fixed across models. Likelihood and information criteria are conditional on this plug-in value; noise-estimation uncertainty is not propagated."),
                               "Unit-area full-axis Voigt profiles have tails evaluated in every observed window.",
-                              "Three Lorentz HWHM values shared across voltage are a declared phenomenological assumption.",
-                              "CN affine center, independent nonnegative CN area, and per-window affine background are common nuisances.",
-                              "S-free has two independent nonnegative CC areas per record.",
-                              "E-ratio has R=exp(a+b*u) and one nonnegative total CC area per record.",
+                              f"{len(settings.center_bounds_cm1)} Lorentz HWHM values shared across voltage are a declared phenomenological assumption.",
+                              ("Only the two selected CC branches are fitted; per-window affine background is the common nuisance."
+                               if len(settings.center_bounds_cm1) == 2 else
+                               "Components after the chosen CC pair have affine centers, independent nonnegative areas, and shared widths as common nuisances; each window has an affine background."),
+                              "S-free, E-ratio and the two-state F-dark relationship apply only to the chosen first two components; additional CC components do not form a multi-state coupling model.",
+                              ("The chosen CC pair has disjoint center intervals."
+                               if settings.cc_center_constraint_policy == "disjoint" else
+                               "Individual CC center intervals may overlap; lower-to-upper center ordering is constrained at every observed voltage."),
+                              "S-free has two independent nonnegative areas for the chosen CC pair per record.",
+                              "E-ratio has R=exp(a+b*u) and one nonnegative total area for the chosen CC pair per record.",
                               "F-dark assumes constant g, affine bright f/dark b bare centers and constant unknown kappa.",
-                              "F-dark scale C is not total observed CC area unless kappa=1; no extra response parameter is counted.",
+                              "F-dark scale C is not the total observed area of its CC pair unless kappa=1; no extra response parameter is counted.",
                               "Bounds are computational restrictions, not physical prior evidence; profile contours are nominal, not calibrated.",
                               "Model preference is descriptive and cannot identify a molecular mechanism.",
                           ]}
@@ -279,6 +337,8 @@ class _Problem:
         self.n = sum(len(o.x) for o in observations)
         self.span = float(np.ptp(self.u))
         centers = settings.center_bounds_cm1
+        self.n_components = len(centers)
+        self.n_nuisances = self.n_components-2
         # Intercepts are at the declared reference; expand for references outside U.
         excursion = max(abs(self.u)) * max(abs(v) for v in settings.slope_bounds_cm1_per_v)
         if model == "F-dark":
@@ -295,16 +355,22 @@ class _Problem:
         elif model == "F-dark":
             bounds += [settings.g_bounds_cm1, tuple(np.log(settings.kappa_bounds))]
             names += ["g_cm1", "log_kappa"]
-        self.cn_index = len(names)
-        bounds += [(centers[2][0] - excursion, centers[2][1] + excursion), settings.slope_bounds_cm1_per_v]
-        names += ["cn_center_ref_cm1", "cn_slope_cm1_per_v"]
-        bounds += [settings.lorentz_width_bounds_cm1] * 3
-        names += ["lower_lorentz_hwhm_cm1", "upper_lorentz_hwhm_cm1", "cn_lorentz_hwhm_cm1"]
+        self.nuisance_index = len(names)
+        assert settings.component_labels is not None
+        nuisance_names = ["cn" if label == "CN nuisance" else f"component_{index+3}"
+                          for index, label in enumerate(settings.component_labels[2:])]
+        for (lo, hi), name in zip(centers[2:], nuisance_names):
+            bounds += [(lo-excursion, hi+excursion), settings.slope_bounds_cm1_per_v]
+            names += [f"{name}_center_ref_cm1", f"{name}_slope_cm1_per_v"]
+        bounds += [settings.lorentz_width_bounds_cm1] * self.n_components
+        names += ["lower_lorentz_hwhm_cm1", "upper_lorentz_hwhm_cm1"]
+        names += [f"{name}_lorentz_hwhm_cm1" for name in nuisance_names]
         self.bounds = np.array(bounds, dtype=float)
         self.names = names
         self.scale = self.bounds[:, 1] - self.bounds[:, 0]
         q, w = len(observations), len(settings.windows_cm1)
-        self.k = (4 + 2*q if model == "S-free" else 6 + q) + 2 + 3 + q + 2*w*q
+        self.k = (4 + 2*q if model == "S-free" else 6 + q) + self.n_components + 2*w*q
+        self.k += self.n_nuisances*(2+q)
 
     def centers_weights(self, p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         first, second = p[0] + p[1]*self.u, p[2] + p[3]*self.u
@@ -324,16 +390,23 @@ class _Problem:
         else:
             low, high = first, second
             weights = np.ones((len(self.obs), 2))
-        cn = p[self.cn_index] + p[self.cn_index+1]*self.u
-        return np.column_stack((low, high, cn)), weights
+        centers = np.column_stack((low, high))
+        if self.n_nuisances:
+            affine = p[self.nuisance_index:self.nuisance_index+2*self.n_nuisances].reshape(-1, 2)
+            nuisance_centers = affine[:, 0]+self.u[:, None]*affine[:, 1]
+            centers = np.column_stack((centers, nuisance_centers))
+        return centers, weights
 
     def constraints(self, p: np.ndarray) -> np.ndarray:
         centers, _ = self.centers_weights(p)
         bounds = np.array(self.s.center_bounds_cm1)
-        return np.concatenate(((centers-bounds[:, 0]).ravel(), (bounds[:, 1]-centers).ravel()))
+        values = np.concatenate(((centers-bounds[:, 0]).ravel(), (bounds[:, 1]-centers).ravel()))
+        if self.s.cc_center_constraint_policy == "ordered":
+            values = np.r_[values, np.diff(centers[:, self.s.cc_ordered_component_indices], axis=1).ravel()]
+        return values
 
     def constraint_jacobian(self, p: np.ndarray) -> np.ndarray:
-        center_jacobian = np.zeros((len(self.obs), 3, len(p)))
+        center_jacobian = np.zeros((len(self.obs), self.n_components, len(p)))
         if self.model == "F-dark":
             first = p[0] + p[1]*self.u
             second = p[2] + p[3]*self.u
@@ -360,10 +433,15 @@ class _Problem:
             center_jacobian[:, 0, 1] = self.u
             center_jacobian[:, 1, 2] = 1
             center_jacobian[:, 1, 3] = self.u
-        center_jacobian[:, 2, self.cn_index] = 1
-        center_jacobian[:, 2, self.cn_index+1] = self.u
+        for component in range(2, self.n_components):
+            index = self.nuisance_index+2*(component-2)
+            center_jacobian[:, component, index] = 1
+            center_jacobian[:, component, index+1] = self.u
         lower = center_jacobian.reshape(-1, len(p))
-        return np.vstack((lower, -lower))
+        jacobian = np.vstack((lower, -lower))
+        if self.s.cc_center_constraint_policy == "ordered":
+            jacobian = np.vstack((jacobian, np.diff(center_jacobian[:, self.s.cc_ordered_component_indices], axis=1).reshape(-1, len(p))))
+        return jacobian
 
     def evaluate(
         self,
@@ -376,7 +454,7 @@ class _Problem:
         self.cancel()
         centers, weights = self.centers_weights(p)
         total, outputs = 0.0, []
-        widths = p[-3:]
+        widths = p[-self.n_components:]
         if gradient is not None:
             gradient.fill(0)
         sigma = self.s.instrument_sigma_cm1
@@ -390,24 +468,26 @@ class _Problem:
                 w = wofz(z)
                 phi = w.real/(sigma*np.sqrt(2*np.pi))
                 derivative = (-2*z*w+2j/np.sqrt(np.pi))/(2*sigma**2*np.sqrt(np.pi))
-            columns = phi if self.model == "S-free" else np.column_stack((phi[:, :2] @ weights[j], phi[:, 2]))
+            columns = phi if self.model == "S-free" else np.column_stack((phi[:, :2] @ weights[j], phi[:, 2:]))
             q = observation.q_background
-            projected_columns = columns - q @ (q.T @ columns)
-            projected_y = (
-                observation.y - q @ (q.T @ observation.y)
+            response = (
+                observation.y
                 if _projected_responses is None else _projected_responses[j]
             )
-            coefficients, _ = nnls(projected_columns, projected_y, maxiter=300)
+            projection = project_sign_free_background_nnls(
+                columns, response, q_background=q, maxiter=300,
+            )
+            coefficients = projection.coefficients
             # Q spans the unconstrained background columns, so this is exactly
             # the residual after refitting that background. Avoid its repeated
             # least-squares solve on objective-only evaluations.
-            residual = projected_y - projected_columns @ coefficients
+            residual = projection.projected_residual
             total += float(residual @ residual / self.s.noise_sigma_counts**2)
-            areas = coefficients if self.model == "S-free" else np.r_[coefficients[0]*weights[j], coefficients[1]]
+            areas = coefficients if self.model == "S-free" else np.r_[coefficients[0]*weights[j], coefficients[1:]]
             if gradient is not None:
                 # Envelope theorem: optimized linear coefficients need no derivative.
                 center_gradient = residual_scale*(residual @ (-derivative.real))*areas
-                gradient[-3:] += residual_scale*(residual @ (-derivative.imag))*areas
+                gradient[-self.n_components:] += residual_scale*(residual @ (-derivative.imag))*areas
                 u = self.u[j]
                 first, second = center_gradient[:2]
                 if self.model != "S-free":
@@ -432,8 +512,10 @@ class _Problem:
                 gradient[1] += u*first
                 gradient[2] += second
                 gradient[3] += u*second
-                gradient[self.cn_index] += center_gradient[2]
-                gradient[self.cn_index+1] += u*center_gradient[2]
+                for component in range(2, self.n_components):
+                    index = self.nuisance_index+2*(component-2)
+                    gradient[index] += center_gradient[component]
+                    gradient[index+1] += u*center_gradient[component]
             if curves:
                 baseline_coefficients = np.linalg.lstsq(
                     observation.background, observation.y - columns @ coefficients, rcond=None,
@@ -465,8 +547,12 @@ class _Problem:
     def bound_flags(self, p: np.ndarray, fixed: dict[int, float] | None = None) -> list[str]:
         flags = [f"active_bound:{name}" for i, name in enumerate(self.names)
                  if i not in (fixed or {}) and min(p[i]-self.bounds[i, 0], self.bounds[i, 1]-p[i]) <= NUMERICS["active_bound_relative_tolerance"]*self.scale[i]]
-        if np.min(self.constraints(p)) <= NUMERICS["center_constraint_tolerance_cm1"]:
+        constraints = self.constraints(p)
+        center_count = 2*self.n_components*len(self.obs)
+        if np.min(constraints[:center_count]) <= NUMERICS["center_constraint_tolerance_cm1"]:
             flags.append("active_observed_center_bound")
+        if self.s.cc_center_constraint_policy == "ordered" and np.min(constraints[center_count:]) <= NUMERICS["center_constraint_tolerance_cm1"]:
+            flags.append("active_cc_order_constraint")
         return flags
 
     def seeds(self, count: int, rng: np.random.Generator, warm: np.ndarray | None = None) -> list[np.ndarray]:
@@ -492,14 +578,15 @@ class _Problem:
             affine = np.linalg.lstsq(design, estimates, rcond=None)[0]
             base = np.mean(self.bounds, axis=1)
             base[:4] = affine[:, :2].T.ravel()
-            base[self.cn_index:self.cn_index+2] = affine[:, 2]
-            base[-3:] = np.sqrt(np.prod(self.s.lorentz_width_bounds_cm1))
+            if self.n_nuisances:
+                base[self.nuisance_index:self.nuisance_index+2*self.n_nuisances] = affine[:, 2:].T.ravel()
+            base[-self.n_components:] = np.sqrt(np.prod(self.s.lorentz_width_bounds_cm1))
             if self.model != "S-free":
                 # Preliminary independent UNIT-AREA fits seed the nonlinear model;
                 # the actual likelihood still projects its single constrained column.
                 areas = []
                 for observation, centers in zip(self.obs, estimates):
-                    phi = voigt_profile(observation.x[:, None]-centers, self.s.instrument_sigma_cm1, base[-3:])
+                    phi = voigt_profile(observation.x[:, None]-centers, self.s.instrument_sigma_cm1, base[-self.n_components:])
                     q = observation.q_background
                     area, _ = nnls(phi-q @ (q.T @ phi), observation.y-q @ (q.T @ observation.y), maxiter=300)
                     areas.append(area[:2])
@@ -545,12 +632,9 @@ class _Problem:
         last_p = start.copy()
         last_chi2: float | None = None
         gradient = np.empty_like(seed)
-        # A solve never mutates admitted observations. Cache only for this solve
-        # so direct synthetic evaluations that replace observation.y stay valid.
-        projected_responses = tuple(
-            observation.y-observation.q_background @ (observation.q_background.T @ observation.y)
-            for observation in self.obs
-        )
+        # The shared projection seam receives raw responses and applies the
+        # supplied Q contrast exactly once. Do not cache preprojected vectors:
+        # doing so would project twice when q_background is supplied.
         def objective(z: np.ndarray) -> tuple[float, np.ndarray]:
             nonlocal evaluations, last_p, last_chi2
             self.cancel()
@@ -559,9 +643,7 @@ class _Problem:
             evaluations += 1
             last_p = unpack(z)
             last_chi2 = None
-            last_chi2 = self.evaluate(
-                last_p, gradient=gradient, _projected_responses=projected_responses,
-            )[0]
+            last_chi2 = self.evaluate(last_p, gradient=gradient)[0]
             return last_chi2/self.n, gradient[free]*self.scale[free]/self.n
         z0 = (start[free]-self.bounds[free, 0])/self.scale[free]
         try:
@@ -574,7 +656,7 @@ class _Problem:
                               options={"maxiter": self.s.max_nfev, "ftol": NUMERICS["optimizer_ftol_mean_chi2"]})
             last_p = unpack(result.x)
             last_chi2 = None
-            last_chi2 = self.evaluate(last_p, _projected_responses=projected_responses)[0]
+            last_chi2 = self.evaluate(last_p)[0]
             p, chi2 = last_p, last_chi2
             feasible = np.min(self.constraints(p)) >= -NUMERICS["center_constraint_tolerance_cm1"]
             success = bool(result.success and feasible and np.isfinite(chi2))
@@ -866,10 +948,13 @@ def _compare(records: Sequence[SpectralRecord], settings: CCFitSettings, cancel:
     if profile["status"] == "bounded_nominal_profile":
         status = "descriptive_comparison_only"
     payload = {"schema_version": "sers-cc-mechanism/v1", "settings": asdict(settings), "provenance": provenance,
+               "component_labels": settings.component_labels, "model_pair_component_indices": [0, 1],
                "voltage_reference": reference, "status": status, "preferred_model": preferred, "notes": notes,
                "models": models, "profile": profile, "numerical_thresholds": NUMERICS,
                "parameter_accounting": {"S-free": "4 + 2*q + common", "E-ratio": "6 + q + common",
-                                         "F-dark": "6 + q + common", "common": "CNcenter2 + linewidth3 + CNarea*q + baseline2*w*q",
+                                         "F-dark": "6 + q + common",
+                                         "common": "2*r + c + r*q + baseline2*w*q",
+                                         "c": len(settings.center_bounds_cm1), "r": len(settings.center_bounds_cm1)-2,
                                          "q": len(observations), "w": len(settings.windows_cm1), "estimated_noise_parameters": 0},
                "units": {"x": "cm^-1", "y": "counts", "voltage": "V", "areas": "counts*cm^-1",
                          "lorentz_width": "HWHM cm^-1", "instrument_sigma": "Gaussian standard deviation cm^-1"},

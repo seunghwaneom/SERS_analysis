@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
-from dataclasses import MISSING, dataclass, fields
+from dataclasses import MISSING, asdict, dataclass, fields
 import json
 import os
 from pathlib import Path
@@ -19,10 +19,14 @@ from sers_core.cc_mechanism import CCFitSettings, CCComparisonResult
 from sers_core.config import candidate_region_bounds
 from sers_core.gallery_rendering import MATPLOTLIB_LOCK
 from sers_core.spot_combination import spot_record_id
-from sers_core.types import AnalysisPlanDraft, PeakCandidate, SelectedRegion, SpectralRecord
+from sers_core.types import (
+    AnalysisPlanDraft, CandidateSet, PeakCandidate, SelectedRegion, SpectralRecord,
+    canonical_sha256,
+)
 
 from .analysis_visualization import _SerializedTkCanvas
 from .frames import COLORS
+from .cc_calibration import CCNoiseEstimate
 
 
 CC_ROLE_FIELDS = (
@@ -31,10 +35,14 @@ CC_ROLE_FIELDS = (
     ("cn_nuisance", "CN nuisance"),
 )
 _REQUIRED_SETTINGS = frozenset(
-    ("windows_cm1", "center_bounds_cm1", "instrument_sigma_cm1", "noise_sigma_counts")
+    ("windows_cm1", "center_bounds_cm1", "instrument_sigma_cm1", "noise_sigma_counts",
+     "cc_center_constraint_policy", "component_labels", "cc_ordered_component_indices", "noise_sigma_basis")
 )
 _BRANCHES = ("Lower CC", "Upper CC", "CN nuisance")
-_BRANCH_COLORS = (COLORS["accent"], COLORS["signal"], "#79559C")
+_BRANCH_COLORS = (
+    COLORS["accent"], COLORS["signal"], "#79559C", "#4278A4",
+    "#687D40", "#A46A9B", "#81634A", "#B54949",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,13 +58,14 @@ class CCPeakRole:
 
 @dataclass(frozen=True, slots=True)
 class CCPeakSelection:
-    roles: tuple[CCPeakRole, CCPeakRole, CCPeakRole]
+    roles: tuple[CCPeakRole, ...]
     windows_cm1: tuple[tuple[float, float], ...]
-    center_bounds_cm1: tuple[
-        tuple[float, float], tuple[float, float], tuple[float, float]
-    ]
+    center_bounds_cm1: tuple[tuple[float, float], ...]
     confirmed_candidate_ids: tuple[str, ...] = ()
     unassigned_candidate_ids: tuple[str, ...] = ()
+    center_constraint_policy: str = "disjoint"
+    discovery_snapshot: CandidateSet | None = None
+    selected_regions: tuple[SelectedRegion, ...] = ()
 
     def __post_init__(self) -> None:
         assigned = self.candidate_ids
@@ -71,10 +80,14 @@ class CCPeakSelection:
         )
 
     @property
-    def candidate_ids(self) -> tuple[str, str, str]:
-        return tuple(role.candidate_id for role in self.roles)  # type: ignore[return-value]
+    def candidate_ids(self) -> tuple[str, ...]:
+        return tuple(role.candidate_id for role in self.roles)
 
     def audit_payload(self) -> dict[str, object]:
+        snapshot = (
+            None if self.discovery_snapshot is None else
+            json.loads(json.dumps(asdict(self.discovery_snapshot), allow_nan=False))
+        )
         return {
             "roles": [
                 {
@@ -91,9 +104,36 @@ class CCPeakSelection:
             "confirmed_selected_candidate_ids": list(self.confirmed_candidate_ids),
             "assigned_candidate_ids": list(self.candidate_ids),
             "unassigned_selected_candidate_ids": list(self.unassigned_candidate_ids),
+            "comparison_pair_candidate_ids": list(self.candidate_ids[:2]),
+            "center_constraint_policy": self.center_constraint_policy,
+            "candidate_review": {
+                "status": "review_required",
+                "local_support": {
+                    "status": "unavailable",
+                    "reason": "not_remeasured",
+                    "candidate_ids": list(self.confirmed_candidate_ids),
+                },
+                "discovery_scope_sha256": None if snapshot is None else canonical_sha256({
+                    "record_ids": sorted(snapshot["record_ids"]),
+                    "record_digests": sorted(snapshot["record_digests"], key=lambda item: item["record_id"]),
+                }),
+                "discovery_snapshot": snapshot,
+                "selected_regions": [
+                    {
+                        "region_id": region.region_id,
+                        "bounds_cm1": list(region.bounds_cm1),
+                        "candidate_ids": list(region.candidate_ids),
+                        "selection_origin": region.selection_origin,
+                        "rationale": region.rationale,
+                    }
+                    for region in self.selected_regions
+                ],
+            },
             "scope_policy": (
-                "Only the three assigned roles enter the CC parameterization; observed "
-                "windows come from their containing selected regions."
+                "Only the assigned roles enter the CC parameterization; observed "
+                "windows come from their containing selected regions. The first two "
+                "roles form the comparison pair; additional selected peaks are jointly "
+                "fitted as shared free components."
             ),
         }
 
@@ -134,6 +174,7 @@ class CCRunRequest:
     raw: CCRawSelection
     peaks: CCPeakSelection
     settings: CCFitSettings
+    noise_estimate: CCNoiseEstimate | None = None
 
     @property
     def source_paths(self) -> tuple[Path, ...]:
@@ -143,6 +184,16 @@ class CCRunRequest:
         return {
             "raw_selection": self.raw.audit_payload(),
             "peak_selection": self.peaks.audit_payload(),
+            "calibration": {
+                "instrument_sigma_cm1": self.settings.instrument_sigma_cm1,
+                "instrument_sigma_basis": "caller_declared",
+                "noise_sigma_counts": self.settings.noise_sigma_counts,
+                "noise_sigma_basis": self.settings.noise_sigma_basis,
+                "automatic_noise_estimate": (
+                    self.noise_estimate.audit_payload()
+                    if self.noise_estimate is not None else None
+                ),
+            },
         }
 
 
@@ -233,24 +284,39 @@ def _merge_observed_windows(
 def build_cc_peak_selection(
     draft: AnalysisPlanDraft,
     assignments: Mapping[str, str],
+    *,
+    selected_cc_candidate_ids: Sequence[str] | None = None,
+    joint_center_order: bool = False,
 ) -> CCPeakSelection:
-    """Bind CC roles to three individual selected candidates and their existing bounds."""
     candidates, regions = _candidate_regions(draft)
     selected_ids = available_cc_candidate_ids(draft)
-    if len(selected_ids) < 3:
+    if len(selected_ids) < 2:
         raise ValueError(
-            "CC comparison requires at least three confirmed candidate peaks; "
+            "CC comparison requires at least two confirmed candidate peaks; "
             f"the current selection contains {len(selected_ids)}."
         )
     unknown_fields = set(assignments) - {key for key, _label in CC_ROLE_FIELDS}
     if unknown_fields:
         raise ValueError(f"Unknown CC role fields: {sorted(unknown_fields)!r}.")
-    assigned_ids = tuple(assignments.get(key, "").strip() for key, _ in CC_ROLE_FIELDS)
-    missing = [label for (key, label), value in zip(CC_ROLE_FIELDS, assigned_ids) if not value]
+    required_fields = CC_ROLE_FIELDS[:2]
+    pair_ids = tuple(assignments.get(key, "").strip() for key, _ in required_fields)
+    missing = [label for (_key, label), value in zip(required_fields, pair_ids) if not value]
     if missing:
         raise ValueError("Assign a selected peak to " + ", ".join(missing) + ".")
+    selected_cc = tuple(selected_cc_candidate_ids) if selected_cc_candidate_ids is not None else pair_ids
+    if set(pair_ids) - set(selected_cc):
+        raise ValueError("The comparison pair must belong to the selected CC peaks.")
+    if len(set(selected_cc)) != len(selected_cc):
+        raise ValueError("Selected CC peaks must be distinct.")
+    extra_ids = tuple(candidate_id for candidate_id in selected_cc if candidate_id not in pair_ids)
+    role_fields = (*required_fields, *((f"cc_extra_{index}", f"Additional CC {index}") for index, _ in enumerate(extra_ids, 1)))
+    assigned_ids = (*pair_ids, *extra_ids)
+    cn_id = assignments.get("cn_nuisance", "").strip()
+    if cn_id:
+        role_fields = (*role_fields, CC_ROLE_FIELDS[2])
+        assigned_ids = (*assigned_ids, cn_id)
     if len(set(assigned_ids)) != len(assigned_ids):
-        raise ValueError("Lower CC, Upper CC and CN nuisance must use three distinct peaks.")
+        raise ValueError("Every assigned CC/CN role must use a distinct peak.")
     unavailable = set(assigned_ids) - set(selected_ids)
     if unavailable:
         raise ValueError(
@@ -260,7 +326,7 @@ def build_cc_peak_selection(
         )
 
     roles: list[CCPeakRole] = []
-    for (key, label), candidate_id in zip(CC_ROLE_FIELDS, assigned_ids, strict=True):
+    for (key, label), candidate_id in zip(role_fields, assigned_ids, strict=True):
         candidate = candidates[candidate_id]
         region = regions[candidate_id]
         candidate_bounds = candidate_region_bounds(
@@ -294,7 +360,7 @@ def build_cc_peak_selection(
     lower, upper = roles[0], roles[1]
     if lower.candidate_center_cm1 >= upper.candidate_center_cm1:
         raise ValueError("Lower CC must be assigned to a lower-center peak than Upper CC.")
-    if lower.center_bounds_cm1[1] > upper.center_bounds_cm1[0]:
+    if not joint_center_order and lower.center_bounds_cm1[1] > upper.center_bounds_cm1[0]:
         raise ValueError(
             "Lower CC and Upper CC center bounds overlap. Revise the existing peak "
             "selection windows; CC mode does not invent narrower bounds."
@@ -304,10 +370,13 @@ def build_cc_peak_selection(
     )
     center_bounds = tuple(role.center_bounds_cm1 for role in roles)
     return CCPeakSelection(
-        roles=tuple(roles),  # type: ignore[arg-type]
+        roles=tuple(roles),
         windows_cm1=windows,
-        center_bounds_cm1=center_bounds,  # type: ignore[arg-type]
+        center_bounds_cm1=center_bounds,
+        center_constraint_policy="ordered" if joint_center_order else "disjoint",
         confirmed_candidate_ids=selected_ids,
+        discovery_snapshot=draft.candidates,
+        selected_regions=draft.selected_regions,
         unassigned_candidate_ids=tuple(
             candidate_id
             for candidate_id in selected_ids
@@ -380,6 +449,7 @@ def build_cc_fit_settings(
     instrument_sigma_text: str,
     noise_sigma_text: str,
     advanced_json: str,
+    estimated_noise_sigma: float | None = None,
 ) -> CCFitSettings:
     """Combine selection-derived geometry with explicit calibration/settings text."""
     try:
@@ -397,14 +467,32 @@ def build_cc_fit_settings(
         )
     try:
         instrument_sigma = float(instrument_sigma_text)
-        noise_sigma = float(noise_sigma_text)
     except ValueError as error:
-        raise ValueError("Instrument sigma and noise sigma must be explicit numbers.") from error
+        raise ValueError(
+            "Instrument σ requires a calibrated value. Automatic noise estimation does not supply instrument resolution."
+        ) from error
+    automatic_noise = noise_sigma_text.strip().casefold() in ("", "auto")
+    if automatic_noise:
+        if estimated_noise_sigma is None:
+            raise ValueError("Automatic noise estimation is unavailable for the selected raw data.")
+        noise_sigma = estimated_noise_sigma
+    else:
+        try:
+            noise_sigma = float(noise_sigma_text)
+        except ValueError as error:
+            raise ValueError("Noise sigma must be a number, or blank for automatic estimation.") from error
     return CCFitSettings(
         windows_cm1=peaks.windows_cm1,
         center_bounds_cm1=peaks.center_bounds_cm1,
+        cc_center_constraint_policy=peaks.center_constraint_policy,
+        component_labels=tuple(role.label for role in peaks.roles),
+        cc_ordered_component_indices=tuple(
+            index for index, role in sorted(enumerate(peaks.roles), key=lambda item: item[1].candidate_center_cm1)
+            if role.key != "cn_nuisance"
+        ),
         instrument_sigma_cm1=instrument_sigma,
         noise_sigma_counts=noise_sigma,
+        noise_sigma_basis="estimated" if automatic_noise else "known",
         **advanced,
     )
 
@@ -421,7 +509,7 @@ def cc_role_summary(selection: CCPeakSelection) -> str:
     rows.append(f"Joint observed windows after overlap merge: {windows} cm⁻¹.")
     if selection.unassigned_candidate_ids:
         rows.append(
-            "Other confirmed peaks outside the three CC roles are not parameterized: "
+            "Other confirmed peaks outside the selected components are not parameterized: "
             + ", ".join(selection.unassigned_candidate_ids)
             + "."
         )
@@ -471,7 +559,7 @@ class CCComparisonView:
         self.report_path: Path | None = None
         self.input_revision = 0
         self.input_ready = False
-        self.input_message = "Confirm three selected peaks and assign CC roles."
+        self.input_message = "Select at least two CC peaks and choose the comparison pair."
         self.running = False
         self.operation = ""
         self._input_key: object = object()
@@ -740,7 +828,9 @@ class CCComparisonView:
         self.payload = outcome.payload
         self._show_result()
         self.status_var.set(
-            "CC comparison complete. Score preference is descriptive; mechanism "
+            "CC comparison finished. "
+            + self._candidate_review_summary()
+            + " Score preference is descriptive; mechanism "
             "identification remains WITHHELD."
         )
         self.notebook.select(self.scores_tab)
@@ -814,9 +904,10 @@ class CCComparisonView:
         profile = payload["profile"]
         self.result_status_var.set(
             f"{payload['status']} | Score preference: {preferred} | "
-            f"g: {profile['g_identification']} | Mechanism identification: WITHHELD"
+            f"g: {profile['g_identification']} | Mechanism identification: WITHHELD | "
+            + self._candidate_review_summary()
         )
-        evidence = list(payload["notes"])
+        evidence = [self._candidate_review_summary(), *payload["notes"]]
         evidence.extend(("", "Model evidence (select a row to inspect the joint fit):"))
         self.score_tree.delete(*self.score_tree.get_children())
         for model in payload["models"]:
@@ -864,7 +955,7 @@ class CCComparisonView:
         ]
         audit = {
             "schema_version": payload["schema_version"],
-            "gui_selection": None if self._request is None else self._request.audit_payload(),
+            "gui_selection": payload.get("gui_selection"),
             "settings": payload["settings"],
             "provenance": provenance,
             "parameter_accounting": payload["parameter_accounting"],
@@ -880,6 +971,13 @@ class CCComparisonView:
             self.model_var.set(model_ids[0])
         self._model_changed()
         self._draw_profile()
+
+    def _candidate_review_summary(self) -> str:
+        audit = (self.payload or {}).get("gui_selection", {})
+        review = audit.get("peak_selection", {}).get("candidate_review", {})
+        if review.get("status") == "review_required":
+            return "Candidate review: required; local support unavailable / not remeasured."
+        return "Candidate review: not recorded."
 
     def _selected_model(self) -> dict[str, Any] | None:
         if self.payload is None:
@@ -979,7 +1077,10 @@ class CCComparisonView:
                     )
                 if self.components_var.get():
                     for branch, values, color in zip(
-                        _BRANCHES, curve["components"], _BRANCH_COLORS, strict=True
+                        self.payload.get("component_labels", _BRANCHES),
+                        curve["components"],
+                        (_BRANCH_COLORS[index % len(_BRANCH_COLORS)] for index in range(len(curve["components"]))),
+                        strict=True,
                     ):
                         spectrum.plot(
                             x[mask],
@@ -1026,7 +1127,8 @@ class CCComparisonView:
         else:
             voltage = [record["voltage"] for record in records]
             for branch_index, (branch, color) in enumerate(
-                zip(_BRANCHES, _BRANCH_COLORS, strict=True)
+                (branch, _BRANCH_COLORS[index % len(_BRANCH_COLORS)])
+                for index, branch in enumerate(self.payload.get("component_labels", _BRANCHES))
             ):
                 for axis, key, ylabel in (
                     (axes[0, 0], "centers_cm1", "Center (cm⁻¹)"),

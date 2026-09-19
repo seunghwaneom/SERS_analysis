@@ -990,6 +990,60 @@ class StagedReportingV2Tests(unittest.TestCase):
             self.assertIn("non-finite", metrics["rmse"]["reason"])
             self.assertNotIn("NaN", (root / "report" / "summary_manifest.json").read_text(encoding="utf-8"))
 
+    def test_report_exports_loader_authoritative_potential_identities(self) -> None:
+        from sers_core.io import load_spectral_data
+        from sers_core.nir_publication_protocol import read_protocol_json
+        from sers_core.nir_publication_protocol_fields import array, mapping, text
+        from sers_core.nir_publication_types import JsonValue
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "source"
+            source.mkdir()
+            filenames = (
+                "unknown.asc",
+                "mixed OCV 0_25V.asc",
+                "sample OCV.asc",
+                "sample -1V.asc",
+                "sample 0V.asc",
+                "sample +1V.asc",
+            )
+            for filename in filenames:
+                _ = (source / filename).write_text("2200 1\n2201 2\n", encoding="utf-8")
+            records = list(load_spectral_data(str(source)).require_complete().records)
+            applied = next(record for record in records if Path(record.filepath).name == "sample 0V.asc")
+            result = _staged_reporting_result(applied.filepath)
+            result = replace(result, records=records, raw_records=records)
+
+            manifest = write_report_manifest(result, root / "report")
+            reloaded, _ = read_protocol_json(root / "report" / "summary_manifest.json", "manifest")
+            manifest_records = array(reloaded["records"], "manifest.records")
+            exported: dict[str, tuple[JsonValue, ...]] = {}
+            for value in manifest_records:
+                record = mapping(value, "manifest.record")
+                metadata = mapping(record["metadata"], "record.metadata")
+                stem = text(metadata["filename_stem"], "metadata.filename_stem")
+                exported[stem + ".asc"] = (
+                    record["voltage"],
+                    metadata["voltage_kind"],
+                    metadata["voltage_label"],
+                    metadata["is_voltage_applied"],
+                    metadata["potential_tokens"],
+                )
+
+            self.assertEqual(
+                exported,
+                {
+                    "unknown.asc": (0.0, "none", "unknown", False, []),
+                    "mixed OCV 0_25V.asc": (0.0, "none", "ambiguous", False, ["OCV", "0_25V"]),
+                    "sample OCV.asc": (0.0, "ocv", "OCV", False, ["OCV"]),
+                    "sample -1V.asc": (-1.0, "applied", "-1.00V", True, ["-1V"]),
+                    "sample 0V.asc": (0.0, "applied", "0.00V", True, ["0V"]),
+                    "sample +1V.asc": (1.0, "applied", "1.00V", True, ["+1V"]),
+                },
+            )
+            self.assertEqual(reloaded["records"], manifest["records"])
+
     def test_report_uses_sers_raman_title_and_exposes_missing_source_hash(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

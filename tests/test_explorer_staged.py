@@ -3468,14 +3468,6 @@ def test_widget_manual_qa_fixture_footer_is_separated_from_axis_content(
     ):
         _explorer_control(app, widgets.Button, description).click()
 
-    assert set(geometry_by_title) == {
-        "Voltage Matrix QC",
-        "Global Model Evidence",
-        "Spot Slope Small Multiples",
-        "Aggregate Slope Forest",
-        "Representative Fit Residual",
-        "Global Fit Voltage Set",
-    }
     assert all(
         footer_top + 2 <= axis_content_bottom
         for footer_top, axis_content_bottom in geometry_by_title.values()

@@ -7,7 +7,8 @@ import hashlib
 from io import BytesIO
 import json
 from concurrent.futures import CancelledError
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import fields, replace
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -15,6 +16,7 @@ import queue
 import re
 import threading
 import tkinter as tk
+import traceback
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Literal, Mapping, NamedTuple, Sequence
 from uuid import uuid4
@@ -22,7 +24,7 @@ from uuid import uuid4
 import matplotlib
 from matplotlib.figure import Figure
 from sers_core.spot_combination import (
-    SpotCombinationSpec, spot_record_id, build_spot_combination_spec,
+    SpotCombinationSpec, spot_record_id, spot_cohort_id, build_spot_combination_spec,
     build_total_spot_sum_figure, export_total_spot_sum,
 )
 
@@ -48,7 +50,6 @@ from sers_core.general_sers_publication_types import (
     GeneralSersPublicationEvidence,
 )
 from sers_core.general_sers_source import (
-    PublicationSourceSnapshot,
     capture_publication_source_snapshot,
 )
 from sers_core.general_sers_validation import (
@@ -79,6 +80,7 @@ from sers_core.plotting import (
     count_staged_fit_overlay_figures,
 )
 from sers_core.recording import NIRExportRequest, export_and_record_nir
+from sers_core.run_spec import NIRRunInputs, build_run_spec, nir_run_spec_to_analysis_config
 from sers_core.scenarios import (
     analysis_plan_from_dict,
     analysis_plan_to_dict,
@@ -90,18 +92,20 @@ from sers_core.types import (
     AnalysisResult,
     BaselineChallengeSpec,
     BaselineSpec,
+    CandidateSet,
     FinalRegionDecision,
     MANDATORY_GALLERY_FIGURE_NAMES,
     ModelChoice,
     ModelAssessment,
     OPTIONAL_GALLERY_FIGURE_NAMES,
+    PeakCandidate,
     ResolvedAnalysisPlan,
     SelectedRegion,
     SpectralRecord,
     canonical_sha256,
     freeze_json_mapping,
 )
-from sers_core.uvvis import iter_uvvis_filepaths, load_uvvis_record, plot_uvvis_summary, summarize_uvvis_records
+from sers_core.uvvis import plot_uvvis_summary, summarize_uvvis_records
 
 from .frames import (
     COLORS,
@@ -121,6 +125,7 @@ from .analysis_visualization import AnalysisVisualization
 from .figures import close_owned_figures, prune_closed_figures, register_figure
 from .output_window import OutputWindow
 from .publication_review import PublicationReviewWindow
+from .cc_calibration import estimate_cc_noise
 from .potential_response import (
     PotentialExportOutcome, PotentialResponseView, PotentialReviewOutcome,
     PotentialRunOutcome, PotentialRunRequest, PotentialValidationOutcome,
@@ -438,14 +443,24 @@ def _draw_manual_qa_canvas(
     figure.tight_layout(rect=(0, 0.14, 1, 0.88), pad=0.45 if layout_width < 820 else 0.6)
 
 
+class _WorkerCompletion(NamedTuple):
+    value: object
+    config: AnalysisConfig | None = None
+    source_quality: SourceQualitySnapshot | None = None
+    publication_evidence: GeneralSersPublicationEvidence | GeneralSersPublicationError | None = None
+    discarded_result: AnalysisResult | None = None
+
+
 class _AdmissionReviewRequired(RuntimeError):
     def __init__(
         self,
         admission: AdmissionResult,
         signature: tuple[tuple[str, str], ...],
+        source_quality: SourceQualitySnapshot | None = None,
     ) -> None:
         self.admission = admission
         self.signature = signature
+        self.source_quality = source_quality
         skipped = "\n".join(
             f"• {Path(entry.filepath).name}: {entry.reason}"
             for entry in admission.skipped
@@ -620,20 +635,121 @@ def _challenger_override(value: object) -> BaselineChallengeSpec:
 
 
 
+def _candidate_support_text(candidate: PeakCandidate) -> str:
+    return (
+        f"{candidate.support_record_count}/{candidate.total_record_count} spectra "
+        f"({candidate.support_fraction:.0%})"
+    )
+
+
 def _candidate_display_text(
-    candidate_id: str,
+    candidate: PeakCandidate,
     *,
     included: bool,
     ordinal: int,
-    center_cm1: float,
-    support_fraction: float,
 ) -> str:
     marker = "IN" if included else "  "
     visible = (
-        f"[{marker}] P{ordinal} · {center_cm1:.1f} cm⁻¹ · "
-        f"{support_fraction:.0%} support"
+        f"[{marker}] P{ordinal} · {candidate.center_cm1:.1f} cm⁻¹ · "
+        f"{_candidate_support_text(candidate)}"
     )
     return visible
+
+
+def _candidate_scope_text(
+    candidates: CandidateSet | None,
+    raw_selection: CCRawSelection | None,
+) -> str:
+    """Describe record-path overlap without promoting it to local validation."""
+    lines = [
+        f"Discovery scope: {len(candidates.record_ids)} spectra."
+        if candidates is not None else "Discovery scope: unavailable."
+    ]
+    if raw_selection is None:
+        lines.append("Selected CC scope: unavailable; choose one original spot.")
+    elif candidates is not None:
+        discovery_paths = {Path(record_id) for record_id in candidates.record_ids}
+        overlap = sum(path in discovery_paths for path in raw_selection.source_paths)
+        lines.append(
+            f"{overlap}/{len(raw_selection.source_paths)} selected record paths occur in the discovery snapshot."
+        )
+    lines.append("Local support: unavailable / pending spot review; not remeasured.")
+    return "\n".join(lines)
+
+
+def _candidate_support_details(
+    candidates: CandidateSet | None,
+    *,
+    raw_selection: CCRawSelection | None = None,
+    selected_regions: tuple[SelectedRegion, ...] = (),
+) -> str:
+    scope_lines = [_candidate_scope_text(candidates, raw_selection)]
+    if raw_selection is not None:
+        scope_lines.extend((
+            f"Selected CC scope: {raw_selection.spot_id}",
+            raw_selection.summary,
+            *(str(path) for path in raw_selection.source_paths),
+        ))
+    scope_lines.append(
+        "Current content has not been rechecked by this display. Path overlap is not local support."
+    )
+    if candidates is None:
+        return "\nCandidate support: no discovery snapshot available.\n" + "\n".join(scope_lines) + "\n"
+    scope_fingerprint = canonical_sha256({
+        "record_ids": sorted(candidates.record_ids),
+        "record_digests": [
+            {"record_id": item.record_id, "sha256": item.sha256}
+            for item in sorted(candidates.record_digests, key=lambda item: item.record_id)
+        ],
+    })
+    config = candidates.config
+    coverage_suffix = ":quarantined_insufficient_shared_coverage"
+    exclusions = tuple(
+        warning.removeprefix("record:").removesuffix(coverage_suffix)
+        for warning in candidates.warnings
+        if warning.startswith("record:") and warning.endswith(coverage_suffix)
+    )
+    lines = [
+        "\nCandidate support — Discovery snapshot",
+        *scope_lines,
+        f"Discovery scope fingerprint (SHA-256): {scope_fingerprint}",
+        f"Content digests: {len(candidates.record_digests)}/{len(candidates.record_ids)} discovery records (stored evidence).",
+        f"Window: {candidates.search_range_cm1[0]:g}–{candidates.search_range_cm1[1]:g} cm⁻¹",
+        "Scope is the discovery record list below; selecting another spot does not remeasure support.",
+        "Support n/N spectra: n counts at most one retained observation per spectrum",
+        "after the configured discovery filters. N includes admitted spectra with no retained peak.",
+        "The denominator counts spectra, not spots.",
+        f"Stored filters: primary baseline={config.baseline.method}; prominence/noise ratio={config.minimum_prominence_noise_ratio}.",
+        f"Relative prominence={config.minimum_relative_prominence}; width settings: minimum={config.minimum_width_cm1} cm⁻¹, maximum={config.maximum_width_cm1}.",
+        f"Minimum separation={config.minimum_separation_cm1} cm⁻¹; aggregation tolerance={config.aggregation_tolerance_cm1} cm⁻¹.",
+        f"Candidate support settings: minimum records={config.minimum_support_records}, minimum fraction={config.minimum_support_fraction}.",
+        "Single-spectrum discovery requires one. Existing discovery flags and exceptions still apply.",
+        f"\nDiscovery denominator: {len(candidates.record_ids)} spectra",
+        *(candidates.record_ids or ("No admitted discovery records.",)),
+        f"\nExcluded from discovery denominator: {len(exclusions)} recorded shared-coverage exclusions",
+        *(f"{record_id}: insufficient shared coverage (too few native points)" for record_id in exclusions),
+        "Files rejected during loading are listed separately in Source QC for that loaded source.",
+        "\nCandidate observations:",
+    ]
+    for ordinal, candidate in enumerate(candidates.candidates, start=1):
+        lines.extend((
+            f"P{ordinal} · {candidate.center_cm1:.1f} cm⁻¹ · {_candidate_support_text(candidate)}",
+            f"Candidate ID: {candidate.candidate_id}",
+            "Supporting records:",
+            *(tuple(item.record_id for item in candidate.observations) or ("not recorded",)),
+            "Flags: " + (", ".join(candidate.flags) or "none"),
+        ))
+        for region in selected_regions:
+            if candidate.candidate_id in region.candidate_ids:
+                lines.extend((
+                    f"Confirmed region: {region.region_id} · bounds {region.bounds_cm1[0]:g}–{region.bounds_cm1[1]:g} cm⁻¹",
+                    f"Confirmation origin: {region.selection_origin}; rationale: {region.rationale}",
+                ))
+    if not candidates.candidates:
+        lines.append("No candidates discovered in this snapshot.")
+    if candidates.warnings:
+        lines.extend(("\nRecorded discovery notes:", *candidates.warnings))
+    return "\n".join(lines) + "\n"
 
 
 def _candidate_id_from_display(value: str) -> str:
@@ -677,6 +793,7 @@ def _workflow_focus_order(
         *options.analysis_type_buttons,
         *getattr(options, "analysis_mode_buttons", ()),
         *options.mode_buttons,
+        *((options.fit_effort_combo,) if hasattr(options, "fit_effort_combo") else ()),
         *getattr(options, "setup_focus_controls", ()),
         *getattr(controls, "advanced_focus_controls", ()),
         controls.candidate_listbox,
@@ -941,6 +1058,11 @@ class AnalysisController:
 
     def publish(self, value: AnalysisResult) -> None:
         if value.draft is not None:
+            pending_refits = tuple(
+                region.region_id for region in self.workflow.draft.selected_regions
+                if (request := iterative_refit_request(self.workflow.draft, region.region_id))
+                and not request.get("attempts")
+            )
             if value.draft.lifecycle == "discovered":
                 self.workflow.selected_candidate_ids.clear()
                 self.workflow.merged_candidate_groups.clear()
@@ -956,6 +1078,8 @@ class AnalysisController:
                 )
             else:
                 self.workflow.draft_status_var.set(f"Draft: {value.draft.lifecycle}")
+            if len(pending_refits) == 1:
+                self.workflow.decision_region_var.set(pending_refits[0])
             self.sync_decision_controls()
         else:
             assert value.plan is not None
@@ -1101,6 +1225,8 @@ class AnalysisController:
         )
         if fitting:
             preprocessing_provenance["fitting"] = fitting
+        if "refinement_iterations" in previous_provenance:
+            preprocessing_provenance["refinement_iterations"] = previous_provenance["refinement_iterations"]
         replacement = build_analysis_plan_draft(
             lifecycle=lifecycle,
             acquisition_profile=profile,
@@ -1136,6 +1262,67 @@ class AnalysisController:
         self._clear_app_outputs()
         return replacement
 
+    def apply_fitting_effort(self, name: str) -> AnalysisPlanDraft:
+        if self.app._is_busy():
+            raise RuntimeError("Wait for the active operation before changing fitting effort.")
+        profiles = getattr(self.app.core, "NIR_SPEED_PROFILES", {})
+        if name not in profiles:
+            raise ValueError("Choose an available final-fit effort.")
+        preset = profiles[name]
+        attempts = int(preset.fit_attempts)
+        refinement = int(preset.refinement_iterations)
+        if attempts <= 0 or refinement <= 0:
+            raise ValueError("Fitting effort must use positive iteration counts.")
+        previous = self.workflow.draft
+        provenance: dict[str, Any] = dict(previous.preprocessing_provenance)
+        fitting = dict(provenance.get("fitting", ()))
+        if (int(fitting.get("fit_attempts", 6)) == attempts
+                and int(provenance.get("refinement_iterations", 3)) == refinement):
+            return previous
+        defaults: dict[str, Any] = staged_preprocessing_provenance(
+            self.workflow.profile, self.workflow.profile_source_kind,
+            despike_enabled=self.workflow.despike_enabled_var.get(),
+            despike_threshold=self.workflow.despike_threshold,
+            despike_max_passes=self.workflow.despike_max_passes,
+            despike_max_width_cm1=self.workflow.despike_max_width_cm1,
+            endpoint_leveling_enabled=self.workflow.endpoint_leveling_enabled_var.get(),
+            endpoint_leveling_fraction=self.workflow.endpoint_leveling_fraction,
+        )
+        defaults.update(provenance)
+        provenance = defaults
+        fitting = dict(provenance.get("fitting", ()))
+        fitting["fit_attempts"] = attempts
+        provenance["fitting"] = fitting
+        provenance["refinement_iterations"] = refinement
+        provenance.pop("speed_profile", None)
+        provenance.pop("iterative_refit", None)
+        lifecycle = previous.lifecycle
+        if previous.selected_regions:
+            lifecycle = "regions_selected"
+        elif previous.candidates is not None:
+            lifecycle = "discovered"
+        replacement = build_analysis_plan_draft(
+            lifecycle=lifecycle, acquisition_profile=previous.acquisition_profile,
+            candidates=previous.candidates, suggested_regions=previous.suggested_regions,
+            selected_regions=previous.selected_regions,
+            preprocessing_provenance=provenance,
+        )
+        self.workflow.draft = replacement
+        self.workflow.last_valid_draft = replacement
+        self.workflow.resolved_plan = None
+        self.workflow.resolved_generation = None
+        self.workflow.resolved_draft_sha256 = None
+        self.workflow.last_result = None
+        self.workflow.admission_acknowledgement = None
+        self.workflow.loaded_plan_sha256 = None
+        self.workflow.loaded_plan_var.set(NO_LOADED_PLAN_TEXT)
+        self.workflow.generation += 1
+        self.workflow.manual_bounds_generation = self.workflow.generation
+        self.workflow.draft_status_var.set(f"Draft: {replacement.lifecycle}")
+        self._clear_app_outputs()
+        self.sync_decision_controls()
+        return replacement
+
     def _clear_app_outputs(self) -> None:
         state = self.app.state
         state.last_result = None
@@ -1149,12 +1336,6 @@ class AnalysisController:
             cancel_event.set()
         if hasattr(state, "last_export"):
             state.last_export = None
-        completed_configs = getattr(self.app, "_completed_configs", None)
-        if completed_configs is not None:
-            completed_configs.clear()
-        source_quality = getattr(self.app, "_source_quality_snapshots", None)
-        if source_quality is not None:
-            source_quality.clear()
         invalidate_publication = getattr(
             self.app, "_invalidate_publication_evidence", None
         )
@@ -1672,7 +1853,7 @@ class AnalysisController:
 
 
 class SersGuiApp:
-    def __init__(self, core: Any, root: tk.Tk) -> None:
+    def __init__(self, core: Any, root: tk.Tk, *, initial_task: str = "peak") -> None:
         self.core = core
         self.root = root
         self.root.title("SERS Lab Console")
@@ -1690,7 +1871,7 @@ class SersGuiApp:
         self.cancel_event = threading.Event()
         self.active_thread: threading.Thread | None = None
         self._publication_reviews: list[PublicationReviewWindow] = []
-        self.analysis_mode_var = tk.StringVar(root, "peak")
+        self.analysis_mode_var = tk.StringVar(root, initial_task)
         self.potential_source_var = tk.StringVar(root, "")
         self.potential_metadata_json_var = tk.StringVar(root, "{}")
         self.potential_metadata_file_var = tk.StringVar(root, "")
@@ -1742,14 +1923,15 @@ class SersGuiApp:
         self._potential_syncing = False
         self.cc_instrument_sigma_var = tk.StringVar(root, "")
         self.cc_noise_sigma_var = tk.StringVar(root, "")
+        self.cc_noise_estimate_var = tk.StringVar(root, "Noise: select one raw spot and CC peaks.")
         self.cc_advanced_settings_var = tk.StringVar(
             root, default_advanced_settings_json()
         )
         self.cc_input_summary_var = tk.StringVar(
-            root, "Load original spots and confirm at least three peak candidates."
+            root, "Load original spots and confirm at least two CC peak candidates."
         )
         self.cc_role_summary_var = tk.StringVar(
-            root, "Confirm at least three candidate peaks, then assign all three roles."
+            root, "Select CC peaks; all selected components are fitted together."
         )
         self.cc_role_vars = {
             key: tk.StringVar(root, "") for key, _label in CC_ROLE_FIELDS
@@ -1766,6 +1948,7 @@ class SersGuiApp:
         self.cc_settings_error_var = tk.StringVar(root, "")
         self._cc_choice_id_to_display: dict[str, str] = {}
         self._cc_choice_display_to_id: dict[str, str] = {}
+        self._cc_selected_peak_ids: set[str] = set()
         self._cc_spot_display_to_id: dict[str, str] = {}
         self._cc_policy_expanded = False
         self._cc_editing_peaks = False
@@ -1773,8 +1956,6 @@ class SersGuiApp:
         self._cc_peak_ready = False
         self._cc_raw_ready = False
         self._cc_settings_ready = False
-        self._completed_configs: dict[int, AnalysisConfig] = {}
-        self._source_quality_snapshots: dict[int, SourceQualitySnapshot] = {}
         self._last_source = self.state.base_dir_var.get()
         self._restoring_source = False
         self._last_mode = self.state.ui_mode_var.get()
@@ -1823,7 +2004,7 @@ class SersGuiApp:
             copy_image=self.output.copy_png_to_clipboard,
             show_image=self.output.append_png_output,
         )
-        self.analysis_visualization.frame.grid(row=0, column=0, sticky="nsew")
+        self.analysis_visualization.frame.grid(row=1, column=0, sticky="nsew")
         self.cc_comparison_view = CCComparisonView(self.options.analysis_host)
         self.cc_comparison_view.hide()
         self.potential_response_view = PotentialResponseView(self.options.analysis_host)
@@ -1832,7 +2013,7 @@ class SersGuiApp:
             self.options.analysis_host, text="Save publication figures…",
             command=self.save_publication_export, state="disabled", style="Quiet.TButton",
         )
-        self.publication_export_button.grid(row=1, column=0, sticky="e", pady=(6, 0))
+        self.publication_export_button.grid(row=2, column=0, sticky="e", pady=(6, 0))
         self.publication_review_button = ttk.Button(
             self.options.analysis_host,
             text="Review publication figures",
@@ -1841,7 +2022,7 @@ class SersGuiApp:
             style="Secondary.TButton",
         )
         self.publication_review_button.grid(
-            row=2, column=0, sticky="e", pady=(6, 0)
+            row=3, column=0, sticky="e", pady=(6, 0)
         )
         self.publication_review_status_label = ttk.Label(
             self.options.analysis_host,
@@ -1851,7 +2032,7 @@ class SersGuiApp:
             justify="right",
         )
         self.publication_review_status_label.grid(
-            row=3, column=0, sticky="e", pady=(4, 0)
+            row=4, column=0, sticky="e", pady=(4, 0)
         )
         self.controls = build_controls_frame(self.options.controls_host, self.state, self)
         self.controls.frame.grid_configure(row=1, column=0)
@@ -2075,18 +2256,14 @@ class SersGuiApp:
             result_controls = getattr(visualization, "focus_controls", ())
             cc_view = getattr(self, "cc_comparison_view", None)
             cc_result_controls = getattr(cc_view, "focus_controls", ())
-            potential_view = getattr(self, "potential_response_view", None)
-            potential_result_controls = getattr(potential_view, "focus_controls", ())
-            if target in result_controls:
+            if target is getattr(self.options, "fit_effort_combo", None):
+                self.options.workspace_notebook.select(0)
+            elif target in result_controls:
                 if target is not visualization.summary_toggle and visualization._gallery_result is None:
                     continue
                 self.options.workspace_notebook.select(0)
             elif target in cc_result_controls:
                 if not self._is_cc_mode() or not target.winfo_viewable():
-                    continue
-                self.options.workspace_notebook.select(0)
-            elif target in potential_result_controls:
-                if not self._is_potential_response_mode() or not target.winfo_viewable():
                     continue
                 self.options.workspace_notebook.select(0)
             elif target in decision_controls:
@@ -2145,7 +2322,6 @@ class SersGuiApp:
             and self.state.analysis_type_var.get() == "nir"
         )
 
-
     def _is_potential_response_mode(self) -> bool:
         mode = getattr(self, "analysis_mode_var", None)
         return bool(
@@ -2153,8 +2329,11 @@ class SersGuiApp:
             and mode.get() == "potential_response"
             and self.state.analysis_type_var.get() == "nir"
         )
+
     def _on_cc_role_display_changed(self, role: str) -> None:
         display = self.cc_role_display_vars[role].get()
+        if role == "cn_nuisance":
+            self._cc_selected_peak_ids.discard(self._cc_choice_display_to_id.get(display, ""))
         self.cc_role_vars[role].set(self._cc_choice_display_to_id.get(display, ""))
 
     def _on_cc_spot_selection(self, _event: object = None) -> None:
@@ -2162,6 +2341,25 @@ class SersGuiApp:
         self.state.workflow.pending_spot_ids = {spot_id} if spot_id else set()
         self._refresh_spot_list()
         self._update_buttons()
+
+    def _on_cc_peak_selection(self, _event: object = None) -> None:
+        if self._syncing_cc_inputs or self._is_busy():
+            return
+        box = self.options.cc_peak_listbox
+        choices = cc_candidate_choices(self.state.workflow.draft)
+        self._cc_selected_peak_ids = {
+            choices[index][0] for index in box.curselection() if index < len(choices)
+        }
+        self._syncing_cc_inputs = True
+        try:
+            for key, _label in CC_ROLE_FIELDS[:2]:
+                if self.cc_role_vars[key].get() not in self._cc_selected_peak_ids:
+                    self.cc_role_vars[key].set("")
+            if self.cc_role_vars["cn_nuisance"].get() in self._cc_selected_peak_ids:
+                self.cc_role_vars["cn_nuisance"].set("")
+        finally:
+            self._syncing_cc_inputs = False
+        self._on_cc_input_changed()
 
     def toggle_cc_policy(self) -> None:
         self._cc_policy_expanded = not self._cc_policy_expanded
@@ -2188,6 +2386,12 @@ class SersGuiApp:
             draft = self.state.workflow.draft
             choices = cc_candidate_choices(draft)
             candidate_ids = tuple(candidate_id for candidate_id, _display in choices)
+            selected_cc = getattr(self, "_cc_selected_peak_ids", set()).intersection(candidate_ids)
+            selected_cc.update(
+                role_vars[key].get() for key, _label in CC_ROLE_FIELDS[:2]
+                if role_vars[key].get() in candidate_ids
+            )
+            self._cc_selected_peak_ids = selected_cc
             self._cc_choice_id_to_display = dict(choices)
             self._cc_choice_display_to_id = {
                 display: candidate_id for candidate_id, display in choices
@@ -2205,7 +2409,17 @@ class SersGuiApp:
                 )
                 combo = role_combos.get(key)
                 if combo is not None:
-                    combo.configure(values=displays)
+                    combo.configure(values=("", *displays) if key == "cn_nuisance" else displays)
+            peak_box = getattr(getattr(self, "options", None), "cc_peak_listbox", None)
+            if peak_box is not None:
+                prior_state = str(peak_box.cget("state"))
+                peak_box.configure(state="normal")
+                peak_box.delete(0, tk.END)
+                for index, (candidate_id, display) in enumerate(choices):
+                    peak_box.insert(tk.END, display)
+                    if candidate_id in selected_cc:
+                        peak_box.selection_set(index)
+                peak_box.configure(state=prior_state)
 
             assignments = {
                 key: role_vars[key].get() for key, _label in CC_ROLE_FIELDS
@@ -2216,12 +2430,14 @@ class SersGuiApp:
             raw_error = ""
             peak_error = ""
             settings_error = ""
+            noise_estimate = None
+            noise_summary = "Noise: select one raw spot and CC peaks."
             try:
                 cohort_id = self.state.workflow.spot_cohort_var.get()
                 cohort_records = tuple(
                     record
                     for record in self.state.workflow.spot_records
-                    if spot_record_id(record).rsplit("::", 1)[0] == cohort_id
+                    if spot_cohort_id(record) == cohort_id
                 )
                 raw = select_cc_raw_records(
                     cohort_records,
@@ -2230,9 +2446,32 @@ class SersGuiApp:
             except (TypeError, ValueError, OSError) as error:
                 raw_error = str(error)
             try:
-                peaks = build_cc_peak_selection(draft, assignments)
+                peaks = build_cc_peak_selection(
+                    draft, assignments,
+                    selected_cc_candidate_ids=tuple(
+                        candidate_id for candidate_id in candidate_ids if candidate_id in selected_cc
+                    ),
+                    joint_center_order=True,
+                )
             except (TypeError, ValueError) as error:
                 peak_error = str(error)
+            automatic_noise = self.cc_noise_sigma_var.get().strip().casefold() in ("", "auto")
+            if automatic_noise and raw is not None and peaks is not None:
+                try:
+                    noise_estimate = estimate_cc_noise(
+                        cohort_records, source_paths=raw.source_paths,
+                        windows_cm1=peaks.windows_cm1,
+                    )
+                    noise_summary = (
+                        f"Auto noise σ = {noise_estimate.sigma_counts:.6g} counts · "
+                        f"{len(raw.source_paths)} originals (estimated, not calibrated)."
+                        if noise_estimate.sigma_counts is not None else
+                        f"Auto noise unavailable: {noise_estimate.reason}"
+                    )
+                except (TypeError, ValueError) as error:
+                    noise_summary = f"Auto noise unavailable: {error}"
+            elif not automatic_noise:
+                noise_summary = "Noise: caller-supplied calibration. Clear the field to estimate automatically."
             if peaks is not None:
                 try:
                     settings = build_cc_fit_settings(
@@ -2240,6 +2479,9 @@ class SersGuiApp:
                         instrument_sigma_text=self.cc_instrument_sigma_var.get(),
                         noise_sigma_text=self.cc_noise_sigma_var.get(),
                         advanced_json=self.cc_advanced_settings_var.get(),
+                        estimated_noise_sigma=(
+                            noise_estimate.sigma_counts if noise_estimate is not None else None
+                        ),
                     )
                 except (TypeError, ValueError) as error:
                     settings_error = str(error)
@@ -2249,13 +2491,20 @@ class SersGuiApp:
             self._cc_raw_selection = raw
             self._cc_peak_selection = peaks
             self._cc_fit_settings = settings
+            self._cc_noise_estimate = noise_estimate
             self._cc_raw_ready = raw is not None
             self._cc_peak_ready = peaks is not None
             self._cc_settings_ready = settings is not None
-            self.cc_raw_summary_var.set(raw.summary if raw is not None else "")
+            self.cc_raw_summary_var.set(
+                raw.summary + "\n" + _candidate_scope_text(draft.candidates, raw)
+                if raw is not None else ""
+            )
             self.cc_raw_error_var.set(raw_error)
             self.cc_role_error_var.set(peak_error)
             self.cc_settings_error_var.set(settings_error)
+            estimate_variable = getattr(self, "cc_noise_estimate_var", None)
+            if estimate_variable is not None:
+                estimate_variable.set(noise_summary)
             options = getattr(self, "options", None)
             raw_summary_label = getattr(options, "cc_raw_summary_label", None)
             if raw_summary_label is not None:
@@ -2278,11 +2527,12 @@ class SersGuiApp:
                 self.cc_role_summary_var.set("")
             else:
                 self.cc_role_summary_var.set(" · ".join(
-                    f"{label}: {self._cc_choice_id_to_display.get(role_vars[key].get(), '')}"
-                    for key, label in CC_ROLE_FIELDS
+                    f"{role.label}: {self._cc_choice_id_to_display.get(role.candidate_id, '')}"
+                    for role in peaks.roles
                 ))
             summary_parts = [
                 raw.summary if raw is not None else f"Raw input unavailable: {raw_error}",
+                noise_summary,
             ]
             if peak_error:
                 summary_parts.append(f"Peak roles: {peak_error}")
@@ -2325,10 +2575,12 @@ class SersGuiApp:
                 tuple(sorted(self.state.workflow.selected_candidate_ids)),
                 tuple(self.state.workflow.merged_candidate_groups),
                 tuple(assignments[key] for key, _label in CC_ROLE_FIELDS),
+                tuple(sorted(selected_cc)),
                 record_key,
                 self.cc_instrument_sigma_var.get(),
                 self.cc_noise_sigma_var.get(),
                 self.cc_advanced_settings_var.get(),
+                canonical_sha256(noise_estimate.audit_payload()) if noise_estimate is not None else None,
             )
             view = getattr(self, "cc_comparison_view", None)
             if view is not None:
@@ -2353,8 +2605,8 @@ class SersGuiApp:
             raw=raw,
             peaks=peaks,
             settings=settings,
+            noise_estimate=getattr(self, "_cc_noise_estimate", None),
         )
-
 
     def _potential_loaded_records(self) -> tuple[SpectralRecord, ...]:
         """Resolve the current loaded/selected raw cohort, ignoring reviewed snapshots."""
@@ -2932,7 +3184,7 @@ class SersGuiApp:
             self._potential_input_revision,
             self._potential_source_label or "loaded original raw records",
             tuple(records),
-            dict(self._potential_review),
+            self._potential_review,
             self._potential_settings,
             self._potential_raw_file_hashes,
         )
@@ -3089,21 +3341,20 @@ class SersGuiApp:
             self._potential_source_label, tuple(sorted(set(raw_file_hashes)))
         )
         result_source_spec = self._potential_result_source_spec
+        review = deepcopy(self._potential_review)
+        current_revision = self._potential_input_revision
+        current_settings_sha256 = getattr(self._potential_settings, "settings_hash", None)
         def export() -> PotentialExportOutcome:
             verify_raw_file_hashes(raw_file_hashes)
-            if self._potential_review is None:
+            if review is None:
                 raise ValueError("Potential-response source review is missing before export.")
             verify_potential_response_source_current(
-                self._potential_review, cancel_check=self._cancel_check
+                review, cancel_check=self._cancel_check
             )
             if result_source_spec is None or source_spec != result_source_spec:
                 raise ValueError("Potential-response source specification is stale before export.")
-            current_input_sha256 = (
-                self._potential_review.get("input_sha256")
-                if self._potential_review is not None else None
-            )
-            current_settings_sha256 = getattr(self._potential_settings, "settings_hash", None)
-            if (revision != self._potential_input_revision
+            current_input_sha256 = review.get("input_sha256")
+            if (revision != current_revision
                     or current_input_sha256 != input_sha256
                     or current_settings_sha256 != settings_sha256):
                 raise ValueError("Potential-response source review or settings changed before export.")
@@ -3122,6 +3373,7 @@ class SersGuiApp:
         except BaseException as error:
             view.finish_operation(error)
             raise
+
     def _refresh_analysis_mode_surfaces(self) -> None:
         cc_mode = self._is_cc_mode()
         potential_mode = self._is_potential_response_mode()
@@ -3154,22 +3406,20 @@ class SersGuiApp:
                 options.setup_canvas.grid(row=0, column=0, sticky="nsew")
                 options.setup_scrollbar.grid(row=0, column=1, sticky="ns")
                 controls.frame.grid()
-                if cc_mode:
-                    options.setup_frame.grid_remove()
-                    options.spots_frame.grid_remove()
-                    controls.advanced_frame.grid_remove()
-                    controls.cc_return_button.grid()
-                else:
-                    controls.candidate_frame.grid()
-                    controls.cc_return_button.grid_remove()
-                    options.setup_frame.grid()
-                    options.spots_frame.grid()
+                controls.candidate_frame.grid()
+                controls.cc_return_button.grid_remove()
+                options.setup_frame.grid()
+                options.spots_frame.grid()
+
             options.cc_peak_editor = controls.frame
             options.cc_return_button = controls.cc_return_button
             if cc_mode:
                 controls.candidate_frame.grid_remove()
                 controls.action_hint_label.grid_remove()
-                for widget in (controls.assess_button, controls.refit_button, controls.widen_button, controls.decide_button):
+                for widget in (
+                    controls.assess_button, controls.refit_button,
+                    controls.widen_button, controls.decide_button,
+                ):
                     widget.grid_remove()
                 for column, widget in enumerate((
                     controls.discover_button, controls.select_button, controls.run_button,
@@ -3211,6 +3461,14 @@ class SersGuiApp:
                     "<Configure>", width=max(900, controls.actions_frame.winfo_width())
                 )
 
+        fitting_frame = getattr(options, "fitting_frame", None)
+        if fitting_frame is not None and options is not None:
+            if cc_mode or potential_mode or self.state.analysis_type_var.get() == "uvvis":
+                fitting_frame.grid_remove()
+            else:
+                fitting_frame.grid()
+            options.analysis_host.rowconfigure(0, weight=1 if (cc_mode or potential_mode) else 0)
+            options.analysis_host.rowconfigure(1, weight=0 if (cc_mode or potential_mode) else 1)
         preprocessing = getattr(self, "preprocessing_frame", None)
         if preprocessing is not None:
             if cc_mode or potential_mode:
@@ -3331,11 +3589,9 @@ class SersGuiApp:
                 candidate_listbox.insert(
                     tk.END,
                     _candidate_display_text(
-                        candidate.candidate_id,
+                        candidate,
                         included=included,
                         ordinal=index + 1,
-                        center_cm1=candidate.center_cm1,
-                        support_fraction=candidate.support_fraction,
                     ),
                 )
                 if included:
@@ -3421,6 +3677,8 @@ class SersGuiApp:
                     f"{merge_text}. [IN] rows are included; select rows, then Include or Exclude."
                     " Group peaks compares 1–N components from the selected candidate pool."
                 )
+            if candidates is not None:
+                candidate_hint += " Support details lists the discovery scope, filters and exclusions."
             candidate_hint_label.configure(text=candidate_hint)
         candidate_buttons = getattr(controls, "candidate_buttons", None)
         if candidate_buttons is not None:
@@ -3592,12 +3850,14 @@ class SersGuiApp:
                 "select the peaks to fit together, and reassess."
                 if recommendation is not None
                 and recommendation.assessment_operation == "unsupported_selection"
-                else "No eligible model. Use Widen range & reassess, or revise the region."
+                else self._refit_outcome_hint() or "No eligible model. Use Widen range & reassess when available, or revise the region."
             )
             label = ttk.Label(
                 frame,
                 text=help_text,
                 style="Muted.TLabel",
+                wraplength=650,
+                justify="left",
             )
             label.grid(row=0, column=0, sticky="w")
             self._decision_choice_check_widgets.append(label)
@@ -3675,6 +3935,30 @@ class SersGuiApp:
             return 4 if self.controller.can_run else 3
         return 0
 
+    def _refit_outcome_hint(self) -> str:
+        draft = self.state.workflow.draft
+        region_id = self.state.workflow.decision_region_var.get().strip()
+        request = iterative_refit_request(draft, region_id)
+        attempts = request.get("attempts", []) if request else []
+        if not attempts or attempts[-1].get("outcome") != "exhausted":
+            return ""
+        rounds = max(
+            (matrix.get("optimization_rounds", 0)
+             for alternative in attempts[-1].get("alternatives", [])
+             for matrix in alternative.get("matrices", [])),
+            default=0,
+        )
+        detail = f" (up to {rounds} rounds)" if rounds else ""
+        next_action = (
+            "Widen range & reassess is available."
+            if can_widen_no_eligible_region(draft, region_id)
+            else "Review the rejection reasons in the Decision record."
+        )
+        return (
+            f"{region_id}: iterative refit completed{detail}; no eligible model remains. "
+            f"Repeating this refit is disabled. {next_action}"
+        )
+
     def _workflow_hint(self, stage_index: int) -> str:
         if self._is_busy():
             return (
@@ -3708,10 +3992,13 @@ class SersGuiApp:
                 )
             if stage_index == 1:
                 return (
-                    "Include at least three candidate peaks (grouping is allowed), then "
+                    "Include at least two CC candidate peaks (grouping is allowed), then "
                     "Confirm regions."
                 )
             return self.cc_readiness_var.get()
+        refit_hint = self._refit_outcome_hint()
+        if refit_hint:
+            return refit_hint
         result = self.state.last_result
         if _independent_rebuild_ready(self.state.workflow.draft, result):
             return (
@@ -3871,6 +4158,7 @@ class SersGuiApp:
                 if stage_index >= len(stage_names)
                 else f"{stage_index + 1:02d} / {stage_names[stage_index]}"
             ))
+        self._refresh_fitting_summary()
         workflow_header.hint_label.configure(text=hint)
         action_hint_label = getattr(self.controls, "action_hint_label", None)
         if action_hint_label is not None:
@@ -4295,9 +4583,6 @@ class SersGuiApp:
         state.workflow.last_result = None
         if hasattr(state, "last_export"):
             state.last_export = None
-        completed_configs = getattr(self, "_completed_configs", None)
-        if completed_configs is not None:
-            completed_configs.clear()
         self._invalidate_publication_evidence()
         output = getattr(self, "output", None)
         if output is not None:
@@ -4427,6 +4712,14 @@ class SersGuiApp:
         self.state.workflow.manual_bounds_generation = self.state.workflow.generation
         self._update_buttons()
 
+    def show_candidate_support(self) -> None:
+        draft = self.state.workflow.draft
+        self.output.append_output_now(_candidate_support_details(
+            draft.candidates,
+            raw_selection=getattr(self, "_cc_raw_selection", None),
+            selected_regions=draft.selected_regions,
+        ))
+
     def select_candidates(self, candidate_listbox: tk.Listbox) -> None:
         visible_ids = getattr(self, "_visible_candidate_ids", ())
         candidate_ids = tuple(
@@ -4484,7 +4777,7 @@ class SersGuiApp:
                 else "Candidates merged"
             )
             self.state.status_var.set(message)
-        except Exception as exc:
+        except ValueError as exc:
             messagebox.showerror("Candidate merge", str(exc))
             return
         self._refresh_workflow_controls()
@@ -4518,7 +4811,7 @@ class SersGuiApp:
             self.controller.apply_advanced_overrides(overrides)
             self.state.last_error_var.set("")
             self.state.status_var.set("Advanced profile applied")
-        except Exception as exc:
+        except (TypeError, ValueError) as exc:
             message = str(exc)
             self.state.last_error_var.set(message)
             self.state.status_var.set("Failed")
@@ -4526,37 +4819,111 @@ class SersGuiApp:
         self._refresh_workflow_controls()
         self._update_buttons()
 
+    def _on_fit_effort_changed(self, _event: Any = None) -> None:
+        if (self.state.fit_effort_var is None or self._is_busy()
+                or self._is_cc_mode() or self._is_potential_response_mode()
+                or self.state.analysis_type_var.get() != "nir"):
+            self._refresh_fitting_summary()
+            return
+        try:
+            previous = self.state.workflow.draft
+            replacement = self.controller.apply_fitting_effort(self.state.fit_effort_var.get())
+            if replacement is not previous:
+                self.state.status_var.set("Fitting effort changed · assess confirmed regions again")
+                self.state.last_error_var.set("")
+        except (RuntimeError, TypeError, ValueError) as exc:
+            self.state.last_error_var.set(str(exc))
+            self.state.status_var.set("Fitting effort unchanged")
+        self._refresh_workflow_controls()
+        self._update_buttons()
+
+    def _refresh_fitting_summary(self) -> None:
+        effort_var = getattr(self.state, "fit_effort_var", None)
+        summary_var = getattr(self.state, "fit_summary_var", None)
+        if effort_var is None or summary_var is None:
+            return
+        provenance: dict[str, Any] = dict(self.state.workflow.draft.preprocessing_provenance)
+        fitting = dict(provenance.get("fitting", ()))
+        attempts = int(fitting.get("fit_attempts", 6))
+        refinement = int(provenance.get("refinement_iterations", 3))
+        profiles = getattr(getattr(self, "core", None), "NIR_SPEED_PROFILES", {})
+        matched = next((name for name, preset in profiles.items()
+                        if preset.fit_attempts == attempts
+                        and preset.refinement_iterations == refinement), "custom")
+        effort_var.set(matched)
+        draft = self.state.workflow.draft
+        eligible = sum(assessment.eligible for recommendation in draft.recommendations
+                       for assessment in recommendation.assessments)
+        models = (f"{eligible} eligible model/count choices · see Decision record"
+                  if draft.recommendations else
+                  "Pseudo-Voigt + asymmetric pseudo-Voigt · counts assessed after region selection")
+        baseline = self.state.workflow.profile.discovery.baseline.method
+        normalization = str(provenance.get("normalization", "none"))
+        summary_var.set(
+            f"Base budget · final: {attempts} starts / {int(fitting.get('fit_maxfev', 6000))} evaluations; "
+            f"assess: {int(fitting.get('assessment_fit_attempts', 2))} starts / "
+            f"{int(fitting.get('assessment_fit_maxfev', 1200))}. Global rounds may increase these.\n"
+            f"{models}.\n"
+            f"Baseline {baseline} · normalization {normalization} kept. "
+            "Changing effort keeps regions; model assessment must be repeated."
+        )
+
     def _source(self) -> str:
         value = self.state.base_dir_var.get().strip()
         if not value:
             raise ValueError("Choose a source folder first.")
-        return value
+        return str(Path(value))
 
     def _config(self) -> AnalysisConfig:
-        profile = self.state.workflow.profile
-        provenance = dict(self.state.workflow.draft.preprocessing_provenance)
-        despike = dict(provenance.get("despike", ()))
-        leveling = dict(provenance.get("endpoint_leveling", ()))
-        fitting = dict(provenance.get("fitting", ()))
-        return AnalysisConfig(
-            base_dir=self._source(),
+        workflow = self.state.workflow
+        profile = workflow.profile
+        provenance: dict[str, Any] = dict(workflow.draft.preprocessing_provenance)
+        inputs = NIRRunInputs(
+            source_paths=(self._source(),),
+            profile_id=profile.profile_id,
             acquisition_profile=profile,
-            acquisition_profile_sha256=acquisition_profile_sha256(profile),
-            profile_source_kind=self.state.workflow.profile_source_kind,
-            profile_base_id=self.state.workflow.profile_base_id,
+            profile_source_kind=workflow.profile_source_kind,
+            profile_base_id=workflow.profile_base_id,
             plot_scope=self.state.plot_scope_var.get(),
-            despike_enabled=bool(despike.get("enabled", True)),
-            despike_threshold=float(despike.get("threshold", 8.0)),
-            despike_max_passes=int(despike.get("max_passes", 3)),
-            despike_max_width_cm1=float(despike.get("max_width_cm1", 2.0)),
-            endpoint_leveling_enabled=bool(leveling.get("enabled", False)),
-            endpoint_leveling_fraction=float(leveling.get("fraction", 0.02)),
-            spectrum_normalization=str(provenance.get("normalization", "none")),
-            assessment_fit_attempts=int(fitting.get("assessment_fit_attempts", 2)),
-            assessment_fit_maxfev=int(fitting.get("assessment_fit_maxfev", 1200)),
-            assessment_fit_tolerance=float(
-                fitting.get("assessment_fit_tolerance", 1e-8)
-            ),
+        )
+        overrides: dict[str, Any] = {}
+        for section, mapping in (
+            ("despike", {
+                "enabled": "despike_enabled", "threshold": "despike_threshold",
+                "max_passes": "despike_max_passes", "max_width_cm1": "despike_max_width_cm1",
+            }),
+            ("endpoint_leveling", {
+                "enabled": "endpoint_leveling_enabled", "fraction": "endpoint_leveling_fraction",
+            }),
+            ("fitting", {
+                name: name for name in ("fit_attempts", "fit_maxfev", "random_seed")
+            }),
+        ):
+            saved = dict(provenance.get(section, ()))
+            overrides.update({target: saved[key] for key, target in mapping.items() if key in saved})
+        for key, target in (("normalization", "normalization"),
+                            ("refinement_iterations", "refinement_iterations")):
+            if key in provenance:
+                overrides[target] = provenance[key]
+        # Missing legacy provenance never opts into a new preprocessing step.
+        overrides.setdefault("endpoint_leveling_enabled", False)
+        config = nir_run_spec_to_analysis_config(build_run_spec("nir", replace(inputs, **overrides)))
+        fitting = dict(provenance.get("fitting", ()))
+        return replace(config, **{
+            name: fitting[name]
+            for name in ("assessment_fit_attempts", "assessment_fit_maxfev", "assessment_fit_tolerance")
+            if name in fitting
+        })
+
+    def _plan_operation(
+        self, plan: AnalysisPlanDraft | ResolvedAnalysisPlan, *, assessment_only: bool = False,
+    ) -> Callable[[], _WorkerCompletion]:
+        config = self._config()
+        generation = self.state.workflow.generation
+        acknowledgement = self.state.workflow.admission_acknowledgement
+        return lambda: self._run_plan(
+            plan, config=config, generation=generation,
+            admission_acknowledgement=acknowledgement, assessment_only=assessment_only,
         )
 
     def _cancel_check(self) -> None:
@@ -4588,7 +4955,9 @@ class SersGuiApp:
 
         def worker() -> None:
             try:
-                self.events.put(("success", generation, operation()))
+                value = operation()
+                failure = isinstance(value, _WorkerCompletion) and isinstance(value.value, BaseException)
+                self.events.put(("error" if failure else "success", generation, value))
             except BaseException as exc:
                 self.events.put(("error", generation, exc))
 
@@ -4596,7 +4965,9 @@ class SersGuiApp:
         self.active_thread.start()
         self.root.after(25, self._drain)
 
-    def _publish_final_plot_gallery(self, result: AnalysisResult) -> None:
+    def _publish_final_plot_gallery(
+        self, result: AnalysisResult, *, config: AnalysisConfig | None = None,
+    ) -> None:
         visualization = getattr(self, "analysis_visualization", None)
         if isinstance(visualization, AnalysisVisualization):
             visualization.present_gallery(result)
@@ -4605,11 +4976,12 @@ class SersGuiApp:
 
         gallery = result.gallery_result
         if gallery is None:
-            if self.state.last_config is None:
+            config = config if config is not None else self.state.last_config
+            if config is None:
                 raise ValueError("Final analysis is missing its completed configuration.")
             gallery = build_analysis_gallery_result(
                 result,
-                max_fit_figures=self.state.last_config.max_plots,
+                max_fit_figures=config.max_plots,
                 max_figures=MAX_FINAL_GALLERY_FIGURES,
                 cancel_check=self._cancel_check,
             )
@@ -4643,8 +5015,70 @@ class SersGuiApp:
             for index in range(consumed, len(figures)):
                 plt.close(figures[index][1])
 
+    def _publish_analysis_completion(
+        self, value: AnalysisResult, config: AnalysisConfig | None,
+    ) -> None:
+        workflow = self.state.workflow
+        previous = replace(
+            workflow,
+            selected_candidate_ids=set(workflow.selected_candidate_ids),
+            merged_candidate_groups=list(workflow.merged_candidate_groups),
+        )
+        variables = [
+            (variable, variable.get())
+            for item in fields(workflow)
+            if isinstance(variable := getattr(workflow, item.name), tk.Variable)
+        ]
+        prior_result, prior_config, prior_export = (
+            self.state.last_result, self.state.last_config, self.state.last_export,
+        )
+        try:
+            self.controller.publish(value)
+            if value.plan is not None:
+                self._publish_final_plot_gallery(value, config=config)
+            if value.plan is not None or value.voltage_independent_finalized:
+                self.options.workspace_notebook.select(self.options.analysis_host)
+            self.state.last_result = value
+            self.state.last_config = config
+            if value.voltage_independent_finalized:
+                self.state.last_export = None
+            self._refresh_analysis_visualization()
+        except BaseException:
+            self.state.last_result = prior_result
+            self.state.last_config = prior_config
+            self.state.last_export = prior_export
+            for item in fields(workflow):
+                setattr(workflow, item.name, getattr(previous, item.name))
+            for variable, prior in variables:
+                if variable.get() != prior:
+                    variable.set(prior)
+            raise
+
+    def _publish_publication_evidence(
+        self, generation: int,
+        value: GeneralSersPublicationEvidence | GeneralSersPublicationError,
+    ) -> None:
+        self.state.last_publication_evidence_generation = generation
+        if isinstance(value, GeneralSersPublicationEvidence):
+            self.state.last_publication_evidence = value
+            self.state.last_publication_error = None
+            quantification = value.quantification
+            self.state.publication_review_status_var.set(
+                "General SERS publication evidence ready · "
+                f"protocol {quantification.protocol_sha256[:12]} · "
+                f"corpus {quantification.corpus_manifest_sha256[:12]}"
+            )
+        else:
+            self.state.last_publication_evidence = None
+            self.state.last_publication_error = value
+            self.state.publication_review_status_var.set(
+                "General SERS publication evidence unavailable · "
+                f"{value.reason}: {value.detail}"
+            )
+
     def _drain(self) -> None:
         if getattr(self, "_shutting_down", False):
+            self._drain_shutdown()
             return
         try:
             event = self.events.get_nowait()
@@ -4657,6 +5091,14 @@ class SersGuiApp:
         else:
             kind, value = event
             generation = self.state.workflow.generation - 1
+        active_thread = getattr(self, "active_thread", None)
+        if (kind in {"success", "error"} and active_thread is not None
+                and generation == getattr(self, "_active_generation", generation)):
+            if active_thread.is_alive():
+                self.events.put(event)
+                self.root.after(25, self._drain)
+                return
+            active_thread.join(timeout=0)
         if kind == "log":
             if self._is_busy() or not self.events.empty():
                 self.root.after(25, self._drain)
@@ -4674,9 +5116,6 @@ class SersGuiApp:
                     "Potential-response operation discarded because the source or settings changed."
                 )
             if kind in {"success", "error"}:
-                completed_configs = getattr(self, "_completed_configs", {})
-                completed_configs.pop(generation, None)
-                getattr(self, "_source_quality_snapshots", {}).pop(generation, None)
                 if getattr(self, "_active_generation", generation) == generation:
                     self.active_thread = None
                     self._active_generation = None
@@ -4687,29 +5126,6 @@ class SersGuiApp:
                 self.root.after(25, self._drain)
             return
 
-        if kind == "publication_evidence":
-            self.state.last_publication_evidence_generation = generation
-            if isinstance(value, GeneralSersPublicationEvidence):
-                self.state.last_publication_evidence = value
-                self.state.last_publication_error = None
-                quantification = value.quantification
-                self.state.publication_review_status_var.set(
-                    "General SERS publication evidence ready · "
-                    f"protocol {quantification.protocol_sha256[:12]} · "
-                    f"corpus {quantification.corpus_manifest_sha256[:12]}"
-                )
-            else:
-                assert isinstance(value, GeneralSersPublicationError)
-                self.state.last_publication_evidence = None
-                self.state.last_publication_error = value
-                self.state.publication_review_status_var.set(
-                    "General SERS publication evidence unavailable · "
-                    f"{value.reason}: {value.detail}"
-                )
-            self._update_buttons()
-            if self._is_busy() or not self.events.empty():
-                self.root.after(25, self._drain)
-            return
 
         if kind == "progress":
             stage, completed, total = value
@@ -4734,6 +5150,10 @@ class SersGuiApp:
                 self.root.after(25, self._drain)
             return
 
+        completion = value if isinstance(value, _WorkerCompletion) else _WorkerCompletion(value)
+        value = completion.value
+        if completion.discarded_result is not None:
+            self._close_unconsumed_gallery(completion.discarded_result)
         if (
             kind == "success"
             and ((isinstance(value, tuple) and len(value) == 2 and value[0] == "spots_loaded")
@@ -4743,7 +5163,7 @@ class SersGuiApp:
                      and value[0] == "publication_export"))
             and self.cancel_event.is_set()
             # A PotentialExportOutcome is emitted only after the report
-            # writer's atomic publication commit. Cancellation arriving
+            # writer's atomic publication commit.  Cancellation arriving
             # after that point must not turn the committed export into an
             # error event.
             and not isinstance(value, PotentialExportOutcome)
@@ -4754,10 +5174,8 @@ class SersGuiApp:
         self._active_generation = None
         self.state.running = False
         self.state.cancelling = False
-        source_quality = getattr(self, "_source_quality_snapshots", {}).pop(
-            generation,
-            None,
-        )
+        source_quality = completion.source_quality or getattr(value, "source_quality", None)
+        previous_quality = getattr(self.state.workflow, "source_quality", None)
         if source_quality is not None:
             self.state.workflow.source_quality = source_quality
         if kind == "success":
@@ -4789,14 +5207,12 @@ class SersGuiApp:
                         self.state.status_var.set(f"Potential-response report saved: {value.report_path}")
                     else:
                         self.state.status_var.set("Potential-response export completed for stale evidence; current result unchanged")
-                if isinstance(value, CCRunOutcome):
+                elif isinstance(value, CCRunOutcome):
                     if self.cc_comparison_view.present_result(value):
                         self.options.workspace_notebook.select(
                             self.options.analysis_host
                         )
-                        self.state.status_var.set(
-                            "CC comparison complete · mechanism identification withheld"
-                        )
+                        self.state.status_var.set(self.cc_comparison_view.status_var.get())
                     else:
                         self.state.status_var.set(
                             "Stale CC comparison discarded after input selection changed"
@@ -4813,11 +5229,11 @@ class SersGuiApp:
                     self.state.status_var.set("Spots loaded; choose a cohort and contributors")
                 elif isinstance(value, tuple) and len(value) == 2 and value[0] == "publication_export":
                     package = value[1]
+                    self.analysis_visualization.present_gallery(
+                        package.result, publication_context=package.context)
                     self.state.last_result = package.result
                     self.state.workflow.last_result = package.result
                     self.state.last_export = package
-                    self.analysis_visualization.present_gallery(
-                        package.result, publication_context=package.context)
                     self.state.status_var.set(f"Publication figures saved: {package.output_dir}")
                     self.output.append_output_now(f"Publication figures and exact data:\n{package.output_dir}")
                 elif (
@@ -4849,34 +5265,26 @@ class SersGuiApp:
                             "Report saved; persistent recording is not configured"
                         )
                 elif isinstance(value, AnalysisResult):
-                    self.state.last_result = value
-                    if value.voltage_independent_finalized:
-                        self.state.last_export = None
-                    completed_configs = getattr(self, "_completed_configs", {})
-                    self.state.last_config = completed_configs.pop(
-                        generation,
-                        None,
-                    )
-                    self.controller.publish(value)
-                    if value.plan is not None or value.voltage_independent_finalized:
-                        self.options.workspace_notebook.select(
-                            self.options.analysis_host
-                        )
-                    if value.plan is not None:
-                        self._publish_final_plot_gallery(value)
+                    self._publish_analysis_completion(value, completion.config)
+                    if completion.publication_evidence is not None:
+                        self._publish_publication_evidence(generation, completion.publication_evidence)
                 elif isinstance(value, argparse.Namespace):
                     records = list(getattr(value, "records", ()))
                     if records:
                         figure = plot_uvvis_summary(
                             records,
-                            normalize=self.state.uvvis_normalize_var.get(),
+                            normalize=value.normalize,
                         )
                         self.show_python_figure("UV–Vis review", figure)
+                    for warning in getattr(value, "warnings", ()):
+                        self.output.append_output_now(f"UV/Vis warning: {warning}")
             except Exception as exc:
                 self._close_unconsumed_gallery(value)
                 kind = "error"
                 value = exc
         if kind != "success":
+            if source_quality is not None and not isinstance(value, _AdmissionReviewRequired):
+                self.state.workflow.source_quality = previous_quality
             cc_view = getattr(self, "cc_comparison_view", None)
             if cc_view is not None and cc_view.running and isinstance(value, BaseException):
                 cc_view.finish_operation(value)
@@ -4956,6 +5364,9 @@ class SersGuiApp:
                 self.state.last_error_var.set(str(value))
                 self.state.status_var.set("Source admission requires acknowledgement")
         else:
+            output = getattr(self, "output", None)
+            if isinstance(value, BaseException) and hasattr(output, "append_output_now"):
+                output.append_output_now("".join(traceback.format_exception(value)))
             self.state.last_error_var.set(str(value))
             self.state.status_var.set("Failed")
             messagebox.showerror("Analysis error", str(value))
@@ -4968,6 +5379,12 @@ class SersGuiApp:
     def _close_unconsumed_gallery(value: object) -> None:
         from matplotlib import pyplot as plt
 
+        if isinstance(value, _WorkerCompletion):
+            if value.discarded_result is not None:
+                SersGuiApp._close_unconsumed_gallery(value.discarded_result)
+            value = value.value
+        if isinstance(value, tuple) and len(value) == 2 and value[0] == "publication_export":
+            value = value[1].result
         gallery = getattr(value, "gallery_result", None)
         figures = getattr(gallery, "figures", {})
         seen: set[int] = set()
@@ -4981,7 +5398,9 @@ class SersGuiApp:
         self,
         admission: AdmissionResult,
         config: AnalysisConfig,
-    ) -> PublicationSourceSnapshot:
+        *,
+        generation: int,
+    ) -> SourceQualitySnapshot:
         """Hash the admitted bytes and retain the QC ledger before any fitting."""
         snapshot = capture_publication_source_snapshot(admission)
         settings: list[tuple[str, Any]] = []
@@ -4994,48 +5413,46 @@ class SersGuiApp:
                 )
             except (OSError, ValueError) as exc:
                 condition_errors.append((entry.filepath, str(exc)))
-        generation = getattr(self, "_active_generation", None)
-        if generation is None:
-            generation = self.state.workflow.generation
-        retained = getattr(self, "_source_quality_snapshots", None)
-        if retained is None:
-            retained = self._source_quality_snapshots = {}
-        retained[generation] = build_source_quality_snapshot(
+        return build_source_quality_snapshot(
             snapshot,
             settings,
             generation=generation,
             base_dir=config.base_dir,
             condition_errors=tuple(condition_errors),
         )
-        return snapshot
 
-    def _load_current_spectral_records(self, config: AnalysisConfig) -> list[SpectralRecord]:
+    def _load_current_spectral_records(
+        self, config: AnalysisConfig, *, generation: int,
+        admission_acknowledgement: tuple[tuple[str, str], ...] | None,
+    ) -> tuple[list[SpectralRecord], SourceQualitySnapshot | None]:
         records = load_spectral_data(
             config.base_dir,
             max_workers=config.io_workers,
             cancel_check=self._cancel_check,
         )
         self._cancel_check()
+        quality = None
         if isinstance(records, AdmissionResult):
-            self._capture_source_evidence(records, config)
+            quality = self._capture_source_evidence(records, config, generation=generation)
             signature = _admission_signature(records)
-            acknowledged = (
-                self.state.workflow.admission_acknowledgement == signature
-            )
+            acknowledged = admission_acknowledgement == signature
             if records.has_skipped and not acknowledged:
-                raise _AdmissionReviewRequired(records, signature)
+                raise _AdmissionReviewRequired(records, signature, quality)
             records = records.require_complete(acknowledged=acknowledged).records
-        return list(records)
+        return list(records), quality
 
     def _run_plan(
         self,
         plan: AnalysisPlanDraft | ResolvedAnalysisPlan,
         *,
+        config: AnalysisConfig,
+        generation: int,
+        admission_acknowledgement: tuple[tuple[str, str], ...] | None,
         assessment_only: bool = False,
-    ) -> AnalysisResult:
-        config = self._config()
-        generation = self.state.workflow.generation
-        records = self._load_current_spectral_records(config)
+    ) -> _WorkerCompletion:
+        records, quality = self._load_current_spectral_records(
+            config, generation=generation, admission_acknowledgement=admission_acknowledgement,
+        )
         if records:
             self.events.put(("spot_catalogue", generation, tuple(records)))
 
@@ -5044,52 +5461,64 @@ class SersGuiApp:
                 ("progress", generation, (stage, completed, total))
             )
 
-        result = run_analysis_on_records(
-            records,
-            config,
-            plan,
-            assessment_only=assessment_only,
-            progress_callback=publish_progress,
-            cancel_check=self._cancel_check,
-        )
-        self._completed_configs[generation] = config
-        if result.plan is not None:
-            quality = getattr(self, "_source_quality_snapshots", {}).get(generation)
-            try:
-                if quality is None:
-                    raise GeneralSersPublicationError(
-                        "artifact_unreadable",
-                        "No admission-time source snapshot is available for this Final generation.",
+        result = None
+        try:
+            result = run_analysis_on_records(
+                records,
+                config,
+                plan,
+                assessment_only=assessment_only,
+                progress_callback=publish_progress,
+                cancel_check=self._cancel_check,
+            )
+            evidence = None
+            if result.plan is not None:
+                try:
+                    if quality is None:
+                        raise GeneralSersPublicationError(
+                            "artifact_unreadable",
+                            "No admission-time source snapshot is available for this Final generation.",
+                        )
+                    evidence = build_general_sers_publication_evidence(
+                        result,
+                        config,
+                        quality.source_snapshot,
+                        source_root=config.base_dir,
+                        support_envelope_path=GENERAL_SERS_SUPPORT_ENVELOPE_PATH,
+                        support_protocol_path=GENERAL_SERS_SUPPORT_PROTOCOL_PATH,
+                        corpus_manifest_path=GENERAL_SERS_CORPUS_MANIFEST_PATH,
                     )
-                evidence: GeneralSersPublicationEvidence | GeneralSersPublicationError
-                evidence = build_general_sers_publication_evidence(
-                    result,
-                    config,
-                    quality.source_snapshot,
-                    source_root=config.base_dir,
-                    support_envelope_path=GENERAL_SERS_SUPPORT_ENVELOPE_PATH,
-                    support_protocol_path=GENERAL_SERS_SUPPORT_PROTOCOL_PATH,
-                    corpus_manifest_path=GENERAL_SERS_CORPUS_MANIFEST_PATH,
-                )
-            except GeneralSersPublicationError as exc:
-                evidence = exc
-            self._cancel_check()
-            self.events.put(("publication_evidence", generation, evidence))
-        return result
+                except GeneralSersPublicationError as exc:
+                    evidence = exc
+                self._cancel_check()
+            return _WorkerCompletion(result, config, quality, evidence)
+        except BaseException as exc:
+            # Transfer any already-built figures to Tk even when final evidence
+            # or cancellation fails after fitting; workers never close Tk canvases.
+            return _WorkerCompletion(exc, config, quality, discarded_result=result)
 
     def load_spots(self) -> None:
         """Admit originals without discovery, using the existing review boundary."""
-        self._start("Loading spots", lambda: (
-            "spots_loaded", self._load_current_spectral_records(self._config())
-        ))
+        config = self._config()
+        generation = self.state.workflow.generation
+        acknowledgement = self.state.workflow.admission_acknowledgement
+
+        def load() -> _WorkerCompletion:
+            records, quality = self._load_current_spectral_records(
+                config, generation=generation, admission_acknowledgement=acknowledgement,
+            )
+            return _WorkerCompletion(("spots_loaded", records), source_quality=quality)
+
+        self._start("Loading spots", load)
 
     def _publish_spot_catalogue(self, records: Sequence[SpectralRecord]) -> None:
         workflow = self.state.workflow
         workflow.spot_records = tuple(records)
-        cohorts = sorted({spot_record_id(r).rsplit("::", 1)[0] for r in records})
+        cohorts = sorted({spot_cohort_id(r) for r in records})
         if workflow.spot_cohort_var.get() not in cohorts:
             committed = workflow.spot_combination
-            parent = committed.spot_ids[0].rsplit("::", 1)[0] if committed else ""
+            parent = next((spot_cohort_id(r) for r in records
+                           if committed and spot_record_id(r) in committed.spot_ids), "")
             workflow.spot_cohort_var.set(parent if parent in cohorts else (cohorts[0] if len(cohorts) == 1 else ""))
         if workflow.spot_combination is not None:
             workflow.pending_spot_ids = set(workflow.spot_combination.spot_ids)
@@ -5102,7 +5531,7 @@ class SersGuiApp:
     def _raw_spot_cohort(self) -> tuple[SpectralRecord, ...]:
         workflow = self.state.workflow
         parent = workflow.spot_cohort_var.get()
-        cohort = tuple(r for r in workflow.spot_records if spot_record_id(r).rsplit("::", 1)[0] == parent)
+        cohort = tuple(r for r in workflow.spot_records if spot_cohort_id(r) == parent)
         if not cohort:
             raise ValueError("Load spots and explicitly choose one cohort / parent folder.")
         return cohort
@@ -5112,11 +5541,11 @@ class SersGuiApp:
             self._close_spot_reviews()
         workflow = self.state.workflow
         parent = workflow.spot_cohort_var.get()
-        records = tuple(r for r in workflow.spot_records if spot_record_id(r).rsplit("::", 1)[0] == parent)
+        records = tuple(r for r in workflow.spot_records if spot_cohort_id(r) == parent)
         self._spot_list_ids = sorted({spot_record_id(r) for r in records})
         options = getattr(self, "options", None)
         if options is not None and hasattr(options, "spot_listbox"):
-            cohorts = sorted({spot_record_id(r).rsplit("::", 1)[0] for r in workflow.spot_records})
+            cohorts = sorted({spot_cohort_id(r) for r in workflow.spot_records})
             options.cc_cohort_combo.configure(values=cohorts)
             labels = tuple(spot_id.rsplit("::", 1)[-1] for spot_id in self._spot_list_ids)
             self._cc_spot_display_to_id = dict(zip(labels, self._spot_list_ids, strict=True))
@@ -5126,7 +5555,7 @@ class SersGuiApp:
             box = options.spot_listbox
             prior_state = str(box.cget("state"))
             box.configure(state="normal")
-            options.spot_cohort_combo.configure(values=sorted({spot_record_id(r).rsplit("::", 1)[0] for r in workflow.spot_records}))
+            options.spot_cohort_combo.configure(values=cohorts)
             box.delete(0, tk.END)
             conditions = {(r.metadata.get("voltage_kind", "applied"), r.voltage) for r in records}
             for index, spot in enumerate(self._spot_list_ids):
@@ -5146,7 +5575,7 @@ class SersGuiApp:
             workflow.spot_status_var.set(
                 f"Committed raw {spec.mode}: {len(spec.spot_ids)} spots; before correction."
                 if spec
-                else "Original spots; select at least two and Combine. Counts are per condition."
+                else "Click spots to add/remove selection, then Combine (at least two). Counts are per condition."
             )
         self._refresh_cc_inputs()
 
@@ -5249,7 +5678,7 @@ class SersGuiApp:
                 mode = spec.mode
             figure = build_total_spot_sum_figure(records, mode=mode)
             self._show_spot_figure("Raw selected " + mode if selected else "Raw full-total sum (all cohort spots)", figure)
-        except Exception as exc:
+        except (ValueError, OSError, tk.TclError) as exc:
             if figure is not None:
                 figure.clear()
             self._report_import_failure("Raw spot preview", str(exc))
@@ -5274,7 +5703,8 @@ class SersGuiApp:
 
     def discover(self) -> None:
         if self.state.analysis_type_var.get() == "uvvis":
-            self._start("Loading UV/Vis", self._run_uvvis)
+            source, normalize = self._source(), self.state.uvvis_normalize_var.get()
+            self._start("Loading UV/Vis", lambda: self._run_uvvis(source, normalize=normalize))
             return
         if self._is_potential_response_mode():
             self.review_potential_source()
@@ -5289,14 +5719,14 @@ class SersGuiApp:
             self._refresh_workflow_controls()
         self._start(
             "Discovering candidates",
-            lambda: self._run_plan(self.state.workflow.draft),
+            self._plan_operation(self.state.workflow.draft),
         )
 
     def select_regions(self) -> None:
         try:
             self.controller.select_regions()
             self.state.status_var.set("Regions selected")
-        except Exception as exc:
+        except ValueError as exc:
             messagebox.showerror("Region selection", str(exc))
         self._refresh_workflow_controls()
         self._update_buttons()
@@ -5313,10 +5743,7 @@ class SersGuiApp:
                 else "Comparing global peak counts & shapes "
                 f"(up to {GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS} optimization rounds)"
             ),
-            lambda: self._run_plan(
-                self.state.workflow.draft,
-                assessment_only=True,
-            ),
+            self._plan_operation(self.state.workflow.draft, assessment_only=True),
         )
 
     def refit_and_reassess(self) -> None:
@@ -5332,7 +5759,7 @@ class SersGuiApp:
             return
         self._start(
             "Iterative refit (same range, up to 6 optimization rounds)",
-            lambda: self._run_plan(draft, assessment_only=True),
+            self._plan_operation(draft, assessment_only=True),
         )
 
     def widen_and_reassess(self) -> None:
@@ -5357,7 +5784,7 @@ class SersGuiApp:
                 pass
             self.state.last_error_var.set("")
             self.state.status_var.set("Decision saved")
-        except Exception as exc:
+        except ValueError as exc:
             message = str(exc)
             self.state.last_error_var.set(message)
             self.state.status_var.set(message)
@@ -5367,7 +5794,8 @@ class SersGuiApp:
 
     def run_final(self) -> None:
         if self.state.analysis_type_var.get() == "uvvis":
-            self._start("Loading UV/Vis", self._run_uvvis)
+            source, normalize = self._source(), self.state.uvvis_normalize_var.get()
+            self._start("Loading UV/Vis", lambda: self._run_uvvis(source, normalize=normalize))
             return
         if self._is_potential_response_mode():
             self.run_potential_response()
@@ -5400,7 +5828,7 @@ class SersGuiApp:
                 "Save decisions for every selected region before running.",
             )
             return
-        self._start("Running final analysis", lambda: self._run_plan(plan))
+        self._start("Running final analysis", self._plan_operation(plan))
 
     def run_cc_comparison(self) -> None:
         """Dispatch CC fitting through the main worker using explicit raw file paths."""
@@ -5428,6 +5856,11 @@ class SersGuiApp:
             )
             self._cancel_check()
             payload = result.to_payload()
+            payload["gui_selection"] = request.audit_payload()
+            from sers_core.cc_mechanism import CCComparisonResult
+
+            result = CCComparisonResult(payload)
+            payload = result.to_payload()
             self._cancel_check()
             return CCRunOutcome(request=request, result=result, payload=payload)
 
@@ -5437,19 +5870,16 @@ class SersGuiApp:
             view.finish_operation(error)
             raise
 
-    def _run_uvvis(self) -> object:
-        source = Path(self._source())
-        records = []
-        for path in iter_uvvis_filepaths(
-            source,
-            cancel_check=self._cancel_check,
-        ):
-            self._cancel_check()
-            records.append(load_uvvis_record(path))
-            self._cancel_check()
+    def _run_uvvis(self, source: str, *, normalize: bool) -> object:
+        self._cancel_check()
+        records, _counts, warnings = self.core.load_uvvis_records_from_paths(
+            [Path(source)], cancel_check=self._cancel_check,
+        )
         summaries = summarize_uvvis_records(records, cancel_check=self._cancel_check)
         self._cancel_check()
-        return argparse.Namespace(records=records, summaries=summaries)
+        return argparse.Namespace(
+            records=records, summaries=summaries, warnings=warnings, normalize=normalize,
+        )
 
     def save_export(self) -> None:
         if self._is_potential_response_mode():
@@ -5466,9 +5896,13 @@ class SersGuiApp:
         output_dir = filedialog.askdirectory(initialdir=self._source())
         if not output_dir:
             return
+        result = self.state.last_result
+        source = self._source()
+        if result.draft is not None:
+            result = replace(result, draft=self.state.workflow.draft)
         self._start(
             "Saving analysis report",
-            lambda: ("export", self.export_result(output_dir)),
+            lambda: ("export", self.export_result(output_dir, result=result, source=source)),
         )
 
     def save_cc_export(self) -> None:
@@ -5525,23 +5959,18 @@ class SersGuiApp:
         )
 
     def export_publication_result(
-        self, output_dir: str | Path, *, result: AnalysisResult | None = None,
-        config: AnalysisConfig | None = None, generation: int | None = None,
+        self, output_dir: str | Path, *, result: AnalysisResult,
+        config: AnalysisConfig, generation: int,
     ) -> object:
         from sers_core.stark_publication_run import export_stark_publication_result
 
-        result = result if result is not None else self.state.last_result
-        config = config if config is not None else self.state.last_config
         if not isinstance(result, AnalysisResult) or result.plan is None or config is None:
             raise ValueError("A completed analysis and its configuration are required.")
-        generation = self.state.workflow.generation if generation is None else generation
         return export_stark_publication_result(
             result, config, output_dir,
             protocol_path=getattr(self.core, "STARK_PUBLICATION_PROTOCOL_PATH", None),
             input_manifest_path=getattr(self.core, "STARK_PUBLICATION_INPUT_MANIFEST_PATH", None),
-            cancel_check=lambda: (self.cancel_event.is_set()
-                                  or generation != self.state.workflow.generation
-                                  or getattr(self, "_shutting_down", False)),
+            cancel_check=self.cancel_event.is_set,
             progress_callback=lambda stage, completed, total: self.events.put(
                 ("progress", generation, (stage, completed, total))),
         )
@@ -5587,31 +6016,26 @@ class SersGuiApp:
         self._publication_reviews.append(review)
         return review
 
-    def export_result(self, output_dir: str | Path) -> object:
-        result = self.state.last_result
+    def export_result(
+        self, output_dir: str | Path, *, result: AnalysisResult, source: str,
+    ) -> object:
         if not isinstance(result, AnalysisResult):
             raise ValueError("A completed analysis result is required for export.")
         if result.voltage_independent_results:
             from sers_core.voltage_independent_reporting import write_voltage_independent_report
 
-            # Decisions on other regions may have changed since assessment; retain
-            # the current audit without promoting rejected regions to a global plan.
-            if result.draft is not None:
-                result = replace(result, draft=self.state.workflow.draft)
             exported = write_voltage_independent_report(result, output_dir, cancel_check=self._cancel_check)
-            self.state.last_export = exported
             return exported
         if result.plan is None:
             raise ValueError("A resolved analysis result is required for export.")
         exported = export_and_record_nir(
             NIRExportRequest(
-                base_dir=self._source(),
+                base_dir=source,
                 completed_result=result,
                 output_dir=output_dir,
                 cancel_check=lambda: self.cancel_event.is_set(),
             )
         )
-        self.state.last_export = exported
         return exported
 
     def cancel(self) -> None:
@@ -5761,7 +6185,7 @@ class SersGuiApp:
         publication_button = getattr(self, "publication_export_button", None)
         if publication_button is not None:
             publication_button.configure(state=(
-                "normal" if not busy and not is_uvvis and not cc_mode and not potential_mode
+                "normal" if not busy and not is_uvvis and not cc_mode
                 and isinstance(self.state.last_result, AnalysisResult)
                 and self.state.last_result.plan is not None and self.state.last_config is not None
                 else "disabled"))
@@ -5769,7 +6193,7 @@ class SersGuiApp:
         if review_button is not None:
             review_button.configure(state=(
                 "normal"
-                if not busy and not is_uvvis and not cc_mode and not potential_mode
+                if not busy and not is_uvvis and not cc_mode
                 and isinstance(self.state.last_publication_evidence, GeneralSersPublicationEvidence)
                 and self.state.last_publication_evidence_generation == self.state.workflow.generation
                 and isinstance(self.state.last_result, AnalysisResult)
@@ -5858,6 +6282,12 @@ class SersGuiApp:
             paths.browse_button.configure(state="disabled" if busy else "normal")
         options = getattr(self, "options", None)
         if options is not None:
+            fit_effort_combo = getattr(options, "fit_effort_combo", None)
+            if fit_effort_combo is not None:
+                fit_effort_combo.configure(
+                    state="readonly" if not busy and not is_uvvis and not cc_mode and not potential_mode
+                    and getattr(self.core, "NIR_SPEED_PROFILES", {}) else "disabled"
+                )
             for button in (
                 *getattr(options, "analysis_type_buttons", ()),
                 *getattr(options, "mode_buttons", ()),
@@ -5936,6 +6366,9 @@ class SersGuiApp:
                     check.configure(state="normal" if editable else "disabled")
         role_combos = getattr(self.controls, "cc_role_combos", {})
         role_values = available_cc_candidate_ids(draft)
+        peak_box = getattr(options, "cc_peak_listbox", None)
+        if peak_box is not None:
+            peak_box.configure(state="normal" if cc_mode and not busy and role_values else "disabled")
         for combo in role_combos.values():
             combo.configure(
                 state=(
@@ -6236,11 +6669,38 @@ class SersGuiApp:
         )
 
     def shutdown(self, *, destroy_root: bool = True) -> None:
-        self._persist_recovery_snapshot()
+        self._destroy_root_requested = getattr(self, "_destroy_root_requested", False) or destroy_root
+        if not getattr(self, "_shutting_down", False):
+            self._persist_recovery_snapshot()
+            self._shutting_down = True
+            self.cancel_event.set()
+            self.state.cancelling = self._is_busy()
+        self._drain_shutdown()
+
+    def _drain_shutdown(self) -> None:
+        if getattr(self, "_shutdown_complete", False):
+            if self._destroy_root_requested and not getattr(self, "_close_requested", False):
+                self._close_requested = True
+                self.root.destroy()
+            return
+        active_thread = getattr(self, "active_thread", None)
+        alive = active_thread is not None and active_thread.is_alive()
+        if active_thread is not None and not alive:
+            active_thread.join(timeout=0)
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            self._close_unconsumed_gallery(event[-1])
+        if alive:
+            self.root.after(25, self._drain)
+            return
+        self.active_thread = None
+        self._active_generation = None
+        self.state.running = False
+        self.state.cancelling = False
         self._close_spot_reviews()
-        self._shutting_down = True
-        self.cancel_event.set()
-        self.state.cancelling = self._is_busy()
         cc_view = getattr(self, "cc_comparison_view", None)
         if cc_view is not None:
             cc_view.close()
@@ -6254,15 +6714,16 @@ class SersGuiApp:
             review.close()
         self._publication_reviews = []
         close_owned_figures(self.state)
-        if destroy_root and not getattr(self, "_close_requested", False):
+        self._shutdown_complete = True
+        if self._destroy_root_requested and not getattr(self, "_close_requested", False):
             self._close_requested = True
             self.root.destroy()
 
 
-def run_gui(core: Any) -> int:
+def run_gui(core: Any, *, initial_task: str = "peak") -> int:
     matplotlib.use("TkAgg", force=True)
     root = tk.Tk()
-    app = SersGuiApp(core, root)
+    app = SersGuiApp(core, root, initial_task=initial_task)
     root.protocol("WM_DELETE_WINDOW", app.shutdown)
     root.mainloop()
     return 0

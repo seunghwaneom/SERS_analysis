@@ -87,6 +87,23 @@ TOKEN_A = "0123456789abcdef"
 TOKEN_B = "fedcba9876543210"
 
 
+def test_report_default_output_uses_nearest_dated_source_directory(tmp_path: Path) -> None:
+    output_root = tmp_path / "reports"
+    destination = resolve_report_output_path(
+        tmp_path / "20250801" / "archive" / "20260917" / "Ag sample",
+        output_root=output_root,
+        save_scope="selected",
+    )
+    assert destination == output_root / "20260917" / "selected" / "Ag_sample"
+    assert not output_root.exists()
+
+
+def test_report_default_output_keeps_unknown_acquisition_date_explicit(tmp_path: Path) -> None:
+    assert resolve_report_output_path(
+        tmp_path / "Ag sample", output_root=tmp_path / "reports"
+    ) == tmp_path / "reports" / "Unknown" / "selected" / "Ag_sample"
+
+
 def png_chunk(kind: bytes, payload: bytes) -> bytes:
     crc = zlib.crc32(payload, zlib.crc32(kind)) & 0xFFFFFFFF
     return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)

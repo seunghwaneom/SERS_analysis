@@ -5,6 +5,7 @@ from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import sys
 from threading import Event
 from types import SimpleNamespace
@@ -467,4 +468,81 @@ def test_session_bootstrap_validation_passes_explicit_model_to_shared_helper(
     assert callable(calls[0][2]["cancel_check"])
 
 
+def test_gui_task_selection_is_explicit_and_does_not_leak_between_runs(monkeypatch):
+    runner = _runner()
+    opened_tasks = []
+    monkeypatch.setattr(
+        "sers_local_gui.run_gui",
+        lambda core, *, initial_task="peak": opened_tasks.append(initial_task) or 0,
+    )
+    assert runner.main(["--gui", "--task", "potential_response"]) == 0
+    assert runner.main(["--gui"]) == 0
+    assert runner.main([]) == 0
+    monkeypatch.setattr(sys, "argv", [str(ROOT / "SERS data analysis local.py")])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    assert stopped.value.code == 0
+    assert opened_tasks == ["potential_response", "peak", "peak", "peak"]
 
+
+def test_gui_rejects_incompatible_backend_before_launch(monkeypatch, capsys):
+    runner = _runner()
+
+    def unexpected_launch(**kwargs):
+        pytest.fail("Incompatible backend must not open the GUI")
+
+    monkeypatch.setattr(runner, "run_gui", unexpected_launch)
+    assert runner.main(["--gui", "--matplotlib-backend", "Agg"]) == 2
+    assert "TkAgg" in capsys.readouterr().err
+
+
+def test_gui_accepts_explicit_tkagg_backend(monkeypatch):
+    runner = _runner()
+    monkeypatch.setattr(runner, "run_gui", lambda **kwargs: 0)
+    assert runner.main(["--gui", "--matplotlib-backend", "TkAgg"]) == 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--potential-settings", "{}"],
+        ["--potential-metadata", "[]"],
+        ["--potential-metadata", '{"unknown-record": {}}'],
+    ],
+)
+def test_potential_invalid_json_inputs_remain_usage_errors(tmp_path, capsys, options):
+    runner = _runner()
+    source = tmp_path / "CPA_633nm_50um_+0.0V.asc"
+    source.write_text("1700 1\n1701 2\n1702 1\n", encoding="utf-8")
+    assert runner.main([
+        "--task", "potential_response", "--base-dir", str(source), *options,
+    ]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_potential_missing_source_remains_usage_error(tmp_path, capsys):
+    runner = _runner()
+    assert runner.main([
+        "--task", "potential_response", "--base-dir", str(tmp_path / "missing"),
+    ]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_potential_no_applied_records_is_usage_error_but_discovery_bug_is_not(
+    tmp_path, monkeypatch, capsys,
+):
+    runner = _runner()
+    source = tmp_path / "CPA_633nm_50um_OCV.asc"
+    source.write_text("1700 1\n1701 2\n1702 1\n", encoding="utf-8")
+    argv = ["--task", "potential_response", "--base-dir", str(source)]
+    assert runner.main(argv) == 2
+
+    def broken_discovery(*args, **kwargs):
+        raise ValueError("candidate engine failed")
+
+    monkeypatch.setattr(
+        "sers_core.potential_response_workflow.review_potential_response_records",
+        broken_discovery,
+    )
+    assert runner.main(argv) == 1
+    assert "candidate engine failed" in capsys.readouterr().err

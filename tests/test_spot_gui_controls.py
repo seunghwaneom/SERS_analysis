@@ -26,8 +26,6 @@ def make_app(root_path):
     app.active_thread = None
     app.cancel_event = threading.Event()
     app.events = queue.SimpleQueue()
-    app._completed_configs = {}
-    app._source_quality_snapshots = {}
     app._refresh_workflow_controls = lambda: None
     app._update_buttons = lambda: None
     app.output = SimpleNamespace(clear_output=lambda: None, append_output_now=lambda text: None)
@@ -63,16 +61,16 @@ def test_commit_clear_generation_and_real_pipeline(tmp_path):
     assert dict(spec)['mode'] == 'mean'
     app.combine_selected_spots()
     assert w.generation == 1
-    app._load_current_spectral_records = lambda config: list(w.spot_records)
+    app._load_current_spectral_records = lambda config, **_snapshot: (list(w.spot_records), None)
     app.cancel_event.clear()  # _start clears cancellation before each operation.
-    result = app._run_plan(w.draft)
+    result = app._plan_operation(w.draft)().value
     np.testing.assert_array_equal(result.raw_records[0].intensities, [1.5, 2.5, 3.5])
     assert len(result.source_records) == 9
     app.clear_spot_combination()
     assert w.generation == 2
     assert 'spot_combination' not in dict(w.draft.preprocessing_provenance)
     app.cancel_event.clear()
-    result = app._run_plan(w.draft)
+    result = app._plan_operation(w.draft)().value
     assert len(result.raw_records) == 9
     app.clear_spot_combination()
     assert w.generation == 2
@@ -151,7 +149,7 @@ def test_multiple_cohorts_require_choice_and_pending_list_commit(tmp_path, monke
 def test_load_admission_stale_and_cancelled_completion(tmp_path):
     app = make_app(tmp_path)
     expected = records(tmp_path)
-    app._load_current_spectral_records = lambda config: expected
+    app._load_current_spectral_records = lambda config, **_snapshot: (expected, None)
     def start(label, operation):
         app.events.put(('success', app.state.workflow.generation, operation()))
         app._drain()

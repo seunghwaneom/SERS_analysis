@@ -165,6 +165,77 @@ no-global-model assessment reports and available independent fallback results.
 An arbitrary unresolved/awaiting-decision result is not exportable through that
 flag. Save plan/diagnostics without it when pausing for decisions.
 
+## Explicit model decisions and output checkpoints
+
+The following examples use PowerShell. Use the region IDs and eligible
+family/count pairs printed by your own assessment. Repeat `--decide` for
+multiple regions. A recommended eligible choice records `analyst_accept`:
+
+```powershell
+python "SERS data analysis local.py" --base-dir "path/to/ASC-folder" --analysis-plan "runs/assessment.json" --decide "REGION_ID" pseudo_voigt 1 --decided-by "Analyst name" --write-analysis-plan "runs/accepted.json" --report-output "runs/accepted-report" --plot-scope none
+```
+
+Any other eligible choice requires an explicit reason and records
+`analyst_override`; the supplied text and analyst name are retained verbatim:
+
+```powershell
+python "SERS data analysis local.py" --base-dir "path/to/ASC-folder" --analysis-plan "runs/assessment.json" --decide "REGION_ID" asymmetric_pseudo_voigt 2 --decision-reason "Your assessment-based justification" --decided-by "Analyst name" --write-analysis-plan "runs/decision.json" --plot-scope none
+```
+
+These choices are examples, not preselected models. Decisions require a saved,
+authenticated assessed/awaiting-decisions draft and a currently eligible choice.
+They cannot accompany changed discovery geometry, `--discover-only`, GUI,
+UV/Vis or publication modes. A reason unused by an override is rejected.
+Existing identical partial choices retain their original audit; conflicting
+choices or audit values are rejected. Input changes invalidate assessment
+evidence before final fitting. Complete decisions advance through the existing
+pipeline; a partial decision can remain an exit-3 checkpoint.
+
+Plan, diagnostics and report destinations must be distinct, new paths.
+If any destination already exists, the CLI rejects the invocation before
+publishing companion outputs. Choose a new run name to retain prior evidence.
+
+Console lines use a stable prefix followed by a JSON object of scalar fields:
+
+| Prefix | Contents |
+| --- | --- |
+| `STAGED_SUMMARY:` | Lifecycle, exit code, counts, complete artifact paths, shown/total/omitted preview counts. |
+| `STAGED_REGION:` | A region status/selection row and one row per eligible family/count. |
+| `STAGED_BASELINE:` | Actual primary/challenger method, execution state and requested/completed/usable/failure counts. |
+| `STAGED_NEXT_ACTION:` | Action, region, saved plan path, reason and runnable flag; a complete PowerShell command appears only when fully specified. |
+| `ASC_ROW_LOSS:`, `ASC_ROW_LOSS_RECORD:` | Partial ASC row-loss accounting and up to three complete file previews after source deduplication. |
+
+Full numerical diagnostics remain in `--save-diagnostics` JSON. Region previews
+are limited to eight only when the complete plan is also saved; otherwise every
+region and eligible choice is shown. A configured baseline is not evidence of
+successful execution: missing legacy receipts are `evidence_unavailable`,
+nonconverged results are unusable, and disabled challengers remain disabled.
+Usable execution alone does not establish scientific robustness.
+
+The next action distinguishes `persist_assessment`, `decide`,
+`run_assessment`, `review_or_refit`, `review_range` and `inspect_artifacts`.
+Override guidance remains non-runnable until the analyst supplies a reason.
+Final report eligibility follows the existing resolved/independent/no-eligible
+rules.
+
+## Desktop fitting controls and calculation scope
+
+The Tk fitting card shows the current final-fit effort and the separate
+assessment budget. Changing final-fit effort preserves preprocessing and peak/
+region selection while invalidating assessment/model decisions. Saved custom
+effort values remain visible. CLI speed profiles also configure the discovery
+baseline; consult the effective settings before comparing runs.
+
+Independent symmetric `pseudo_voigt` fitting now supplies an analytic Jacobian
+to the existing optimizer. The objective, native sampling grid, starts, bounds,
+tolerances and covariance calculation are retained. Independent asymmetric fits
+and the pooled voltage-set optimizer keep their existing derivative paths.
+This optimization does not imply an end-to-end or global-fit speedup.
+
+Requested report provenance includes endpoint leveling and processing order
+when supplied. Methodology places enabled endpoint leveling after despiking
+and before normalization; legacy plans do not invent missing settings.
+
 ## Dependencies and attribution
 
 `requirements-lock.txt` pins the project's direct dependencies, including

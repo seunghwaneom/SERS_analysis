@@ -81,6 +81,7 @@ from .config import (
     validate_resolved_analysis_plan,
     widen_no_eligible_region,
 )
+from .candidate_discovery import BaselineMethodEvidence, decode_baseline_execution
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
 from .rejection_catalog import CATEGORY_LABEL_KO, describe_rejection
 from .types import (
@@ -870,6 +871,52 @@ def build_staged_explorer_controller(
     )
 
 
+def build_staged_baseline_cards(
+    draft: AnalysisPlanDraft,
+) -> tuple[BaselineMethodEvidence, ...]:
+    _ = validate_analysis_plan_draft(draft)
+    return decode_baseline_execution(draft.candidates, draft.acquisition_profile).methods
+
+
+def build_staged_baseline_table_html(draft: AnalysisPlanDraft) -> str:
+    _ = validate_analysis_plan_draft(draft)
+    evidence = decode_baseline_execution(draft.candidates, draft.acquisition_profile)
+    rows = "".join(
+        "<tr>" + "".join(f"<td>{html.escape(str(value))}</td>" for value in (
+            card.role, card.method, card.state, card.requested_count,
+            card.completed_count, card.usable_count, card.failure_count, card.not_run_count,
+        )) + "</tr>"
+        for card in evidence.methods
+    )
+    reasons = tuple(sorted({
+        f"{card.role}/{card.method}: {record_id}: {reason}"
+        for card in evidence.methods for record_id, reason in card.reasons
+    } | set(evidence.issues)))
+    details = (
+        "<details><summary>Execution reasons</summary><ul>"
+        + "".join(f"<li>{html.escape(reason)}</li>" for reason in reasons)
+        + "</ul></details>"
+        if reasons else ""
+    )
+    legacy_note = (
+        "<p>Failure counts are reported failures only; completed execution is unknown.</p>"
+        if any(card.state == "evidence_unavailable" for card in evidence.methods) else ""
+    )
+    qualification_note = (
+        "<p>Independent qualifications: "
+        + html.escape(", ".join(evidence.qualifications)) + "</p>"
+        if evidence.qualifications else ""
+    )
+    return (
+        '<section aria-label="Baseline execution evidence"><h4>Baseline execution</h4>'
+        f"<p>Primary: {html.escape(evidence.primary.method)}; retained spectra: {len(evidence.record_ids)}; "
+        f"challengers: {html.escape(evidence.challenger_state)}</p>"
+        "<table><thead><tr><th>Role</th><th>Method</th><th>State</th><th>Requested</th>"
+        "<th>Completed</th><th>Usable</th><th>Failures</th><th>Not run</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>{legacy_note}{qualification_note}{details}</section>"
+    )
+
+
 def build_staged_candidate_cards(
     draft: "AnalysisPlanDraft",
 ) -> tuple[StagedCandidateCard, ...]:
@@ -1647,6 +1694,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
         description="Apply Advanced Overrides",
         disabled=True,
     )
+    baseline_panel = widgets.HTML()
     candidate_select = widgets.SelectMultiple(options=(), description="Candidates", rows=8, layout=widgets.Layout(width="75%"))
     despike_check = widgets.Checkbox(value=True, description="Remove sharp spikes", indent=False)
     endpoint_leveling_check = widgets.Checkbox(value=True, description="Level full-range endpoints", indent=False)
@@ -2105,6 +2153,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
         finally:
             updating_preprocessing = False
         cards = build_staged_candidate_cards(controller.draft)
+        baseline_panel.value = build_staged_baseline_table_html(controller.draft)
         pending_group_ids = {
             candidate_id
             for group in merged_candidate_groups
@@ -3273,6 +3322,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
             apply_advanced_button,
             widgets.HTML("<h4>Peak selection</h4>"),
             candidate_select,
+            baseline_panel,
             manual_bounds,
             preview_button,
             merge_button,

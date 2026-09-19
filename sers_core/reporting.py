@@ -20,6 +20,7 @@ from typing import get_args, get_type_hints
 import matplotlib.pyplot as plt
 import numpy as np
 
+from .io import _extract_date_from_path
 from .publication_export import export_publication_figure
 from .publication_aggregation import AggregateProvenance
 from .publication_inference import SlopeInference
@@ -91,7 +92,7 @@ def resolve_report_output_path(
         data_root = project_root / "Data"
     else:
         data_root = Path(output_root)
-    date_tag = _extract_date_tag(str(base_dir))
+    date_tag = _extract_date_from_path(str(base_dir))
     dataset_tag = _safe_name(Path(base_dir).name)
     return data_root / date_tag / _safe_name(save_scope) / dataset_tag
 
@@ -1830,6 +1831,8 @@ def _render_analysis_report(manifest: Mapping[str, object]) -> str:
             "profile_base_id",
             "normalization",
             "despike",
+            "endpoint_leveling",
+            "processing_order",
             "fitting",
         )
         if key in preprocessed
@@ -1855,6 +1858,21 @@ def _render_analysis_report(manifest: Mapping[str, object]) -> str:
         "prominence_threshold": "max(minimum_prominence_noise_ratio * noise_sigma, numerical_prominence_floor)",
     }
 
+    endpoint = _report_mapping(preprocessed.get("endpoint_leveling"))
+    if endpoint.get("enabled") is True:
+        leveling_step = "3. Level the full-range endpoints after despiking and before normalization."
+    elif endpoint.get("enabled") is False:
+        leveling_step = "3. Endpoint leveling is disabled."
+    else:
+        leveling_step = "3. Endpoint leveling was not recorded in this legacy plan."
+    normalization = preprocessed.get("normalization")
+    normalization_step = (
+        "4. Preserve native intensity; normalization is disabled."
+        if normalization == "none"
+        else "4. Apply the requested full-range normalization after the preceding steps."
+        if normalization is not None
+        else "4. The requested normalization was not recorded."
+    )
     lines = [
         "# SERS/Raman analysis methodology report",
         "",
@@ -1885,9 +1903,10 @@ def _render_analysis_report(manifest: Mapping[str, object]) -> str:
         "",
         "1. Sort the full spectrum.",
         "2. Despike the sorted spectrum when enabled, retaining its audit.",
-        "3. Normalize the despiked full-range spectrum.",
-        "4. Estimate the discovery baseline on the context range and correct the search trace.",
-        "5. Estimate noise on the corrected trace, smooth only for detection, then apply the peak threshold.",
+        leveling_step,
+        normalization_step,
+        "5. Estimate the discovery baseline on the context range and correct the search trace.",
+        "6. Estimate noise on the corrected trace, smooth only for detection, then apply the peak threshold.",
         "",
         "### Requested normalization, despike audit, and fitting provenance",
         *_report_json_block(requested_preprocessing),

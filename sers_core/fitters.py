@@ -29,7 +29,6 @@ from .preprocess import (
     extract_roi,
     first_difference_mad_sigma,
     prepare_full_range_spectrum,
-    remove_background_roi_with_context,
     sort_spectrum,
 )
 from .types import (
@@ -64,10 +63,10 @@ def _compute_fit_metrics(
     y_pred: np.ndarray,
     sigma: Optional[np.ndarray] = None,
     n_params: int = 0,
-) -> tuple[float, float, float, float, float]:
+) -> tuple[float, float, float | None, float, float]:
     """Compute RMSE, R²-like, reduced chi-square, AIC, and BIC.
 
-    Uses Poisson sigma if provided; falls back to residual-based sigma.
+    Reduced chi-square is unavailable without independently supplied noise.
     """
     residual = y_true - y_pred
     rmse = float(np.sqrt(np.mean(residual**2)))
@@ -76,14 +75,11 @@ def _compute_fit_metrics(
         r2_like = 1.0 if rmse <= 1e-12 else 0.0
     else:
         r2_like = 1.0 - float(np.sum(residual**2) / denom)
-    # Reduced chi-square
+    reduced_chi2 = None
     if sigma is not None and sigma.size == residual.size:
         chi2 = float(np.sum((residual / sigma) ** 2))
-    else:
-        s = float(np.std(residual))
-        chi2 = float(np.sum((residual / s) ** 2)) if s > 0 else 0.0
-    dof = max(residual.size - n_params, 1)
-    reduced_chi2 = chi2 / dof
+        dof = max(residual.size - n_params, 1)
+        reduced_chi2 = chi2 / dof
     rss = max(float(np.sum(residual**2)), 1e-12)
     n_obs = max(int(residual.size), 1)
     aic = float(n_obs * np.log(rss / n_obs) + 2.0 * max(n_params, 1))
@@ -773,13 +769,13 @@ def _validated_voltage_matrix_input_indices(
         if not np.array_equal(companion_mask[row_index], matrix.active_mask[row_index]):
             fail("active mask drift")
         active = matrix.active_mask[row_index]
-        for field, companion, stored in (
+        for field_name, companion, stored in (
             ("x", companion_x, matrix.x),
             ("y", companion_y, matrix.y),
             ("sigma", companion_sigma, matrix.sigma),
         ):
             if not np.array_equal(companion[row_index, active], stored[row_index, active]):
-                fail(f"{field} array drift")
+                fail(f"{field_name} array drift")
 
     companion_digest = _voltage_matrix_input_digest(
         canonical,
@@ -1750,40 +1746,41 @@ def _count_unresolved_residual_peaks(
     if x.size < 3:
         return 0
     noise = first_difference_mad_sigma(residual)
-    indices, properties = find_peaks(residual, prominence=0.0)
-    if indices.size == 0:
-        return 0
-    widths, _, left_ips, right_ips = peak_widths(
-        residual,
-        indices,
-        rel_height=0.5,
-    )
     coordinates = np.arange(x.size, dtype=float)
     retained: list[tuple[float, float]] = []
-    for item_index, peak_index in enumerate(indices):
-        prominence = float(properties["prominences"][item_index])
-        if (
-            not np.isfinite(prominence)
-            or prominence <= 0.0
-            or prominence / noise
-            < profile.discovery.minimum_prominence_noise_ratio
-        ):
+    for signed_residual in (residual, -residual):
+        indices, properties = find_peaks(signed_residual, prominence=0.0)
+        if indices.size == 0:
             continue
-        width = float("nan")
-        if np.isfinite(widths[item_index]) and widths[item_index] > 0.0:
-            left = float(np.interp(left_ips[item_index], coordinates, x))
-            right = float(np.interp(right_ips[item_index], coordinates, x))
-            width = right - left
-        if (
-            not np.isfinite(width)
-            or width < profile.discovery.minimum_width_cm1
-            or (
-                profile.discovery.maximum_width_cm1 is not None
-                and width > profile.discovery.maximum_width_cm1
-            )
-        ):
-            continue
-        retained.append((float(x[peak_index]), prominence))
+        widths, _, left_ips, right_ips = peak_widths(
+            signed_residual,
+            indices,
+            rel_height=0.5,
+        )
+        for item_index, peak_index in enumerate(indices):
+            prominence = float(properties["prominences"][item_index])
+            if (
+                not np.isfinite(prominence)
+                or prominence <= 0.0
+                or prominence / noise
+                < profile.discovery.minimum_prominence_noise_ratio
+            ):
+                continue
+            width = float("nan")
+            if np.isfinite(widths[item_index]) and widths[item_index] > 0.0:
+                left = float(np.interp(left_ips[item_index], coordinates, x))
+                right = float(np.interp(right_ips[item_index], coordinates, x))
+                width = right - left
+            if (
+                not np.isfinite(width)
+                or width < profile.discovery.minimum_width_cm1
+                or (
+                    profile.discovery.maximum_width_cm1 is not None
+                    and width > profile.discovery.maximum_width_cm1
+                )
+            ):
+                continue
+            retained.append((float(x[peak_index]), prominence))
 
     selected: list[tuple[float, float]] = []
     for center, prominence in sorted(
@@ -2575,15 +2572,30 @@ class StagedRegionFitter:
                 values.append(0.0)
         return np.asarray(values, dtype=float)
 
+    def _sigma_bounds(self, choice: ModelChoice) -> tuple[float, float]:
+        # Discovery widths are FWHM, whereas the model parameter is sigma.
+        # FWHM/sigma is smallest for a symmetric Lorentzian (2), and largest
+        # for a Gaussian at the maximum permitted absolute asymmetry.
+        # These enclosing box bounds retain every eligible shape; the exact
+        # coupled FWHM constraint is still checked by model eligibility.
+        asymmetry = 0.85 if choice.family == "asymmetric_pseudo_voigt" else None
+        maximum_factor = _component_fwhm_cm1(1.0, 0.0, asymmetry)
+        maximum_width = self.profile.discovery.maximum_width_cm1
+        return (
+            self.profile.discovery.minimum_width_cm1 / maximum_factor,
+            np.inf if maximum_width is None else maximum_width / 2.0,
+        )
+
     def _bounds(
         self,
         choice: ModelChoice,
     ) -> tuple[np.ndarray, np.ndarray]:
         lower: list[float] = []
         upper: list[float] = []
+        sigma_lower, sigma_upper = self._sigma_bounds(choice)
         for _ in range(choice.component_count):
-            lower.extend((0.0, self.region.bounds_cm1[0], 1e-4, 0.0))
-            upper.extend((1e9, self.region.bounds_cm1[1], 80.0, 1.0))
+            lower.extend((0.0, self.region.bounds_cm1[0], sigma_lower, 0.0))
+            upper.extend((1e9, self.region.bounds_cm1[1], sigma_upper, 1.0))
             if choice.family == "asymmetric_pseudo_voigt":
                 lower.append(-0.85)
                 upper.append(0.85)
@@ -2683,7 +2695,7 @@ class StagedRegionFitter:
                     values[offset + 4] += rng.normal(0.0, 0.12)
         epsilon = np.maximum(
             np.finfo(np.float64).eps,
-            np.abs(upper - lower) * 1e-12,
+            np.where(np.isfinite(upper), np.abs(upper - lower), 1.0) * 1e-12,
         )
         return np.minimum(
             np.maximum(values, lower + epsilon),
@@ -2901,6 +2913,7 @@ class StagedRegionFitter:
         shared_initial: list[float] = []
         shared_lower: list[float] = []
         shared_upper: list[float] = []
+        sigma_lower, sigma_upper = self._sigma_bounds(choice)
         for component in range(choice.component_count):
             shape_offset = component * shared_size
             shared_initial.extend(
@@ -2909,8 +2922,8 @@ class StagedRegionFitter:
                     float(np.median(shape_values[shape_offset + 1])),
                 )
             )
-            shared_lower.extend((1e-4, 0.0))
-            shared_upper.extend((80.0, 1.0))
+            shared_lower.extend((sigma_lower, 0.0))
+            shared_upper.extend((sigma_upper, 1.0))
             if choice.family == "asymmetric_pseudo_voigt":
                 shared_initial.append(float(np.median(shape_values[shape_offset + 2])))
                 shared_lower.append(-0.85)
@@ -3020,7 +3033,10 @@ class StagedRegionFitter:
                     candidate[shape_offset + 1] += rng.normal(0.0, 0.06)
                     if choice.family == "asymmetric_pseudo_voigt":
                         candidate[shape_offset + 2] += rng.normal(0.0, 0.08)
-            epsilon = np.maximum(np.finfo(np.float64).eps, np.abs(upper - lower) * 1e-12)
+            epsilon = np.maximum(
+                np.finfo(np.float64).eps,
+                np.where(np.isfinite(upper), np.abs(upper - lower), 1.0) * 1e-12,
+            )
             candidate = np.minimum(np.maximum(candidate, lower + epsilon), upper - epsilon)
             full_candidate = candidate
             warmed = None
@@ -3234,7 +3250,10 @@ class StagedRegionFitter:
             )
         )
         active_bounds: list[dict[str, object]] = []
-        bound_epsilon = np.maximum(np.finfo(np.float64).eps, np.abs(upper - lower) * 1e-12)
+        bound_epsilon = np.maximum(
+            np.finfo(np.float64).eps,
+            np.where(np.isfinite(upper), np.abs(upper - lower), 1.0) * 1e-12,
+        )
         for parameter_index, value in enumerate(best.x):
             if value <= lower[parameter_index] + bound_epsilon[parameter_index]:
                 active_bounds.append({"parameter_index": parameter_index, "parameter_name": global_parameter_names[parameter_index], "side": "lower", "value": float(value), "bound": float(lower[parameter_index])})
@@ -3438,12 +3457,25 @@ class StagedRegionFitter:
         rng = self._rng(inputs, index, choice)
 
         def model(x_values: np.ndarray, *parameters: float) -> np.ndarray:
+            if cancel_check is not None:
+                cancel_check()
             return composite_pseudo_voigt(
                 x_values,
                 np.asarray(parameters, dtype=float),
                 family=choice.family,
                 component_count=choice.component_count,
             )
+
+        def jacobian(x_values: np.ndarray, *parameters: float) -> np.ndarray:
+            if cancel_check is not None:
+                cancel_check()
+            component_parameters = np.asarray(parameters, dtype=float).reshape(
+                choice.component_count, 1, -1
+            )
+            _, derivatives = _pseudo_voigt_value_and_jacobian(
+                x_values[None, :], component_parameters, family=choice.family,
+            )
+            return derivatives.transpose(1, 0, 2).reshape(x_values.size, -1)
 
         attempts: list[_ConvergedAttempt] = []
         expected_failures: list[tuple[str, str]] = []
@@ -3468,6 +3500,7 @@ class StagedRegionFitter:
                     maxfev=self.fit_maxfev,
                     sigma=sigma,
                     absolute_sigma=True,
+                    jac=jacobian,
                     ftol=self.fit_tolerance,
                     xtol=self.fit_tolerance,
                     gtol=self.fit_tolerance,
@@ -3497,6 +3530,7 @@ class StagedRegionFitter:
                 )
                 if (
                     np.all(np.isfinite(ordered_parameters))
+                    and np.all(np.isfinite(ordered_covariance))
                     and np.all(np.isfinite(prediction))
                     and np.isfinite(neg2_log_likelihood)
                     and all(np.isfinite(value) for value in fwhm_values)
@@ -4178,14 +4212,25 @@ def _baseline_provenance_is_nonconverged(value: object) -> bool:
     records = provenance.get("records")
     if not isinstance(records, list):
         return False
-    return any(
-        isinstance(record, dict)
-        and (
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        provider_nonconverged = (
             record.get("converged") is False
             or record.get("termination") == "iteration_limit"
         )
-        for record in records
-    )
+        if not provider_nonconverged:
+            continue
+        diagnostics = record.get("diagnostics")
+        stability = diagnostics.get("output_stability") if isinstance(diagnostics, dict) else None
+        if (
+            record.get("termination") == "iteration_limit"
+            and isinstance(stability, dict)
+            and stability.get("passed") is True
+        ):
+            continue
+        return True
+    return False
 
 
 def assess_region_models(

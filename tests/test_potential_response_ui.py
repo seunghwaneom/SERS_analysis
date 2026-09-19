@@ -349,7 +349,6 @@ def test_committed_export_is_attached_even_when_cancel_is_set() -> None:
     app.cancel_event.set()
     app.active_thread = None
     app._active_generation = 1
-    app._source_quality_snapshots = {}
     app.state = state
     app.potential_response_view = view
     app.output = SimpleNamespace(append_output_now=lambda _value: None)
@@ -397,3 +396,53 @@ def test_native_validation_requires_an_explicit_fitted_model() -> None:
     app.potential_bootstrap_model_var = variable("RS_W")
     with pytest.raises(ValueError, match="fitted model"):
         SersGuiApp._potential_validation_parameters(app)
+
+
+def test_export_uses_detached_review_after_live_selection_changes(monkeypatch, tmp_path):
+    from sers_local_gui.app import SersGuiApp
+
+    root = tk.Tcl()
+    app = object.__new__(SersGuiApp)
+    result = _Result()
+    review = {
+        "input_sha256": "input-hash",
+        "candidate_set": {"candidates": [{"candidate_id": "reviewed"}]},
+    }
+    app.state = SimpleNamespace(
+        base_dir_var=tk.StringVar(root, str(tmp_path)), last_export=None,
+    )
+    app._potential_review = review
+    app._potential_settings = _Settings()
+    app._potential_input_revision = 2
+    app._potential_source_label = "raw"
+    app._potential_raw_file_hashes = ()
+    app._potential_result_source_spec = ("raw", ())
+    app._potential_result_input_sha256 = "input-hash"
+    app._potential_result_settings_sha256 = "settings-hash"
+    app._cancel_check = lambda: None
+    app.potential_response_view = SimpleNamespace(
+        has_current_result=True, result=result, begin_export=lambda: 2,
+    )
+    pending = []
+    app._start = lambda _label, operation: pending.append(operation)
+    monkeypatch.setattr("sers_local_gui.app.filedialog.askdirectory", lambda **_kwargs: str(tmp_path))
+    verified = []
+    monkeypatch.setattr(
+        "sers_local_gui.app.verify_potential_response_source_current",
+        lambda snapshot, **_kwargs: verified.append(snapshot),
+    )
+    monkeypatch.setattr(
+        "sers_core.potential_response_reporting.save_potential_response_report",
+        lambda actual, destination, **_kwargs: destination / "report.html",
+    )
+    app.save_potential_export()
+    review["candidate_set"]["candidates"][0]["candidate_id"] = "changed"
+    app._potential_review = None
+    app._potential_settings = None
+    app._potential_input_revision = 3
+    outcome = pending.pop()()
+    assert verified[0]["candidate_set"]["candidates"][0]["candidate_id"] == "reviewed"
+    assert outcome.input_revision == 2
+    assert outcome.input_sha256 == "input-hash"
+    assert outcome.settings_sha256 == "settings-hash"
+    assert app.state.last_export is None

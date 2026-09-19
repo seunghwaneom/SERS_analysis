@@ -244,8 +244,26 @@ def _native_cc_workspace(tmp_path: Path) -> None:
                         assert y + h <= ancestor.winfo_rooty() + ancestor.winfo_height()
                     ancestor = ancestor.master
 
+        box = app.options.cc_peak_listbox
+        box.selection_set(0, tk.END)
+        box.event_generate("<<ListboxSelect>>")
+        root.update_idletasks()
+        assert app.cc_role_vars["cn_nuisance"].get() == ""
+        request = app._build_cc_run_request()
+        assert len(request.peaks.roles) == 3
+        assert all(role.key != "cn_nuisance" for role in request.peaks.roles)
+        assert request.settings.cc_center_constraint_policy == "ordered"
+        assert len(request.settings.center_bounds_cm1) == 3
+        revision = app.cc_comparison_view.input_revision
+        box.selection_clear(2)
+        box.event_generate("<<ListboxSelect>>")
+        root.update_idletasks()
+        assert len(app._build_cc_run_request().peaks.roles) == 2
+        assert app.cc_comparison_view.input_revision > revision
+
         app.state.running = True
         app._update_buttons()
+        assert str(box.cget("state")) == "disabled"
         cohort_busy_state = str(app.options.cc_cohort_combo.cget("state"))
         load_button = next(
             widget for widget in app.options.cc_raw_frame.winfo_children()

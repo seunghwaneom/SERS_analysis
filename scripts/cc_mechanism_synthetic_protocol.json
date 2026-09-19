@@ -1,0 +1,28 @@
+{
+  "schema_version": "sers-cc-synthetic-protocol/v1",
+  "scope": "Bounded algorithm verification, not validation of measured-data mechanism identification or calibrated coverage",
+  "seed": 20260910,
+  "replicates_per_scenario": 2,
+  "voltages_V": [-0.4, -0.26666666666666666, -0.13333333333333333, 0.0, 0.13333333333333333, 0.26666666666666666, 0.4],
+  "windows_cm1": [[1940.0, 2070.0], [2100.0, 2260.0]],
+  "native_step_cm1": 2.0,
+  "center_bounds_cm1": [[1960.0, 2070.0], [2100.0, 2205.0], [2210.0, 2240.0]],
+  "instrument_sigma_cm1": 2.5,
+  "noise_sigma_counts": 0.3,
+  "lorentz_hwhm_cm1": [5.0, 3.0, 2.5],
+  "total_cc_area_at_zero": 1800.0,
+  "cn_area_at_zero": 500.0,
+  "cn_center_cm1": 2225.0,
+  "cn_slope_cm1_per_V": 2.0,
+  "model_settings": {"starts": 4, "max_nfev": 600, "profile_points": 3, "profile_starts": 2, "g_bounds_cm1": [0.0, 100.0], "kappa_bounds": [0.25, 4.0], "profile_delta_chi2": 5.991464547107979, "selection_delta_ic": 2.0},
+  "scenarios": [
+    {"name": "F-weak-curvature", "family": "F-dark", "f0": 2020.4545454545453, "b0": 2159.5454545454545, "mf": 5.0, "mb": 0.0, "g": 48.87156383896586, "kappa": 1.0},
+    {"name": "F-varying-detuning", "family": "F-dark", "f0": 2020.4545454545453, "b0": 2159.5454545454545, "mf": 25.0, "mb": -20.0, "g": 48.87156383896586, "kappa": 1.0},
+    {"name": "E-redistribution", "family": "E-ratio", "low0": 2005.0, "high0": 2175.0, "low_slope": 4.5, "high_slope": 0.5, "ratio0": 0.1, "log_ratio_slope": 0.4},
+    {"name": "E-exact-degenerate-pair", "family": "E-ratio", "low0": 2005.0, "high0": 2175.0, "low_slope": 3.0, "high_slope": 3.0, "ratio0": 0.1, "log_ratio_slope": 0.0}
+  ],
+  "numerical_assertions": ["Input native arrays remain unchanged", "All three candidate models appear with actual success/failure evidence", "Profile nodes are conditionally refitted", "Open profile boundaries or missing profiles never yield a physical confidence claim", "HTML and CSV/JSON exports reflect the computed result"],
+  "statistical_outputs": ["Per-generating-family selected candidate counts", "Abstention and wrong-family-selection counts with denominators", "F-generating truth-point conditional profile membership at nominal two-parameter delta threshold", "Identification-conditioned coverage availability and numerical failures reported separately"],
+  "coverage_caution": "Small Monte Carlo counts and nominal likelihood contours do not establish calibrated coverage. No post-outcome performance threshold or claim of experimental power is allowed.",
+  "holdout_access": false
+}

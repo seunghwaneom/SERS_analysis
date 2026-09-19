@@ -1360,7 +1360,6 @@ def injection_recovery(
             try:
                 for source_record in source_records:
                     x = np.asarray(source_record.get("x", []), dtype=float)
-                    y = np.asarray(source_record.get("y", []), dtype=float)
                     native = np.asarray(
                         source_record.get("native_indices", np.arange(x.size)),
                         dtype=int,

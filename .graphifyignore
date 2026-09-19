@@ -1,0 +1,35 @@
+# graphify ignore (merged with .gitignore; these win on conflict)
+# Local agent state and stale tooling
+.hermes/
+.omo/
+.gjc/
+.codegraph/
+.claude/
+.omc/
+.omx/
+graphify-out/
+config/
+# Local measurements, generated reports, review evidence
+Data/
+data_pics/
+artifacts/
+output/
+runs/
+final-gates/
+20260908/
+task-5/
+task12-*/
+tmp_bak_cells/
+# Notebooks, backups, binaries
+*.ipynb
+*.bak
+*.bak-*
+*.docx
+*.png
+*.cmd
+*.txt
+# Windows reserved device name and its recovery file
+nul
+nul.recovered-*
+self.calibrated_truth_snr_range[1]
+__pycache__/

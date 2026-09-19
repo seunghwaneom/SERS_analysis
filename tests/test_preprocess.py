@@ -1,11 +1,13 @@
 import builtins
 import importlib.util
 import unittest
+import warnings
 from datetime import datetime
 from unittest.mock import patch
 
 import numpy as np
 from scipy.optimize import curve_fit
+from scipy.sparse.linalg import MatrixRankWarning
 
 from sers_core.models import gaussian, pseudo_voigt
 from sers_core import preprocess
@@ -36,6 +38,46 @@ def _baseline_spec(
     )
 
 class PreprocessTests(unittest.TestCase):
+    def test_sparse_baseline_overflow_fails_instead_of_returning_nan(self) -> None:
+        for method in (preprocess.als_baseline, preprocess.arpls_baseline):
+            with self.subTest(method=method.__name__):
+                with warnings.catch_warnings(), np.errstate(over="ignore", invalid="ignore"):
+                    warnings.simplefilter("ignore", MatrixRankWarning)
+                    with self.assertRaises(ValueError):
+                        method(np.arange(5.0), lam=1e308, niter=1)
+
+    def test_short_roi_does_not_substitute_requested_baseline(self) -> None:
+        x = np.asarray([2200.0, 2201.0, 2202.0])
+        y = np.asarray([1.0, 4.0, 2.0])
+        for method in ("als", "arpls", "poly"):
+            with self.subTest(method=method), self.assertRaises(ValueError):
+                remove_background_roi(x, y, background_method=method)
+        with self.assertRaises(ValueError):
+            remove_background_roi(x, y, use_als=True)
+        corrected, baseline = remove_background_roi(x, y, background_method="endpoint")
+        np.testing.assert_allclose(baseline, [1.0, 1.5, 2.0])
+        np.testing.assert_allclose(corrected, [0.0, 2.5, 0.0])
+
+    def test_short_roi_baseline_error_propagates_through_wrappers(self) -> None:
+        x = np.asarray([2200.0, 2201.0, 2202.0])
+        y = np.asarray([1.0, 4.0, 2.0])
+        record = SpectralRecord("short.asc", None, 0.0, 0, "A", "A", x, y, {})
+        with self.assertRaises(ValueError):
+            remove_background_full(record, background_method="als")
+        with self.assertRaises(ValueError):
+            remove_background_roi_with_context(
+                x, y, (2200.0, 2202.0), background_method="arpls",
+            )
+
+    def test_polynomial_baseline_is_stable_under_large_coordinate_offset(self) -> None:
+        x = 1e9 + np.linspace(-1.0, 1.0, 101)
+        centered = x - 1e9
+        y = 2.0 + 0.3 * centered - 0.2 * centered**2 + 0.1 * centered**3
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", np.exceptions.RankWarning)
+            baseline = preprocess.polynomial_baseline(x, y)
+        np.testing.assert_allclose(baseline, y, rtol=0.0, atol=1e-12)
+
     def test_zero_signal_als_retains_finite_baseline(self) -> None:
         with np.errstate(all="raise"):
             actual = preprocess.als_baseline(np.zeros(4), lam=1.0, niter=3)

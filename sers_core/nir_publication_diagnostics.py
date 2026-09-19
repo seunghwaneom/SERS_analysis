@@ -16,7 +16,7 @@ import numpy as np
 
 from .config import AnalysisConfig
 from .io import MalformedSpectrumError, load_spectral_record
-from .nir_publication_identity import acquisition_identity, cohort_id, identity_projection
+from .nir_publication_identity import AcquisitionIdentity, acquisition_identity, cohort_id, identity_projection
 from .nir_publication_inventory import inventory_archive, inventory_projection
 from .nir_publication_original import CohortEvidence, RecordEvidence, diagnose_original_cohort
 from .nir_publication_types import JsonObject
@@ -102,19 +102,27 @@ def run_publication_diagnosis(
     numerical_before = _numerical_hashes(project_root)
     inventory = inventory_archive(source_root, cancel_check=cancel_check)
     loaded: list[SpectralRecord] = []
+    identities: dict[str, AcquisitionIdentity] = {}
     malformed: dict[str, str] = {}
     total_sources = len(inventory.analysis_sources)
     for index, item in enumerate(inventory.analysis_sources, start=1):
         if cancel_check is not None:
             cancel_check()
         try:
-            loaded.append(load_spectral_record(str(item.path)))
+            record = load_spectral_record(str(item.path))
         except (MalformedSpectrumError, OSError, UnicodeError, ValueError) as exc:
-            malformed[str(item.path)] = f"{type(exc).__name__}: {exc}"
+            malformed[str(item.path)] = f"source_load_failed:{type(exc).__name__}:{exc}"
+        else:
+            try:
+                identity = acquisition_identity(inventory.root, record)
+            except (OSError, UnicodeError, ValueError, TypeError) as exc:
+                malformed[str(item.path)] = f"identity_failed:{type(exc).__name__}:{exc}"
+            else:
+                identities[record.filepath] = identity
+                loaded.append(record)
         if progress_callback is not None:
             progress_callback("publication_admission", index, total_sources)
 
-    identities = {record.filepath: acquisition_identity(inventory.root, record) for record in loaded}
     cohorts: dict[str, list[SpectralRecord]] = defaultdict(list)
     for record in loaded:
         cohorts[cohort_id(identities[record.filepath])].append(record)

@@ -806,6 +806,8 @@ def als_baseline(
         weighted_matrix = sp.spdiags(weights, 0, length, length)
         penalty = (weighted_matrix + lam * (second_diff @ second_diff.T)).tocsc()
         baseline = spla.spsolve(penalty, weights * y)
+        if not np.all(np.isfinite(baseline)):
+            raise ValueError("ALS baseline solve produced non-finite values.")
         if cancel_check is not None:
             cancel_check()
         weights = np.where(y > baseline, p, 1.0 - p)
@@ -844,6 +846,8 @@ def arpls_baseline(
         weighted_matrix = sp.spdiags(weights, 0, length, length)
         system_matrix = (weighted_matrix + smooth_penalty).tocsc()
         baseline = spla.spsolve(system_matrix, weights * y)
+        if not np.all(np.isfinite(baseline)):
+            raise ValueError("arPLS baseline solve produced non-finite values.")
         if cancel_check is not None:
             cancel_check()
         residual = y - baseline
@@ -920,7 +924,11 @@ def _provider_parameters(spec: BaselineSpec) -> dict[str, object]:
     method = spec.method
     schemas = {
         "endpoint": set(),
-        "arpls": {"lam", "tol", "max_iter", "diff_order"},
+        "arpls": {
+            "lam", "tol", "max_iter", "diff_order",
+            "stability_comparison_max_iter",
+            "stability_max_difference_noise_ratio",
+        },
         "asls": {"lam", "p", "tol", "max_iter", "diff_order"},
         "iarpls": {"lam", "tol", "max_iter", "diff_order"},
         "rolling_ball": {"half_window_cm1", "smooth_half_window_cm1"},
@@ -933,7 +941,19 @@ def _provider_parameters(spec: BaselineSpec) -> dict[str, object]:
     }
     if method not in schemas:
         raise ValueError(f"Unsupported baseline method: {method!r}.")
-    if set(parameters) != schemas[method]:
+    keys = set(parameters)
+    if method == "arpls":
+        provider_keys = {"lam", "tol", "max_iter", "diff_order"}
+        stability_keys = {
+            "stability_comparison_max_iter",
+            "stability_max_difference_noise_ratio",
+        }
+        if keys not in {frozenset(provider_keys), frozenset(provider_keys | stability_keys)}:
+            raise ValueError(
+                "arpls baseline parameters must contain provider parameters and "
+                "either both or neither stability policy parameters."
+            )
+    elif keys != schemas[method]:
         expected = "/".join(sorted(schemas[method])) or "no parameters"
         raise ValueError(f"{method} baseline parameters must contain exactly {expected}.")
 
@@ -951,6 +971,22 @@ def _provider_parameters(spec: BaselineSpec) -> dict[str, object]:
             raise ValueError(f"{method} parameter tol must be non-negative.")
         _positive_provider_integer(method, parameters, "max_iter")
         _positive_provider_integer(method, parameters, "diff_order")
+        if method == "arpls" and "stability_comparison_max_iter" in parameters:
+            _positive_provider_integer(
+                method, parameters, "stability_comparison_max_iter",
+            )
+            _finite_provider_number(
+                method, parameters, "stability_max_difference_noise_ratio",
+            )
+            if (
+                parameters["max_iter"] != 200
+                or parameters["stability_comparison_max_iter"] != 400
+                or float(parameters["stability_max_difference_noise_ratio"]) != 0.1
+            ):
+                raise ValueError(
+                    "arpls output stability policy requires fixed 200/400 iterations "
+                    "and a 0.1 noise-sigma maximum difference."
+                )
         if method == "asls":
             probability = _finite_provider_number(method, parameters, "p")
             if probability is None or probability >= 1:
@@ -1031,6 +1067,27 @@ def _uniform_grid(
     return uniform_x, uniform_y, right_extension
 
 
+def _diagnostic_numbers_are_finite(value: object) -> bool:
+    if isinstance(value, Mapping):
+        return all(_diagnostic_numbers_are_finite(item) for item in value.values())
+    if isinstance(value, (tuple, list, np.ndarray)):
+        return all(_diagnostic_numbers_are_finite(item) for item in value)
+    if isinstance(value, Real) and not isinstance(value, bool):
+        return bool(np.isfinite(value))
+    return True
+
+
+def _positive_first_difference_noise(values: np.ndarray) -> float | None:
+    differences = np.diff(np.asarray(values, dtype=np.float64))
+    if differences.size < 2:
+        return None
+    centered_mad = float(np.median(np.abs(differences - np.median(differences))))
+    if not np.isfinite(centered_mad) or centered_mad <= 0:
+        return None
+    sigma = first_difference_mad_sigma(values)
+    return float(sigma) if np.isfinite(sigma) and sigma > 0 else None
+
+
 class ProjectBaselineProvider:
     """Concrete staged baseline adapter; current native callers remain unchanged."""
 
@@ -1090,7 +1147,11 @@ class ProjectBaselineProvider:
 
         effective_parameters: dict[str, Any]
         if spec.method in _WHITTAKER_METHODS:
-            effective_parameters = dict(requested_parameters)
+            effective_parameters = {
+                key: value
+                for key, value in requested_parameters.items()
+                if not key.startswith("stability_")
+            }
         elif spec.method == "rolling_ball":
             effective_parameters = {
                 "half_window": _half_window_samples(
@@ -1227,6 +1288,84 @@ class ProjectBaselineProvider:
             iterations = None
             termination = spec.method
 
+        if termination == "iteration_limit" and "stability_comparison_max_iter" in requested_parameters:
+            stability: dict[str, object] = {
+                "policy": "bounded_output_stability/v1",
+                "primary_max_iter": int(requested_parameters["max_iter"]),
+                "comparison_max_iter": int(requested_parameters["stability_comparison_max_iter"]),
+                "maximum_difference_noise_ratio_allowed": float(
+                    requested_parameters["stability_max_difference_noise_ratio"]
+                ),
+                "noise_estimator": "first_difference_mad_div_sqrt2/v1",
+                "noise_sigma": None,
+                "maximum_difference": None,
+                "maximum_difference_noise_ratio": None,
+                "primary_diagnostics_finite": _diagnostic_numbers_are_finite(provider_diagnostics),
+                "comparison_diagnostics_finite": None,
+                "passed": False,
+                "reason": "unavailable",
+            }
+            if cancel_check is not None:
+                cancel_check()
+            try:
+                comparison_parameters = dict(effective_parameters)
+                comparison_parameters["max_iter"] = int(
+                    requested_parameters["stability_comparison_max_iter"]
+                )
+                comparison_baseline, comparison_diagnostics = fitter.arpls(
+                    provider_y,
+                    **comparison_parameters,
+                )
+                if cancel_check is not None:
+                    cancel_check()
+                comparison_baseline = np.asarray(comparison_baseline, dtype=np.float64)
+                comparison_finite = (
+                    comparison_baseline.shape == provider_x.shape
+                    and np.all(np.isfinite(comparison_baseline))
+                    and _diagnostic_numbers_are_finite(comparison_diagnostics)
+                )
+                stability["comparison_diagnostics_finite"] = bool(comparison_finite)
+                comparison_negative_count = (
+                    int(np.count_nonzero(provider_y < comparison_baseline))
+                    if comparison_finite else None
+                )
+                stability["comparison_negative_residual_count"] = comparison_negative_count
+                noise_sigma = _positive_first_difference_noise(corrected)
+                stability["noise_sigma"] = noise_sigma
+                if not stability["primary_diagnostics_finite"]:
+                    stability["reason"] = "nonfinite_primary_diagnostics"
+                elif not comparison_finite:
+                    stability["reason"] = "nonfinite_comparison_output_or_diagnostics"
+                elif comparison_negative_count < 2:
+                    stability["reason"] = "comparison_insufficient_negative_residuals"
+                elif noise_sigma is None:
+                    stability["reason"] = "unsupported_or_nonpositive_noise"
+                else:
+                    comparison_original_grid = (
+                        np.interp(x_values, provider_x, comparison_baseline)
+                        if interpolate_baseline
+                        else comparison_baseline
+                    )
+                    maximum_difference = float(
+                        np.max(np.abs(baseline - comparison_original_grid))
+                    )
+                    ratio = float(maximum_difference / noise_sigma)
+                    if np.isfinite(maximum_difference) and np.isfinite(ratio):
+                        stability["maximum_difference"] = maximum_difference
+                        stability["maximum_difference_noise_ratio"] = ratio
+                        stability["passed"] = bool(
+                            ratio <= stability["maximum_difference_noise_ratio_allowed"]
+                        )
+                        stability["reason"] = (
+                            "stable" if stability["passed"] else "difference_exceeds_budget"
+                        )
+                    else:
+                        stability["reason"] = "nonfinite_baseline_difference"
+            except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                stability["reason"] = "comparison_provider_failure"
+                stability["comparison_error"] = f"{type(exc).__name__}: {exc}"
+            diagnostics["output_stability"] = stability
+
         return BaselineResult(
             x=x_values,
             baseline=baseline,
@@ -1281,13 +1420,18 @@ def remove_background_roi(
     *,
     cancel_check: CancelCheck | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """Subtract the requested baseline, rejecting ROIs too short for that method."""
     if cancel_check is not None:
         cancel_check()
     if x_roi.size == 0:
         return np.asarray([], dtype=float), np.asarray([], dtype=float)
 
     method = _resolve_background_method(background_method, use_als=use_als)
-    if method == "als" and y_roi.size > 3:
+    if method in {"als", "arpls"} and y_roi.size <= 3:
+        raise ValueError(f"{method} baseline requires at least four ROI points.")
+    if method == "poly" and y_roi.size <= 5:
+        raise ValueError("Polynomial baseline requires at least six ROI points.")
+    if method == "als":
         baseline = als_baseline(
             y_roi,
             lam=als_lambda,
@@ -1295,7 +1439,7 @@ def remove_background_roi(
             niter=als_niter,
             cancel_check=cancel_check,
         )
-    elif method == "arpls" and y_roi.size > 3:
+    elif method == "arpls":
         baseline = arpls_baseline(
             y_roi,
             lam=arpls_lambda,
@@ -1303,7 +1447,7 @@ def remove_background_roi(
             niter=arpls_niter,
             cancel_check=cancel_check,
         )
-    elif method == "poly" and y_roi.size > 5:
+    elif method == "poly":
         baseline = polynomial_baseline(x_roi, y_roi)
     else:
         baseline = linear_endpoint_baseline(x_roi, y_roi)
@@ -1836,12 +1980,15 @@ def polynomial_baseline(x: np.ndarray, y: np.ndarray, poly_degree: int = 3) -> n
         return linear_endpoint_baseline(x, y)
     mask = np.abs(residuals) < 2 * std_residual
 
+    # Translate before Polynomial.fit scales the domain; otherwise its affine
+    # mapping can lose low-order bits when the coordinate offset is large.
+    shifted_x = x - x[0]
     if np.sum(mask) > poly_degree + 1:
-        coef = np.polyfit(x[mask], y[mask], poly_degree)
+        polynomial = np.polynomial.Polynomial.fit(shifted_x[mask], y[mask], poly_degree)
     else:
-        coef = np.polyfit(x, y, poly_degree)
+        polynomial = np.polynomial.Polynomial.fit(shifted_x, y, poly_degree)
 
-    return np.asarray(np.polyval(coef, x), dtype=float)
+    return np.asarray(polynomial(shifted_x), dtype=float)
 
 
 def clip_roi_to_data(x: np.ndarray, roi: Tuple[float, float]) -> Tuple[float, float]:

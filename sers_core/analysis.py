@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import warnings
 from dataclasses import replace
 from typing import Any, Iterable, Optional, Tuple
 
@@ -709,7 +708,7 @@ def _center_trend_diagnostic(
         "intercept": float(coefficients[0]), "slope": float(coefficients[1]),
         "predicted": predicted, "residuals": residuals,
         "rmse": float(np.sqrt(np.mean(residuals ** 2))),
-        "r2": 1.0 - float(residuals @ residuals) / denominator if denominator > 0.0 else None,
+        "r2": 1.0 - float(residuals @ residuals) / denominator if denominator > 0.0 else np.nan,
         "trend_q_per_dof": q_per_dof, "method": method,
     }
 
@@ -720,14 +719,17 @@ def _linear_fit_with_scores(
     weights: Optional[np.ndarray] = None,
     sigma_clip: float = 3.0,
 ) -> dict[str, float]:
+    scores = {
+        "slope": np.nan,
+        "intercept": np.nan,
+        "r2": np.nan,
+        "rmse": np.nan,
+        "outlier_count": 0,
+        "rank": 0,
+    }
     if x.size < 2 or np.unique(x).size < 2:
-        return {
-            "slope": np.nan,
-            "intercept": np.nan,
-            "r2": np.nan,
-            "rmse": np.nan,
-            "outlier_count": 0,
-        }
+        scores["rank"] = int(x.size > 0)
+        return scores
 
     # Initial fit (weighted if weights provided)
     if weights is not None and np.any(weights > 0):
@@ -738,48 +740,50 @@ def _linear_fit_with_scores(
             w = w / w_max
     else:
         w = np.ones_like(x, dtype=float)
+    effective_levels = np.unique(x[w > 0]).size
+    if effective_levels < 2:
+        scores["rank"] = int(effective_levels)
+        return scores
 
     # Iterative sigma-clipping (max 3 iterations)
-    # Suppress RankWarning: polyfit result is still valid; quality checked via R².
     mask = np.ones(x.size, dtype=bool)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", np.exceptions.RankWarning)
-        for _ in range(3):
-            if np.sum(mask) < 2:
-                break
-            coeff = np.polyfit(x[mask], y[mask], 1, w=w[mask])
-            y_pred = np.polyval(coeff, x)
-            residual = y - y_pred
-            w_mask = w[mask]
-            if np.any(w_mask != 1.0) and np.sum(w_mask) > 0:
-                std = float(np.sqrt(np.average((residual[mask]) ** 2, weights=w_mask)))
-            else:
-                std = np.std(residual[mask])
-            if std <= 0:
-                break
-            new_mask = np.abs(residual) <= sigma_clip * std
-            if np.array_equal(mask, new_mask):
-                break
-            if np.sum(new_mask) < 2 or np.unique(x[new_mask]).size < 2:
-                break
-            mask = new_mask
+    for _ in range(3):
+        coeff, _, rank, _, _ = np.polyfit(x[mask], y[mask], 1, w=w[mask], full=True)
+        scores["rank"] = int(rank)
+        if rank < 2:
+            return scores
+        y_pred = np.polyval(coeff, x)
+        residual = y - y_pred
+        w_mask = w[mask]
+        if np.any(w_mask != 1.0) and np.sum(w_mask) > 0:
+            std = float(np.sqrt(np.average((residual[mask]) ** 2, weights=w_mask)))
+        else:
+            std = np.std(residual[mask])
+        if std <= 0:
+            break
+        new_mask = np.abs(residual) <= sigma_clip * std
+        if np.array_equal(mask, new_mask):
+            break
+        if np.sum(new_mask) < 2 or np.unique(x[new_mask & (w > 0)]).size < 2:
+            break
+        mask = new_mask
 
-        # Final fit on inliers
-        if np.sum(mask) < 2 or np.unique(x[mask]).size < 2:
-            mask = np.ones(x.size, dtype=bool)
-        coeff = np.polyfit(x[mask], y[mask], 1, w=w[mask])
+    # Final fit on inliers; a numerical rank failure is not a measured trend.
+    coeff, _, rank, _, _ = np.polyfit(x[mask], y[mask], 1, w=w[mask], full=True)
+    scores["rank"] = int(rank)
+    scores["outlier_count"] = int(np.sum(~mask))
+    if rank < 2:
+        return scores
     y_pred = np.polyval(coeff, x[mask])
     residual = y[mask] - y_pred
-    rmse = float(np.sqrt(np.mean(residual**2)))
     denom = float(np.sum((y[mask] - np.mean(y[mask])) ** 2))
-    r2 = 1.0 - float(np.sum(residual**2) / denom) if denom > 0 else 1.0
-    return {
-        "slope": float(coeff[0]),
-        "intercept": float(coeff[1]),
-        "r2": r2,
-        "rmse": rmse,
-        "outlier_count": int(np.sum(~mask)),
-    }
+    scores.update(
+        slope=float(coeff[0]),
+        intercept=float(coeff[1]),
+        r2=1.0 - float(np.sum(residual**2) / denom) if denom > 0 else np.nan,
+        rmse=float(np.sqrt(np.mean(residual**2))),
+    )
+    return scores
 
 
 def build_group_maps(records: list[SpectralRecord], group_kinds: Tuple[str, ...]) -> dict[str, dict[str, list[str]]]:

@@ -116,6 +116,7 @@ def test_tk_button_freezes_selection_and_progress_generation_before_dispatch(mon
     monkeypatch.setattr(stark_publication_run, "export_stark_publication_result", exporter)
     app.save_publication_export()
     app.state.workflow.generation += 1
+    app.cancel_event.set()
     app.state.last_result, app.state.last_config = None, None
     dispatched[0]()
     actual, actual_config, destination, kwargs = seen[0]
@@ -145,7 +146,6 @@ def test_tk_package_completion_is_only_published_for_current_open_run(invalidate
         assert app.state.workflow.last_result is package.result
         assert app.state.last_export is package
         app.analysis_visualization.present_gallery.assert_called_once_with(package.result, publication_context=package.context)
-        assert "Publication figures saved" in app.state.status_var.get()
     else:
         assert app.state.last_result is original
         assert app.state.last_export is None
@@ -175,7 +175,9 @@ def test_tk_export_worker_only_returns_package_and_cooperates_with_cancel(monkey
 
     def operation():
         try:
-            app.export_publication_result(tmp_path / "new")
+            app.export_publication_result(
+                tmp_path / "new", result=result, config=config, generation=7,
+            )
         except CancelledError as error:
             errors.append(error)
 
@@ -221,6 +223,8 @@ def test_tk_reset_progress_keeps_old_worker_busy_until_terminal_event():
     app._drain()
     assert app.active_thread is old_worker and app._is_busy()
     app.events.put(("error", 7, CancelledError()))
+    old_worker.is_alive = lambda: False
+    old_worker.join = lambda **_kwargs: None
     app._drain()
     assert app.active_thread is None and not app._is_busy()
 

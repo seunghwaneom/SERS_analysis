@@ -21,7 +21,9 @@ from .nir_publication_effect_types import (
     QuantityEffect,
     QuantityName,
     ScanContrast,
+    ScanId,
     SpotContrast,
+    SpotId,
 )
 
 _QUANTITIES: Final[tuple[QuantityName, ...]] = (

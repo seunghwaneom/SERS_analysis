@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 from time import perf_counter
 from typing import TYPE_CHECKING, Callable, TypedDict
 
@@ -592,14 +593,33 @@ def _suggest_staged_regions(
 ) -> tuple[SelectedRegion, ...]:
     if profile.region_search.selection_policy != "automatic":
         return ()
+    domain_low = max(
+        profile.region_search.search_range_cm1[0], candidates.search_range_cm1[0],
+    )
+    domain_high = min(
+        profile.region_search.search_range_cm1[1], candidates.search_range_cm1[1],
+    )
+    if domain_low >= domain_high:
+        return ()
     ordered = tuple(
         sorted(
-            candidates.candidates,
+            (
+                candidate for candidate in candidates.candidates
+                if domain_low <= candidate.center_cm1 <= domain_high
+            ),
             key=lambda item: (item.center_cm1, item.candidate_id),
         )
     )
     if not ordered:
-        bounds = profile.region_search.fallback_region_cm1
+        if (
+            candidates.candidates
+            or profile.region_search.candidate_filter_cm1 is not None
+        ):
+            return ()
+        fallback_low, fallback_high = profile.region_search.fallback_region_cm1
+        bounds = (max(domain_low, fallback_low), min(domain_high, fallback_high))
+        if bounds[0] >= bounds[1]:
+            return ()
         payload = {
             "profile_id": profile.profile_id,
             "bounds_cm1": bounds,
@@ -618,21 +638,21 @@ def _suggest_staged_regions(
                 ),
             ),
         )
-    windows = sorted(
-        (
-            (*candidate_region_bounds(profile, (candidate,), candidates.search_range_cm1), candidate)
-            for candidate in ordered
-        ),
-        key=lambda item: (item[0], item[1], item[2].candidate_id),
-    )
+    windows: list[tuple[float, float, PeakCandidate]] = []
+    for candidate in ordered:
+        low, high = candidate_region_bounds(
+            profile, (candidate,), candidates.search_range_cm1,
+        )
+        windows.append((max(domain_low, low), min(domain_high, high), candidate))
+    windows.sort(key=lambda item: (item[0], item[1], item[2].candidate_id))
     merged: list[tuple[float, float, list[PeakCandidate]]] = []
     for low, high, candidate in windows:
         if merged and low <= merged[-1][1]:
             previous_low, previous_high, previous_candidates = merged[-1]
             previous_candidates.append(candidate)
             merged[-1] = (
-                min(previous_low, low),
-                max(previous_high, high),
+                max(domain_low, min(previous_low, low)),
+                min(domain_high, max(previous_high, high)),
                 previous_candidates,
             )
         else:
@@ -660,12 +680,12 @@ def _suggest_staged_regions(
         for _ in range(profile.region_search.optimization_iterations):
             if observed_left < low:
                 low = max(
-                    candidates.search_range_cm1[0],
+                    domain_low,
                     low - profile.region_search.step_cm1,
                 )
             if observed_right > high:
                 high = min(
-                    candidates.search_range_cm1[1],
+                    domain_high,
                     high + profile.region_search.step_cm1,
                 )
         candidate_ids = tuple(item.candidate_id for item in members)
@@ -685,6 +705,33 @@ def _suggest_staged_regions(
             )
         )
     return tuple(suggestions)
+
+
+def _staged_region_empty_reason(
+    profile: AcquisitionProfile,
+    candidates: CandidateSet,
+) -> str | None:
+    if profile.region_search.selection_policy != "automatic":
+        return None
+    domain_low = max(
+        profile.region_search.search_range_cm1[0], candidates.search_range_cm1[0],
+    )
+    domain_high = min(
+        profile.region_search.search_range_cm1[1], candidates.search_range_cm1[1],
+    )
+    if domain_low >= domain_high:
+        return "empty_native_request_intersection"
+    if candidates.candidates or profile.region_search.candidate_filter_cm1 is not None:
+        if not any(
+            domain_low <= candidate.center_cm1 <= domain_high
+            for candidate in candidates.candidates
+        ):
+            return "no_candidate_in_intersection"
+    else:
+        fallback_low, fallback_high = profile.region_search.fallback_region_cm1
+        if max(domain_low, fallback_low) >= min(domain_high, fallback_high):
+            return "no_usable_fallback"
+    return None
 
 
 def _readonly_staged_array(values: np.ndarray, dtype) -> np.ndarray:
@@ -1115,14 +1162,6 @@ def _run_staged_final_fits(
             fit_tolerance=1e-12,
             random_seed=config.random_seed,
         )
-        selected_assessment = next(
-            (
-                assessment
-                for assessment in recommendation.assessments
-                if assessment.choice == decision.choice
-            ),
-            None,
-        )
         if recommendation.assessment_input_sha256 is not None:
             if not _assessment_bundle_matches_current_inputs(
                 plan, region_inputs, working_records, config
@@ -1295,6 +1334,11 @@ def _assessment_bundle_matches_current_inputs(
                 ),
             )
         except (KeyError, TypeError, ValueError):
+            logging.getLogger(__name__).warning(
+                "Cannot verify assessment provenance for region %s; reassessment is required.",
+                region.region_id,
+                exc_info=True,
+            )
             return False
         if assessment_digest != current_digest:
             return False
@@ -1353,6 +1397,16 @@ def _staged_draft_result(
         ),
         "plan_content_sha256": draft.content_sha256,
     }
+    if (
+        draft.lifecycle == "discovered"
+        and draft.candidates is not None
+        and not draft.suggested_regions
+    ):
+        empty_reason = _staged_region_empty_reason(
+            draft.acquisition_profile, draft.candidates,
+        )
+        if empty_reason is not None:
+            diagnostics["region_suggestion_empty_reason"] = empty_reason
     if discovery_plot_evidence:
         diagnostics["discovery_plot_evidence"] = discovery_plot_evidence
     if assessment_policy is not None:
@@ -1750,7 +1804,13 @@ def _attach_voltage_independent_fallback(
                 selected_regions=draft.selected_regions,
                 preprocessing_provenance=draft.preprocessing_provenance,
             )
-            return _staged_draft_result(raw_records, reassessment, working_records=working)
+            stale_result = _staged_draft_result(
+                raw_records, reassessment, working_records=working,
+            )
+            return replace(stale_result, diagnostics={
+                **stale_result.diagnostics,
+                "assessment_invalidation_reason": "assessment_input_mismatch",
+            })
     completed = 0
     total = len(regions) * len(raw_records)
     fallbacks = []
@@ -2261,11 +2321,15 @@ def _run_analysis_on_records(
             selected_regions=active.selected_regions,
             preprocessing_provenance=active.preprocessing_provenance,
         )
-        return _staged_draft_result(
+        stale_result = _staged_draft_result(
             records,
             reassessment_draft,
             working_records=working,
         )
+        return replace(stale_result, diagnostics={
+            **stale_result.diagnostics,
+            "assessment_invalidation_reason": "assessment_input_mismatch",
+        })
 
     started = perf_counter()
     result = _run_staged_final_fits(
