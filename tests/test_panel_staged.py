@@ -47,11 +47,38 @@ def write_cohort(root, *, voltages=(-0.4, 0.0, 0.4)):
 # -- stage 1: the submitted snapshot is what runs ----------------------
 
 
-def test_discovery_is_gated_until_the_form_is_submitted(session):
+def load_cohort(session, section, root):
+    """Submit the intake form and wait for the admission ledger to publish."""
+    section.form.widgets["source"].value = str(root)
+    section.form._submit()
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+    session.refresh(force=True)
+
+
+def test_discovery_is_gated_until_a_cohort_is_applied(session, tmp_path):
+    """Loading lists the ledger; discovery waits for an explicit cohort."""
+    write_cohort(tmp_path)
     section = SourceSection(session)
     assert section.discover_button.disabled is True
-    section.form._submit()
+    load_cohort(session, section, tmp_path)
+    assert session.workflow.native_admission is not None
+    assert len(section.ledger.value) == 3
+    assert section.discover_button.disabled is True
+    assert section.cohort_button.disabled is False
+    section._on_cohort(None)
+    assert session.workflow.native_cohort_id
     assert section.discover_button.disabled is False
+
+
+def test_submitting_loads_the_ledger_but_never_discovers(session, tmp_path):
+    """Workspace B relies on intake stopping short of candidate discovery."""
+    write_cohort(tmp_path)
+    section = SourceSection(session)
+    load_cohort(session, section, tmp_path)
+    assert session.workflow.native_admission is not None
+    assert session.workflow.draft is None or session.workflow.draft.candidates is None
 
 
 def test_discovery_uses_the_submitted_values_not_the_live_widgets(session, tmp_path):
@@ -70,20 +97,13 @@ def test_discovery_uses_the_submitted_values_not_the_live_widgets(session, tmp_p
     assert section.form.value["low"] == 2200.0
 
 
-def test_a_failing_discovery_surfaces_its_reason_after_a_poll(session, tmp_path):
-    """Discovery runs on the worker, so its refusal arrives through poll."""
+def test_a_failing_load_surfaces_its_reason_after_a_poll(session, tmp_path):
+    """Loading runs on the worker, so its refusal arrives through poll."""
     from sers_panel.app import ConsoleShell
 
     shell = ConsoleShell(session)
     section = SourceSection(session)
-    section.form.widgets["source"].value = str(tmp_path / "missing")
-    section.form._submit()
-    section._on_discover(None)
-
-    worker = session.workflow._worker
-    if worker is not None:
-        worker.join(timeout=20)
-    session.refresh(force=True)
+    load_cohort(session, section, tmp_path / "missing")
 
     assert session.workflow.error, "a rejected source must leave a readable reason"
     assert shell.error.visible is True
@@ -203,8 +223,7 @@ def test_every_stage_is_gated_while_busy(session, tmp_path):
     models = ModelSection(session)
     results = ResultSection(session)
 
-    source.form.widgets["source"].value = str(tmp_path)
-    source.form._submit()
+    load_cohort(session, source, tmp_path)
     candidates._rows = _rows("a")
     candidates.tracker.remember(candidates._rows, [0])
 
@@ -218,7 +237,8 @@ def test_every_stage_is_gated_while_busy(session, tmp_path):
     assert entered.wait(5)
     session.refresh(force=True)
 
-    for button in (source.discover_button, candidates.select_button,
+    for button in (source.discover_button, source.cohort_button,
+                   candidates.select_button,
                    candidates.padded_button, models.assess_button,
                    models.accept_button, results.final_button,
                    results.export_button, results.publication_button):
@@ -261,7 +281,7 @@ def test_stage_labels_match_the_surface_being_replaced(session):
         app.sections["results"].final_button.label,
     }
     assert labels == {
-        "1 · 자료 불러오기 / 후보 탐색",
+        "1 · 선택 코호트에서 후보 탐색",
         "2 · 선택 후보로 영역 지정",
         "3 · 모델 적격성 평가",
         "4 · 최종 분석 실행",

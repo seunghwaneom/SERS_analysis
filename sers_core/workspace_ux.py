@@ -737,13 +737,17 @@ def spot_rows(records: Iterable[Any], spot_record_id) -> tuple[dict[str, Any], .
     """SPOT rows inside one cohort; identity only, never a combination."""
     counts: dict[str, int] = {}
     voltages: dict[str, set[str]] = {}
+    labels: dict[str, str] = {}
     for record in records:
         key = spot_record_id(record)
         counts[key] = counts.get(key, 0) + 1
         voltages.setdefault(key, set()).add(_voltage_label(record))
+        # Label by the SPOT folder as written on disk: the qualified id's
+        # trailing letter alone cannot tell "SPOT A1" from "SPOT A2".
+        labels.setdefault(key, Path(record.filepath).parent.name)
     return tuple({
         "spot_id": key,
-        "SPOT": key.rsplit("::", 1)[-1],
+        "SPOT": labels[key],
         "원 스펙트럼 수": counts[key],
         "전위 수": len(voltages[key]),
     } for key in sorted(counts))

@@ -157,6 +157,103 @@ class ConsoleShell:
         )
 
 
+WORKSPACES = {
+    "A · 피크 분석": "A",
+    "B · SPOT 요약": "B",
+    "C · 관측 전위 응답": "C",
+}
+
+_STEPS = {
+    "A": ("자료·실험 집단 선택", "후보·영역 지정", "모델 검토·확정",
+          "최종 분석 실행", "결과 검토·저장"),
+    "B": ("자료·실험 집단 선택", "SPOT 선택·평균 만들기·저장"),
+    "C": ("자료·실험 집단 선택", "원자료·후보 검토",
+          "역할·모델 확인·현재 검토본 승인", "observed-profile 분석 실행",
+          "결과 검토·저장"),
+}
+
+
+def workspace_phase(workflow: Any, workspace: str) -> int:
+    """The 1-based step the analyst is at, derived from published state only."""
+    if workspace == "A":
+        draft, result = workflow.draft, workflow.result
+        if result is not None and result.plan is not None and result.draft is None:
+            return 5
+        if draft is not None and draft.selected_regions:
+            return 4 if len(draft.partial_decisions) == len(draft.selected_regions) else 3
+        if draft is not None and draft.candidates is not None:
+            return 2
+        return 1
+    if workspace == "B":
+        return 2 if workflow.records else 1
+    if workflow.potential_result is not None:
+        return 5
+    if workflow.potential_approved:
+        return 4
+    if workflow.potential_review is not None:
+        return 3
+    if workflow.potential_records:
+        return 2
+    return 1
+
+
+class WorkspaceNav:
+    """A/B/C selection and the stage callout.
+
+    Presentation only: the selected workspace never enters a workflow call, a
+    hash or a form snapshot, so switching preserves entered forms, results and
+    approval. It toggles visibility of columns that were built once.
+    """
+
+    def __init__(self, state: SessionState, columns: dict[str, pn.Column]) -> None:
+        from sers_core.spot_combination import spot_record_id
+
+        self.state = state
+        self.columns = columns
+        self._spot_record_id = spot_record_id
+        css = [theme.component_css()]
+        self.selector = pn.widgets.RadioButtonGroup(
+            label="작업 공간", options=WORKSPACES, value="A", color="default",
+            stylesheets=css,
+        )
+        self.selector.param.watch(lambda _e: self.render(), "value")
+        self.phase = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.state.subscribe(self.render)
+        self.render()
+
+    @property
+    def workspace(self) -> str:
+        return str(self.selector.value)
+
+    def render(self) -> None:
+        workflow = self.state.workflow
+        workspace = self.workspace
+        for name, column in self.columns.items():
+            column.visible = name in _VISIBLE[workspace]
+        records = workflow.potential_records if workspace == "C" else workflow.records
+        spots = len({self._spot_record_id(record) for record in records})
+        phase = workspace_phase(workflow, workspace)
+        steps = _STEPS[workspace]
+        self.phase.object = (
+            f'<p class="sers-evidence">현재 단계: {phase} · {steps[phase - 1]} | '
+            f"선택 기록 {len(records)}개 · SPOT 경로 {spots}개 (독립 전극 수가 아님). "
+            "작업 공간 전환은 표시 동작이며 입력·결과·승인을 바꾸지 않습니다.</p>"
+        )
+
+    def layout(self) -> pn.Column:
+        css = [theme.component_css()]
+        return pn.Column(self.selector, self.phase, sizing_mode="stretch_width",
+                         stylesheets=css)
+
+
+#: Which built columns each workspace shows. Intake is shared by A and B.
+_VISIBLE = {
+    "A": {"intake", "staged"},
+    "B": {"intake", "summary"},
+    "C": {"potential"},
+}
+
+
 def build_app(state: SessionState | None = None) -> pn.Column:
     """Build the console. Pass a state to drive it from a test."""
     from .sections.candidates import CandidateSection
@@ -164,6 +261,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     from .sections.potential import PotentialResponseSection
     from .sections.results import ResultSection
     from .sections.source import SourceSection
+    from .sections.summary import SummarySection
 
     pn.config.raw_css = [*pn.config.raw_css, theme.root_css()]
     session = state if state is not None else SessionState()
@@ -176,17 +274,37 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         "candidates": CandidateSection(session),
         "models": ModelSection(session),
         "results": ResultSection(session),
+        # Descriptive only: shares intake and cohort with A, never a fit.
+        "summary": SummarySection(session),
         # Opt-in and last: it shares only the worker lifecycle with the staged
         # path, never its records, review, result or exporter.
         "potential": PotentialResponseSection(session),
     }
+    css = [theme.component_css()]
+    columns = {
+        "intake": pn.Column(sections["source"].layout(), sizing_mode="stretch_width",
+                            stylesheets=css),
+        "staged": pn.Column(
+            sections["source"].discovery_layout(),
+            sections["candidates"].layout(),
+            sections["models"].layout(),
+            sections["results"].layout(),
+            sizing_mode="stretch_width", stylesheets=css,
+        ),
+        "summary": pn.Column(sections["summary"].layout(), sizing_mode="stretch_width",
+                             stylesheets=css),
+        "potential": pn.Column(sections["potential"].layout(),
+                               sizing_mode="stretch_width", stylesheets=css),
+    }
+    nav = WorkspaceNav(session, columns)
 
     layout = shell.layout()
     body = pn.Column(
-        *(section.layout() for section in sections.values()),
+        nav.layout(),
+        *columns.values(),
         styles={"padding": theme.SPACE["space-4"]},
         sizing_mode="stretch_width",
-        stylesheets=[theme.component_css()],
+        stylesheets=css,
     )
     layout.append(body)
     layout.min_width = theme.MIN_VIEWPORT[0]
@@ -195,6 +313,8 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.shell = shell  # type: ignore[attr-defined]
     layout.session = session  # type: ignore[attr-defined]
     layout.sections = sections  # type: ignore[attr-defined]
+    layout.nav = nav  # type: ignore[attr-defined]
+    layout.columns = columns  # type: ignore[attr-defined]
     return layout
 
 

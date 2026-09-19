@@ -1,0 +1,262 @@
+"""Workspaces A/B/C on the Panel console, driven without a browser.
+
+The contracts here are the ones the researcher workflow depends on: a
+workspace switch is display only, intake stops at the admission ledger until
+a cohort is chosen explicitly, and the SPOT mean is a description of the
+selected cohort that never becomes a fitting input.
+"""
+from __future__ import annotations
+
+from threading import Event
+
+import numpy as np
+import pytest
+
+from sers_core.session_workflow import SessionWorkflow
+from sers_panel.app import build_app, workspace_phase
+from sers_panel.sections.source import SourceSection
+from sers_panel.sections.summary import SummarySection
+from sers_panel.state import SessionState
+
+
+@pytest.fixture
+def session():
+    state = SessionState(SessionWorkflow())
+    yield state
+    state.workflow.close()
+
+
+def write_spot(root, spot, *, voltages=(-0.4, 0.0, 0.4)):
+    folder = root / spot
+    folder.mkdir(parents=True, exist_ok=True)
+    grid = np.linspace(2150.0, 2330.0, 180)
+    for voltage in voltages:
+        peak = 900.0 * np.exp(-0.5 * ((grid - (2240.0 + 4.0 * voltage)) / 7.0) ** 2)
+        body = "\n".join(f"{x:.3f}\t{y:.3f}" for x, y in zip(grid, peak + 120.0))
+        name = f"sample {voltage:+.2f}V".replace(".", "_") + ".asc"
+        (folder / name).write_text(
+            "Date and Time:   Mon Jan 06 10:00:00 2026\n"
+            "Exposure Time: 5\nAccumulations: 3\n" + body + "\n",
+            encoding="utf-8",
+        )
+    return folder
+
+
+def load_and_apply(session, section, root):
+    section.form.widgets["source"].value = str(root)
+    section.form._submit()
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+    session.refresh(force=True)
+    section._on_cohort(None)
+    session.refresh(force=True)
+
+
+# -- navigation is presentation only -----------------------------------
+
+
+def test_workspace_switch_toggles_columns_without_touching_the_workflow(session):
+    app = build_app(session)
+    revision = session.workflow.revision
+    assert app.columns["intake"].visible and app.columns["staged"].visible
+    assert not app.columns["summary"].visible and not app.columns["potential"].visible
+
+    app.nav.selector.value = "B"
+    assert app.columns["intake"].visible and app.columns["summary"].visible
+    assert not app.columns["staged"].visible
+
+    app.nav.selector.value = "C"
+    assert app.columns["potential"].visible
+    assert not app.columns["intake"].visible
+    assert session.workflow.revision == revision
+
+
+def test_switching_workspaces_keeps_submitted_forms(session, tmp_path):
+    app = build_app(session)
+    source = app.sections["source"]
+    source.form.widgets["low"].value = 2210.0
+    source.form._submit()
+    app.nav.selector.value = "C"
+    app.nav.selector.value = "A"
+    assert source.form.value["low"] == 2210.0
+
+
+def test_the_phase_callout_follows_published_state(session, tmp_path):
+    app = build_app(session)
+    assert workspace_phase(session.workflow, "A") == 1
+    assert workspace_phase(session.workflow, "B") == 1
+    assert workspace_phase(session.workflow, "C") == 1
+    write_spot(tmp_path, "SPOT A1")
+    load_and_apply(session, app.sections["source"], tmp_path)
+    assert workspace_phase(session.workflow, "B") == 2
+    assert workspace_phase(session.workflow, "A") == 1
+    app.nav.selector.value = "B"
+    assert "현재 단계: 2" in app.nav.phase.object
+
+
+# -- intake: explicit cohort, no silent pooling -------------------------
+
+
+def test_mixed_cohorts_require_an_explicit_choice(session, tmp_path):
+    first = write_spot(tmp_path / "exp-1", "SPOT A1")
+    second = write_spot(tmp_path / "exp-2", "SPOT A1")
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    session.refresh(force=True)
+    assert len(section.cohort_select.options) == 2
+    assert section.cohort_select.value is None
+    assert 'role="alert"' in section.cohort_notice.object
+    assert section.cohort_button.disabled is True
+    assert not session.workflow.records
+
+    chosen = next(iter(section.cohort_select.options.values()))
+    section.cohort_select.value = chosen
+    section._on_cohort(None)
+    assert session.workflow.native_cohort_id == chosen
+    assert len(session.workflow.records) == 3
+    assert section.cohort_notice.object == ""
+    # The sibling experiment stays listed in the ledger; it was never pooled.
+    assert len(section.ledger.value) == 6
+    assert {first.parent.name, second.parent.name} <= {
+        row["cohort"].rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+        for row in section.ledger.value.to_dict("records")
+    }
+
+
+def test_the_ledger_lists_excluded_files_with_their_reason(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    (tmp_path / "SPOT A1" / "broken.asc").write_text("not a spectrum\n", encoding="utf-8")
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    session.refresh(force=True)
+    ledger = section.ledger.value
+    excluded = ledger[ledger["status"] == "excluded"]
+    assert list(excluded["file"]) == ["broken.asc"]
+    assert excluded["reason"].iloc[0]
+    assert "excluded 1" in section.intake_evidence.object
+    assert 'role="alert"' in section.warnings.object
+
+
+def test_browser_mode_uses_the_picked_path_not_the_typed_one(session, tmp_path):
+    section = SourceSection(session)
+    values = {
+        "source_mode": "browser", "source": str(tmp_path / "typed"),
+        "browse": [str(tmp_path / "picked")],
+    }
+    selection = SourceSection.selection_of(values)
+    assert selection["path"] == str(tmp_path / "picked")
+    assert selection["error"] is None
+    two = SourceSection.selection_of({**values, "browse": ["a", "b"]})
+    assert two["error"] and two["path"] == ""
+
+
+def test_pending_edits_are_shown_as_not_yet_applied(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    section = SourceSection(session)
+    load_and_apply(session, section, tmp_path)
+    assert "적용됨" in section.intake_state.object
+    section.form.widgets["source"].value = str(tmp_path / "elsewhere")
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    # The worker refused the missing path, so the applied source is unchanged
+    # and the submitted one is reported as pending rather than applied.
+    session.refresh(force=True)
+    assert "적용 대기" in section.intake_state.object
+
+
+# -- workspace B: descriptive only ----------------------------------------
+
+
+def test_the_spot_mean_needs_a_cohort_and_a_checked_spot(session, tmp_path):
+    section = SummarySection(session)
+    assert section.build_button.disabled is True
+    write_spot(tmp_path, "SPOT A1")
+    write_spot(tmp_path, "SPOT A2")
+    load_and_apply(session, SourceSection(session), tmp_path)
+    assert [row["SPOT"] for row in section._rows] == ["SPOT A1", "SPOT A2"]
+    assert section.table.selection == [0, 1]
+    assert section.build_button.disabled is False
+    section.table.selection = []
+    assert section.build_button.disabled is True
+
+
+def test_building_the_mean_never_fits_and_offers_the_archive(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    write_spot(tmp_path, "SPOT A2")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    assert section.download.disabled is True
+    section._on_build(None)
+    assert session.notice == ""
+    assert "포함 SPOT 2" in section.evidence.object
+    assert section.download.disabled is False
+    assert section._archive().getvalue()[:2] == b"PK"
+    assert session.workflow.result is None
+    assert session.workflow.draft is None or session.workflow.draft.candidates is None
+
+
+def test_a_single_spot_reports_sd_as_unavailable(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    section._on_build(None)
+    assert "unavailable" in section.evidence.object
+    assert 'role="alert"' in section.evidence.object
+
+
+def test_unchecking_a_spot_excludes_it_by_identity(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    write_spot(tmp_path, "SPOT A2")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    section.table.selection = [1]
+    assert section.selected_ids() == (section._rows[1]["spot_id"],)
+    section._on_build(None)
+    assert "포함 SPOT 1 · 제외 SPOT 1" in section.evidence.object
+
+
+def test_the_built_mean_is_dropped_when_the_records_change(session, tmp_path):
+    write_spot(tmp_path / "one", "SPOT A1")
+    write_spot(tmp_path / "two", "SPOT A1")
+    section = SummarySection(session)
+    source = SourceSection(session)
+    load_and_apply(session, source, tmp_path / "one")
+    section._on_build(None)
+    assert section.download.disabled is False
+    load_and_apply(session, source, tmp_path / "two")
+    assert section.download.disabled is True
+    assert section._summary is None
+
+
+def test_the_mean_is_gated_while_busy(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    entered, release = Event(), Event()
+
+    def operation():
+        entered.set()
+        assert release.wait(5)
+
+    session.workflow.start(operation, "Working")
+    assert entered.wait(5)
+    session.refresh(force=True)
+    assert section.build_button.disabled is True
+    release.set()
+    session.workflow._worker.join(5)
+    session.refresh()
+    assert section.build_button.disabled is False
+
+
+# -- assembly ----------------------------------------------------------
+
+
+def test_the_summary_sits_between_the_staged_path_and_the_optional_one(session):
+    app = build_app(session)
+    assert list(app.sections) == ["source", "candidates", "models", "results",
+                                  "summary", "potential"]
