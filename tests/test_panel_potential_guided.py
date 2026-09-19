@@ -1,0 +1,234 @@
+"""The guided workspace C, driven end to end without a browser.
+
+Raw records are loaded and one experiment chosen before any review; the
+review produces a hash and candidates but no fit; roles are applied against
+that review through the lossless adapter; approval binds the current
+review and settings; only then may the run start. Each step is asserted on
+the real SessionWorkflow so a gate that drifts from the core fails here.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from sers_core.session_workflow import SessionWorkflow
+from sers_panel.sections.potential import PotentialResponseSection
+from sers_panel.state import SessionState
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "reports" / "marimo-ux-20260917" / "synthetic"
+C_SOURCE = FIXTURE / "C_observed_potential_response"
+C_SETTINGS = FIXTURE / "C_potential_settings.json"
+
+pytestmark = pytest.mark.skipif(
+    not C_SOURCE.is_dir() or not C_SETTINGS.is_file(),
+    reason="synthetic C fixture from the 2026-09-17 acceptance is not present",
+)
+
+
+@pytest.fixture
+def session():
+    state = SessionState(SessionWorkflow())
+    yield state
+    state.workflow.close()
+
+
+@pytest.fixture
+def section(session):
+    return PotentialResponseSection(session)
+
+
+def wait(session):
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=120)
+    session.refresh(force=True)
+
+
+def reviewed(session, section, tmp_path):
+    """Source applied, records loaded, experiment chosen, raw review done."""
+    source = tmp_path / "C"
+    shutil.copytree(C_SOURCE, source)
+    section.form.widgets["source"].value = str(source)
+    section.form._submit()
+    assert session.workflow.potential_source
+    assert section.load_button.disabled is False
+    section.load_button.clicks += 1
+    wait(session)
+    assert session.workflow.potential_experiments
+    assert section.experiment_select.value, "a single experiment is preselected"
+    section._on_experiment(None)
+    assert session.workflow.potential_experiment_id
+    assert len(session.workflow.potential_records) == 5
+    assert section.review_button.disabled is False
+    section.review_button.clicks += 1
+    wait(session)
+    assert session.workflow.potential_review is not None
+    assert session.workflow.potential_result is None
+    return json.loads(C_SETTINGS.read_text(encoding="utf-8"))
+
+
+def fill_roles(section, settings_payload):
+    """Enter the acceptance bands through the ordinary role rows, no JSON."""
+    by_role = {band["role"]: band for band in settings_payload["bands"]}
+    available = set(section._candidate_bounds)
+    for role, band in by_role.items():
+        row = section.roles[role]
+        row.use.value = True
+        row.confirmed_by.value = band["confirmed_by"]
+        row.low.value, row.high.value = band["bounds_cm1"]
+        if band["origin"] == "manual":
+            row.origin.value = "manual"
+            row.manual_candidate.value = band["candidate_id"]
+            row.rationale.value = band["rationale"]
+        else:
+            assert band["candidate_id"] in available, role
+            row.candidate.value = band["candidate_id"]
+    controls = section.settings_controls
+    controls["models"].value = list(settings_payload["models"])
+    for key in ("starts", "max_nfev", "seed", "noise_max_iterations"):
+        controls[key].value = int(settings_payload[key])
+    controls["noise_model"].value = settings_payload["noise_model"]
+    controls["noise_tolerance"].value = float(settings_payload["noise_tolerance"])
+
+
+# -- order of operations -----------------------------------------------
+
+
+def test_review_needs_loaded_records_and_a_chosen_experiment(session, section, tmp_path):
+    source = tmp_path / "C"
+    shutil.copytree(C_SOURCE, source)
+    assert section.load_button.disabled is True
+    section.form.widgets["source"].value = str(source)
+    section.form._submit()
+    assert section.load_button.disabled is False
+    assert section.review_button.disabled is True
+    assert "실험" in section.review_reason.object
+    section.load_button.clicks += 1
+    wait(session)
+    assert section.experiment_button.disabled is False
+    section._on_experiment(None)
+    assert section.review_button.disabled is False
+    assert section.apply_button.disabled is True
+
+
+def test_the_review_exposes_candidates_and_a_hash_without_fitting(session, section, tmp_path):
+    reviewed(session, section, tmp_path)
+    review = session.workflow.potential_review
+    assert review["input_sha256"] in section.review_evidence.object
+    assert len(section.review_table.value) == len(section._candidate_bounds) > 0
+    assert section.source_table.visible is True
+    assert len(section.source_table.value) == 5
+    assert session.workflow.potential_result is None
+    assert section.apply_button.disabled is False
+    assert section.approve_button.disabled is True
+
+
+def test_roles_are_applied_through_the_adapter_and_bound_to_the_review(
+        session, section, tmp_path):
+    payload = reviewed(session, section, tmp_path)
+    fill_roles(section, payload)
+    section._on_apply_roles(None)
+    assert session.notice == "", session.notice
+    settings = session.workflow.potential_settings
+    assert settings is not None
+    assert settings.review_input_sha256 == session.workflow.potential_review["input_sha256"]
+    roles = {band.role: band for band in settings.bands}
+    assert set(roles) == {"CN", "CC_low", "CC_mid", "CC_high", "band_2176"}
+    assert roles["CC_mid"].origin == "manual"
+    assert roles["CC_mid"].candidate_id == "manual-mid"
+    assert tuple(settings.models) == ("RS",)
+    assert section.applied_table.visible is True
+    assert section.approve_button.disabled is False
+    assert section.run_button.disabled is True
+    assert session.workflow.potential_approved is False
+
+
+def test_a_manual_row_without_rationale_is_refused_not_repaired(session, section, tmp_path):
+    payload = reviewed(session, section, tmp_path)
+    fill_roles(section, payload)
+    section.roles["CC_mid"].rationale.value = ""
+    section._on_apply_roles(None)
+    assert session.notice
+    assert session.workflow.potential_settings is None
+
+
+def test_an_incomplete_cc_triplet_is_refused_by_the_core(session, section, tmp_path):
+    payload = reviewed(session, section, tmp_path)
+    fill_roles(section, payload)
+    section.roles["CC_high"].use.value = False
+    section._on_apply_roles(None)
+    assert session.notice
+    assert session.workflow.potential_settings is None
+
+
+def test_approval_binds_the_current_review_and_clears_on_change(session, section, tmp_path):
+    payload = reviewed(session, section, tmp_path)
+    fill_roles(section, payload)
+    section._on_apply_roles(None)
+    section.approve_button.clicks += 1
+    session.refresh(force=True)
+    assert session.workflow.potential_approved is True
+    assert "approved&quot;: true" in section.approval_evidence.object
+    assert session.workflow.potential_review["input_sha256"] in section.approval_evidence.object
+    assert section.run_button.disabled is False
+
+    # An identical re-apply keeps the approval; a changed setting clears it.
+    section._on_apply_roles(None)
+    assert session.workflow.potential_approved is True
+    section.settings_controls["seed"].value = int(payload["seed"]) + 1
+    section._on_apply_roles(None)
+    assert session.workflow.potential_approved is False
+    assert section.run_button.disabled is True
+
+
+def test_the_approved_run_produces_a_result_and_the_export_is_offered(
+        session, section, tmp_path):
+    payload = reviewed(session, section, tmp_path)
+    fill_roles(section, payload)
+    section._on_apply_roles(None)
+    section.approve_button.clicks += 1
+    session.refresh(force=True)
+    section._on_run(None)
+    wait(session)
+    assert session.workflow.error is None, session.workflow.error
+    result = session.workflow.potential_result
+    assert result is not None
+    assert "observed_profile_uncalibrated" in section.result_summary.object
+    assert section.model_table.visible is True
+    assert section.export_button.disabled is False
+    assert section.form_download.disabled is False
+    exported = json.loads(section._form_json_bytes().getvalue().decode("utf-8"))
+    assert exported["schema_version"] == "sers-potential-response-form/v1"
+    assert [band["role"] for band in exported["bands"]] == [
+        band.role for band in session.workflow.potential_settings.bands]
+
+
+def test_hydration_rebuilds_the_rows_from_applied_settings(session, section, tmp_path):
+    payload = reviewed(session, section, tmp_path)
+    fill_roles(section, payload)
+    section._on_apply_roles(None)
+    reviewer = next(b["confirmed_by"] for b in payload["bands"] if b["role"] == "CN")
+    section.roles["CN"].confirmed_by.value = "someone else"
+    section.roles["CC_mid"].use.value = False
+    section._hydrate()
+    assert section.roles["CN"].confirmed_by.value == reviewer
+    assert section.roles["CC_mid"].use.value is True
+    assert section.roles["CC_mid"].manual_candidate.value == "manual-mid"
+
+
+def test_the_settings_json_import_uses_the_same_adapter(session, section, tmp_path):
+    payload = reviewed(session, section, tmp_path)
+    payload["review_input_sha256"] = session.workflow.potential_review["input_sha256"]
+    section.form_json.value = json.dumps(payload)
+    section._on_apply_json(None)
+    assert session.notice == "", session.notice
+    assert session.workflow.potential_settings is not None
+    # The import hydrated the guided rows, so a re-apply cannot regress.
+    assert section.roles["CC_mid"].origin.value == "manual"
+    section.form_json.value = json.dumps({**payload, "unexpected": 1})
+    section._on_apply_json(None)
+    assert session.notice

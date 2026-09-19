@@ -1,10 +1,17 @@
 # SERS Panel 콘솔
 
-브라우저에서 도는 분석 표면이다. **staged NIR 경로와 선택적
-potential-response 경로가 모두 배선되어 있다.** 자료 불러오기부터 후보 검토,
-영역 지정, 모델 평가·확정, 최종 분석, 결과 그림, 내보내기까지 노트북과 같은
-순서로 동작한다. 이 콘솔이 이전의 노트북 표면을 대체했고, Tk 데스크톱은 그대로
-동작한다.
+브라우저에서 도는 분석 표면이다. 연구자용 작업 공간 셋을 담는다.
+
+| 작업 공간 | 입력과 목적 | 완료 |
+| --- | --- | --- |
+| A · 피크 분석 | native ASC 기록; 후보·영역·적격 모델을 명시적으로 선택 | 최종 피팅, 전위 기울기, 진단 그림, 결과 저장 |
+| B · SPOT 요약 | 하나의 획득 코호트; 기여할 물리적 SPOT 선택 | 기술 통계 평균·비교 그림과 다운로드 아카이브 |
+| C · 관측 전위 응답 | 검토된 원 counts; 명시적 후보 역할과 모델 설정 | 보정되지 않은 observed-profile 결과와 불변 보고서 |
+
+A와 B는 자료 불러오기와 코호트 선택을 공유한다. 작업 공간 전환은 표시 동작이며
+입력·결과·승인을 바꾸지 않는다. 이 콘솔이 이전의 노트북 표면을 대체했고, Tk
+데스크톱은 그대로 동작한다. 연구자용 안내는 [`USER_WORKFLOW.md`](USER_WORKFLOW.md)에
+있다.
 
 전환의 배경과 남은 단계는 [`PANEL_MIGRATION_PLAN.md`](PANEL_MIGRATION_PLAN.md)에
 있다.
@@ -59,12 +66,13 @@ bokeh 3.9.2 · holoviews 1.23.2 · param 2.4.2 · pandas 3.0.6이다. 3.12를 �
 | --- | --- |
 | `sers_panel/theme.py` | `DESIGN.md`의 22개 색 토큰, 3단 폰트, 4px 스페이싱을 CSS로 옮긴 것 |
 | `sers_panel/state.py` | `SessionWorkflow` 하나와 1초 폴링 틱 |
-| `sers_panel/app.py` | 콘솔 셸: 머리말, 상태줄, 취소·리셋, 오류 알림 |
-| `sers_panel/sections/source.py` | 1단계: 자료 경로·탐색 범위 폼, 후보 탐색, 원본 미리보기 |
+| `sers_panel/app.py` | 콘솔 셸: 머리말, 상태줄, 취소·리셋, 오류 알림, A/B/C 선택과 단계 표시 |
+| `sers_panel/sections/source.py` | 1단계(A·B 공통): 자료 경로·탐색 범위 폼, admission ledger, 코호트 선택; A 전용 후보 탐색과 원본 미리보기 |
 | `sers_panel/sections/candidates.py` | 2단계: 후보 표, 영역 지정, 여유 범위, 수동 영역 |
 | `sers_panel/sections/models.py` | 3단계: 적격성 평가, 영역별 확정·반복 피팅·범위 확장 |
 | `sers_panel/sections/results.py` | 4·5단계: 최종 분석, 결과 그림, 내보내기 |
-| `sers_panel/sections/potential.py` | 선택 경로: potential-response 설정·검토·실행·부트스트랩·내보내기 |
+| `sers_panel/sections/summary.py` | B: SPOT 선택, 표시 전용 처리, 기술 통계 평균 그림과 아카이브 |
+| `sers_panel/sections/potential.py` | C: 원자료 불러오기·실험 선택·원자료 검토, 안내형 역할 행, 설정 적용, 명시적 승인, 실행·부트스트랩·내보내기 |
 | `SERS data analysis panel.py` | 루트 진입점 |
 | `SERS panel.cmd` | Windows 런처 |
 
@@ -96,7 +104,10 @@ Tk 표면이 같은 결함을 갖고 있다가 고쳤다([`TK_WORKFLOW_REVIEW.md
 
 | 동작 | 활성화 조건 |
 | --- | --- |
-| 1 · 자료 불러오기 / 후보 탐색 | 설정 폼을 제출했을 것 |
+| 설정 적용 · 자료 불러오기 | 폼 제출. admission ledger만 만들고 후보를 탐색하지 않는다 |
+| 선택한 코호트 적용 | ledger가 있고 코호트를 골랐을 것. 여러 실험 폴더는 자동으로 합치지 않는다 |
+| 1 · 선택 코호트에서 후보 탐색 | ledger가 있고 코호트를 적용했을 것 (A 전용) |
+| 선택한 SPOT 평균 그림 만들기 | 코호트를 적용했고 SPOT을 하나 이상 체크했을 것 (B). 피팅이 아니다 |
 | 2 · 선택 후보로 영역 지정 | 후보를 하나 이상 선택했을 것 |
 | 선택 피크 + 여유 범위 | 후보를 하나 이상 선택했을 것 |
 | 수동 영역 적용 | 수동 범위를 제출했고 draft가 있을 것 |
@@ -127,9 +138,17 @@ staged NIR 분석과 분리된 경로이며 원 native counts를 쓴다. 관측 
 폐기하고 증거를 지운 뒤 재제출을 요구한다. 폐기 이후에는 검토·실행·검증·저장이
 모두 잠긴다.
 
-**승인은 제출된 스냅숏으로만 전달된다.** 제출한 뒤 승인 체크박스를 켜는 것으로는
-실행이 열리지 않는다. 그 체크박스가 가리키던 검토가 이미 교체되었을 수 있기
-때문이다. 승인하려면 다시 제출해야 한다.
+**승인은 워크플로가 현재 검토본에 묶어 보관한다.** 폼에는 승인 체크박스가 없다.
+원자료 검토가 먼저이고, 역할·설정을 검토본에 적용한 뒤에야 승인 버튼이 열리며,
+승인은 현재 source·review·설정·메타데이터 정체성에 묶인다. 관련 입력이 바뀌면
+승인이 지워지고, 동일한 재적용은 승인을 유지한다. 실행은 승인이 유효할 때만
+`run_approved_potential_response`를 지난다.
+
+**역할은 안내형 행으로 들어간다.** 후보 ID·중심·bounds·검토자를 행마다 입력하고,
+탐색이 찾지 못한 밴드는 `origin=manual` + 고유 `manual candidate_id` + bounds +
+rationale로 지정한다. 모든 행은 무손실 폼 어댑터를 지나 핵심 `BandRole` /
+`PotentialResponseSettings` 검증기로 간다. 이 표면은 수치 규칙을 복제하지 않고
+이웃 후보를 대신 배정하지 않는다.
 
 **부트스트랩 모델은 교집합으로 제시한다.** 한 group에만 적합된 모델은 전체
 집합에 대해 부트스트랩할 수 없으므로, 모든 group에 적합된 모델만 고른 뒤 설정에
@@ -138,8 +157,12 @@ staged NIR 분석과 분리된 경로이며 원 native counts를 쓴다. 관측 
 
 | 동작 | 활성화 조건 |
 | --- | --- |
-| source 검토 / 후보 탐색 | 폼을 제출했고 source가 있을 것 |
-| run (explicit confirmed bands) | 검토와 설정이 있고, 제출된 스냅숏이 승인일 것 |
+| C · 원자료 불러오기 | 폼을 제출했고 source가 있을 것 |
+| 선택한 실험 적용 | 원자료를 불러왔고 실험을 골랐을 것 |
+| C · 원자료·후보 검토 | source와 선택 실험이 있을 것. 피팅하지 않는다 |
+| 역할·설정 적용 / 설정 JSON 적용 | 검토본이 있을 것 |
+| 현재 source·review·역할/설정 승인 | 검토본과 적용된 설정이 있을 것 |
+| 승인된 설정으로 실행 | 위 조건에 더해 현재 승인이 유효할 것 |
 | Optional bootstrap validation | 결과가 있고, 양의 replicate 수와 적합된 모델일 것 |
 | report 저장 (no refit) | 결과가 있고 저장 폴더가 비어 있지 않을 것 |
 
@@ -195,9 +218,11 @@ Tk 표면에도 존재하는 조합이므로 별도 검토가 필요하다.**
 ## 검증
 
 ```powershell
-.\.venv-panel\Scripts\python.exe -m pytest tests/test_panel_staged.py tests/test_panel_potential.py tests/test_panel_app.py tests/test_panel_contrast.py tests/test_design_palette.py
+.\.venv-panel\Scripts\python.exe -m pytest tests/test_panel_staged.py tests/test_panel_workspaces.py tests/test_panel_potential.py tests/test_panel_potential_guided.py tests/test_panel_app.py tests/test_panel_contrast.py tests/test_design_palette.py
 ```
 
-다섯 파일 모두 브라우저 없이 돈다. 셸을 실제 `SessionWorkflow`에 붙여 만들고,
+모든 파일이 브라우저 없이 돈다. `test_panel_potential_guided.py`는
+`reports/marimo-ux-20260917/synthetic`의 합성 C 자료로 검토→역할→승인→실행을
+실제로 지난다. 셸을 실제 `SessionWorkflow`에 붙여 만들고,
 서비스 중인 세션과 같은 갱신 경로로 구동한다. 대비는 토큰 값에서 계산하므로
 어디서든 실행된다.

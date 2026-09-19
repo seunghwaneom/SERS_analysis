@@ -78,7 +78,8 @@ def test_every_action_is_refused_while_the_form_is_blocked(session, section, tmp
     session.workflow.busy = False
     section.render()
 
-    for button in (section.review_button, section.run_button,
+    for button in (section.load_button, section.review_button, section.apply_button,
+                   section.approve_button, section.run_button,
                    section.validate_button, section.export_button):
         assert button.disabled is True, button.label
 
@@ -86,35 +87,31 @@ def test_every_action_is_refused_while_the_form_is_blocked(session, section, tmp
 # -- the explicit approval gate ----------------------------------------
 
 
-def test_the_run_is_refused_without_an_approved_submission(session, section):
-    assert section._confirmed() is False
+def test_the_run_is_refused_without_current_approval(session, section):
+    """The refusal names the first missing prerequisite, never a generic error."""
+    assert session.workflow.potential_approved is False
     section._on_run(None)
-    assert "승인" in session.notice
+    assert session.notice == section.run_blocked_reason()
+    assert session.workflow.potential_result is None
 
 
-def test_approval_travels_in_the_snapshot_not_the_live_checkbox(session, section, tmp_path):
-    """Ticking the box after submitting must not approve the earlier review."""
+def test_the_form_carries_no_approval_control(section):
+    """Approval follows applied roles; it is never a box on the intake form."""
+    assert "confirm" not in section.form.widgets
+    assert not any("승인" in getattr(w, "label", "") for w in section.form.widgets.values())
+
+
+def test_the_run_stays_gated_until_review_settings_and_approval_exist(
+        session, section, tmp_path):
     source = write_source(tmp_path)
     section.form.widgets["source"].value = str(source)
-    section.form._submit()
-    assert section._confirmed() is False
-
-    section.form.widgets["confirm"].value = True
-    assert section._confirmed() is False, "a live tick must not imply approval"
-
-    section.form._submit()
-    assert section._confirmed() is True
-
-
-def test_the_run_stays_gated_until_review_and_settings_exist(session, section, tmp_path):
-    source = write_source(tmp_path)
-    section.form.widgets["source"].value = str(source)
-    section.form.widgets["confirm"].value = True
     section.form._submit()
     section.render()
-    # Approved, but nothing has been reviewed and no settings were supplied.
     assert session.workflow.potential_review is None
+    assert section.apply_button.disabled is True
+    assert section.approve_button.disabled is True
     assert section.run_button.disabled is True
+    assert "검토" in section.run_reason.object
 
 
 # -- bootstrap model intersection --------------------------------------

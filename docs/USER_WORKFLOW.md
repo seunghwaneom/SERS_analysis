@@ -1,14 +1,16 @@
-# Researcher workflow in Marimo
+# Researcher workflow in the browser console
 
-Run the existing local application from the repository root:
+Run the console from the repository root:
 
 ```powershell
-.\.venv-marimo\Scripts\python.exe -m marimo run "SERS data analysis marimo.py" --host 127.0.0.1
+.\.venv-panel\Scripts\python.exe "SERS data analysis panel.py"
 ```
 
-The Windows launcher `SERS marimo.cmd` opens the same application. The normal
-workflow uses forms and buttons; editing notebook code or JSON is not required.
-Use the installed environment described in [MARIMO.md](MARIMO.md).
+The Windows launcher `SERS panel.cmd` opens the same application. The normal
+workflow uses forms and buttons; editing code or JSON is not required. Use the
+installed environment described in [PANEL.md](PANEL.md). The three workspaces
+are chosen with the A/B/C selector at the top; switching is a display action
+and never changes inputs, results or approval.
 
 ## Choose the task
 
@@ -29,15 +31,15 @@ requirements. Workspace C is not a shortcut around calibrated CC requirements.
 
 ## Paths and input review
 
-A path names a file or directory on the computer running Marimo. A server-local
-file browser selects from that computer; it is not a browser upload. Use a
-directory containing ASC files, or one ASC file. Typing is not execution:
-submit the source/settings form to apply and load the entered values.
+A path names a file or directory on the computer running the console. The
+server-local file browser lists that computer's disk; it is not a browser
+upload. Use a directory containing ASC files, or one ASC file. Typing is not
+execution: submit the source/settings form to apply and load the entered values.
 
-In the file browser, clicking a folder name navigates into it. To select the
-folder itself, hover over its row and click the checkbox, or focus the row and
-press Space. Select one ASC file or one folder; multiple submitted paths are
-rejected rather than silently reduced to the first path.
+The input mode decides which path is used. In browser mode, select one ASC file
+or one folder in the picker; in typed mode, the picker is ignored. Multiple
+picked paths are rejected rather than silently reduced to the first path, and a
+stale picker selection never overrides a newly typed path.
 
 Before proceeding, check:
 

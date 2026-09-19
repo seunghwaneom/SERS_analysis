@@ -152,8 +152,9 @@ and evidence rather than treating them as disposable caches.
 
 ## Feature guides
 
-- [`docs/USER_WORKFLOW.md`](docs/USER_WORKFLOW.md) - researcher-facing Marimo
-  peak, SPOT and observed-response workflows, guided review and saving.
+- [`docs/USER_WORKFLOW.md`](docs/USER_WORKFLOW.md) - researcher-facing console
+  workspaces A/B/C: peak analysis, SPOT summary and observed potential response,
+  guided review and saving.
 - [`docs/SCIENTIFIC_SPOT_REVIEW.md`](docs/SCIENTIFIC_SPOT_REVIEW.md) - SPOT
   summary construction, weighting, display processing, and the staged fit path.
 - [`docs/ITERATIVE_FIT_RECOVERY.md`](docs/ITERATIVE_FIT_RECOVERY.md) - the
