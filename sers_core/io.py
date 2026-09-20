@@ -33,6 +33,9 @@ _TIME_FORMATS = (
 #: Fewest finite (wavenumber, intensity) pairs a usable spectrum must carry.
 MIN_SPECTRAL_POINTS = 2
 
+#: Marker file written to every P0 run-output folder; prevents re-ingestion.
+P0_OUTPUT_MARKER = ".sers_run_output"
+
 
 class MalformedSpectrumError(ValueError):
     """An ``.asc`` file has too few usable points or non-unique wavenumbers."""
@@ -44,6 +47,10 @@ class InputAdmissionError(RuntimeError):
 
 class NoReadableSpectraError(InputAdmissionError):
     """No discovered source file produced a usable spectrum."""
+
+
+class OutputFolderError(InputAdmissionError):
+    """The selected directory is a prior run output and cannot be re-ingested."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,11 +108,99 @@ class AdmissionResult:
     def require_complete(self, *, acknowledged: bool = False) -> "AdmissionResult":
         self.require_readable()
         if self.has_skipped and not acknowledged:
+            details = "\n".join(
+                f"{entry.filepath}: {entry.reason}" for entry in self.skipped
+            )
             raise InputAdmissionError(
                 f"{len(self.skipped)} of {len(self.discovered)} discovered .asc file(s) were excluded; "
-                "set acknowledged=True only after reviewing AdmissionResult.skipped."
+                "set acknowledged=True only after reviewing AdmissionResult.skipped.\n"
+                f"{details}"
             )
         return self
+
+
+#: Label of the explicit user selection that permits technical spectrum analysis
+#: of targets whose metal or reference electrode remains unconfirmed.
+#: This constant is intentionally exported; UI and tests must match it verbatim.
+UNCONFIRMED_ANALYSIS_PERMISSION_LABEL = "미확정 metadata를 유지한 기술적 스펙트럼 분석 허용"
+
+#: Metadata fields whose unconfirmed state triggers the batch gate.
+_METADATA_GATE_FIELDS: frozenset[str] = frozenset({"metal_group_path", "reference_electrode"})
+
+
+@dataclass(frozen=True, slots=True)
+class BatchGateEntry:
+    """One admitted record with its gate-time state for batch computation.
+
+    ``permitted_unconfirmed`` is True only when the record was allowed to
+    proceed solely because the user granted the explicit permission label —
+    its metadata remains unconfirmed; nothing here confirms or converts it.
+    ``unconfirmed_fields_at_gate`` is a snapshot taken before the gate call
+    so downstream code can reproduce audit provenance without re-reading the record.
+    """
+
+    record: SpectralRecord
+    permitted_unconfirmed: bool
+    unconfirmed_fields_at_gate: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BatchGateResult:
+    """Partition of admitted records into batch-eligible and not-run.
+
+    Invariant: every record passed to ``filter_batch_for_computation`` appears
+    in exactly one of ``eligible`` or ``not_run``, and every ``not_run`` entry
+    carries a non-empty reason string.
+    """
+
+    eligible: tuple[BatchGateEntry, ...]
+    not_run: tuple[tuple[SpectralRecord, str], ...]
+
+
+def filter_batch_for_computation(
+    records: Iterable[SpectralRecord],
+    *,
+    permit_unconfirmed_analysis: bool,
+) -> BatchGateResult:
+    """Apply the unconfirmed-metadata gate to a collection of spectral records.
+
+    Targets with unconfirmed ``metal_group_path`` or ``reference_electrode``
+    enter computation only when *permit_unconfirmed_analysis* is ``True``
+    (i.e. the user explicitly selected ``UNCONFIRMED_ANALYSIS_PERMISSION_LABEL``).
+    Records that do not pass the gate are returned in ``BatchGateResult.not_run``
+    with a reason that names the blocking fields and the required permission.
+
+    This function never modifies record metadata: ``unconfirmed_fields`` and
+    ``reference_electrode`` stay exactly as loaded.  Granting the permission
+    does not confirm any metadata field, does not substitute
+    candidate-model/source/review/roles approvals, and does not enable
+    electrode-reference conversion or metal comparison.
+    """
+    eligible: list[BatchGateEntry] = []
+    not_run: list[tuple[SpectralRecord, str]] = []
+    for record in records:
+        metadata = getattr(record, "metadata", {}) or {}
+        unconfirmed: list[str] = list(metadata.get("unconfirmed_fields") or [])
+        blocking = sorted(set(unconfirmed) & _METADATA_GATE_FIELDS)
+        if blocking and not permit_unconfirmed_analysis:
+            reason = (
+                f"unconfirmed_metadata_gate: "
+                f"unconfirmed fields {blocking} require explicit permission "
+                f"('{UNCONFIRMED_ANALYSIS_PERMISSION_LABEL}') "
+                f"to proceed with technical spectrum analysis"
+            )
+            not_run.append((record, reason))
+        else:
+            eligible.append(BatchGateEntry(
+                record=record,
+                permitted_unconfirmed=bool(blocking),
+                unconfirmed_fields_at_gate=tuple(unconfirmed),
+            ))
+    return BatchGateResult(
+        eligible=tuple(eligible),
+        not_run=tuple(not_run),
+    )
+
 
 @dataclass(frozen=True)
 class AscParseCounts:
@@ -290,6 +385,16 @@ def parse_metadata(
         "reference_wavenumber_cm1": _extract_reference_wavenumber(stem),
         "sam_compound": _extract_compound_name(stem),
         "filename_stem": stem,
+        # P0 provenance fields: metal_group_path is inferred from the directory path
+        # and reference_electrode cannot be detected from filename alone.  Both fields
+        # remain unconfirmed until the user explicitly confirms them; no code path may
+        # auto-confirm or auto-infer either field.
+        "reference_electrode": None,
+        "unconfirmed_fields": ["metal_group_path", "reference_electrode"],
+        "field_sources": {
+            "metal_group_path": "directory_path",
+            "reference_electrode": "none",
+        },
     }
 
 
@@ -433,7 +538,13 @@ def partial_parse_warnings(records: Iterable[SpectralRecord]) -> tuple[str, ...]
 
 
 def iter_asc_filepaths(base_dir: str) -> Iterable[str]:
-    for root, _, files in os.walk(base_dir):
+    for root, dirnames, files in os.walk(base_dir):
+        # Prune subdirectories that are prior run outputs; their contents are
+        # never discovered, so they need no ledger entry.
+        dirnames[:] = [
+            d for d in dirnames
+            if not (Path(root) / d / P0_OUTPUT_MARKER).exists()
+        ]
         for name in files:
             if Path(name).suffix.lower() == ".asc":
                 yield os.path.join(root, name)
@@ -467,6 +578,12 @@ def load_spectral_data(
 ) -> AdmissionResult:
     if cancel_check is not None:
         cancel_check()
+    root_resolved = Path(base_dir).resolve()
+    if (root_resolved / P0_OUTPUT_MARKER).exists():
+        raise OutputFolderError(
+            f"The selected directory is a prior run output and cannot be "
+            f"re-ingested as source input: {base_dir}"
+        )
     filepaths: list[str] = []
     for path in iter_asc_filepaths(base_dir):
         if cancel_check is not None:
@@ -476,9 +593,22 @@ def load_spectral_data(
 
     loaded: list[AdmissionEntry] = []
     skipped: list[AdmissionEntry] = []
+
+    # Separate files whose resolved path leaves the root; never open them.
+    to_load: list[str] = []
+    for path in filepaths:
+        candidate_resolved = Path(path).resolve()
+        if not candidate_resolved.is_relative_to(root_resolved):
+            skipped.append(AdmissionEntry(
+                filepath=path,
+                reason=f"out_of_root_link:{candidate_resolved}",
+            ))
+        else:
+            to_load.append(path)
+
     worker_count = max(1, int(max_workers))
-    if worker_count == 1 or len(filepaths) < 2:
-        for path in filepaths:
+    if worker_count == 1 or len(to_load) < 2:
+        for path in to_load:
             if cancel_check is not None:
                 cancel_check()
             _, record, error = _load_spectral_record_result(
@@ -496,7 +626,7 @@ def load_spectral_data(
     executor = ThreadPoolExecutor(max_workers=worker_count)
     futures = []
     try:
-        for path in filepaths:
+        for path in to_load:
             if cancel_check is not None:
                 cancel_check()
             futures.append(

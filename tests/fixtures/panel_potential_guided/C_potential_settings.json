@@ -1,0 +1,125 @@
+{
+  "asymmetry": 0.0,
+  "asymmetry_bounds": [
+    -0.95,
+    0.95
+  ],
+  "background": "spline",
+  "bands": [
+    {
+      "bounds_cm1": [
+        1920.0,
+        1978.0
+      ],
+      "candidate_id": "manual-low",
+      "center_mode": "linear",
+      "confirmed_by": "baseline-probe",
+      "origin": "manual",
+      "rationale": "Deterministic synthetic browser fixture with known generating band.",
+      "role": "CC_low",
+      "width_mode": "constant"
+    },
+    {
+      "bounds_cm1": [
+        1970.0,
+        2022.0
+      ],
+      "candidate_id": "manual-mid",
+      "center_mode": "linear",
+      "confirmed_by": "baseline-probe",
+      "origin": "manual",
+      "rationale": "Deterministic synthetic browser fixture with known generating band.",
+      "role": "CC_mid",
+      "width_mode": "constant"
+    },
+    {
+      "bounds_cm1": [
+        2010.0,
+        2080.0
+      ],
+      "candidate_id": "manual-high",
+      "center_mode": "linear",
+      "confirmed_by": "baseline-probe",
+      "origin": "manual",
+      "rationale": "Deterministic synthetic browser fixture with known generating band.",
+      "role": "CC_high",
+      "width_mode": "constant"
+    },
+    {
+      "bounds_cm1": [
+        2210.0,
+        2260.0
+      ],
+      "candidate_id": "manual-cn",
+      "center_mode": "linear",
+      "confirmed_by": "baseline-probe",
+      "origin": "manual",
+      "rationale": "Deterministic synthetic browser fixture with known generating band.",
+      "role": "CN",
+      "width_mode": "constant"
+    },
+    {
+      "bounds_cm1": [
+        2140.0,
+        2200.0
+      ],
+      "candidate_id": "manual-2176",
+      "center_mode": "linear",
+      "confirmed_by": "baseline-probe",
+      "origin": "manual",
+      "rationale": "Deterministic synthetic browser fixture with known generating band.",
+      "role": "band_2176",
+      "width_mode": "constant"
+    }
+  ],
+  "baseline_penalty": 1.0,
+  "cc_window_cm1": [
+    1900.0,
+    2080.0
+  ],
+  "curvature_bounds_cm1_per_v2": [
+    -100.0,
+    100.0
+  ],
+  "eta": 0.5,
+  "eta_bounds": [
+    0.0,
+    1.0
+  ],
+  "fit_asymmetry": false,
+  "fit_eta": true,
+  "fwhm_bounds_cm1": [
+    2.0,
+    160.0
+  ],
+  "knot_spacing_cm1": 150.0,
+  "max_nfev": 180,
+  "minimum_points": 5,
+  "models": [
+    "RS"
+  ],
+  "noise_max_iterations": 2,
+  "noise_model": "white",
+  "noise_tolerance": 0.0001,
+  "q_bounds": [
+    -12.0,
+    12.0
+  ],
+  "reference_record_id": null,
+  "review_input_sha256": "79b38a92468da9e1b1b8a6a7aa6056a5bf059df08de25cbf7aef3fb01c52630b",
+  "seed": 281,
+  "slope_bounds_cm1_per_v": [
+    -100.0,
+    100.0
+  ],
+  "starts": 1,
+  "u0": null,
+  "width_slope_bounds_per_v": [
+    -2.0,
+    2.0
+  ],
+  "window_cm1": [
+    1700.0,
+    2400.0
+  ]
+}

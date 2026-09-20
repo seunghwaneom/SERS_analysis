@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -18,15 +19,9 @@ from sers_core.session_workflow import SessionWorkflow
 from sers_panel.sections.potential import PotentialResponseSection
 from sers_panel.state import SessionState
 
-ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "reports" / "marimo-ux-20260917" / "synthetic"
+FIXTURE = Path(__file__).parent / "fixtures" / "panel_potential_guided"
 C_SOURCE = FIXTURE / "C_observed_potential_response"
 C_SETTINGS = FIXTURE / "C_potential_settings.json"
-
-pytestmark = pytest.mark.skipif(
-    not C_SOURCE.is_dir() or not C_SETTINGS.is_file(),
-    reason="synthetic C fixture from the 2026-09-17 acceptance is not present",
-)
 
 
 @pytest.fixture
@@ -41,11 +36,25 @@ def section(session):
     return PotentialResponseSection(session)
 
 
-def wait(session):
-    worker = session.workflow._worker
+def wait(session, trigger):
+    """Publish the exact background operation triggered for this assertion."""
+    workflow = session.workflow
+    generation = workflow._generation + 1
+    completed = Event()
+
+    def record_completion():
+        if workflow._generation == generation and not workflow.busy:
+            completed.set()
+
+    session.subscribe(record_completion)
+    trigger()
+    assert workflow._generation == generation
+    worker = workflow._worker
     if worker is not None:
         worker.join(timeout=120)
+        assert not worker.is_alive(), workflow.status
     session.refresh(force=True)
+    assert completed.is_set(), workflow.status
 
 
 def reviewed(session, section, tmp_path):
@@ -56,16 +65,16 @@ def reviewed(session, section, tmp_path):
     section.form._submit()
     assert session.workflow.potential_source
     assert section.load_button.disabled is False
-    section.load_button.clicks += 1
-    wait(session)
+    wait(session, lambda: setattr(
+        section.load_button, "clicks", section.load_button.clicks + 1))
     assert session.workflow.potential_experiments
     assert section.experiment_select.value, "a single experiment is preselected"
     section._on_experiment(None)
     assert session.workflow.potential_experiment_id
     assert len(session.workflow.potential_records) == 5
     assert section.review_button.disabled is False
-    section.review_button.clicks += 1
-    wait(session)
+    wait(session, lambda: setattr(
+        section.review_button, "clicks", section.review_button.clicks + 1))
     assert session.workflow.potential_review is not None
     assert session.workflow.potential_result is None
     return json.loads(C_SETTINGS.read_text(encoding="utf-8"))
@@ -107,8 +116,8 @@ def test_review_needs_loaded_records_and_a_chosen_experiment(session, section, t
     assert section.load_button.disabled is False
     assert section.review_button.disabled is True
     assert "실험" in section.review_reason.object
-    section.load_button.clicks += 1
-    wait(session)
+    wait(session, lambda: setattr(
+        section.load_button, "clicks", section.load_button.clicks + 1))
     assert section.experiment_button.disabled is False
     section._on_experiment(None)
     assert section.review_button.disabled is False
@@ -192,8 +201,7 @@ def test_the_approved_run_produces_a_result_and_the_export_is_offered(
     section._on_apply_roles(None)
     section.approve_button.clicks += 1
     session.refresh(force=True)
-    section._on_run(None)
-    wait(session)
+    wait(session, lambda: section._on_run(None))
     assert session.workflow.error is None, session.workflow.error
     result = session.workflow.potential_result
     assert result is not None

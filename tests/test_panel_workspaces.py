@@ -162,7 +162,11 @@ def test_pending_edits_are_shown_as_not_yet_applied(session, tmp_path):
     assert "적용됨" in section.intake_state.object
     section.form.widgets["source"].value = str(tmp_path / "elsewhere")
     section.form._submit()
-    session.workflow._worker.join(timeout=20)
+    # Submission refresh may already publish a fast failure and release its worker.
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+        assert not worker.is_alive()
     # The worker refused the missing path, so the applied source is unchanged
     # and the submitted one is reported as pending rather than applied.
     session.refresh(force=True)

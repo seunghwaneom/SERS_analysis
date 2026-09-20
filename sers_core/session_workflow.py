@@ -12,16 +12,35 @@ from __future__ import annotations
 from concurrent.futures import CancelledError
 from copy import copy, deepcopy
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread, local
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-from .config import AnalysisConfig, build_analysis_plan_draft, built_in_acquisition_profile, derive_acquisition_profile
+import numpy as np
+
+from .batch_plan import BatchExclusion, BatchPlanSource, FrozenBatchPlan, freeze_batch_plan
+from .config import (
+    AnalysisConfig,
+    build_analysis_plan_draft,
+    built_in_acquisition_profile,
+    derive_acquisition_profile,
+    resolve_analysis_plan,
+)
+from .cpa_preset import P0CPAPreset
+from .frozen_export import BandResultPayload, assemble_frozen_export, make_band_result_payload, write_frozen_export
 from .explorer_redesign import StagedExplorerController, _analysis_config
 from .fit_window_review import padded_peak_region
-from .io import AdmissionEntry, AdmissionResult, InputAdmissionError, load_spectral_data, load_spectral_record, partial_parse_warnings
+from .io import (
+    AdmissionEntry,
+    AdmissionResult,
+    InputAdmissionError,
+    filter_batch_for_computation,
+    load_spectral_data,
+    load_spectral_record,
+    partial_parse_warnings,
+)
 from .pipeline import run_analysis_on_records
 from .potential_response_types import PotentialResponseResult, PotentialResponseSettings
 from .potential_response_workflow import (
@@ -36,8 +55,26 @@ from .potential_response_workflow import (
     verify_potential_response_ancillary_bindings,
     verify_potential_response_source_current,
 )
+from .run_spec import NIRRunInputs, NIRRunSpec, build_run_spec
 from .spot_summary import summary_cohort_id
 from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SpectralRecord, canonical_sha256, freeze_json_mapping
+
+
+P0_BATCH_REVISION = "sers-p0-session-batch/v1"
+
+
+@dataclass(frozen=True, slots=True)
+class CPABatchContext:
+    """One immutable session-owned CPA batch snapshot and its published evidence."""
+
+    preset: P0CPAPreset = field(default_factory=P0CPAPreset)
+    selected_bands: tuple[str, ...] = ()
+    run_spec: NIRRunSpec | None = None
+    plan: FrozenBatchPlan | None = None
+    band_results: tuple[tuple[str, str, BandResultPayload | None], ...] = ()
+    log: tuple[str, ...] = ()
+    html: str = ""
+    last_export: Path | None = None
 
 
 @dataclass
@@ -47,6 +84,7 @@ class _WorkflowState:
     config: AnalysisConfig | None = None
     records: list[SpectralRecord] = field(default_factory=list)
     native_admission: AdmissionResult | None = None
+    native_exclusions_acknowledged: bool = False
     native_cohort_id: str | None = None
     full_candidates: CandidateSet | None = None
     warnings: tuple[str, ...] = ()
@@ -68,6 +106,7 @@ class _WorkflowState:
     potential_last_export: Path | None = None
     potential_warnings: tuple[str, ...] = ()
     potential_approval_identity: str | None = None
+    cpa_batch: CPABatchContext = field(default_factory=CPABatchContext)
 
 
 @dataclass(frozen=True)
@@ -125,6 +164,10 @@ class SessionWorkflow:
         return self._state.native_admission
 
     @property
+    def native_exclusions_acknowledged(self) -> bool:
+        return self._state.native_exclusions_acknowledged
+
+    @property
     def native_cohort_id(self) -> str | None:
         return self._state.native_cohort_id
 
@@ -152,6 +195,18 @@ class SessionWorkflow:
     @property
     def last_export(self):
         return self._state.last_export
+
+    @property
+    def cpa_batch(self) -> CPABatchContext:
+        return self._state.cpa_batch
+
+    @property
+    def cpa_batch_plan(self) -> FrozenBatchPlan | None:
+        return self._state.cpa_batch.plan
+
+    @property
+    def cpa_batch_results(self) -> tuple[tuple[str, str, BandResultPayload | None], ...]:
+        return self._state.cpa_batch.band_results
 
     @property
     def potential_source(self) -> str:
@@ -813,6 +868,535 @@ class SessionWorkflow:
             self._local.potential_export_commit = _PotentialExportCommit(output_path)
         return output_path
 
+    def _cpa_run_spec(self, preset: P0CPAPreset) -> NIRRunSpec:
+        config = self._state.config
+        if config is None or not self.records:
+            raise ValueError("Load and select a native cohort before freezing a CPA batch.")
+        spec = build_run_spec("nir", NIRRunInputs(
+            source_paths=tuple(record.filepath for record in self.records),
+            profile_id=config.acquisition_profile.profile_id,
+            acquisition_profile=config.acquisition_profile,
+            profile_source_kind=config.profile_source_kind,
+            profile_base_id=config.profile_base_id,
+            speed_profile="accurate",
+            fit_maxfev=preset.cc_settings.max_nfev,
+            fit_attempts=preset.cc_settings.starts,
+            refinement_iterations=preset.cc_settings.max_optimization_rounds,
+            random_seed=preset.cc_settings.random_seed,
+            normalization="none",
+            io_workers=config.io_workers,
+            plot_scope="none",
+            despike_enabled=False,
+            despike_threshold=config.despike_threshold,
+            despike_max_passes=config.despike_max_passes,
+            despike_max_width_cm1=config.despike_max_width_cm1,
+            endpoint_leveling_enabled=False,
+            endpoint_leveling_fraction=config.endpoint_leveling_fraction,
+        ))
+        assert isinstance(spec, NIRRunSpec)
+        return spec
+
+    def _resolved_cn_plan(self, preset: P0CPAPreset):
+        draft = self.draft
+        if draft is None or draft.candidates is None:
+            raise ValueError(
+                "CN requires the existing staged candidate review and an explicit model decision."
+            )
+        search_range = tuple(
+            draft.acquisition_profile.region_search.search_range_cm1
+        )
+        selected = tuple(draft.selected_regions)
+        decided = {decision.region_id for decision in draft.partial_decisions}
+        if (
+            search_range != tuple(preset.cn_search_range_cm1)
+            or len(selected) != 1
+            or selected[0].region_id not in decided
+        ):
+            raise ValueError(
+                "CN 2190–2260 must be reviewed through the existing staged path "
+                "and have an explicit eligible model decision before batch freeze."
+            )
+        try:
+            return resolve_analysis_plan(draft)
+        except ValueError as exc:
+            raise ValueError(
+                "CN requires a resolved existing staged review and decision."
+            ) from exc
+
+    def freeze_cpa_batch(
+        self,
+        *,
+        selected_bands: Sequence[str],
+        permit_unconfirmed_analysis: bool,
+        approvals: Mapping[str, bool],
+        preset: P0CPAPreset | None = None,
+        revision: str = P0_BATCH_REVISION,
+    ) -> FrozenBatchPlan:
+        """Freeze current intake, run-spec, metadata gate and explicit approvals."""
+        self._guard()
+        self._mark_worker_task("staged")
+        if not self.records or self.native_cohort_id is None:
+            raise ValueError("Load and explicitly select one native cohort before batch freeze.")
+        if not isinstance(permit_unconfirmed_analysis, bool):
+            raise TypeError("permit_unconfirmed_analysis must be boolean.")
+        required = {"source", "candidate_model", "review", "roles"}
+        if set(approvals) != required or any(
+            not isinstance(value, bool) for value in approvals.values()
+        ):
+            raise ValueError(
+                "Batch approvals must explicitly provide source, candidate_model, review and roles."
+            )
+        selected = tuple(
+            band for band in ("CC", "CN")
+            if band in {str(item).upper() for item in selected_bands}
+        )
+        if not selected:
+            raise ValueError("Select CC and/or CN before batch freeze.")
+        selected_preset = preset or P0CPAPreset()
+        if not isinstance(selected_preset, P0CPAPreset):
+            raise TypeError("preset must be P0CPAPreset.")
+
+        resolved_cn = None
+        cn_not_run_reason = None
+        if "CN" in selected:
+            try:
+                resolved_cn = self._resolved_cn_plan(selected_preset)
+            except ValueError as exc:
+                if "CC" not in selected:
+                    raise
+                cn_not_run_reason = str(exc)
+        run_spec = self._cpa_run_spec(selected_preset)
+        gate = filter_batch_for_computation(
+            self.records,
+            permit_unconfirmed_analysis=permit_unconfirmed_analysis,
+        )
+        eligible = {entry.record.filepath: entry for entry in gate.eligible}
+        blocked = {record.filepath: reason for record, reason in gate.not_run}
+        sources = []
+        for record in self.records:
+            unconfirmed = tuple(record.metadata.get("unconfirmed_fields") or ())
+            gate_entry = eligible.get(record.filepath)
+            sources.append(BatchPlanSource(
+                source_path=record.filepath,
+                permitted_unconfirmed=(
+                    gate_entry.permitted_unconfirmed if gate_entry is not None else False
+                ),
+                unconfirmed_fields=unconfirmed,
+                metadata=record.metadata,
+                not_run_reason=blocked.get(record.filepath),
+            ))
+        admission = self.native_admission
+        if admission is not None:
+            admission.require_complete(
+                acknowledged=self.native_exclusions_acknowledged
+            )
+        exclusions = tuple(
+            BatchExclusion(source_path=item.filepath, reason=item.reason or "excluded")
+            for item in (admission.skipped if admission is not None else ())
+        )
+        settings = {
+            "preset": {
+                "display_range_cm1": list(selected_preset.display_range_cm1),
+                **selected_preset.quantitative_settings(),
+            },
+            "input_policy": "native_raw_counts_no_resampling_no_rescaling",
+            "metadata_policy": "preserve_unconfirmed_metadata",
+            "source_cohort_id": self.native_cohort_id,
+            "draft_content_sha256": self.draft.content_sha256 if self.draft else None,
+        }
+        if admission is not None and admission.skipped:
+            settings["source_admission"] = {
+                "discovered_count": len(admission.discovered),
+                "admitted_count": len(admission.loaded),
+                "excluded_count": len(exclusions),
+                "exclusions_acknowledged": self.native_exclusions_acknowledged,
+            }
+        plan = freeze_batch_plan(
+            sources=tuple(sources),
+            settings_sha256=selected_preset.quantitative_fingerprint(),
+            seed=selected_preset.cc_settings.random_seed,
+            revision=revision,
+            approvals=approvals,
+            unconfirmed_analysis_permitted=permit_unconfirmed_analysis,
+            bands=selected,
+            settings=settings,
+            run_spec=asdict(run_spec),
+            staged_plan_sha256=(resolved_cn.content_sha256 if resolved_cn is not None else None),
+            exclusions=exclusions,
+            band_not_run_reasons=(
+                {"CN": cn_not_run_reason}
+                if cn_not_run_reason is not None else None
+            ),
+        )
+        self._state.cpa_batch = CPABatchContext(
+            preset=selected_preset,
+            selected_bands=selected,
+            run_spec=run_spec,
+            plan=plan,
+            log=(f"batch plan frozen: {plan.plan_id}",),
+        )
+        self._changed(
+            f"CPA batch frozen: {len(plan.records)} targets · {', '.join(selected)}."
+        )
+        return plan
+
+    @staticmethod
+    def _cc_payload(
+        record: SpectralRecord,
+        result: Any,
+        plan: FrozenBatchPlan,
+        target_id: str,
+    ) -> BandResultPayload:
+        from .cpa_band_reporting import cpa_band_result_payload
+
+        selected = next(
+            (fit for fit in result.fits if fit.key == result.preferred_model),
+            result.fits[0],
+        )
+        scores = {
+            fit.key: {
+                "aicc": fit.aicc,
+                "bic": fit.bic,
+                "rmse_counts": fit.rmse_counts,
+                "success": fit.success,
+                "eligible": fit.eligible,
+                "flags": list(fit.flags),
+            }
+            for fit in result.fits
+        }
+        unconfirmed = tuple(record.metadata.get("unconfirmed_fields") or ())
+        flags = tuple(sorted({
+            *(flag for fit in result.fits for flag in fit.flags),
+            *(f"metadata_unconfirmed:{name}" for name in unconfirmed),
+        }))
+        return make_band_result_payload(
+            x=record.wavenumbers,
+            raw_y=record.intensities,
+            fitted_y=selected.fitted_y,
+            components=selected.components,
+            residuals=selected.raw_y - selected.fitted_y,
+            scores=scores,
+            flags=flags,
+            model_evidence=cpa_band_result_payload(result),
+            review_state={
+                "status": result.status,
+                "preferred_model": result.preferred_model,
+                "preferred_component_count": result.preferred_component_count,
+                "notes": list(result.notes),
+                "user_reviewed": False,
+            },
+            metadata=record.metadata,
+            provenance={
+                "engine": "sers_core.cpa_band.compare_cpa_band",
+                "model_set": "CPA_BAND_MODELS",
+                "target_id": target_id,
+                "plan_id": plan.plan_id,
+                "source_sha256": next(
+                    item.source_sha256 for item in plan.records
+                    if item.target_id == target_id
+                ),
+                "input_sha256": result.input_sha256,
+                "settings_sha256": plan.settings_sha256,
+            },
+        )
+
+    @staticmethod
+    def _cn_payload(
+        record: SpectralRecord,
+        fit: Any,
+        plan: FrozenBatchPlan,
+        target_id: str,
+    ) -> BandResultPayload:
+        from .models import asymmetric_pseudo_voigt, pseudo_voigt
+        from .reporting import staged_fit_payload
+
+        x_roi = np.asarray(fit.x_roi if fit.x_roi is not None else (), dtype=float)
+        fitted = np.asarray(fit.fitted_y if fit.fitted_y is not None else (), dtype=float)
+        observed = np.asarray(fit.y_roi if fit.y_roi is not None else (), dtype=float)
+        component_curves = []
+        for component in fit.components:
+            if fit.model_family == "asymmetric_pseudo_voigt":
+                curve = asymmetric_pseudo_voigt(
+                    x_roi,
+                    component.height,
+                    component.center_cm1,
+                    component.sigma_cm1,
+                    component.eta,
+                    component.asymmetry or 0.0,
+                )
+            else:
+                curve = pseudo_voigt(
+                    x_roi,
+                    component.height,
+                    component.center_cm1,
+                    component.sigma_cm1,
+                    component.eta,
+                )
+            component_curves.append(curve)
+        model_key = f"{fit.model_family}/{len(fit.components)}"
+        unconfirmed = tuple(record.metadata.get("unconfirmed_fields") or ())
+        return make_band_result_payload(
+            x=record.wavenumbers,
+            raw_y=record.intensities,
+            fitted_y=fitted,
+            components=component_curves,
+            residuals=(observed - fitted if observed.shape == fitted.shape else ()),
+            scores={
+                model_key: {
+                    "aicc": fit.aicc,
+                    "bic": fit.bic,
+                    "rmse": fit.rmse,
+                    "success": fit.success,
+                    "eligible": bool(fit.success and fit.error is None),
+                }
+            },
+            flags=tuple(sorted({
+                *(f"metadata_unconfirmed:{name}" for name in unconfirmed),
+                *((fit.error,) if fit.error else ()),
+            })),
+            model_evidence=staged_fit_payload(fit),
+            review_state={
+                "status": "approved_staged_fit" if fit.success else "failed",
+                "staged_plan_sha256": plan.staged_plan_sha256,
+                "user_reviewed": False,
+            },
+            metadata=record.metadata,
+            provenance={
+                "engine": "sers_core.pipeline.run_analysis_on_records",
+                "execution": "resolved_staged_analysis_plan",
+                "target_id": target_id,
+                "plan_id": plan.plan_id,
+                "settings_sha256": plan.settings_sha256,
+            },
+        )
+
+    def run_cpa_batch(self) -> FrozenBatchPlan:
+        """Execute frozen work through existing CC and staged CN engines."""
+        self._guard()
+        self._mark_worker_task("staged")
+        context = self.cpa_batch
+        plan = context.plan
+        if plan is None or context.run_spec is None:
+            raise ValueError("Freeze the current CPA batch before running.")
+        if plan.settings_sha256 != context.preset.quantitative_fingerprint():
+            self._invalidate_cpa_batch()
+            raise ValueError("CPA batch settings became stale; freeze a new plan.")
+        try:
+            plan.verify_sources_current()
+        except ValueError:
+            self._invalidate_cpa_batch()
+            raise
+        current_cn = None
+        if "CN" in plan.selected_bands and plan.staged_plan_sha256 is not None:
+            current_cn = self._resolved_cn_plan(context.preset)
+            if current_cn.content_sha256 != plan.staged_plan_sha256:
+                self._invalidate_cpa_batch()
+                raise ValueError("CN staged review changed after batch freeze; freeze a new plan.")
+
+        runnable = tuple(
+            record for record in plan.records
+            if not (record.reason or "").startswith("unconfirmed_metadata_gate:")
+        )
+        if not runnable:
+            reason = plan.records[0].reason or "No batch targets are runnable."
+            raise ValueError(reason)
+
+        # Preflight every consequential gate before the first numerical call.
+        executable_bands = tuple(
+            band for band in plan.selected_bands
+            if band != "CN" or plan.staged_plan_sha256 is not None
+        )
+        probe = plan
+        for record in runnable:
+            for band in executable_bands:
+                probe = probe.mark_running(record.target_id, band)
+
+        by_path = {record.filepath: record for record in self.records}
+        published: dict[tuple[str, str], BandResultPayload | None] = {
+            (record.target_id, band.band): None
+            for record in plan.records
+            for band in record.bands
+        }
+        log = list(context.log)
+        cc_completed: list[tuple[RecordLedgerEntry, SpectralRecord, Any]] = []
+
+        if "CC" in plan.selected_bands:
+            from .cpa_band import _assign_component_identities, compare_cpa_band
+
+            for ledger_record in runnable:
+                self._check_cancel()
+                plan = plan.mark_running(ledger_record.target_id, "CC")
+                source = by_path.get(ledger_record.source_path)
+                if source is None:
+                    reason = "selected source is no longer present in the session cohort"
+                    plan = plan.mark_failed(ledger_record.target_id, "CC", reason)
+                    log.append(f"CC {ledger_record.target_id}: failed: {reason}")
+                    continue
+                try:
+                    result = compare_cpa_band(
+                        source,
+                        context.preset.cc_settings,
+                        cancel_check=self._check_cancel,
+                    )
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    reason = f"{type(exc).__name__}: {exc}"
+                    plan = plan.mark_failed(ledger_record.target_id, "CC", reason)
+                    log.append(f"CC {ledger_record.target_id}: failed: {reason}")
+                    continue
+                cc_completed.append((ledger_record, source, result))
+
+            try:
+                _assign_component_identities(
+                    [item[2] for item in cc_completed],
+                    source_records=[item[1] for item in cc_completed],
+                    cancel_check=self._check_cancel,
+                )
+            except CancelledError:
+                raise
+            except Exception as exc:
+                log.append(f"CC identity tracking unavailable: {type(exc).__name__}: {exc}")
+
+            for ledger_record, source, result in cc_completed:
+                self._check_cancel()
+                payload = self._cc_payload(source, result, plan, ledger_record.target_id)
+                published[(ledger_record.target_id, "CC")] = payload
+                globally_eligible = bool(
+                    result.preferred_model is not None
+                    or result.preferred_component_count is not None
+                )
+                if result.status == "failed":
+                    plan = plan.mark_failed(
+                        ledger_record.target_id,
+                        "CC",
+                        "; ".join(result.notes) or "No CPA model converged.",
+                    )
+                elif globally_eligible:
+                    plan = plan.mark_completed_eligible(ledger_record.target_id, "CC")
+                else:
+                    plan = plan.mark_completed_review_required(
+                        ledger_record.target_id,
+                        "CC",
+                        f"cpa_model_review_required:{result.status}",
+                    )
+                plan = plan.with_record_outcome(
+                    ledger_record.target_id,
+                    global_eligible=globally_eligible,
+                    exportable=globally_eligible,
+                )
+                log.append(f"CC {ledger_record.target_id}: {result.status}")
+
+        cn_result = None
+        if "CN" in executable_bands:
+            assert current_cn is not None
+            for ledger_record in runnable:
+                plan = plan.mark_running(ledger_record.target_id, "CN")
+            try:
+                cn_result = self._run_pipeline(current_cn)
+            except CancelledError:
+                raise
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                for ledger_record in runnable:
+                    plan = plan.mark_failed(ledger_record.target_id, "CN", reason)
+                    log.append(f"CN {ledger_record.target_id}: failed: {reason}")
+            else:
+                if len(cn_result.region_results) != 1:
+                    raise ValueError("Resolved CN staged execution must publish exactly one region.")
+                fits = {
+                    fit.filepath: fit
+                    for fit in cn_result.region_results[0].fits
+                }
+                for ledger_record in runnable:
+                    self._check_cancel()
+                    source = by_path[ledger_record.source_path]
+                    fit = fits.get(ledger_record.source_path)
+                    if fit is None:
+                        reason = "resolved staged CN result omitted this source"
+                        plan = plan.mark_failed(ledger_record.target_id, "CN", reason)
+                        log.append(f"CN {ledger_record.target_id}: failed: {reason}")
+                        continue
+                    payload = self._cn_payload(
+                        source, fit, plan, ledger_record.target_id
+                    )
+                    published[(ledger_record.target_id, "CN")] = payload
+                    if fit.success and fit.error is None:
+                        plan = plan.mark_completed_eligible(ledger_record.target_id, "CN")
+                        current = plan._find_record(ledger_record.target_id).global_eligible
+                        plan = plan.with_record_outcome(
+                            ledger_record.target_id,
+                            global_eligible=bool(current is True or fit.success),
+                            exportable=True,
+                        )
+                        log.append(f"CN {ledger_record.target_id}: completed")
+                    else:
+                        reason = fit.error or "staged CN fit failed"
+                        plan = plan.mark_failed(ledger_record.target_id, "CN", reason)
+                        log.append(f"CN {ledger_record.target_id}: failed: {reason}")
+                self._state.result = cn_result
+                self.controller.resolved_plan = current_cn
+                self.controller.result = cn_result
+
+        ordered_results = tuple(
+            (record.target_id, band.band, published[(record.target_id, band.band)])
+            for record in plan.records
+            for band in record.bands
+        )
+        if cc_completed:
+            from .cpa_band_reporting import render_cpa_band_report
+
+            html = render_cpa_band_report([item[2] for item in cc_completed])
+        else:
+            html = "<html><body><h1>Frozen staged CN batch</h1></body></html>"
+        if "CN" in plan.selected_bands:
+            from .reporting import render_frozen_cn_report
+
+            appendix = render_frozen_cn_report(cn_result, plan)
+            html = html.replace("</body>", appendix + "</body>")
+        log.append("batch complete")
+        self._state.cpa_batch = replace(
+            context,
+            plan=plan,
+            band_results=ordered_results,
+            log=tuple(log),
+            html=html,
+            last_export=None,
+        )
+        self._changed(
+            f"CPA batch complete: {len(plan.independent_results_view())} independent targets published."
+        )
+        return plan
+
+    def export_cpa_batch(self, destination: str) -> Path:
+        """Write stored complete work units; never re-fit or re-render at export."""
+        self._guard()
+        self._mark_worker_task("staged")
+        context = self.cpa_batch
+        if context.plan is None or not context.band_results or not context.html:
+            raise ValueError("Run the frozen CPA batch before export.")
+        if not isinstance(destination, str) or not destination.strip():
+            raise ValueError("Provide a new frozen-export destination.")
+        try:
+            context.plan.verify_sources_current()
+        except ValueError:
+            self._invalidate_cpa_batch()
+            raise
+        frozen = assemble_frozen_export(
+            context.plan,
+            context.band_results,
+            context.log,
+            context.html,
+        )
+        output = write_frozen_export(frozen, Path(destination))
+        self._state.cpa_batch = replace(
+            context,
+            plan=frozen.plan,
+            last_export=output,
+        )
+        self._changed(f"Frozen CPA batch export saved: {output}")
+        return output
+
     def _run_pipeline(self, plan=None, *, assessment_only: bool = False):
         controller = self._require_controller()
         config = _analysis_config(
@@ -876,6 +1460,7 @@ class SessionWorkflow:
             )
         controller.invalidate_for_source_change((self._state.source,))
         self._state.native_admission = admission
+        self._state.native_exclusions_acknowledged = False
         self._state.native_cohort_id = None
         self._state.records = []
         self._state.full_candidates = None
@@ -883,16 +1468,24 @@ class SessionWorkflow:
             f"{item.filepath}: {item.reason}" for item in admission.skipped
         )
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         self._changed(f"Loaded admission ledger for {len(admission.discovered)} native files.")
         return admission
 
-    def select_native_cohort(self, cohort_id: str) -> tuple[SpectralRecord, ...]:
-        """Select one summary cohort from the retained native admission ledger."""
+    def select_native_cohort(
+        self,
+        cohort_id: str,
+        *,
+        acknowledge_exclusions: bool = False,
+    ) -> tuple[SpectralRecord, ...]:
+        """Select one cohort, optionally acknowledging its current exclusion ledger."""
         controller = self._require_controller()
+        if not isinstance(acknowledge_exclusions, bool):
+            raise TypeError("acknowledge_exclusions must be boolean.")
         admission = self._state.native_admission
         if admission is None:
             raise ValueError("Load native records before selecting a cohort.")
-        admission.require_complete()
+        admission.require_complete(acknowledged=acknowledge_exclusions)
         available = self.native_cohorts
         selected_id = cohort_id
         if not selected_id and len(available) == 1:
@@ -904,11 +1497,15 @@ class SessionWorkflow:
             if summary_cohort_id(record) == selected_id
         )
         controller.invalidate_for_source_change((self._state.source,))
+        self._state.native_exclusions_acknowledged = bool(
+            admission.skipped and acknowledge_exclusions
+        )
         self._state.native_cohort_id = selected_id
         self._state.records = list(selected)
         self._state.full_candidates = None
         self._state.warnings = partial_parse_warnings(selected)
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         self._changed(f"Selected {len(selected)} native spectra from one cohort.")
         return selected
 
@@ -920,18 +1517,14 @@ class SessionWorkflow:
         admission = self._state.native_admission
         if admission is None:
             raise RuntimeError("Native admission was not retained.")
-        skipped = tuple(
-            f"{item.filepath}: {item.reason}" for item in admission.skipped
-        )
-        if skipped:
-            raise InputAdmissionError(
-                "Some ASC files could not be admitted:\n" + "\n".join(skipped)
-            )
         if self._state.native_cohort_id is None:
             self.select_native_cohort("")
-        admission.require_complete()
+        admission.require_complete(
+            acknowledged=self.native_exclusions_acknowledged
+        )
         warnings = partial_parse_warnings(self._state.records)
         controller.preview((self._state.source,))
+        self._invalidate_cpa_batch()
         self._state.warnings = warnings + controller.draft.candidates.warnings
         self._state.result = None
         self._state.publication_package = None
@@ -944,17 +1537,24 @@ class SessionWorkflow:
         self._state.publication_package = None
         self._state.last_export = None
 
+    def _invalidate_cpa_batch(self) -> None:
+        self._state.cpa_batch = CPABatchContext()
+        if hasattr(self._local, "state"):
+            self._local.cpa_batch_invalidated = True
+
     def select_candidates(self, ids: tuple[str, ...], merge: bool = False):
         controller = self._require_controller()
         controller.select_regions(candidate_ids=() if merge else tuple(ids),
                                   merged_candidate_groups=(tuple(ids),) if merge else ())
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         self._changed("Regions selected; assess the eligible models next.")
         return self.draft
 
     def select_manual_region(self, low: float, high: float):
         self._require_controller().select_regions(manual_bounds=((low, high),))
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         self._changed("Manual region selected; assess the eligible models next.")
         return self.draft
 
@@ -973,12 +1573,14 @@ class SessionWorkflow:
             preprocessing_provenance=provenance,
         ))
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         self._changed(f"Padded region {region.bounds_cm1}; assess models next.")
         return self.draft
 
     def assess(self):
         controller = self._require_controller()
         controller.assess((self._state.source,))
+        self._invalidate_cpa_batch()
         self._state.result = controller.result
         self._changed("Assessment complete; confirm an eligible model for each region.")
         return self.draft
@@ -993,12 +1595,14 @@ class SessionWorkflow:
                              f"{choice.component_count} component(s), from the eligible model checklist."),
         )
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         self._changed("Model decision saved.")
         return self.draft
 
     def accept_recommendations(self):
         self._require_controller().accept_recommendations()
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         self._changed("Recommended model decisions saved.")
         return self.draft
 
@@ -1006,6 +1610,7 @@ class SessionWorkflow:
         controller = self._require_controller()
         controller.iterative_refit_region(region_id)
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         controller.assess((self._state.source,))
         self._state.result = controller.result
         provenance = dict(controller.draft.preprocessing_provenance)
@@ -1018,11 +1623,13 @@ class SessionWorkflow:
     def widen_region(self, region_id: str):
         self._require_controller().widen_no_eligible_region(region_id)
         self._invalidate_result()
+        self._invalidate_cpa_batch()
         return self.assess()
 
     def run_final(self):
         controller = self._require_controller()
         plan = controller.promote()
+        self._invalidate_cpa_batch()
         result = self._run_pipeline(plan)
         if result.plan is None or result.draft is not None:
             raise ValueError("Final analysis did not produce a resolved result.")
@@ -1087,6 +1694,7 @@ class SessionWorkflow:
             self._local.generation, self._local.message = generation, f"{label} complete."
             self._local.task = None
             self._local.potential_evidence_invalidated = False
+            self._local.cpa_batch_invalidated = False
             self._local.potential_export_commit = None
             try:
                 operation()
@@ -1109,7 +1717,12 @@ class SessionWorkflow:
                 )
             task = self._local.task or "staged"
             invalidated = bool(self._local.potential_evidence_invalidated)
-            self._events.put((generation, "complete", (*outcome, task, invalidated)))
+            cpa_invalidated = bool(self._local.cpa_batch_invalidated)
+            self._events.put((
+                generation,
+                "complete",
+                (*outcome, task, invalidated, cpa_invalidated),
+            ))
 
         self._worker = Thread(target=run, daemon=True, name="sers-session-workflow")
         self._worker.start()
@@ -1143,7 +1756,7 @@ class SessionWorkflow:
                     self.status = payload
                     changed = True
             else:
-                state, message, error, commit, task, invalidated = payload
+                state, message, error, commit, task, invalidated, cpa_invalidated = payload
                 if self._cancel.is_set() and commit is None:
                     self.status = "Operation cancelled; previous valid state retained."
                 elif commit is not None:
@@ -1186,6 +1799,10 @@ class SessionWorkflow:
                         # before failing; propagate only that retirement.
                         self._published = self._without_potential_evidence(
                             self._published
+                        )
+                    if error is not None and cpa_invalidated:
+                        self._published = replace(
+                            self._published, cpa_batch=CPABatchContext()
                         )
                     self.status, self.error = message, error
         if changed:

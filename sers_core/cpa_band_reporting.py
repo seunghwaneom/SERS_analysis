@@ -681,6 +681,64 @@ renderList();
 """
 
 
+def cpa_band_result_payload(result: CPABandResult) -> dict[str, object]:
+    """Return the reporter's complete immutable-input projection for one result.
+
+    This adapter performs no fitting and lets session publication retain the
+    exact model/native/residual evidence that the established CPA reporter uses.
+    """
+    if not isinstance(result, CPABandResult):
+        raise TypeError("result must be CPABandResult.")
+    return _record_payload(result)
+
+
+def render_cpa_band_report(
+    results: list[CPABandResult],
+    *,
+    voltage_independent_context: Mapping[str, object] | None = None,
+) -> str:
+    """Render established CPA HTML from precomputed results without writing files."""
+    if not results:
+        raise ValueError("CPA band report requires at least one result.")
+    records = [_record_payload(result) for result in results]
+    model_sets = [
+        tuple(str(fit["choice"]["key"]) for fit in record["fits"])
+        for record in records
+    ]
+    if len(set(model_sets)) != 1:
+        raise ValueError("A CPA report cannot mix primary model sets.")
+    model_keys = model_sets[0]
+    manifest: dict[str, object] = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "type": "sers-cpa-band-report",
+        "generated_at": None,
+        "record_count": len(records),
+        "model_keys": list(model_keys),
+        "records": [
+            {
+                "id": record["id"],
+                "filepath": record["filepath"],
+                "status": record["status"],
+                "preferred_model": record["preferred_model"],
+                "input_sha256": record["input_sha256"],
+                "settings": record["settings"],
+            }
+            for record in records
+        ],
+        "metrics": _report_metrics(records, model_keys),
+        "notes": [
+            "Frozen session projection of precomputed CPA results; no fit occurs during export.",
+            "Component curves are empirical and do not establish chemical identities or Stark slopes.",
+        ],
+        "assets": [],
+    }
+    if voltage_independent_context is not None:
+        manifest["voltage_independent_context"] = _plain_json(
+            voltage_independent_context
+        )
+    return _render_html(manifest, records)
+
+
 def save_cpa_band_report(
     results: list[CPABandResult],
     output_dir: Path,

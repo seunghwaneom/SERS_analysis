@@ -656,6 +656,9 @@ def _metadata_note(record: Any) -> str:
             "unknown", "none",
         }:
             parts.append(f"{key}={value}")
+    unconfirmed = metadata.get("unconfirmed_fields") or ()
+    if unconfirmed:
+        parts.append("unconfirmed:" + ",".join(str(f) for f in unconfirmed))
     conflicts = metadata.get("metadata_conflicts")
     if conflicts:
         parts.append(f"conflicts={len(conflicts)}")

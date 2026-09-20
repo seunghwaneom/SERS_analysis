@@ -20,8 +20,12 @@ from typing import Any
 
 import pandas as pd
 import panel as pn
+from bokeh.models import CheckboxGroup as _BkCheckboxGroup
 
 from sers_core import workspace_ux as ux
+from sers_core.cpa_band import CPABandSettings
+from sers_core.cpa_preset import P0CPAPreset
+from sers_core.io import UNCONFIRMED_ANALYSIS_PERMISSION_LABEL
 from sers_core.spot_combination import spot_record_id
 
 from .. import theme
@@ -32,6 +36,26 @@ BASELINES = {"arPLS (기본)": "arpls", "Endpoint": "endpoint"}
 LEDGER_COLUMNS = ["file", "status", "cohort", "spot", "voltage", "coverage_cm1",
                   "metadata", "reason", "path"]
 SPOT_COLUMNS = ["spot_id", "SPOT", "원 스펙트럼 수", "전위 수"]
+
+
+class _AccessibleCheckbox(pn.widgets.Checkbox):
+    """Boolean Panel checkbox rendered with Bokeh's native labelled input."""
+
+    _widget_type = _BkCheckboxGroup
+    _rename = {**pn.widgets.Checkbox._rename, "label": "labels"}
+
+    def _process_param_change(self, params: dict[str, Any]) -> dict[str, Any]:
+        properties = super()._process_param_change(params)
+        if "labels" in properties:
+            properties["labels"] = [properties["labels"]]
+        if "active" in properties:
+            properties["active"] = [0] if properties["active"] else []
+        return properties
+
+    def _process_property_change(self, properties: dict[str, Any]) -> dict[str, Any]:
+        if "active" in properties:
+            properties = {**properties, "active": bool(properties["active"])}
+        return super()._process_property_change(properties)
 
 
 def default_source() -> str:
@@ -101,6 +125,15 @@ class SourceSection:
             stylesheets=css,
         )
         self.warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.exclusion_acknowledgement = _AccessibleCheckbox(
+            label="현재 exclusion ledger의 제외 경로와 사유를 검토하고 인정",
+            value=False,
+            disabled=True,
+            stylesheets=css,
+        )
+        self.exclusion_acknowledgement.param.watch(
+            lambda _e: self._sync_buttons(), "value"
+        )
 
         self.cohort_select = pn.widgets.Select(
             label="실험 폴더(cohort) 선택", options={}, sizing_mode="stretch_width",
@@ -121,6 +154,80 @@ class SourceSection:
         )
         self.metal_table = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
+        self.batch_form = SubmitForm(
+            {
+                "bands": pn.widgets.CheckButtonGroup(
+                    label="CPA band", options=["CC", "CN"], value=["CC"],
+                    color="default", stylesheets=css,
+                ),
+                "display_low": pn.widgets.FloatInput(
+                    label="관측 시작 (cm⁻¹)", value=1700.0, stylesheets=css),
+                "display_high": pn.widgets.FloatInput(
+                    label="관측 끝 (cm⁻¹)", value=2400.0, stylesheets=css),
+                "cc_low": pn.widgets.FloatInput(
+                    label="CC fit 시작 (cm⁻¹)", value=1930.0, stylesheets=css),
+                "cc_high": pn.widgets.FloatInput(
+                    label="CC fit 끝 (cm⁻¹)", value=2100.0, stylesheets=css),
+                "cn_low": pn.widgets.FloatInput(
+                    label="CN staged 시작 (cm⁻¹)", value=2190.0, stylesheets=css),
+                "cn_high": pn.widgets.FloatInput(
+                    label="CN staged 끝 (cm⁻¹)", value=2260.0, stylesheets=css),
+                "permit_unconfirmed_analysis": _AccessibleCheckbox(
+                    label=UNCONFIRMED_ANALYSIS_PERMISSION_LABEL,
+                    value=False, stylesheets=css,
+                ),
+                "source_approved": _AccessibleCheckbox(
+                    label="source 승인", value=False, stylesheets=css),
+                "candidate_model_approved": _AccessibleCheckbox(
+                    label="CPA 5-model 후보군 승인", value=False, stylesheets=css),
+                "review_approved": _AccessibleCheckbox(
+                    label="범위·검토 승인", value=False, stylesheets=css),
+                "roles_approved": _AccessibleCheckbox(
+                    label="역할·해석 경계 승인", value=False, stylesheets=css),
+                "maximum_fwhm_cm1": pn.widgets.FloatInput(
+                    label="최대 FWHM (cm⁻¹)", value=80.0, stylesheets=css),
+                "starts": pn.widgets.IntInput(
+                    label="대칭 시작점", value=6, start=2, stylesheets=css),
+                "asymmetric_starts": pn.widgets.IntInput(
+                    label="비대칭 시작점", value=10, start=2, stylesheets=css),
+                "max_nfev": pn.widgets.IntInput(
+                    label="CPA 최적화 한도", value=650, start=2, stylesheets=css),
+                "random_seed": pn.widgets.IntInput(
+                    label="재현 seed", value=1337, start=0, stylesheets=css),
+                "check_sensitivity": _AccessibleCheckbox(
+                    label="배경·창 민감도 검사", value=True, stylesheets=css),
+                "center_drift_limit_cm1": pn.widgets.FloatInput(
+                    label="중심 drift 한도 (cm⁻¹)", value=2.0, stylesheets=css),
+                "max_optimization_rounds": pn.widgets.IntInput(
+                    label="최대 최적화 round", value=3, start=1, end=10,
+                    stylesheets=css),
+            },
+            submit_label="CPA batch 계획 고정",
+            on_submit=self._on_batch_freeze,
+            stylesheets=css,
+        )
+        self.batch_form.subscribe(self.render)
+        self.batch_run_button = pn.widgets.Button(
+            label="고정 계획 실행", color="success", disabled=True,
+            stylesheets=css,
+        )
+        self.batch_run_button.on_click(self._on_batch_run)
+        self.batch_cancel_button = pn.widgets.Button(
+            label="실행 취소", color="warning", disabled=True,
+            stylesheets=css,
+        )
+        self.batch_cancel_button.on_click(lambda _event: self.state.workflow.cancel())
+        self.batch_export_path = pn.widgets.TextInput(
+            label="새 frozen export 폴더", value=str(Path.cwd() / "p0-frozen-export"),
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.batch_export_button = pn.widgets.Button(
+            label="Frozen export 저장", color="primary", disabled=True,
+            stylesheets=css,
+        )
+        self.batch_export_button.on_click(self._on_batch_export)
+        self.batch_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+
         self.discover_button = pn.widgets.Button(
             label="1 · 선택 코호트에서 후보 탐색", color="success",
             disabled=True, stylesheets=css,
@@ -139,6 +246,8 @@ class SourceSection:
         self._cohort_options: dict[str, str] = {}
         self._ledger_rows: tuple[dict[str, Any], ...] = ()
         self._spot_rows: tuple[dict[str, Any], ...] = ()
+        self._rendered_admission: Any = None
+        self._rendered_exclusions_acknowledged = False
         self.state.subscribe(self.render)
         self.render()
 
@@ -181,7 +290,12 @@ class SourceSection:
         if not cohort:
             return
         self.state.execute(
-            lambda: self.state.workflow.select_native_cohort(cohort),
+            lambda: self.state.workflow.select_native_cohort(
+                cohort,
+                acknowledge_exclusions=bool(
+                    self.exclusion_acknowledgement.value
+                ),
+            ),
             "코호트 선택", background=False,
         )
 
@@ -189,6 +303,62 @@ class SourceSection:
         if self.discover_blocked_reason() is not None:
             return
         self.state.execute(self.state.workflow.discover, "후보 탐색")
+
+    def _on_batch_freeze(self, values: dict[str, Any]) -> None:
+        def action() -> None:
+            settings = CPABandSettings(
+                bounds_cm1=(float(values["cc_low"]), float(values["cc_high"])),
+                maximum_fwhm_cm1=float(values["maximum_fwhm_cm1"]),
+                starts=int(values["starts"]),
+                asymmetric_starts=int(values["asymmetric_starts"]),
+                max_nfev=int(values["max_nfev"]),
+                random_seed=int(values["random_seed"]),
+                check_sensitivity=bool(values["check_sensitivity"]),
+                center_drift_limit_cm1=float(values["center_drift_limit_cm1"]),
+                max_optimization_rounds=int(values["max_optimization_rounds"]),
+            )
+            preset = P0CPAPreset(
+                display_range_cm1=(
+                    float(values["display_low"]), float(values["display_high"])
+                ),
+                cc_fit_range_cm1=settings.bounds_cm1,
+                cn_search_range_cm1=(
+                    float(values["cn_low"]), float(values["cn_high"])
+                ),
+                settings=settings,
+            )
+            approvals = {
+                "source": bool(values["source_approved"]),
+                "candidate_model": bool(values["candidate_model_approved"]),
+                "review": bool(values["review_approved"]),
+                "roles": bool(values["roles_approved"]),
+            }
+            self.state.workflow.freeze_cpa_batch(
+                selected_bands=tuple(values["bands"]),
+                permit_unconfirmed_analysis=bool(
+                    values["permit_unconfirmed_analysis"]
+                ),
+                approvals=approvals,
+                preset=preset,
+            )
+
+        self.state.execute(action, "CPA batch 계획 고정", background=False)
+
+    def _on_batch_run(self, _event: Any) -> None:
+        if self.batch_run_blocked_reason() is not None:
+            return
+        self.state.execute(self.state.workflow.run_cpa_batch, "CPA batch 실행")
+
+    def _on_batch_export(self, _event: Any) -> None:
+        if self.batch_export_blocked_reason() is not None:
+            return
+        self.state.execute(
+            lambda: self.state.workflow.export_cpa_batch(
+                self.batch_export_path.value
+            ),
+            "Frozen CPA export",
+            background=False,
+        )
 
     # -- gates ---------------------------------------------------------
 
@@ -207,6 +377,31 @@ class SourceSection:
             return "먼저 자료를 불러오세요."
         if not self.cohort_select.value:
             return "코호트를 고르세요."
+        if (
+            workflow.native_admission.has_skipped
+            and not self.exclusion_acknowledgement.value
+        ):
+            return "제외된 파일의 경로와 사유를 검토하고 명시적으로 인정하세요."
+        return None
+
+    def batch_run_blocked_reason(self) -> str | None:
+        workflow = self.state.workflow
+        if workflow.busy:
+            return "현재 계산이 끝난 뒤 실행할 수 있습니다."
+        if workflow.cpa_batch.plan is None:
+            return "CPA batch 계획을 먼저 고정하세요."
+        approvals = dict(workflow.cpa_batch.plan.approvals)
+        missing = [name for name, approved in approvals.items() if not approved]
+        if missing:
+            return "필수 승인이 남았습니다: " + ", ".join(missing)
+        return None
+
+    def batch_export_blocked_reason(self) -> str | None:
+        workflow = self.state.workflow
+        if workflow.busy:
+            return "현재 계산이 끝난 뒤 저장할 수 있습니다."
+        if not workflow.cpa_batch.band_results:
+            return "고정 계획 실행을 완료한 뒤 저장하세요."
         return None
 
     # -- rendering -----------------------------------------------------
@@ -214,6 +409,7 @@ class SourceSection:
     def render(self) -> None:
         self._render_intake()
         self._render_cohort()
+        self._render_batch()
         self._sync_buttons()
 
         workflow = self.state.workflow
@@ -260,6 +456,22 @@ class SourceSection:
         if rows != self._ledger_rows:
             self._ledger_rows = rows
             self.ledger.value = _frame([dict(row) for row in rows], LEDGER_COLUMNS)
+
+        if (
+            admission is not self._rendered_admission
+            or workflow.native_exclusions_acknowledged
+            != self._rendered_exclusions_acknowledged
+        ):
+            self._rendered_admission = admission
+            self._rendered_exclusions_acknowledged = (
+                workflow.native_exclusions_acknowledged
+            )
+            self.exclusion_acknowledgement.value = (
+                workflow.native_exclusions_acknowledged
+            )
+        self.exclusion_acknowledgement.disabled = (
+            workflow.busy or admission is None or not admission.has_skipped
+        )
 
         warnings = tuple(workflow.warnings)
         if warnings:
@@ -340,6 +552,48 @@ class SourceSection:
         else:
             self.metal_table.object = ""
 
+    def _render_batch(self) -> None:
+        context = self.state.workflow.cpa_batch
+        plan = context.plan
+        if plan is None:
+            self.batch_status.object = (
+                '<p class="sers-muted-note">고정된 CPA batch 계획 없음 · '
+                'permission은 metadata 확인이나 다른 승인을 대신하지 않습니다.</p>'
+            )
+            return
+        status_counts: dict[str, int] = {}
+        for record in plan.records:
+            status_counts[record.status] = status_counts.get(record.status, 0) + 1
+        counts = " · ".join(
+            f"{escape(status)} {count}" for status, count in sorted(status_counts.items())
+        )
+        independent = len(plan.independent_results_view())
+        band_counts: dict[str, dict[str, int]] = {}
+        band_reasons: dict[str, set[str]] = {}
+        for record in plan.records:
+            for band in record.bands:
+                statuses = band_counts.setdefault(band.band, {})
+                statuses[band.status] = statuses.get(band.status, 0) + 1
+                if band.reason:
+                    band_reasons.setdefault(band.band, set()).add(band.reason)
+        readiness = " · ".join(
+            f"{escape(band)} " + ", ".join(
+                f"{escape(status)} {count}"
+                for status, count in sorted(statuses.items())
+            )
+            for band, statuses in band_counts.items()
+        )
+        reasons = " · ".join(
+            f"{escape(band)} reason: {escape('; '.join(sorted(items)))}"
+            for band, items in band_reasons.items()
+        )
+        self.batch_status.object = (
+            f'<p class="sers-evidence">plan {escape(plan.plan_id[:16])}… · '
+            f"bands {escape(', '.join(plan.selected_bands))} · targets {len(plan.records)} · "
+            f"{counts} · readiness {readiness} · {reasons} · independent {independent} · export "
+            f"{escape(str(context.last_export) if context.last_export else '없음')}</p>"
+        )
+
     def _sync_buttons(self) -> None:
         cohort_reason = self.cohort_blocked_reason()
         self.cohort_button.disabled = cohort_reason is not None
@@ -350,6 +604,13 @@ class SourceSection:
         self.discover_reason.object = (
             f'<p class="sers-muted-note">{escape(reason)}</p>' if reason else ""
         )
+        run_reason = self.batch_run_blocked_reason()
+        self.batch_run_button.disabled = run_reason is not None
+        self.batch_run_button.description = run_reason or "고정한 계획을 실행합니다."
+        self.batch_cancel_button.disabled = not self.state.workflow.busy
+        export_reason = self.batch_export_blocked_reason()
+        self.batch_export_button.disabled = export_reason is not None
+        self.batch_export_button.description = export_reason or "새 폴더에 저장합니다."
 
     def render_preview(self) -> None:
         workflow = self.state.workflow
@@ -407,6 +668,7 @@ class SourceSection:
             self.intake_evidence,
             self.ledger,
             self.warnings,
+            self.exclusion_acknowledgement,
             pn.pane.HTML('<h3 class="sers-heading">코호트 선택 (A·B 공통)</h3>',
                          stylesheets=css),
             self.cohort_select,
@@ -415,6 +677,53 @@ class SourceSection:
             self.cohort_evidence,
             self.spot_table,
             self.metal_table,
+            pn.pane.HTML('<h3 class="sers-heading">CPA P0 batch review</h3>',
+                         stylesheets=css),
+            pn.pane.HTML(
+                '<p class="sers-muted-note">CC는 기존 CPA 5-model 엔진으로 원시 '
+                'count와 joint background를 사용합니다. CN은 위 A staged 후보·모델 '
+                '검토에서 2190–2260 cm⁻¹ 영역을 확정한 경우에만 실행됩니다.</p>',
+                stylesheets=css),
+            self.batch_form.widgets["bands"],
+            pn.Row(
+                self.batch_form.widgets["display_low"],
+                self.batch_form.widgets["display_high"],
+                stylesheets=css,
+            ),
+            pn.Row(
+                self.batch_form.widgets["cc_low"],
+                self.batch_form.widgets["cc_high"],
+                stylesheets=css,
+            ),
+            pn.Row(
+                self.batch_form.widgets["cn_low"],
+                self.batch_form.widgets["cn_high"],
+                stylesheets=css,
+            ),
+            self.batch_form.widgets["permit_unconfirmed_analysis"],
+            pn.Row(
+                self.batch_form.widgets["source_approved"],
+                self.batch_form.widgets["candidate_model_approved"],
+                self.batch_form.widgets["review_approved"],
+                self.batch_form.widgets["roles_approved"],
+                stylesheets=css,
+            ),
+            pn.Accordion(("고급 · 기존 CPABandSettings", pn.Column(
+                self.batch_form.widgets["maximum_fwhm_cm1"],
+                self.batch_form.widgets["starts"],
+                self.batch_form.widgets["asymmetric_starts"],
+                self.batch_form.widgets["max_nfev"],
+                self.batch_form.widgets["random_seed"],
+                self.batch_form.widgets["check_sensitivity"],
+                self.batch_form.widgets["center_drift_limit_cm1"],
+                self.batch_form.widgets["max_optimization_rounds"],
+                stylesheets=css,
+            )), stylesheets=css, sizing_mode="stretch_width"),
+            self.batch_form.submit_button,
+            pn.Row(self.batch_run_button, self.batch_cancel_button, stylesheets=css),
+            self.batch_status,
+            self.batch_export_path,
+            self.batch_export_button,
             sizing_mode="stretch_width",
             stylesheets=css,
         )

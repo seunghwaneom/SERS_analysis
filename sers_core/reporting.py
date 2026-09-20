@@ -15,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import get_args, get_type_hints
+from typing import TYPE_CHECKING, get_args, get_type_hints
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -39,6 +39,9 @@ from .assessment_reporting import _redact_paths
 
 CM_INV = "cm\u207b\u00b9"
 R2_LABEL = "R\u00b2"
+
+if TYPE_CHECKING:
+    from .batch_plan import FrozenBatchPlan
 
 
 def _safe_name(text: str) -> str:
@@ -1592,6 +1595,99 @@ def _staged_fit_payload(fit: object) -> dict[str, object]:
             "baseline": _numeric_array_evidence(fit.baseline, "Baseline vector was not retained by the fit."),
         },
     }
+
+
+def staged_fit_payload(fit: object) -> dict[str, object]:
+    """Public no-fit projection used by frozen session publication adapters."""
+    return _staged_fit_payload(fit)
+
+
+def render_frozen_cn_report(
+    result: AnalysisResult | None, plan: FrozenBatchPlan
+) -> str:
+    """Project retained CN fits with the same fit/residual renderer as Panel."""
+    from base64 import b64encode
+    from html import escape
+    from io import BytesIO
+
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    from .plotting import (
+        _result_intensity_units,
+        build_representative_fit_residual_figure,
+        headless_figures,
+    )
+
+    rows = [
+        (record.source_path, band.status, band.reason)
+        for record in plan.records
+        for band in record.bands
+        if band.band == "CN"
+    ]
+    sections = [
+        '<section class="p0-cn"><style>'
+        '.p0-cn{max-width:1100px;margin:16px auto;padding:16px;color:#173034;'
+        'background:#FBFAF6;font-family:system-ui,sans-serif}'
+        '.p0-cn article{margin:16px 0;padding:16px;border:1px solid #C8D0C8}'
+        '.p0-cn table{border-collapse:collapse;width:100%}'
+        '.p0-cn th,.p0-cn td{padding:8px;border:1px solid #C8D0C8;text-align:left}'
+        '.p0-cn pre,.p0-cn code,.p0-cn td{white-space:pre-wrap;overflow-wrap:anywhere}'
+        '.p0-cn img{display:block;width:100%;height:auto}'
+        '</style><h2>Staged CN diagnostics</h2>'
+        '<p>Existing staged preprocessing and native fit coordinates are retained. '
+        'Raw arrays and complete numerical evidence are in results.json. '
+        'Unconfirmed metadata remain unconfirmed; these empirical fits do not '
+        'establish chemical assignments, calibrated confidence or Stark slopes.</p>'
+        '<table><thead><tr><th>Source</th><th>Computation state</th><th>Reason</th>'
+        '</tr></thead><tbody>',
+        *(
+            f"<tr><td>{escape(path)}</td><td>{escape(status)}</td>"
+            f"<td>{escape(reason or '')}</td></tr>"
+            for path, status, reason in rows
+        ),
+        "</tbody></table>",
+    ]
+    if result is not None:
+        records = {record.filepath: record for record in result.records}
+        for region in result.region_results:
+            for fit in region.fits:
+                with MATPLOTLIB_LOCK, headless_figures():
+                    figure = build_representative_fit_residual_figure(
+                        region, fit, intensity_units=_result_intensity_units(result)
+                    )
+                    try:
+                        stream = BytesIO()
+                        FigureCanvasAgg(figure).print_png(stream)
+                        encoded = b64encode(stream.getvalue()).decode("ascii")
+                    finally:
+                        plt.close(figure)
+                        figure.clear()
+                metrics = {
+                    name: _numeric_evidence(value)["value"]
+                    for name, value in (
+                        ("AICc", fit.aicc), ("BIC", fit.bic), ("RMSE", fit.rmse)
+                    )
+                }
+                metadata = json.dumps(
+                    _plain_json(records[fit.filepath].metadata),
+                    indent=2, ensure_ascii=False, allow_nan=False,
+                )
+                sections.extend((
+                    f"<article><h3>{escape(Path(fit.filepath).name)}</h3>"
+                    f"<p><code>{escape(fit.filepath)}</code></p>"
+                    f"<p>Model: {escape(fit.model_family)} / {len(fit.components)} "
+                    f"components; fit success: {fit.success}</p>",
+                    "<dl>" + "".join(
+                        f"<dt>{name}</dt><dd>{'unavailable' if value is None else value}</dd>"
+                        for name, value in metrics.items()
+                    ) + "</dl>",
+                    f'<div class="figure"><img alt="Retained CN observed fit components and residual" '
+                    f'src="data:image/png;base64,{encoded}"></div>',
+                    "<details><summary>Metadata and field provenance</summary>"
+                    f"<pre>{escape(metadata)}</pre></details></article>",
+                ))
+    sections.append("</section>")
+    return "\n".join(sections)
 
 
 def _numeric_evidence(value: object) -> dict[str, object]:

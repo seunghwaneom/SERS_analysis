@@ -1,30 +1,25 @@
 from __future__ import annotations
 
 import json
+import runpy
 from dataclasses import replace
 from pathlib import Path
-import runpy
-import sys
 
 import numpy as np
 
-EXECUTION_ROOT = Path(__file__).resolve().parents[1] / ".omc" / "execution"
-if str(EXECUTION_ROOT) not in sys.path:
-    sys.path.insert(0, str(EXECUTION_ROOT))
-
-from nir_benchmark_evidence import persist_prediction_evidence
 from nir_publication_benchmark_fixture import _request, _write_corpus
+from scripts.nir_benchmark_support.nir_benchmark_evidence import persist_prediction_evidence
 from sers_core.nir_publication_result import OperationalValidity
 
 
 def test_driver_hashes_every_executed_numerical_dependency() -> None:
     # Given: the operational driver without executing its main entry point.
-    namespace = runpy.run_path(
-        str(EXECUTION_ROOT / "run-nir-publication-benchmark.py"),
+    namespace = runpy.run_module(
+        "scripts.nir_benchmark_support.run_nir_publication_benchmark",
         run_name="benchmark_hash_audit",
     )
 
-    # When: its fixed code-hash paths are inspected.
+    # When: its actual executed code-hash paths are inspected.
     paths = set(namespace["CODE_PATHS"])
 
     # Then: numerical, protocol, scoring, and operational dependencies are bound.
@@ -37,9 +32,12 @@ def test_driver_hashes_every_executed_numerical_dependency() -> None:
         "sers_core/types.py",
         "sers_core/nir_publication_geometry.py",
         "sers_core/nir_publication_protocol.py",
-        ".omc/execution/nir_benchmark_arrays.py",
-        ".omc/execution/nir_candidate_projection.py",
+        "scripts/nir_benchmark_support/nir_benchmark_arrays.py",
+        "scripts/nir_benchmark_support/nir_candidate_projection.py",
     } <= paths
+    assert namespace["persist_prediction_evidence"] is persist_prediction_evidence
+    root = Path(__file__).resolve().parents[1]
+    assert all((root / relative).is_file() for relative in paths)
 
 
 def test_prediction_evidence_retains_joint_and_alternative_numerics(tmp_path: Path) -> None:
