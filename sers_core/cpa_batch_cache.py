@@ -4,6 +4,11 @@ from __future__ import annotations
 from threading import Lock
 from typing import assert_never
 
+from ._cpa_cache_execution import cc_execution_spec
+from ._cpa_cache_execution import cn_execution_spec
+from ._cpa_cache_identity import cc_unit_identity
+from ._cpa_cache_identity import cn_unit_identity
+from ._cpa_cache_revision import snapshot_numerical_revision
 from .cpa_batch_evidence import (
     CPAUnitIdentity,
     CompletedCPAUnit,
