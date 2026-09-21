@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # The workflow owns its worker thread and the shared matplotlib lock is not
     # safe across concurrent renders, so the server stays single-threaded.
-    pn.config.nthreads = 0
+    pn.config.nthreads = None
     pn.extension(design=DESIGN)
     pn.serve(
         build_app,

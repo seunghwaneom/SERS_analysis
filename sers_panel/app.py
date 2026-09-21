@@ -322,6 +322,6 @@ def serve() -> None:
     """Entry point for ``panel serve`` and for the Windows launcher."""
     # The workflow owns its own worker thread and the shared matplotlib lock is
     # not re-entrant across threads, so the server stays single-threaded.
-    pn.config.nthreads = 0
+    pn.config.nthreads = None
     pn.extension(design=DESIGN)
     build_app().servable(title="SERS Lab Console")
