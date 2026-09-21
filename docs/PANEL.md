@@ -125,6 +125,23 @@ Tk 표면이 같은 결함을 갖고 있다가 고쳤다([`TK_WORKFLOW_REVIEW.md
 계산 중에는 원본 미리보기와 결과 그림 미리보기를 모두 쉰다. 부분적인 워커 결과는
 절대 렌더링하지 않는다.
 
+## Normal A reviewed publication
+
+After the resolved A result is published, prepare and review its separate
+result/evidence references. Approve the current pair, then submit a native
+fit/residual, potential position/height, or ROI area/FWHM selection with explicit
+region, record/component IDs and page dimensions. Review the prepared PNG and
+exact CSV before approving a fresh destination and saving the package.
+The saved PDF/600 DPI PNG/CSV bytes are the prepared bytes, not a new fit or
+render. Figure edits retire final approval; destination edits retain the
+prepared bytes but require new approval. Optional full-report and sensitivity
+actions remain separate. Independent CPA is not adopted by this normal-A path.
+
+Both supported Panel entries use `pn.config.nthreads = None`: zero enables an
+automatically sized Panel callback executor rather than disabling it. Keeping
+callbacks on the document thread preserves workflow-owned review authority;
+the workflow's own numerical worker remains separate.
+
 ## 선택 경로 · potential-response
 
 staged NIR 분석과 분리된 경로이며 원 native counts를 쓴다. 관측 profile은
@@ -143,6 +160,86 @@ staged NIR 분석과 분리된 경로이며 원 native counts를 쓴다. 관측 
 승인은 현재 source·review·설정·메타데이터 정체성에 묶인다. 관련 입력이 바뀌면
 승인이 지워지고, 동일한 재적용은 승인을 유지한다. 실행은 승인이 유효할 때만
 `run_approved_potential_response`를 지난다.
+
+**Stage 2 result review is explicit and no-refit.** After an approved result is
+published, the result-review control prepares the current `result_ref` and
+`evidence_ref` through `SessionWorkflow.prepare_potential_result_review`.
+Preparation runs in the existing worker path and is visible only after the
+normal `SessionWorkflow.poll()` publication boundary. It does not run
+discovery, parse a new source, solve again, or start bootstrap validation.
+The separate approval control runs on the workflow owner thread and delegates
+to `SessionWorkflow.approve_potential_result_review`. The pane displays the
+two current SHA-256 references independently and the workflow-owned
+`potential_result_review` receipt. Busy or form-blocked state, a missing
+published result, or missing current pre-run approval disables both controls.
+Core checks source currentness on preparation and approval and retires stale
+evidence. Rendering the pane is not a fresh source-currentness attestation.
+
+This Stage 2 receipt acknowledges the published result/evidence snapshot only.
+It is not approval for final figures, a report destination, or a publication
+package; those require the separate final approval described below.
+
+**선택 그림 snapshot 준비도 별도 no-refit 단계다.** `figure_type_select`에서
+`native_fit_residual`, `counterfactual_shapley`, `area_widths`,
+`voltage_trajectories`, or the stored `component_metrics` view can be selected.
+For single-record views use
+`figure_group_select` → `figure_model_select` → `figure_record_select` 순서로
+published stored result의 ID를 명시한다. 이 선택기는 첫 행을 자동 선택하지 않으며,
+producer 순서와 `record_id`를 유지하므로 같은 전위의 다른 기록도 합치지 않는다.
+그림 종류·group·model·record를 모두 고른 뒤 `figure_width_input`과
+`figure_height_input`에 양의 mm 값을 직접 입력한다. 폭은 `figure_width_preset`의
+85 mm/180 mm를 사용할 수 있지만 높이는 임의 기본값이 없다. Trajectories require
+explicit ordered record IDs and a component role/candidate; the area/width view
+also requires a component. `figure_dpi_input`은
+600으로 고정되어 읽기 전용이고 PDF·PNG는 항상 생성되며 `figure_svg_checkbox`로
+SVG companion만 추가할 수 있다.
+
+`prepare_figure_button`은 현재 live Stage 2 receipt, current pre-run approval,
+유효한 submitted source/review/settings, idle workflow가 모두 있을 때만 열린다.
+클릭할 때 위 위젯 값의 immutable selection/spec snapshot을 먼저 만들고
+`SessionWorkflow.start` → `prepare_potential_figure` → `poll` 경계로 전달한다.
+private worker 결과는 pane에 붙지 않으며, 성공한 뒤에만 `prepared_figure_pane`가
+published PNG bytes와 그 실제 `selection`, fixed-page `spec`, result/evidence
+reference SHA-256, asset SHA-256, `prepared_sha256`를 표시한다. 새 draft를
+편집하거나 준비가 실패해도 이전의 유효한 preview는 당시의 metadata와 함께
+그대로 남고, 현재성 오류로 근거가 retire될 때만 제거된다. 현재 unsent width/height
+또는 path로 이전 bytes를 다시 표시하지 않는다. 이 preview와 preparation은
+최종 figure/package 승인도 destination 저장도 아니며, ordinary potential-response
+report export는 별도의 동작으로 선택한 prepared snapshot을 저장하지 않는다.
+이미 게시된 ordinary result 그림은 published result identity에 캐시되므로
+이 no-refit preparation의 busy/poll/path/draft redraw가 ordinary figure builder를
+다시 호출하지 않는다. 같은 result가 busy이면 builder 없이 계산 중 placeholder를
+표시하고, poll 뒤 idle이 되면 저장한 ordinary figure HTML을 builder 없이 복원한다.
+새 result identity만 ordinary result 그림을 무효화한다.
+
+**Final reviewed save.** Download the exact prepared CSV, enter a fresh
+destination outside protected A/C input and ancillary locations, then approve
+the current figure/data/destination. The final save action consumes that live
+workflow-owned receipt and atomically publishes a new PDF/600 DPI PNG/CSV
+package, optional SVG and a hash-bound manifest. It cannot overwrite, refit or
+rerender. Geometry/selection edits retire final approval; a destination edit
+requires reapproval without discarding the prepared bytes. Full diagnostics
+and optional bootstrap remain under their separate collapsed actions.
+
+**Stored C audit presentation.** The model table and collapsed details display
+the published `workflow.potential_result.to_payload()` without recalculation.
+Scores retain native record order, declared window, model/profile/background,
+sample and parameter counts, and the producer's information-criterion scope.
+Final noise state and measured optimizer status/counts remain separate.
+`declared_max_nfev` and `declared_noise_max_iterations` explicitly identify
+settings-level limits, not measured per-model work. Missing evidence remains
+unavailable/not recorded, never zero or inferred convergence.
+
+`starts`, `continuations`, `final_start_solutions` and `noise.history` retain
+their separate producer ordering. Attempt rows show the recorded `start`,
+`optimizer_message`, `nfev`, `noise_iteration`, `noise_rho`, `noise_sigma` and
+`final_noise_pass`; raw details preserve the remaining producer evidence.
+A noise iteration is not a solve count, and `final_consistency_check_*` entries
+are checks, not independent starts. The pane neither ranks across noise states
+nor recomputes objectives, RSS, likelihood, criteria or residual diagnostics.
+Raw residual, whitened residual and native-index context remain distinct;
+absent lag/pair diagnostics remain unavailable. This is stored C presentation,
+not completion of A retained-start audit or all W3 requirements.
 
 **역할은 안내형 행으로 들어간다.** 후보 ID·중심·bounds·검토자를 행마다 입력하고,
 탐색이 찾지 못한 밴드는 `origin=manual` + 고유 `manual candidate_id` + bounds +
@@ -163,6 +260,11 @@ rationale로 지정한다. 모든 행은 무손실 폼 어댑터를 지나 핵�
 | 역할·설정 적용 / 설정 JSON 적용 | 검토본이 있을 것 |
 | 현재 source·review·역할/설정 승인 | 검토본과 적용된 설정이 있을 것 |
 | 승인된 설정으로 실행 | 위 조건에 더해 현재 승인이 유효할 것 |
+| Prepare result review reference (no refit) | A current pre-run approval and stored result must be published; busy or form-blocked state disables it |
+| Approve result review | The current result/evidence reference pair must be published in addition to the preparation conditions |
+| 선택 그림 snapshot 준비 (no refit) | 위 Stage 2 receipt와 pre-run approval, 명시적 figure/group/model/record ID, 양의 폭·높이가 모두 필요 |
+| Final figure/data/destination approval | Current submitted preparation, data and a fresh protected-input-safe destination |
+| Reviewed package save | Current workflow-owned final approval for the exact prepared bytes and destination |
 | Optional bootstrap validation | 결과가 있고, 양의 replicate 수와 적합된 모델일 것 |
 | report 저장 (no refit) | 결과가 있고 저장 폴더가 비어 있지 않을 것 |
 

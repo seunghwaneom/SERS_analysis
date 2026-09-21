@@ -261,6 +261,25 @@ All spacing derives from 4 px.
 
 ### Publication Review
 
+- **Panel approval flow**: keep result/evidence acknowledgement, prepared
+  figure/data inspection, and final destination approval as separate actions.
+  A result acknowledgement never certifies convergence or scientific validity.
+  The primary save action publishes the approved PDF, 600 dpi PNG, plotted CSV
+  and bound manifest without fitting, bootstrapping or rendering again.
+- **Panel controls**: use the existing card, button and evidence primitives.
+  Figure identity, record identity, component and physical page dimensions stay
+  visible. Submit captures an immutable selection; equal-voltage records remain
+  distinct. C observed-profile quantities retain their uncalibrated labels.
+- **Panel state changes**: editing geometry or selection requires preparation
+  again; editing the destination requires final approval again but preserves
+  prepared bytes. Neither edit discards a valid result acknowledgement. Source
+  or numerical-result changes retire the affected domain's downstream approvals.
+  Busy work shows only the last published state, never a worker snapshot.
+- **Panel evidence**: contain the full prepared image at its natural aspect
+  ratio, show numeric row count and asset identities, and offer the exact CSV
+  for inspection. Final approval and save have visible disabled reasons.
+  Existing ordinary reports and sensitivity analysis remain clearly labelled
+  separate, optional actions rather than the primary reviewed-save path.
 - **Structure**: a resizable retained-evidence list beside five exact figure
   groups, with a fixed header and export/status footer.
 - **Viewports**: 1180 x 820 px by default; 1040 x 700 px minimum for this review

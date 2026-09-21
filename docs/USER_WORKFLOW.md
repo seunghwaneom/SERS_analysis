@@ -87,7 +87,21 @@ text currently being edited. Apply intended input changes before rerunning.
    covariance and identifiability details before confirming each region.
 6. Run final analysis only after every required model is explicitly confirmed.
 7. Inspect summary, fitted/native spectra, residuals and potential trends.
-   Save the current result to a new path, or download the displayed figure.
+   Prepare the A result/evidence references and explicitly approve their review.
+8. Select a native fit/residual, potential-dependent position/height, or ROI
+   area/FWHM figure. Select the region, individual record IDs and components,
+   then submit positive page dimensions in millimetres. Inspect the prepared
+   figure and its exact CSV; PDF and 600 DPI PNG are mandatory, SVG is optional.
+9. Enter a fresh output directory outside protected inputs. Approve this exact
+   figure/data/destination combination, then save the reviewed package. Saving
+   copies prepared bytes without refitting or rendering again. Figure edits
+   require preparation and approval again; destination edits require approval
+   again but retain the prepared bytes. The optional full report/sensitivity
+   actions are separate from this reviewed save.
+
+This reviewed path covers normal resolved A results. Independent-CPA results
+retain their existing separate workflow; they are not silently treated as a
+normal resolved A review.
 
 No eligible model means there is no valid ordinary final run yet. Inspect the
 recorded reasons and the available recovery actions. Same-range iterative retry
@@ -145,8 +159,44 @@ See [SCIENTIFIC_SPOT_REVIEW.md](SCIENTIFIC_SPOT_REVIEW.md).
    invalidates approval; navigating to another view does not.
 6. Explicitly run observed-profile analysis, then inspect model status,
    native/model/residual figures, potential trends and uncertainty availability.
-7. Save the frozen result to a new report directory. Optional bootstrap is a
+   Expand **stored model/noise/optimizer audit** to inspect retained scores,
+   per-attempt noise context and work histories without recalculation.
+   Declared settings limits and noise iterations are not measured solve counts.
+7. To record a Stage 2 result/evidence acknowledgement, click
+   **결과 검토 reference 준비 (no refit)**. Wait for both references to be
+   published, inspect them with the displayed results, then explicitly click
+   **현재 결과·근거 검토 승인**. Preparation reuses the stored result without
+   another fit. The receipt is not final figure, destination or package approval.
+8. With a current Stage 2 receipt, prepare a native-fit/residual, counterfactual
+   Shapley, component area/width, stored center-trajectory, or stored
+   position/height/area/FWHM figure. Explicitly select the published group,
+   model and record IDs and, when required, the component role/candidate.
+   Trajectory selections retain individual records and their selection order;
+   a shared voltage does not identify a record. Enter
+   positive width and height in millimetres. Preparation uses fixed 600 DPI,
+   mandatory PDF/PNG and optional SVG without refitting or recalculating
+   diagnostics. The preview and its hashes describe the published prepared
+   bytes, not later draft controls. Draft or destination edits, and a rejected
+   visual layout, retain the preceding valid preview. Changed source/current
+   review authority can retire it. While busy, ordinary result figures show a
+   placeholder; idle restores their cached HTML without rebuilding them.
+   This preparation alone is not final-save approval.
+9. Inspect the exact CSV, enter a fresh directory outside protected inputs,
+   approve the displayed figure/data/destination, and save its reviewed
+   PDF/600 DPI PNG/CSV package. The manifest binds the result, evidence,
+   reviews, selection, geometry, data and asset hashes. Saving does not
+   refit, render again or replace an existing directory.
+10. Ordinary full-report saving remains separate under the optional actions.
+   Optional bootstrap is a
    separate, explicit calculation; zero replicates means it is not requested.
+
+Reviewed saving requires live workflow authority over the current result and
+its captured source admission. Protected A and C input locations, admitted
+source paths, and configured ancillary inputs cannot become destinations,
+including aliases. Existing and dangling destinations are refused. A path
+guard alone grants no approval: the workflow rechecks current authority and
+source bindings before the writer's atomic no-replace publication. Source-free
+inspection of an old package does not confer permission to save a current one.
 
 The summary separates execution completion from each model's numerical status,
 covariance availability and warning flags. A `qualified` or non-converged model

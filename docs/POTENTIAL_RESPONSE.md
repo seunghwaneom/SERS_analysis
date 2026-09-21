@@ -263,3 +263,94 @@ under `reports/potential-response-review-20260917/`. They use newly generated
 synthetic spectra only; no measured corpus or sealed holdout is used. Read the
 final receipt there for executed tests, unresolved baseline failures and
 validation limits rather than treating that receipt as current patch verification.
+
+## Reviewed preparation is not ordinary report authority
+
+Reviewed figure preparation uses explicit identities and closed figure-family
+contracts over a sealed result/evidence pair. Its immutable PDF/PNG bytes and
+optional SVG are preparation output, not a final package or save approval.
+The Panel exposes native-fit/residual, counterfactual Shapley, component
+area/width, stored center trajectories, and stored component metrics.
+Trajectory views require explicit ordered record IDs and role/candidate
+identity. Ordinary report rendering remains a separate path.
+
+In particular, an arbitrary nested `injection_recovery` mapping or a standalone
+synthetic-validation receipt is not a reviewed injection attachment. The
+existing ordinary helper does not bind a typed case identity, complete admitted
+record/group identity, settings, exact role/candidate and quantity units to the
+reviewed C result. Reviewed selection therefore rejects this family rather than
+recursively discovering aliases, substituting voltage for record identity, or
+running validation to create missing evidence. This refusal does not claim that
+separate injection evidence is absent or that its underlying method is invalid.
+A producer-bound attachment needs separate qualification before reviewed use.
+Zero-area controls, unavailable estimates and eligible nondetections remain
+distinct; detection probabilities or brackets are not confidence upper limits.
+
+## Reviewed CSV data companion (bounded W4c slice)
+
+`prepare_potential_response_figure_data(prepared)` is a reviewed-only,
+source-free projection of an already accepted `PreparedPotentialFigure`.  It
+returns immutable UTF-8 CSV bytes plus a descriptor bound to the result,
+evidence, prepared-figure hashes, and the exact selection.  The descriptor and
+each row use the closed `sers-reviewed-potential-response-data/v1` schema;
+scope bindings are canonical sorted UTF-8 JSON and contain no external
+registry references.
+
+The supported subset is deliberately exact:
+
+* `area_widths` component selections emit the stored `full_axis_area` and
+  stored `observed_fwhm_cm1` (analytic observed width), preserving the
+  producer's area, detection, separation, width status, and unavailable reason.
+  A selected component is bound to one admitted source, group, model, role, and
+  candidate.
+* `area_widths` ordered selections emit the stored `value` and stored
+  `log_ratio` as separate rows.  Numerator and denominator remain ordered
+  columns; no division, logarithm, epsilon, or status inference occurs.
+* `counterfactual_shapley` emits one row for every stored quantity/feature pair
+  (`apex_cm1`, `centroid_cm1`, `registration_shift_cm1` × `center`,
+  `relative_proportion`, `width`).  Source and physical-SPOT columns are null
+  for this target/reference contrast; both admitted identities and the
+  unchanged model context are in the typed scope binding.
+* `native_fit_residual` projects the selected native observed, fitted,
+  background, residual, whitened-residual and component series without
+  resampling or recomputation. A stored per-record status is retained; when the
+  producer supplies only model status, the binding explicitly identifies that
+  status scope.
+* `voltage_trajectories` retains selected record order, duplicate potentials,
+  fitted/free/imposed centers, registration values and stored reasons. The
+  declared origin must match sealed settings or the producer's existing
+  mean-unique-model-voltage rule.
+* `trajectory_content="component_metrics"` projects fitted center, stored
+  observed apex value, full-axis area and observed FWHM. These remain recorded
+  point estimates, not newly estimated observables or calibrated uncertainty.
+
+These rows have no selected uncertainty quantity.  Uncertainty columns are
+therefore null by contract; no CI, sigma, or confidence level is invented.
+`spot_id` is populated only by declared physical metadata.  A source-SPOT
+label, path, display label, or record ID never becomes a physical identity.
+Actual zero remains zero, while unavailable values remain empty with their
+stored status/reason.
+
+Aggregate-summary, bootstrap, and
+`injection_recovery` families remain explicitly unsupported until their
+record-alignment or complete-membership contracts are qualified.  This
+companion is preparation output only: it does not discover, fit, run
+scientific validation, bootstrap, render, write a destination, or grant
+final-save authority.  Existing immutable C-reference/schema checks are
+reapplied before projection.
+
+## Final reviewed package
+
+After result review and figure/data preparation, the Panel requires a separate
+workflow-owned approval bound to the exact result, evidence, result review,
+prepared figure, CSV and canonical destination. Source/authority changes retire
+approval. Selection or geometry edits require preparation and approval again;
+destination edits retain prepared bytes but require reapproval.
+
+`save_reviewed_potential_response_package` validates the bound receipt and
+publishes exact prepared assets, CSV and a manifest through private staging and
+atomic no-replace publication. It does not grant live workflow authority,
+reload spectra, refit, bootstrap or render. The workflow additionally protects
+current A/C intake and ancillary paths, revalidates source bindings and
+checks authority at publication. Saved serialized references support later
+source-free inspection, not renewed permission to act on current inputs.
