@@ -237,6 +237,52 @@ def test_the_built_mean_is_dropped_when_the_records_change(session, tmp_path):
     assert section._summary is None
 
 
+@pytest.mark.parametrize("change", ["uncheck_one", "uncheck_all", "mode", "endpoint"])
+def test_a_built_mean_is_marked_stale_and_unsaveable_after_inputs_change(
+        session, tmp_path, change):
+    write_spot(tmp_path, "SPOT A1")
+    write_spot(tmp_path, "SPOT A2")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    if change == "endpoint":
+        # Both fixture ends sit at 120 counts, so one positive scale needs equal targets.
+        section.low_target.value = section.high_target.value = 240.0
+        section.display_select.value = "endpoint"
+    section._on_build(None)
+    assert section.download.disabled is False
+    assert section.stale_notice.object == ""
+
+    if change == "uncheck_one":
+        section.table.selection = [0]
+    elif change == "uncheck_all":
+        section.table.selection = []
+    elif change == "mode":
+        section.display_select.value = "endpoint"
+    else:
+        section.high_target.value = 175.0
+    assert section.download.disabled is True
+    assert 'role="alert"' in section.stale_notice.object
+    with pytest.raises(ValueError):
+        section._archive()
+
+
+def test_restoring_the_inputs_or_rebuilding_clears_the_stale_mark(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    write_spot(tmp_path, "SPOT A2")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    section._on_build(None)
+    section.table.selection = [1]
+    assert section.download.disabled is True
+    section._on_build(None)
+    assert section.download.disabled is False
+    assert section.stale_notice.object == ""
+    assert "포함 SPOT 1 · 제외 SPOT 1" in section.evidence.object
+    # Endpoint targets are irrelevant to raw mode and must not mark it stale.
+    section.low_target.value = 999.0
+    assert section.download.disabled is False
+
+
 def test_the_mean_is_gated_while_busy(session, tmp_path):
     write_spot(tmp_path, "SPOT A1")
     section = SummarySection(session)

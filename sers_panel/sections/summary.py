@@ -41,6 +41,7 @@ class SummarySection:
         self._rows: list[dict[str, Any]] = []
         self._records_key: tuple[int, ...] = ()
         self._summary: Any = None
+        self._built_inputs: tuple[Any, ...] | None = None
         css = [theme.component_css()]
 
         self.table = pn.widgets.Tabulator(
@@ -68,6 +69,9 @@ class SummarySection:
 
         self.figure = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.stale_notice = pn.pane.HTML("", sizing_mode="stretch_width", stylesheets=css)
+        for widget in (self.display_select, self.low_target, self.high_target, self.edge_width):
+            widget.param.watch(lambda _event: self._sync_button(), "value")
         self.download = pn.widgets.FileDownload(
             callback=self._archive, filename="spot-mean-review.zip",
             label="PNG·PDF·SVG·CSV·처리 기록 저장", disabled=True, stylesheets=css)
@@ -83,6 +87,21 @@ class SummarySection:
 
     def selected_ids(self) -> tuple[str, ...]:
         return self.tracker.selected_ids(self._rows)
+
+    def current_inputs(self) -> tuple[Any, ...]:
+        """Every input that determines the built mean; a mismatch makes it stale."""
+        workflow = self.state.workflow
+        mode = self.display_select.value
+        inputs: tuple[Any, ...] = (self._records_key, self.selected_ids(), mode)
+        if mode == "baseline":
+            inputs += (id(workflow.draft),)
+        elif mode == "endpoint":
+            inputs += (float(self.low_target.value), float(self.high_target.value),
+                       float(self.edge_width.value))
+        return inputs
+
+    def is_stale(self) -> bool:
+        return self._summary is not None and self._built_inputs != self.current_inputs()
 
     # -- building ------------------------------------------------------
 
@@ -105,6 +124,7 @@ class SummarySection:
         from sers_core.spot_summary import summarize_spots
 
         workflow = self.state.workflow
+        inputs = self.current_inputs()
         mode = self.display_select.value
         baseline = None
         targets = None
@@ -121,6 +141,7 @@ class SummarySection:
             tuple(workflow.records), self.selected_ids(), baseline=baseline,
             endpoint_targets=targets, endpoint_window_cm1=float(self.edge_width.value),
         )
+        self._built_inputs = inputs
         self._render_summary()
 
     def _archive(self) -> BytesIO:
@@ -128,6 +149,8 @@ class SummarySection:
 
         if self._summary is None:
             raise ValueError("저장할 SPOT 평균이 없습니다. 먼저 그림을 만드세요.")
+        if self.is_stale():
+            raise ValueError("SPOT 선택이나 처리 설정이 그림 생성 뒤 바뀌었습니다. 다시 만든 뒤 저장하세요.")
         return BytesIO(spot_summary_zip(self._summary))
 
     # -- rendering -----------------------------------------------------
@@ -158,7 +181,13 @@ class SummarySection:
         self.build_button.disabled = reason is not None
         if reason:
             self.build_button.description = reason
-        self.download.disabled = self._summary is None
+        stale = self.is_stale()
+        self.download.disabled = self._summary is None or stale
+        self.stale_notice.object = (
+            '<div class="sers-error" role="alert">이전 설정으로 만든 그림입니다. SPOT 선택이나 '
+            "처리 설정이 바뀌어 현재 화면 설정과 다릅니다. 다시 만들어야 저장할 수 있습니다.</div>"
+            if stale else ""
+        )
 
     def _render_summary(self) -> None:
         summary = self._summary
@@ -197,7 +226,7 @@ class SummarySection:
             f'{escape(", ".join(status["unverified"]) or "없음")}</p>'
         )
         self.evidence.object = "".join(parts)
-        self.download.disabled = False
+        self._sync_button()
 
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
@@ -222,6 +251,7 @@ class SummarySection:
             self.build_button,
             self.figure,
             self.evidence,
+            self.stale_notice,
             self.download,
             sizing_mode="stretch_width",
             stylesheets=css,
