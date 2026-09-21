@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import io as _text_io
 import json
 import os
 import re
@@ -14,7 +16,13 @@ import numpy as np
 
 from .constants import DATE_DIR_RE as _DATE_DIR_RE, METAL_DIR_RE as _METAL_DIR_RE
 from .nir_publication_types import JsonObject
-from .types import CancelCheck, SpectralRecord
+from .types import (
+    CancelCheck,
+    ProducerAdmissionBinding,
+    SPECTRAL_RECORD_CONTENT_SCHEMA,
+    SpectralRecord,
+    native_record_content_sha256,
+)
 
 _DATE_TIME_RE = re.compile(r"Date and Time:\s+(.*)")
 _SPOT_LETTER_RE = re.compile(r"SPOT\s*([A-Z])(?:\d+)?", re.IGNORECASE)
@@ -257,11 +265,24 @@ def extract_voltage_info(filename: str) -> Tuple[float, int, str, str, bool]:
     return first_value, first_suffix, "applied", f"{first_value:.2f}V", True
 
 
-def read_asc_text(filepath: str, encodings: Sequence[str] = ("utf-8", "cp949", "latin-1")) -> Tuple[str, str]:
+def _read_asc_bytes(filepath: str) -> bytes:
+    with open(filepath, "rb") as file:
+        return file.read()
+
+
+def _decode_asc_bytes(
+    raw_bytes: bytes,
+    encodings: Sequence[str],
+    *,
+    filepath: str,
+) -> Tuple[str, str]:
     last_error: Optional[Exception] = None
     for encoding in encodings:
         try:
-            with open(filepath, "r", encoding=encoding) as file:
+            with _text_io.TextIOWrapper(
+                _text_io.BytesIO(raw_bytes),
+                encoding=encoding,
+            ) as file:
                 return file.read(), encoding
         except UnicodeDecodeError as error:
             last_error = error
@@ -269,6 +290,16 @@ def read_asc_text(filepath: str, encodings: Sequence[str] = ("utf-8", "cp949", "
     if last_error is not None:
         raise last_error
     raise RuntimeError(f"Failed to read file: {filepath}")
+
+
+def read_asc_text(filepath: str, encodings: Sequence[str] = ("utf-8", "cp949", "latin-1")) -> Tuple[str, str]:
+    if not encodings:
+        raise RuntimeError(f"Failed to read file: {filepath}")
+    return _decode_asc_bytes(
+        _read_asc_bytes(filepath),
+        encodings,
+        filepath=filepath,
+    )
 
 
 def parse_datetime(content: str) -> Optional[datetime]:
@@ -458,11 +489,21 @@ def _unusable_spectrum_message(filepath: str, counts: AscParseCounts) -> str:
 
 
 def load_spectral_record(filepath: str) -> SpectralRecord:
+    return load_spectral_record_source(filepath)[0]
+
+
+def load_spectral_record_source(filepath: str) -> tuple[SpectralRecord, str]:
+    """Return the admitted record and the same decoded buffer used to parse it."""
     if Path(filepath).suffix.lower() != ".asc":
         raise ValueError(f"Unsupported spectral file extension; expected .asc: {filepath}")
     filename = os.path.basename(filepath)
     spot_folder = os.path.basename(os.path.dirname(filepath))
-    content, encoding = read_asc_text(filepath)
+    raw_bytes = _read_asc_bytes(filepath)
+    content, encoding = _decode_asc_bytes(
+        raw_bytes,
+        ("utf-8", "cp949", "latin-1"),
+        filepath=filepath,
+    )
     timestamp = parse_datetime(content)
     voltage, suffix, voltage_kind, voltage_label, is_voltage_applied = extract_voltage_info(filename)
     spot_letter = extract_spot_letter(spot_folder, filename)
@@ -489,7 +530,7 @@ def load_spectral_record(filepath: str) -> SpectralRecord:
         "non_finite_rows": counts.non_finite_rows,
     }
 
-    return SpectralRecord(
+    record = SpectralRecord(
         filepath=filepath,
         datetime=timestamp,
         voltage=voltage,
@@ -500,6 +541,14 @@ def load_spectral_record(filepath: str) -> SpectralRecord:
         intensities=intensities,
         metadata=metadata,
     )
+    record.admission_binding = ProducerAdmissionBinding(
+        record_id=filepath,
+        raw_bytes_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        raw_byte_length=len(raw_bytes),
+        native_content_schema=SPECTRAL_RECORD_CONTENT_SCHEMA,
+        native_content_sha256=native_record_content_sha256(record),
+    )
+    return record, content
 
 
 def partial_parse_warnings(records: Iterable[SpectralRecord]) -> tuple[str, ...]:

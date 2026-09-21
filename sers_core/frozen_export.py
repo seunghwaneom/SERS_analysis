@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from ._atomic_publication import _atomic_rename_noreplace
 from .batch_plan import FrozenBatchPlan, RecordLedgerEntry
 from .io import P0_OUTPUT_MARKER
 from .types import canonical_json_bytes, canonical_sha256
@@ -322,8 +323,13 @@ def write_frozen_export(export: FrozenExport, dest: Path) -> Path:
     """Atomically publish a complete package to a destination that does not exist."""
     if not isinstance(export, FrozenExport):
         raise TypeError("export must be a FrozenExport")
-    destination = Path(dest).expanduser().resolve(strict=False)
-    if destination.exists():
+    raw_destination = Path(dest).expanduser()
+    if os.path.lexists(str(raw_destination)):
+        raise FileExistsError(
+            f"Frozen export destination already exists: {raw_destination}"
+        )
+    destination = raw_destination.resolve(strict=False)
+    if os.path.lexists(str(destination)):
         raise FileExistsError(f"Frozen export destination already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(
@@ -338,7 +344,7 @@ def write_frozen_export(export: FrozenExport, dest: Path) -> Path:
         (stage / "report.html").write_bytes(export.html.encode("utf-8"))
         (stage / P0_OUTPUT_MARKER).write_bytes((export.plan.plan_id + "\n").encode("ascii"))
         (stage / "manifest.json").write_bytes(canonical_json_bytes(_build_manifest(export)))
-        os.replace(stage, destination)
+        _atomic_rename_noreplace(stage, destination)
     finally:
         if stage.exists():
             shutil.rmtree(stage, ignore_errors=True)

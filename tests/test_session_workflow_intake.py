@@ -127,6 +127,27 @@ def test_native_intake_retains_sibling_cohorts_without_discovery(tmp_path, monke
     assert workflow.native_admission is admission
 
 
+def test_pipeline_receives_complete_intake_not_only_selected_cohort(tmp_path, monkeypatch):
+    workflow = SessionWorkflow()
+    workflow.configure(str(_mixed_source(tmp_path)), 1800.0, 2300.0)
+    admission = workflow.load_native_records()
+    selected = workflow.select_native_cohort(workflow.native_cohorts[0])
+    captured = {}
+    sentinel = object()
+
+    def pipeline(records, config, plan, **kwargs):
+        captured["records"] = tuple(records)
+        captured["admission"] = kwargs["input_admission"]
+        return sentinel
+
+    monkeypatch.setattr("sers_core.session_workflow.run_analysis_on_records", pipeline)
+    assert workflow._run_pipeline() is sentinel
+    assert captured["admission"] is admission
+    assert captured["records"] == tuple(selected)
+    assert len(admission.loaded) == 2
+    assert len(captured["records"]) == 1
+
+
 def test_partial_native_admission_remains_blocked_at_selection(tmp_path):
     source = tmp_path / "intake"
     _write_spectrum(source / "Spot A" / "sample_+0.1V.asc")
@@ -278,3 +299,142 @@ def test_late_worker_cannot_restore_approval_or_result(tmp_path, monkeypatch):
     assert workflow.potential_result is None
     assert workflow.potential_last_export is None
     assert not workflow.potential_approved
+
+
+def test_reviewed_destination_is_fresh_and_outside_the_full_directory_intake(tmp_path):
+    source = _mixed_source(tmp_path)
+    workflow = SessionWorkflow()
+    workflow.configure_potential_response(str(source))
+
+    destination = tmp_path / "reviewed-report"
+    assert workflow.validate_reviewed_potential_destination(destination) == destination.resolve()
+    assert not destination.exists()
+
+    for nested in (
+        source,
+        source / "new-report",
+        source / "experiment-b" / "Spot B" / "selected-excluded-report",
+    ):
+        with pytest.raises(ValueError, match="outside the original intake"):
+            workflow.validate_reviewed_potential_destination(nested)
+
+
+def test_reviewed_destination_rejects_existing_and_dangling_link_paths(tmp_path):
+    source = _mixed_source(tmp_path)
+    workflow = SessionWorkflow()
+    workflow.configure_potential_response(str(source))
+
+    existing = tmp_path / "existing-report"
+    existing.mkdir()
+    with pytest.raises(FileExistsError, match="already exists"):
+        workflow.validate_reviewed_potential_destination(existing)
+
+    dangling = tmp_path / "dangling-report"
+    try:
+        dangling.symlink_to(tmp_path / "missing-report", target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are unavailable on this platform")
+    with pytest.raises(FileExistsError, match="already exists"):
+        workflow.validate_reviewed_potential_destination(dangling)
+    assert not (tmp_path / "missing-report").exists()
+
+
+def test_reviewed_destination_rejects_directory_aliases_when_supported(tmp_path):
+    source = _mixed_source(tmp_path)
+    workflow = SessionWorkflow()
+    workflow.configure_potential_response(str(source))
+    alias = tmp_path / "intake-alias"
+    try:
+        alias.symlink_to(source, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are unavailable on this platform")
+
+    with pytest.raises(ValueError, match="outside the original intake"):
+        workflow.validate_reviewed_potential_destination(alias / "future-report")
+    assert not (alias / "future-report").exists()
+
+
+def test_reviewed_destination_requires_a_captured_directory_scope(tmp_path):
+    source = tmp_path / "potential.asc"
+    _write_spectrum(source)
+    workflow = SessionWorkflow()
+    workflow.configure_potential_response(str(source))
+    with pytest.raises(ValueError, match="captured directory intake"):
+        workflow.validate_reviewed_potential_destination(tmp_path / "reviewed-report")
+
+    rootless = _reviewed_workflow(tmp_path)
+    with pytest.raises(ValueError, match="captured directory intake"):
+        rootless.validate_reviewed_potential_destination(tmp_path / "rootless-report")
+
+
+def test_reviewed_destination_fails_closed_when_original_directory_changes(tmp_path):
+    source = tmp_path / "intake"
+    _write_spectrum(source / "Spot A" / "sample_+0.1V.asc")
+    workflow = SessionWorkflow()
+    workflow.configure_potential_response(str(source))
+    moved = tmp_path / "moved-intake"
+    source.rename(moved)
+
+    with pytest.raises(ValueError, match="unavailable"):
+        workflow.validate_reviewed_potential_destination(tmp_path / "reviewed-report")
+
+    source.mkdir()
+    with pytest.raises(ValueError, match="replaced|current"):
+        workflow.validate_reviewed_potential_destination(tmp_path / "reviewed-report-2")
+
+
+def test_reviewed_source_scope_lifetime_tracks_source_changes_worker_snapshots_and_reset(
+    tmp_path,
+):
+    first_source = _mixed_source(tmp_path / "first")
+    second_source = _mixed_source(tmp_path / "second")
+    workflow = SessionWorkflow()
+    workflow.configure_potential_response(str(first_source))
+    first_admission = workflow._state.potential_source_admission
+    assert first_admission is not None
+
+    workflow.configure(str(tmp_path), 1800.0, 2300.0)
+    assert workflow._state.potential_source_admission is first_admission
+
+    workflow.start(
+        lambda: workflow.configure_potential_response(str(second_source)),
+        "Replace potential-response source",
+    )
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert workflow._state.potential_source_admission is first_admission
+
+    assert workflow.poll()
+    second_admission = workflow._state.potential_source_admission
+    assert second_admission is not None
+    assert second_admission is not first_admission
+    assert second_admission.canonical_path == second_source.resolve()
+
+    workflow.reset()
+    assert workflow._state.potential_source_admission is None
+
+
+def test_reviewed_destination_validation_does_not_read_source_or_discover(
+    tmp_path, monkeypatch,
+):
+    source = _mixed_source(tmp_path)
+    workflow = SessionWorkflow()
+    workflow.configure_potential_response(str(source))
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("reviewed destination validation must be metadata-only")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.load_spectral_data",
+        forbidden,
+    )
+    monkeypatch.setattr(
+        "sers_core.session_workflow.load_spectral_record",
+        forbidden,
+    )
+    destination = tmp_path / "reviewed-report"
+    assert workflow.validate_reviewed_potential_destination(destination) == destination.resolve()
+    assert not destination.exists()

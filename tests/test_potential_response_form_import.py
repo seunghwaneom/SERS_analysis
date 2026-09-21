@@ -90,3 +90,131 @@ def test_result_summary_preserves_qualified_flags_and_missing_covariance():
     assert row["flags"] == "noise_not_converged, covariance_unavailable"
     assert row["covariance_available"] is False
     assert row["fit_records"] == 1
+
+
+def test_model_rows_preserve_stored_scores_and_separate_audit_sequences():
+    payload = {
+        "settings": {
+            "window_cm1": [1700.0, 2400.0],
+            "max_nfev": 1200,
+            "noise_max_iterations": 5,
+        },
+        "groups": [{
+            "group_id": "g-native",
+            "record_ids": ["record-b", "record-a"],
+            "models": {
+                "RS": {
+                    "status": "qualified",
+                    "flags": ["optimizer_not_converged"],
+                    "records": [{"record_id": "record-b"}],
+                    "covariance": None,
+                    "wrss": 11.25,
+                    "penalty": 7.5,
+                    # Deliberately inconsistent values are producer evidence;
+                    # this projection must not recalculate them.
+                    "objective": -999.0,
+                    "logdet": 4.25,
+                    "neg2_log_likelihood": 123.0,
+                    "aicc": 456.0,
+                    "bic": 789.0,
+                    "n_points": 17,
+                    "n_parameters": 9,
+                    "information_criterion_scope": "stored nominal scope",
+                    "profile_id": "observed-profile",
+                    "background": {"method": "spline", "curvature_penalty": 2.0},
+                    "noise": {
+                        "model": "ar1", "rho": 0.25, "sigma": 1.75,
+                        "status": "not_converged", "converged": False,
+                        "history": [
+                            {"iteration": 0, "delta": 0.4},
+                            {
+                                "iteration": "final_consistency_check_0",
+                                "delta": 0.01,
+                            },
+                        ],
+                    },
+                    "optimizer": {
+                        "status": "not_converged", "converged": False,
+                        "starts_requested": 3, "starts_evaluated": 3,
+                        "final_noise_starts": 3, "continuations": 6,
+                        "total_nfev": 88,
+                    },
+                    "starts": [
+                        {
+                            "start": 0, "noise_iteration": 0,
+                            "success": False, "optimizer_message": "failed",
+                            "nfev": 12,
+                        },
+                    ],
+                    "continuations": [
+                        {
+                            "start": "continuation_1:0", "noise_iteration": 1,
+                            "final_noise_pass": True, "success": True,
+                            "optimizer_message": "ok", "nfev": 8,
+                        },
+                    ],
+                    "final_start_solutions": [
+                        {
+                            "objective": -999.0,
+                            "evidence": {
+                                "start": "continuation_1:0",
+                                "noise_iteration": 1,
+                                "final_noise_pass": True,
+                                "success": True,
+                                "optimizer_message": "ok",
+                                "nfev": 8,
+                            },
+                        },
+                    ],
+                },
+            },
+        }],
+    }
+
+    row, = ux.potential_model_rows(payload)
+
+    assert row["record_ids"] == ["record-b", "record-a"]
+    assert row["declared_window_cm1"] == [1700.0, 2400.0]
+    assert row["objective"] == -999.0
+    assert row["neg2_log_likelihood"] == 123.0
+    assert row["noise_status"] == "not_converged"
+    assert row["optimizer_status"] == "not_converged"
+    assert row["declared_max_nfev"] == 1200
+    assert row["declared_noise_max_iterations"] == 5
+    assert "optimizer_max_nfev" not in row
+    assert "noise_max_iterations" not in row
+    assert row["starts"][0]["start"] == 0
+    assert row["continuations"][0]["final_noise_pass"] is True
+    assert row["final_start_solutions"][0]["evidence"]["nfev"] == 8
+    assert row["noise_history"][1]["iteration"] == "final_consistency_check_0"
+
+
+def test_model_rows_keep_failed_and_not_attempted_missing_evidence_explicit():
+    payload = {
+        "groups": [{
+            "group_id": "g",
+            "models": {
+                "failed": {
+                    "status": "failed", "flags": ["model_exception"],
+                    "records": [], "noise": {"status": "failed"},
+                    "optimizer": {"status": "failed", "converged": False},
+                },
+                "not_attempted": {
+                    "status": "not_attempted", "flags": [],
+                    "records": [], "noise": {"status": "not_estimated"},
+                    "optimizer": {"status": "not_attempted", "converged": False},
+                },
+            },
+        }],
+    }
+
+    rows = ux.potential_model_rows(payload)
+
+    assert [row["status"] for row in rows] == ["failed", "not_attempted"]
+    assert all(row["fit_records"] == 0 for row in rows)
+    assert all(row["noise_model"] == "unavailable" for row in rows)
+    assert all(row["noise_status"] in {"failed", "not_estimated"} for row in rows)
+    assert all(row["optimizer_starts_requested"] == "not recorded" for row in rows)
+    assert all(row["declared_max_nfev"] == "not recorded" for row in rows)
+    assert all(row["declared_noise_max_iterations"] == "not recorded" for row in rows)
+    assert all(row["aicc"] == "unavailable" for row in rows)

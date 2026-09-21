@@ -3,18 +3,22 @@ import ast
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
 import numpy as np
 import pytest
 
 from sers_core.explorer_redesign import build_staged_decision_cards
 from sers_core.io import InputAdmissionError
+from sers_core.potential_response_types import PotentialResponseResult
+from sers_core.potential_response_reporting import PotentialFigureSelection
 from sers_core.session_workflow import SessionWorkflow
 from sers_core.models import pseudo_voigt
 from sers_core.reporting import load_report_manifest
 from sers_core.types import ModelChoice
 from tests.test_explorer_staged import _candidate_set, _recommendation
+from tests.test_potential_response_reporting import _figure_spec, _payload
+from tests.test_session_workflow_intake import _reviewed_workflow, _settings
 
 
 def test_screening_budget_defaults_are_preserved_by_the_browser_surface():
@@ -320,3 +324,512 @@ def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp
     assert workflow.last_export is None
     with pytest.raises(ValueError, match="Run final analysis"):
         workflow.export_result(str(tmp_path / "stale-report"))
+
+
+def _approved_potential_workflow(tmp_path):
+    workflow = _reviewed_workflow(tmp_path)
+    payload = _payload()
+    audit = payload["audit"]
+    assert isinstance(audit, dict)
+    result_input_hash = audit["input_sha256"]
+    assert isinstance(result_input_hash, str)
+    review = workflow._state.potential_review
+    assert isinstance(review, dict)
+    review["input_sha256"] = result_input_hash
+    source_review = review["source_review"]
+    assert isinstance(source_review, dict)
+    source_review["input_sha256"] = result_input_hash
+    workflow.apply_reviewed_potential_response_settings(_settings())
+    workflow.approve_potential_response()
+    return workflow
+
+
+def _review_result(workflow):
+    payload = _payload()
+    settings = workflow.potential_settings
+    assert settings is not None
+    payload["settings"] = settings.to_dict()
+    payload["settings_sha256"] = settings.settings_hash
+    groups = payload["groups"]
+    assert isinstance(groups, list)
+    for group in groups:
+        assert isinstance(group, dict)
+        models = group["models"]
+        assert isinstance(models, dict)
+        group["models"] = {"R": models["R"]}
+    provenance = payload["provenance"]
+    assert isinstance(provenance, dict)
+    provenance["settings_sha256"] = settings.settings_hash
+    return PotentialResponseResult(payload)
+
+
+def test_review_run_keeps_c_references_private_until_poll(tmp_path, monkeypatch):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: result,
+    )
+
+    workflow.start(workflow.run_potential_response_for_review, "C review run")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert workflow.potential_result is None
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+
+    assert workflow.poll()
+    assert workflow.error is None, workflow.error
+    assert workflow.potential_result is result
+    bundle = workflow.potential_result_references
+    assert bundle is not None
+    assert bundle.result_ref.sha256 == workflow.potential_result_ref.sha256
+    assert bundle.evidence_ref.sha256 == workflow.potential_evidence_ref.sha256
+
+
+def test_prepare_existing_ordinary_result_needs_no_second_numerical_run(
+    tmp_path, monkeypatch,
+):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    calls = []
+
+    def runner(*_args, **_kwargs):
+        calls.append(True)
+        return result
+
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response", runner,
+    )
+    workflow.run_approved_potential_response()
+    assert len(calls) == 1
+    assert workflow.potential_result_ref is None
+    existing_export = tmp_path / "ordinary-report"
+    workflow._state.potential_last_export = existing_export
+
+    workflow.start(workflow.prepare_potential_result_review, "Prepare C review")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_last_export == existing_export
+    assert workflow.poll()
+    assert workflow.error is None, workflow.error
+    assert len(calls) == 1
+    assert workflow.potential_result is result
+    assert workflow.potential_last_export == existing_export
+    assert workflow.potential_result_ref is not None
+    assert workflow.potential_evidence_ref is not None
+    assert workflow.potential_result_review is None
+
+
+def test_failed_reference_capture_retires_old_export_and_refs(
+    tmp_path, monkeypatch,
+):
+    workflow = _approved_potential_workflow(tmp_path)
+    old_result = _review_result(workflow)
+    new_result = _review_result(workflow)
+    results = iter((old_result, new_result))
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: next(results),
+    )
+    workflow.run_potential_response_for_review()
+    workflow.approve_potential_result_review()
+    old_export = tmp_path / "old-report"
+    workflow._state.potential_last_export = old_export
+    assert workflow.potential_result_ref is not None
+    assert workflow.potential_evidence_ref is not None
+    assert workflow.potential_result_review is not None
+
+    def failed_builder(_result):
+        raise ValueError("unsupported reviewed reference")
+
+    monkeypatch.setattr("sers_core.session_workflow.build_c_references", failed_builder)
+    with pytest.raises(ValueError, match="unsupported reviewed reference"):
+        workflow.run_potential_response_for_review()
+
+    assert workflow.potential_result is new_result
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+    assert workflow.potential_result_review is None
+    assert workflow.potential_last_export is None
+
+
+def test_source_read_oserror_retires_c_evidence_directly(tmp_path, monkeypatch):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: result,
+    )
+    workflow.run_potential_response_for_review()
+    workflow.approve_potential_result_review()
+    workflow._state.potential_last_export = tmp_path / "old-report"
+
+    def source_read_race(*_args, **_kwargs):
+        raise OSError("source read race")
+
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        source_read_race,
+    )
+    with pytest.raises(OSError, match="source read race"):
+        workflow.run_potential_response_for_review()
+
+    assert workflow.potential_result is None
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+    assert workflow.potential_result_review is None
+    assert workflow.potential_last_export is None
+
+
+def test_source_read_oserror_retires_c_evidence_after_async_poll(tmp_path, monkeypatch):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: result,
+    )
+    workflow.run_potential_response_for_review()
+    workflow.approve_potential_result_review()
+    workflow._state.potential_last_export = tmp_path / "old-report"
+
+    def source_read_race(*_args, **_kwargs):
+        raise OSError("source read race")
+
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        source_read_race,
+    )
+    workflow.start(workflow.run_potential_response_for_review, "C review run")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert workflow.potential_result_ref is not None
+    assert workflow.poll()
+    assert workflow.error is not None
+    assert "source read race" in workflow.error
+    assert workflow.potential_result is None
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+    assert workflow.potential_result_review is None
+    assert workflow.potential_last_export is None
+
+
+def test_private_worker_cannot_approve_published_result_review(tmp_path):
+    workflow = _approved_potential_workflow(tmp_path)
+    rejected = []
+
+    def operation():
+        try:
+            workflow.approve_potential_result_review()
+        except ValueError as error:
+            rejected.append(str(error))
+
+    workflow.start(operation, "Private result-review attempt")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert workflow.poll()
+    assert workflow.error is None, workflow.error
+    assert rejected == [
+        "Result review approval is allowed only on the published idle state."
+    ]
+
+
+def test_cancelled_review_run_cannot_publish_c_references(tmp_path, monkeypatch):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    entered, release = Event(), Event()
+
+    def blocked_runner(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        blocked_runner,
+    )
+    workflow.start(workflow.run_potential_response_for_review, "C review run")
+    assert entered.wait(5)
+    workflow.cancel()
+    release.set()
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    workflow.poll()
+    assert workflow.error is None, workflow.error
+
+    assert workflow.potential_result is None
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+
+
+def test_result_review_receipt_binds_refs_and_current_pre_run_approval(tmp_path, monkeypatch):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: result,
+    )
+    workflow.start(workflow.run_potential_response_for_review, "C review run")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=5)
+    workflow.poll()
+    assert workflow.error is None, workflow.error
+
+    receipt = workflow.approve_potential_result_review(
+        reviewer="analyst",
+        reviewed_at="2026-09-21T00:00:00Z",
+    )
+    assert receipt.result_sha256 == workflow.potential_result_ref.sha256
+    assert receipt.evidence_sha256 == workflow.potential_evidence_ref.sha256
+    assert receipt.pre_run_approval_identity == workflow._state.potential_approval_identity
+    assert workflow.potential_result_review is receipt
+
+    same_settings = workflow.potential_settings
+    assert same_settings is not None
+    assert workflow.apply_reviewed_potential_response_settings(same_settings) is same_settings
+    assert workflow.potential_result_review is receipt
+
+
+def test_ordinary_result_paths_retire_c_references_and_receipt(tmp_path, monkeypatch):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: result,
+    )
+    workflow.run_potential_response_for_review()
+    workflow.approve_potential_result_review()
+    assert workflow.potential_result_review is not None
+
+    workflow.run_potential_response()
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+    assert workflow.potential_result_review is None
+
+    monkeypatch.setattr(
+        "sers_core.session_workflow.validate_potential_response_result",
+        lambda *_args, **_kwargs: _review_result(workflow),
+    )
+    workflow.run_potential_response_for_review()
+    workflow.validate_potential_response()
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+    assert workflow.potential_result_review is None
+
+
+def test_staged_configuration_preserves_c_review_state_and_manual_receipts_have_no_authority(
+    tmp_path, monkeypatch,
+):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: result,
+    )
+    workflow.run_potential_response_for_review()
+    receipt = workflow.approve_potential_result_review()
+
+    staged_source = tmp_path / "staged.asc"
+    np.savetxt(staged_source, np.c_[np.linspace(2160, 2320, 8), np.ones(8)])
+    workflow.configure(str(staged_source), 2200, 2280)
+    assert workflow.potential_result_ref is not None
+    assert workflow.potential_result_review is receipt
+
+    fresh = _approved_potential_workflow(tmp_path)
+    from sers_core.session_workflow import PotentialResultReviewReceipt
+
+    fresh._state.potential_result_review = PotentialResultReviewReceipt(
+        "a" * 64, "b" * 64, "c" * 64,
+    )
+    with pytest.raises(ValueError, match="reviewed potential-response path"):
+        fresh.approve_potential_result_review()
+
+
+def _receipt_ready_workflow(tmp_path, monkeypatch):
+    workflow = _approved_potential_workflow(tmp_path)
+    result = _review_result(workflow)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.run_reviewed_potential_response",
+        lambda *_args, **_kwargs: result,
+    )
+    workflow.run_potential_response_for_review()
+    receipt = workflow.approve_potential_result_review()
+    return workflow, result, receipt
+
+
+def test_result_review_rejects_foreign_idle_thread_without_touching_evidence(
+    tmp_path, monkeypatch,
+):
+    workflow, result, receipt = _receipt_ready_workflow(tmp_path, monkeypatch)
+    result_ref = workflow.potential_result_ref
+    evidence_ref = workflow.potential_evidence_ref
+    errors = []
+
+    def approve_from_foreign_thread():
+        try:
+            workflow.approve_potential_result_review()
+        except Exception as error:
+            errors.append(error)
+
+    def forbid_currentness(*_args, **_kwargs):
+        raise AssertionError("Foreign approval reached source verification.")
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(
+            "sers_core.session_workflow.verify_potential_response_source_current",
+            forbid_currentness,
+        )
+        worker = Thread(target=approve_from_foreign_thread)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+    assert "owner thread" in str(errors[0])
+    assert workflow.potential_result_review is receipt
+    assert workflow.potential_result is result
+    assert workflow.potential_result_ref is result_ref
+    assert workflow.potential_evidence_ref is evidence_ref
+    renewed = workflow.approve_potential_result_review()
+    assert renewed is workflow.potential_result_review
+    assert renewed is not receipt
+
+
+def test_prepare_potential_figure_preserves_stage2_identity_and_rejects_visual_errors(
+    tmp_path, monkeypatch,
+):
+    workflow, result, receipt = _receipt_ready_workflow(tmp_path, monkeypatch)
+    selection = PotentialFigureSelection(
+        "native_fit_residual", "group-0", "R", "synthetic-0"
+    )
+    spec = _figure_spec(85.0, 100.0)
+    result_ref = workflow.potential_result_ref
+    evidence_ref = workflow.potential_evidence_ref
+    prepared = workflow.prepare_potential_figure(selection, spec)
+    assert prepared is workflow.potential_prepared_figure
+    assert workflow.potential_result is result
+    assert workflow.potential_result_ref is result_ref
+    assert workflow.potential_evidence_ref is evidence_ref
+    assert workflow.potential_result_review is receipt
+    with pytest.raises(TypeError):
+        workflow.prepare_potential_figure(selection)
+    with pytest.raises(ValueError, match="Unknown reviewed"):
+        workflow.prepare_potential_figure(
+            PotentialFigureSelection(
+                "native_fit_residual", "group-0", "R", "missing"
+            ),
+            _figure_spec(85.0, 100.0),
+        )
+    assert workflow.potential_prepared_figure is prepared
+    assert workflow.potential_result_review is receipt
+    with pytest.raises(TypeError):
+        workflow.prepare_potential_figure(
+            selection, _figure_spec(85.0, 100.0), receipt=receipt
+        )
+
+
+def test_prepare_potential_figure_private_until_poll_and_cancelled_worker_does_not_attach(
+    tmp_path, monkeypatch,
+):
+    workflow, _result, _receipt = _receipt_ready_workflow(tmp_path, monkeypatch)
+    spec = _figure_spec(85.0, 100.0)
+    selection = PotentialFigureSelection(
+        "native_fit_residual", "group-0", "R", "synthetic-0"
+    )
+    entered, release = Event(), Event()
+    original = __import__(
+        "sers_core.potential_response_reporting",
+        fromlist=["prepare_potential_response_figure"],
+    ).prepare_potential_response_figure
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "sers_core.potential_response_reporting.prepare_potential_response_figure",
+        blocked,
+    )
+    workflow.start(
+        lambda: workflow.prepare_potential_figure(selection, spec),
+        "Prepare reviewed figure",
+    )
+    assert entered.wait(5)
+    assert workflow.potential_prepared_figure is None
+    release.set()
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    assert workflow.potential_prepared_figure is None
+    assert workflow.poll()
+    assert workflow.error is None, workflow.error
+    assert workflow.potential_prepared_figure is not None
+
+    old_prepared = workflow.potential_prepared_figure
+    entered.clear()
+    release.clear()
+    workflow.start(
+        lambda: workflow.prepare_potential_figure(selection, spec),
+        "Prepare reviewed figure cancellation",
+    )
+    assert entered.wait(5)
+    workflow.cancel()
+    release.set()
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    workflow.poll()
+    assert workflow.error is None
+    assert workflow.potential_prepared_figure is old_prepared
+
+
+def test_prepare_potential_figure_source_retirement_and_unrelated_a_preservation(
+    tmp_path, monkeypatch,
+):
+    workflow, _result, receipt = _receipt_ready_workflow(tmp_path, monkeypatch)
+    workflow._state.potential_prepared_figure = object()
+    source_verifier = __import__(
+        "sers_core.session_workflow",
+        fromlist=["verify_potential_response_source_current"],
+    ).verify_potential_response_source_current
+    monkeypatch.setattr(
+        "sers_core.session_workflow.verify_potential_response_source_current",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("source changed")),
+    )
+    with pytest.raises(OSError, match="source changed"):
+        workflow.prepare_potential_figure(
+            PotentialFigureSelection(
+                "native_fit_residual", "group-0", "R", "synthetic-0"
+            ),
+            _figure_spec(85.0, 100.0),
+        )
+    assert workflow.potential_result is None
+    assert workflow.potential_result_ref is None
+    assert workflow.potential_evidence_ref is None
+    assert workflow.potential_result_review is None
+    assert workflow.potential_prepared_figure is None
+
+    monkeypatch.setattr(
+        "sers_core.session_workflow.verify_potential_response_source_current",
+        source_verifier,
+    )
+    preserved, _result, receipt = _receipt_ready_workflow(tmp_path, monkeypatch)
+    staged_source = tmp_path / "staged-preserve.asc"
+    np.savetxt(staged_source, np.c_[np.linspace(2160, 2320, 8), np.ones(8)])
+    preserved.configure(str(staged_source), 2200, 2280)
+    assert preserved.potential_result_review is receipt
+    assert preserved.potential_result_ref is not None
+    assert preserved.potential_evidence_ref is not None

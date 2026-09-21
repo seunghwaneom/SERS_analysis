@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import combinations
@@ -428,6 +429,7 @@ def _invalid_voltage_matrix(
     matrix = object.__new__(VoltageSetMatrix)
     values = {
         "matrix_id": matrix_id,
+        "matrix_input_sha256": None,
         "matrix_input_sha256": None,
         "region_id": region.region_id,
         "region_bounds_cm1": tuple(region.bounds_cm1),
@@ -1225,6 +1227,188 @@ class _VoltageOptimizationState:
     attempts: dict[int, tuple[float, OptimizeResult]] = field(default_factory=dict)
     iterates: dict[int, tuple[float, np.ndarray]] = field(default_factory=dict)
     converged_solutions: list[tuple[float, np.ndarray]] = field(default_factory=list)
+    audit_rounds: list[dict[str, object]] = field(default_factory=list)
+    audit_start_ids: dict[int, str] = field(default_factory=dict)
+    audit_seen_slots: set[int] = field(default_factory=set)
+    audit_rng_seed: int | None = None
+
+
+def _audit_parameters(
+    values: object | None,
+    *,
+    reason: str | None = None,
+) -> dict[str, object]:
+    """Return a finite, copy-owned parameter snapshot for producer evidence."""
+    if values is None:
+        return {
+            "values": None,
+            "availability": "unavailable",
+            "reason": reason or "parameters_not_reported",
+        }
+    array = np.asarray(values, dtype=float)
+    if array.ndim != 1 or not np.all(np.isfinite(array)):
+        return {
+            "values": None,
+            "availability": "unavailable",
+            "reason": reason or "nonfinite_parameters",
+        }
+    return {
+        "values": [float(value) for value in array.tolist()],
+        "availability": "available",
+        "reason": None,
+    }
+
+
+def _audit_optional_int(
+    value: object,
+    *,
+    missing_reason: str,
+) -> tuple[int | None, str | None]:
+    if value is None:
+        return None, missing_reason
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        return None, "invalid_solver_metadata"
+    return int(value), None
+
+
+def _audit_solver_outcome(
+    value: object | None,
+    *,
+    phase: str,
+    objective_context: str,
+    max_nfev: int,
+    executed: bool,
+    reuse: bool = False,
+    exception: BaseException | None = None,
+    nonfinite_reason: str | None = None,
+) -> dict[str, object]:
+    """Capture only metadata actually returned by one solver boundary."""
+    if exception is not None:
+        return {
+            "phase": phase,
+            "objective_kind": "weighted_residual_sse",
+            "objective_context": objective_context,
+            "executed": executed,
+            "reused": reuse,
+            "max_nfev": int(max_nfev),
+            "status": None,
+            "status_reason": "solver_exception",
+            "message": None,
+            "message_reason": "solver_exception",
+            "nfev": None,
+            "nfev_reason": "solver_exception",
+            "cost": None,
+            "failure_reason": "solver_exception",
+            "exception": {
+                "type": type(exception).__name__,
+                "message": " ".join(str(exception).split())[:240],
+            },
+            "nonfinite_reason": None,
+        }
+    if not executed:
+        return {
+            "phase": phase,
+            "objective_kind": "weighted_residual_sse",
+            "objective_context": objective_context,
+            "executed": False,
+            "reused": reuse,
+            "max_nfev": int(max_nfev),
+            "status": (
+                int(getattr(value, "status"))
+                if value is not None
+                and isinstance(getattr(value, "status", None), (int, np.integer))
+                and not isinstance(getattr(value, "status", None), bool)
+                else None
+            ),
+            "status_reason": None if value is not None and hasattr(value, "status") else "reused_warm_result",
+            "message": (
+                str(getattr(value, "message"))
+                if value is not None and getattr(value, "message", None) is not None
+                else None
+            ),
+            "message_reason": None if value is not None and hasattr(value, "message") else "reused_warm_result",
+            "nfev": None,
+            "nfev_reason": "reused_warm_result",
+            "cost": (
+                float(getattr(value, "cost"))
+                if value is not None
+                and isinstance(getattr(value, "cost", None), (int, float, np.integer, np.floating))
+                and np.isfinite(float(getattr(value, "cost")))
+                else None
+            ),
+            "failure_reason": None,
+            "exception": None,
+            "nonfinite_reason": None,
+        }
+    status, status_reason = _audit_optional_int(
+        getattr(value, "status", None) if value is not None else None,
+        missing_reason="solver_status_unavailable",
+    )
+    nfev, nfev_reason = _audit_optional_int(
+        getattr(value, "nfev", None) if value is not None else None,
+        missing_reason="solver_nfev_unavailable",
+    )
+    message = getattr(value, "message", None) if value is not None else None
+    if message is not None and not isinstance(message, str):
+        message = str(message)
+    cost_value = getattr(value, "cost", None) if value is not None else None
+    cost = (
+        float(cost_value)
+        if isinstance(cost_value, (int, float, np.integer, np.floating))
+        and np.isfinite(float(cost_value))
+        else None
+    )
+    return {
+        "phase": phase,
+        "objective_kind": "weighted_residual_sse",
+        "objective_context": objective_context,
+        "executed": True,
+        "reused": reuse,
+        "max_nfev": int(max_nfev),
+        "status": status,
+        "status_reason": status_reason,
+        "message": message,
+        "message_reason": None if message is not None else "solver_message_unavailable",
+        "nfev": nfev,
+        "nfev_reason": nfev_reason,
+        "cost": cost,
+        "failure_reason": nonfinite_reason,
+        "exception": None,
+        "nonfinite_reason": nonfinite_reason,
+    }
+
+
+def _voltage_audit_payload(
+    *,
+    matrix_id: str,
+    region_id: str,
+    choice: ModelChoice,
+    fit_attempts: int,
+    fit_maxfev: int,
+    random_seed: int | None,
+    rounds: list[dict[str, object]],
+    execution: str = "executed",
+    nonexecution_reason: str | None = None,
+) -> dict[str, object]:
+    """Build a JSON-safe matrix audit without introducing solver work."""
+    return {
+        "schema": "sers-a-optimization-audit/v1",
+        "scope": "matrix",
+        "matrix_id": matrix_id,
+        "region_id": region_id,
+        "choice_id": f"{choice.family}_{choice.component_count}",
+        "execution": execution,
+        "nonexecution_reason": nonexecution_reason,
+        "fit_attempts": int(fit_attempts),
+        "fit_maxfev": int(fit_maxfev),
+        "rng": {
+            "kind": "collective_unit_stream",
+            "seed": random_seed,
+            "seed_reason": None if random_seed is not None else "solver_not_started",
+            "schedule": "round_then_attempt_slot",
+        },
+        "rounds": deepcopy(rounds),
+    }
 
 
 def estimated_noise_information_criteria(
@@ -1904,6 +2088,10 @@ class StagedRegionFitter:
         self._voltage_jacobian_mode = "analytic"
         self.last_voltage_matrices: tuple[VoltageSetMatrix, ...] = ()
         self.last_matrix_fit_provenance: tuple[MatrixFitProvenance, ...] = ()
+        self.last_voltage_audit: dict[str, dict[str, object]] = {}
+        self.last_record_audit: tuple[dict[str, object], ...] = ()
+        self._last_record_audits: tuple[dict[str, object], ...] = ()
+        self._last_record_fit_audit: dict[str, object] = {}
 
     def fit(
         self,
@@ -1928,6 +2116,9 @@ class StagedRegionFitter:
     ) -> tuple[FitResult, ...]:
         self.last_voltage_matrices = ()
         self.last_matrix_fit_provenance = ()
+        self.last_voltage_audit = {}
+        record_audit_rows: list[dict[str, object]] = []
+        self.last_record_audit = ()
         self._validate_inputs(inputs, choice)
         matrices = build_voltage_matrices(self.region, inputs, records_by_id)
         completed_provenance: list[MatrixFitProvenance] = []
@@ -1998,6 +2189,15 @@ class StagedRegionFitter:
                     decision_status=decision_status,
                     cancel_check=cancel_check,
                 )
+                matrix_audit = getattr(
+                    self,
+                    "_last_voltage_fit_diagnostics",
+                    {},
+                ).get("optimization_audit")
+                if isinstance(matrix_audit, Mapping):
+                    self.last_voltage_audit[matrix.matrix_id] = {
+                        str(key): value for key, value in matrix_audit.items()
+                    }
                 completed_provenance.append(provenance)
                 objective_rows = tuple(
                     row for row in matrix.rows
@@ -2007,15 +2207,34 @@ class StagedRegionFitter:
                     (row.record_id, row.canonical_filepath): result
                     for row, result in zip(objective_rows, fitted, strict=True)
                 }
+            else:
+                self.last_voltage_audit[matrix.matrix_id] = _voltage_audit_payload(
+                    matrix_id=matrix.matrix_id,
+                    region_id=self.region.region_id,
+                    choice=choice,
+                    fit_attempts=self.fit_attempts,
+                    fit_maxfev=self.fit_maxfev,
+                    random_seed=None,
+                    rounds=[],
+                    execution="not_executed",
+                    nonexecution_reason=f"matrix_status:{matrix.status}",
+                )
             for row in matrix.rows:
                 index = index_by_identity[(row.record_id, row.canonical_filepath)]
                 result = objective_results.get((row.record_id, row.canonical_filepath))
                 if result is None:
-                    result = self._fit_record(inputs, index, choice, cancel_check=cancel_check).result
+                    result = self._fit_record(
+                        inputs, index, choice, cancel_check=cancel_check
+                    ).result
+                    record_audit_rows.append(dict(self._last_record_fit_audit))
                 by_index[index] = result
         for index in range(len(inputs.record_ids)):
             if index not in by_index:
-                by_index[index] = self._fit_record(inputs, index, choice, cancel_check=cancel_check).result
+                by_index[index] = self._fit_record(
+                    inputs, index, choice, cancel_check=cancel_check
+                ).result
+                record_audit_rows.append(dict(self._last_record_fit_audit))
+        self.last_record_audit = tuple(record_audit_rows)
         self.last_voltage_matrices = matrices
         self.last_matrix_fit_provenance = tuple(completed_provenance)
         return tuple(by_index[index] for index in range(len(inputs.record_ids)))
@@ -2126,6 +2345,10 @@ class StagedRegionFitter:
                 assessment_digest, selected_choice_id, decision_status,
             )
             diagnostics = self._last_voltage_fit_diagnostics
+            matrix_audit = diagnostics.get("optimization_audit")
+            if isinstance(matrix_audit, dict):
+                matrix_audit["matrix_id"] = matrix.matrix_id
+                matrix_audit["matrix_input_sha256"] = matrix.matrix_input_sha256
             assessment, _ = _pooled_global_assessment(
                 inputs, self.region, self.profile, choice,
                 ((matrix, fitted, provenance, diagnostics),),
@@ -2160,6 +2383,20 @@ class StagedRegionFitter:
                 }
             )
             diagnostics["optimization_round_history"] = optimization_round_history
+            if isinstance(matrix_audit, Mapping):
+                rounds = matrix_audit.get("rounds")
+                if isinstance(rounds, list) and rounds:
+                    round_audit = rounds[-1]
+                    if isinstance(round_audit, dict):
+                        round_audit["eligibility"] = {
+                            "scope": "matrix_round_pooled",
+                            "eligible": bool(assessment.eligible),
+                            "fit_status": assessment.fit_status,
+                            "rejection_reasons": list(assessment.rejection_reasons),
+                        }
+                        optimization_state.audit_rounds[-1]["eligibility"] = deepcopy(
+                            round_audit["eligibility"]
+                        )
             if assessment.eligible:
                 termination = "eligible"
             elif (
@@ -2171,6 +2408,8 @@ class StagedRegionFitter:
             else:
                 termination = "round_limit"
             diagnostics["optimization_termination"] = termination
+            if isinstance(matrix_audit, Mapping):
+                matrix_audit["termination"] = termination
             if cancel_check is not None:
                 cancel_check()
             if termination != "round_limit" or round_number == self.assessment_max_rounds:
@@ -2319,16 +2558,19 @@ class StagedRegionFitter:
             cancel_check()
         self._validate_inputs(inputs, choice)
         details: list[_RecordFitDetails] = []
+        record_audits: list[dict[str, object]] = []
         for index in range(len(inputs.record_ids)):
             if cancel_check is not None:
                 cancel_check()
-            details.append(
-                self._fit_record(
-                    inputs,
-                    index,
-                    choice,
-                    cancel_check=cancel_check,
-                )
+            detail = self._fit_record(
+                inputs,
+                index,
+                choice,
+                cancel_check=cancel_check,
+            )
+            details.append(detail)
+            record_audits.append(
+                dict(getattr(self, "_last_record_fit_audit", {}))
             )
             if cancel_check is not None:
                 cancel_check()
@@ -2336,6 +2578,7 @@ class StagedRegionFitter:
                 progress_callback()
         if cancel_check is not None:
             cancel_check()
+        self._last_record_audits = tuple(record_audits)
         return (
             tuple(item.result for item in details),
             tuple(details),
@@ -2854,6 +3097,45 @@ class StagedRegionFitter:
                 + "\0".join(inputs.record_ids[index] for index in indices)
             ).encode("utf-8")
         ).hexdigest()[:16]
+        if state.rng is None:
+            state.audit_rng_seed = int.from_bytes(
+                bytes.fromhex(global_fit_id),
+                "little",
+            )
+            state.rng = np.random.default_rng(state.audit_rng_seed)
+        elif state.audit_rng_seed is None:
+            state.audit_rng_seed = int.from_bytes(
+                bytes.fromhex(global_fit_id),
+                "little",
+            )
+        rng = state.rng
+        evaluation_budget = self.fit_maxfev * state.round_number
+        round_audit: dict[str, object] = {
+            "round": int(state.round_number),
+            "requested_start_count": int(self.fit_attempts * state.round_number),
+            "evaluation_budget": int(evaluation_budget),
+            "events": [],
+            "solver_call_count": 0,
+            "reused_warm_result_count": 0,
+            "eligibility": None,
+        }
+
+        def finish_nonexecution(reason: str) -> None:
+            round_audit["nonexecution_reason"] = reason
+            state.audit_rounds.append(round_audit)
+            self._last_voltage_fit_diagnostics = {
+                "optimization_audit": _voltage_audit_payload(
+                    matrix_id=global_fit_id,
+                    region_id=self.region.region_id,
+                    choice=choice,
+                    fit_attempts=self.fit_attempts,
+                    fit_maxfev=self.fit_maxfev,
+                    random_seed=state.audit_rng_seed,
+                    rounds=state.audit_rounds,
+                    execution="not_executed",
+                    nonexecution_reason=reason,
+                ),
+            }
 
         for index in indices:
             mask = np.asarray(inputs.fit_masks[index], dtype=bool)
@@ -2861,6 +3143,7 @@ class StagedRegionFitter:
             y = np.asarray(inputs.corrected_y_values[index], dtype=float)[mask]
             sigma = np.asarray(inputs.sigma_values[index], dtype=float)[mask]
             if x.size <= len(parameter_names):
+                finish_nonexecution("insufficient_active_points")
                 return [
                     self._failure_result(
                         inputs,
@@ -2873,6 +3156,7 @@ class StagedRegionFitter:
                     for item in indices
                 ]
             if float(np.ptp(y)) <= np.finfo(np.float64).eps * max(1.0, float(np.max(np.abs(y)))):
+                finish_nonexecution("no_measurable_signal")
                 return [
                     self._failure_result(
                         inputs,
@@ -2938,12 +3222,6 @@ class StagedRegionFitter:
         lower = np.asarray(lower_local + shared_lower, dtype=float)
         upper = np.asarray(upper_local + shared_upper, dtype=float)
         initial = _clip_to_bounds(np.asarray(local_initial + shared_initial, dtype=float), lower, upper)
-        if state.rng is None:
-            state.rng = np.random.default_rng(
-                int.from_bytes(bytes.fromhex(global_fit_id), "little")
-            )
-        rng = state.rng
-
         def full_parameters(vector: np.ndarray, record_offset: int) -> np.ndarray:
             shared = vector[len(indices) * local_size:]
             values: list[float] = []
@@ -2991,7 +3269,6 @@ class StagedRegionFitter:
         reused_warm_results = 0
         optimization_started = perf_counter()
 
-        evaluation_budget = self.fit_maxfev * state.round_number
         expected_failures: list[tuple[str, str]] = []
         selected_candidates = self._selected_candidates(inputs)
         candidate_subsets = (
@@ -3038,10 +3315,48 @@ class StagedRegionFitter:
                 np.where(np.isfinite(upper), np.abs(upper - lower), 1.0) * 1e-12,
             )
             candidate = np.minimum(np.maximum(candidate, lower + epsilon), upper - epsilon)
-            full_candidate = candidate
+            candidate = np.asarray(candidate, dtype=float)
+            start_id = (
+                f"{global_fit_id}:round:{state.round_number}:attempt:{attempt_index}"
+            )
+            previous_start_id = state.audit_start_ids.get(attempt_index)
+            start_kind = (
+                "continuation"
+                if previous is not None
+                else (
+                    "independent_generated"
+                    if attempt_index not in state.audit_seen_slots
+                    else "regenerated_start"
+                )
+            )
+            state.audit_seen_slots.add(attempt_index)
+            event: dict[str, object] = {
+                "event_id": start_id,
+                "round": int(state.round_number),
+                "attempt_index": int(attempt_index),
+                "start_kind": start_kind,
+                "parent_event_id": previous_start_id,
+                "initial_parameters": _audit_parameters(candidate),
+                "final_parameters": _audit_parameters(
+                    None,
+                    reason="solver_not_completed",
+                ),
+                "retained_parameters": _audit_parameters(
+                    None,
+                    reason="no_iterate_retained_by_event",
+                ),
+                "retained_native_objective": None,
+                "warm": None,
+                "full": None,
+            }
+            full_candidate = candidate.copy()
             warmed = None
+            warm_exception: BaseException | None = None
             try:
                 optimizer_calls += 1
+                round_audit["solver_call_count"] = int(
+                    round_audit["solver_call_count"]
+                ) + 1
                 warmed = least_squares(
                     warm_residuals,
                     candidate,
@@ -3068,12 +3383,34 @@ class StagedRegionFitter:
                 ):
                     full_candidate = np.asarray(warmed.x, dtype=float)
             except (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                warm_exception = exc
                 expected_failures.append(
                     (
                         f"WarmStart{type(exc).__name__}",
                         " ".join(str(exc).split())[:240],
                     )
                 )
+            event["warm"] = _audit_solver_outcome(
+                warmed,
+                phase="warm",
+                objective_context=(
+                    "bounded_grid"
+                    if not same_objective
+                    else "full_native_grid"
+                ),
+                max_nfev=evaluation_budget,
+                executed=True,
+                exception=warm_exception,
+                nonfinite_reason=(
+                    "nonfinite_solver_output"
+                    if warmed is not None
+                    and (
+                        not np.all(np.isfinite(getattr(warmed, "x", np.nan)))
+                        or not np.isfinite(getattr(warmed, "cost", np.nan))
+                    )
+                    else None
+                ),
+            )
             if np.all(np.isfinite(full_candidate)):
                 native_residual = full_residuals(full_candidate)
                 native_cost = float(native_residual @ native_residual)
@@ -3081,6 +3418,9 @@ class StagedRegionFitter:
                     previous is None or native_cost < previous[0]
                 ):
                     state.iterates[attempt_index] = (native_cost, full_candidate.copy())
+                    state.audit_start_ids[attempt_index] = start_id
+                    event["retained_parameters"] = _audit_parameters(full_candidate)
+                    event["retained_native_objective"] = native_cost
                 elif previous is not None:
                     # A coarse-grid refinement must not replace a stronger
                     # native-grid iterate retained from an earlier round.
@@ -3099,9 +3439,24 @@ class StagedRegionFitter:
             if reusable:
                 optimized = warmed
                 reused_warm_results += 1
+                round_audit["reused_warm_result_count"] = int(
+                    round_audit["reused_warm_result_count"]
+                ) + 1
+                event["full"] = _audit_solver_outcome(
+                    warmed,
+                    phase="full",
+                    objective_context="full_native_grid",
+                    max_nfev=evaluation_budget,
+                    executed=False,
+                    reuse=True,
+                )
             else:
+                full_exception: BaseException | None = None
                 try:
                     optimizer_calls += 1
+                    round_audit["solver_call_count"] = int(
+                        round_audit["solver_call_count"]
+                    ) + 1
                     optimized = least_squares(
                         full_residuals,
                         full_candidate,
@@ -3122,19 +3477,57 @@ class StagedRegionFitter:
                         },
                     )
                 except (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                    full_exception = exc
                     expected_failures.append(
                         (
                             type(exc).__name__,
                             " ".join(str(exc).split())[:240],
                         )
                     )
+                    event["full"] = _audit_solver_outcome(
+                        None,
+                        phase="full",
+                        objective_context="full_native_grid",
+                        max_nfev=evaluation_budget,
+                        executed=True,
+                        exception=full_exception,
+                    )
+                    event["final_parameters"] = _audit_parameters(
+                        None,
+                        reason="solver_exception",
+                    )
+                    cast_events = round_audit["events"]
+                    if isinstance(cast_events, list):
+                        cast_events.append(event)
                     continue
+                event["full"] = _audit_solver_outcome(
+                    optimized,
+                    phase="full",
+                    objective_context="full_native_grid",
+                    max_nfev=evaluation_budget,
+                    executed=True,
+                    nonfinite_reason=(
+                        "nonfinite_solver_output"
+                        if (
+                            not np.all(np.isfinite(getattr(optimized, "x", np.nan)))
+                            or not np.isfinite(getattr(optimized, "cost", np.nan))
+                        )
+                        else None
+                    ),
+                )
             finite = np.all(np.isfinite(optimized.x)) and np.isfinite(optimized.cost)
+            event["final_parameters"] = _audit_parameters(
+                optimized.x if finite else None,
+                reason="nonfinite_solver_output" if not finite else None,
+            )
             if finite and (optimized.success or optimized.status == 0):
                 cost = float(2.0 * optimized.cost)
                 previous = state.iterates.get(attempt_index)
                 if previous is None or cost < previous[0]:
                     state.iterates[attempt_index] = (cost, optimized.x.copy())
+                    state.audit_start_ids[attempt_index] = start_id
+                    event["retained_parameters"] = _audit_parameters(optimized.x)
+                    event["retained_native_objective"] = cost
             if optimized.success and finite:
                 # Polishing an independent start must not erase a different,
                 # still-competitive minimum found by that start in an earlier round.
@@ -3149,6 +3542,10 @@ class StagedRegionFitter:
                         " ".join(str(optimized.message).split())[:240],
                     )
                 )
+            cast_events = round_audit["events"]
+            if isinstance(cast_events, list):
+                cast_events.append(event)
+        state.audit_rounds.append(round_audit)
         optimization_seconds = perf_counter() - optimization_started
         attempts = tuple(state.attempts.values())
         if not attempts:
@@ -3160,6 +3557,15 @@ class StagedRegionFitter:
                 "common_basin_start_count": 0,
                 "optimizer_calls": optimizer_calls,
                 "optimization_seconds": optimization_seconds,
+                "optimization_audit": _voltage_audit_payload(
+                    matrix_id=global_fit_id,
+                    region_id=self.region.region_id,
+                    choice=choice,
+                    fit_attempts=self.fit_attempts,
+                    fit_maxfev=self.fit_maxfev,
+                    random_seed=state.audit_rng_seed,
+                    rounds=state.audit_rounds,
+                ),
             }
             counts: dict[tuple[str, str], int] = {}
             for failure in expected_failures:
@@ -3320,6 +3726,15 @@ class StagedRegionFitter:
             "center_spans_cm1": center_spans_cm1,
             "fwhm_relative_spans": tuple(fwhm_relative_spans),
             "component_order_inconsistent": component_order_inconsistent,
+            "optimization_audit": _voltage_audit_payload(
+                matrix_id=global_fit_id,
+                region_id=self.region.region_id,
+                choice=choice,
+                fit_attempts=self.fit_attempts,
+                fit_maxfev=self.fit_maxfev,
+                random_seed=state.audit_rng_seed,
+                rounds=state.audit_rounds,
+            ),
         }
 
         shared = best.x[len(indices) * local_size:]
@@ -3434,7 +3849,35 @@ class StagedRegionFitter:
             choice.family,
             choice.component_count,
         )
+        seed_payload = (
+            f"{self.random_seed}\0{self.region.region_id}\0"
+            f"{inputs.filepaths[index]}\0{choice.family}\0"
+            f"{choice.component_count}"
+        ).encode("utf-8")
+        record_seed = int.from_bytes(sha256(seed_payload).digest()[:8], "little")
+        record_audit: dict[str, object] = {
+            "schema": "sers-a-optimization-audit/v1",
+            "scope": "independent_record",
+            "record_id": inputs.record_ids[index],
+            "region_id": self.region.region_id,
+            "choice_id": f"{choice.family}_{choice.component_count}",
+            "execution": "executed",
+            "nonexecution_reason": None,
+            "fit_attempts": int(self.fit_attempts),
+            "fit_maxfev": int(self.fit_maxfev),
+            "rng": {
+                "kind": "collective_unit_stream",
+                "seed": record_seed,
+                "seed_reason": None,
+                "schedule": "attempt_index_order",
+            },
+            "rounds": [],
+            "events": [],
+        }
+        self._last_record_fit_audit = record_audit
         if x.size <= len(parameter_names):
+            record_audit["execution"] = "not_executed"
+            record_audit["nonexecution_reason"] = "insufficient_active_points"
             result = self._failure_result(
                 inputs,
                 index,
@@ -3444,6 +3887,8 @@ class StagedRegionFitter:
             return _RecordFitDetails(result, (), first_difference_mad_sigma(y), None, (), ())
         scale = max(1.0, float(np.max(np.abs(y))))
         if float(np.ptp(y)) <= np.finfo(np.float64).eps * scale:
+            record_audit["execution"] = "not_executed"
+            record_audit["nonexecution_reason"] = "no_measurable_signal"
             result = self._failure_result(
                 inputs,
                 index,
@@ -3490,6 +3935,26 @@ class StagedRegionFitter:
                 rng,
                 attempt_index,
             )
+            event: dict[str, object] = {
+                "event_id": (
+                    f"{record_audit['record_id']}:attempt:{attempt_index}"
+                ),
+                "round": 1,
+                "attempt_index": int(attempt_index),
+                "start_kind": (
+                    "independent_generated"
+                    if attempt_index == 0
+                    else "independent_generated_jitter"
+                ),
+                "parent_event_id": None,
+                "initial_parameters": _audit_parameters(attempt_parameters),
+                "final_parameters": _audit_parameters(
+                    None,
+                    reason="solver_not_completed",
+                ),
+                "warm": None,
+                "full": None,
+            }
             try:
                 parameters, covariance = curve_fit(
                     model,
@@ -3544,6 +4009,20 @@ class StagedRegionFitter:
                             fwhm_cm1=fwhm_values,
                         )
                     )
+                    event["final_parameters"] = _audit_parameters(ordered_parameters)
+                else:
+                    event["final_parameters"] = _audit_parameters(
+                        None,
+                        reason="nonfinite_fit_output",
+                    )
+                    event["full"] = _audit_solver_outcome(
+                        None,
+                        phase="full",
+                        objective_context="independent_native_grid",
+                        max_nfev=self.fit_maxfev,
+                        executed=True,
+                        nonfinite_reason="nonfinite_fit_output",
+                    )
             except CancelledError:
                 raise
             except (
@@ -3552,16 +4031,59 @@ class StagedRegionFitter:
                 FloatingPointError,
                 np.linalg.LinAlgError,
             ) as exc:
+                event["full"] = _audit_solver_outcome(
+                    None,
+                    phase="full",
+                    objective_context="independent_native_grid",
+                    max_nfev=self.fit_maxfev,
+                    executed=True,
+                    exception=exc,
+                )
+                event["final_parameters"] = _audit_parameters(
+                    None,
+                    reason="solver_exception",
+                )
                 expected_failures.append(
                     (
                         type(exc).__name__,
                         " ".join(str(exc).split())[:240],
                     )
                 )
+            if event["full"] is None:
+                event["full"] = _audit_solver_outcome(
+                    None,
+                    phase="full",
+                    objective_context="independent_native_grid",
+                    max_nfev=self.fit_maxfev,
+                    executed=True,
+                    nonfinite_reason=(
+                        None
+                        if event["final_parameters"]["availability"] == "available"
+                        else "nonfinite_fit_output"
+                    ),
+                )
+            events = record_audit["events"]
+            if isinstance(events, list):
+                events.append(event)
             if cancel_check is not None:
                 cancel_check()
 
         if not attempts:
+            events = record_audit["events"]
+            record_audit["rounds"] = [{
+                "round": 1,
+                "requested_start_count": int(self.fit_attempts),
+                "evaluation_budget": int(self.fit_maxfev),
+                "solver_call_count": len(events) if isinstance(events, list) else 0,
+                "reused_warm_result_count": 0,
+                "eligibility": {
+                    "scope": "record_aggregate",
+                    "eligible": None,
+                    "fit_status": "fit_failed",
+                    "rejection_reasons": [],
+                },
+                "events": list(events) if isinstance(events, list) else [],
+            }]
             counts: dict[tuple[str, str], int] = {}
             for failure in expected_failures:
                 counts[failure] = counts.get(failure, 0) + 1
@@ -3701,6 +4223,21 @@ class StagedRegionFitter:
                 np.finfo(np.float64).eps,
             )
             fwhm_relative_spans.append(float(np.ptp(values) / denominator))
+        events = record_audit["events"]
+        record_audit["rounds"] = [{
+            "round": 1,
+            "requested_start_count": int(self.fit_attempts),
+            "evaluation_budget": int(self.fit_maxfev),
+            "solver_call_count": len(events) if isinstance(events, list) else 0,
+            "reused_warm_result_count": 0,
+            "eligibility": {
+                "scope": "record_aggregate",
+                "eligible": None,
+                "fit_status": "fit_success",
+                "rejection_reasons": [],
+            },
+            "events": list(events) if isinstance(events, list) else [],
+        }]
         return _RecordFitDetails(
             result=result,
             attempts=tuple(attempts),
@@ -4345,7 +4882,7 @@ def assess_region_models(
                             getattr(fitter, "_last_voltage_fit_diagnostics", {})
                         )
                         if choice_audit is not None:
-                            choice_audit[matrix.matrix_id] = {
+                            entry = {
                                 "fit_status": provenance.fit_status,
                                 "optimization_rounds": diagnostics.get(
                                     "optimization_rounds"
@@ -4357,6 +4894,13 @@ def assess_region_models(
                                     "optimization_round_history", []
                                 ),
                             }
+                            matrix_audit = diagnostics.get("optimization_audit")
+                            if isinstance(matrix_audit, Mapping):
+                                entry["optimization_audit"] = {
+                                    str(key): value
+                                    for key, value in matrix_audit.items()
+                                }
+                            choice_audit[matrix.matrix_id] = entry
                     except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
                         results = ()
                         provenance = MatrixFitProvenance(
@@ -4381,7 +4925,21 @@ def assess_region_models(
                             "fit_exception": f"{type(exc).__name__}: {exc}"
                         }
                         if choice_audit is not None:
-                            choice_audit[matrix.matrix_id] = dict(diagnostics)
+                            choice_audit[matrix.matrix_id] = {
+                                **diagnostics,
+                                "fit_status": "fit_failed",
+                                "optimization_audit": _voltage_audit_payload(
+                                    matrix_id=matrix.matrix_id,
+                                    region_id=region.region_id,
+                                    choice=choice,
+                                    fit_attempts=fit_attempts,
+                                    fit_maxfev=fit_maxfev,
+                                    random_seed=None,
+                                    rounds=[],
+                                    execution="not_executed",
+                                    nonexecution_reason="solver_exception",
+                                ),
+                            }
                     matrix_runs.append(
                         (
                             matrix,
@@ -4390,6 +4948,34 @@ def assess_region_models(
                             diagnostics,
                         )
                     )
+            if choice_audit is not None:
+                # Keep every requested matrix outcome, including matrices that
+                # never reached the solver because of integrity or eligibility.
+                for matrix in matrices:
+                    if matrix.matrix_id in choice_audit:
+                        continue
+                    reason = (
+                        "matrix_input_integrity_error"
+                        if has_integrity_error
+                        else f"matrix_status:{matrix.status}"
+                    )
+                    choice_audit[matrix.matrix_id] = {
+                        "fit_status": "not_executed",
+                        "optimization_rounds": None,
+                        "optimization_termination": "not_executed",
+                        "optimization_round_history": [],
+                        "optimization_audit": _voltage_audit_payload(
+                            matrix_id=matrix.matrix_id,
+                            region_id=region.region_id,
+                            choice=choice,
+                            fit_attempts=fit_attempts,
+                            fit_maxfev=fit_maxfev,
+                            random_seed=None,
+                            rounds=[],
+                            execution="not_executed",
+                            nonexecution_reason=reason,
+                        ),
+                    }
             assessment, choice_near_crossing = _pooled_global_assessment(
                 inputs,
                 region,
@@ -4438,6 +5024,12 @@ def assess_region_models(
             cancel_check=cancel_check,
             progress_callback=emit_progress,
         )
+        if optimization_audit is not None:
+            choice_id = f"{choice.family}_{choice.component_count}"
+            choice_audit = optimization_audit.setdefault(choice_id, {})
+            choice_audit["record_runs"] = [
+                dict(item) for item in fitter._last_record_audits
+            ]
         evidence = _alternative_evidence(inputs, choice, details)
         assessments.append(
             assess_model_eligibility(evidence, region, profile)

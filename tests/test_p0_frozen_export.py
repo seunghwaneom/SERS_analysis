@@ -31,14 +31,20 @@ Covers:
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+import errno
 import json
 import math
+import os
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+import sers_core._atomic_publication as atomic_publication
+import sers_core.frozen_export as frozen_export_module
 from sers_core.batch_plan import (
     FrozenBatchPlan,
     RecordLedgerEntry,
@@ -739,6 +745,143 @@ def test_write_frozen_export_raises_if_dest_exists(tmp_path: Path) -> None:
 
     with pytest.raises((FileExistsError, OSError)):
         write_frozen_export(export, dest)
+
+
+@pytest.mark.parametrize("destination_kind", ["empty_dir", "nonempty_dir", "file", "link"])
+def test_write_frozen_export_commit_race_is_no_replace_and_cleans_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    destination_kind: str,
+) -> None:
+    plan, _, _ = _build_plan(tmp_path / "data", eligible_count=1)
+    export = assemble_frozen_export(
+        plan, _build_band_results_for_eligible(plan), _LOG_STUB, _HTML_STUB
+    )
+    destination = tmp_path / "output"
+    prior = b"prior frozen export output"
+    link_target = tmp_path / "prior-target"
+    link_target.write_bytes(prior)
+    prior_identity: tuple[int, int, int] | None = None
+    prior_link_target: str | None = None
+
+    real_rename = frozen_export_module._atomic_rename_noreplace
+
+    def create_destination_at_commit(stage: Path, output: Path) -> None:
+        nonlocal prior_identity, prior_link_target
+        if destination_kind == "empty_dir":
+            output.mkdir()
+        elif destination_kind == "nonempty_dir":
+            output.mkdir()
+            (output / "sentinel").write_bytes(prior)
+        elif destination_kind == "file":
+            output.write_bytes(prior)
+        else:
+            try:
+                os.symlink(link_target, output)
+            except (NotImplementedError, OSError) as error:
+                pytest.skip(f"symlinks unavailable: {error}")
+            prior_link_target = os.readlink(output)
+        stat = os.lstat(output)
+        prior_identity = (stat.st_dev, stat.st_ino, stat.st_mode)
+        real_rename(stage, output)
+
+    monkeypatch.setattr(
+        frozen_export_module,
+        "_atomic_rename_noreplace",
+        create_destination_at_commit,
+    )
+    with pytest.raises(OSError) as raised:
+        write_frozen_export(export, destination)
+
+    assert raised.value.errno in {errno.EEXIST, errno.ENOTSUP}
+    assert prior_identity is not None
+    stat = os.lstat(destination)
+    assert (stat.st_dev, stat.st_ino, stat.st_mode) == prior_identity
+    if destination_kind == "empty_dir":
+        assert destination.is_dir()
+        assert not list(destination.iterdir())
+    elif destination_kind == "nonempty_dir":
+        assert (destination / "sentinel").read_bytes() == prior
+    elif destination_kind == "file":
+        assert destination.read_bytes() == prior
+    else:
+        assert destination.is_symlink()
+        assert os.readlink(destination) == prior_link_target
+        assert link_target.read_bytes() == prior
+    assert not list(tmp_path.glob(f".{destination.name}.staging-*"))
+
+
+@pytest.mark.parametrize("failure", ["cancelled", "io_error"])
+def test_write_frozen_export_commit_failure_preserves_exception_and_cleans_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    plan, _, _ = _build_plan(tmp_path / "data", eligible_count=1)
+    export = assemble_frozen_export(
+        plan, _build_band_results_for_eligible(plan), _LOG_STUB, _HTML_STUB
+    )
+    destination = tmp_path / "output"
+
+    def fail_at_commit(_stage: Path, _output: Path) -> None:
+        if failure == "cancelled":
+            raise CancelledError("publication cancelled")
+        raise OSError(errno.EIO, "publication failed")
+
+    monkeypatch.setattr(
+        frozen_export_module,
+        "_atomic_rename_noreplace",
+        fail_at_commit,
+    )
+    expected = CancelledError if failure == "cancelled" else OSError
+    with pytest.raises(expected):
+        write_frozen_export(export, destination)
+
+    assert not destination.exists()
+    assert not list(tmp_path.glob(f".{destination.name}.staging-*"))
+
+
+def test_atomic_rename_noreplace_rejects_unsupported_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    destination = tmp_path / "destination"
+    monkeypatch.setattr(
+        "sers_core._atomic_publication.os",
+        SimpleNamespace(name="posix", fsencode=os.fsencode, fspath=os.fspath),
+    )
+    monkeypatch.setattr(
+        "sers_core._atomic_publication.sys", SimpleNamespace(platform="freebsd"),
+    )
+
+    with pytest.raises(OSError) as raised:
+        atomic_publication._atomic_rename_noreplace(stage, destination)
+
+    assert raised.value.errno == errno.ENOTSUP
+    assert stage.is_dir()
+    assert not destination.exists()
+
+
+def test_atomic_rename_noreplace_publishes_on_supported_platform(
+    tmp_path: Path,
+) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "marker").write_bytes(b"published")
+    destination = tmp_path / "destination"
+
+    try:
+        atomic_publication._atomic_rename_noreplace(stage, destination)
+    except OSError as error:
+        if error.errno == errno.ENOTSUP:
+            pytest.skip("platform lacks the approved no-replace primitive")
+        raise
+
+    assert destination.is_dir()
+    assert (destination / "marker").read_bytes() == b"published"
+    assert not stage.exists()
 
 
 def test_write_frozen_export_second_call_raises_and_leaves_first_intact(tmp_path: Path) -> None:

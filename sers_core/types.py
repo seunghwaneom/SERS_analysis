@@ -395,6 +395,125 @@ class RecordContentDigest:
     sha256: str
 
 
+SPECTRAL_RECORD_CONTENT_SCHEMA = "spectral-record-content/v1"
+NATIVE_CONTENT_METADATA_FIELDS: tuple[str, ...] = (
+    "instrument_ceiling",
+    "is_voltage_applied",
+    "metal_group_path",
+    "sam_compound",
+    "voltage_label",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ProducerAdmissionBinding:
+    """Exact-byte and parsed-native identity captured by the ASC producer."""
+
+    record_id: str
+    raw_bytes_sha256: str
+    raw_byte_length: int
+    native_content_schema: str
+    native_content_sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.record_id, str) or not self.record_id.strip():
+            raise ValueError("Producer admission binding record_id must be non-blank.")
+        _require_sha256("raw_bytes_sha256", self.raw_bytes_sha256)
+        if type(self.raw_byte_length) is not int or self.raw_byte_length < 0:
+            raise ValueError(
+                "Producer admission binding raw_byte_length must be a non-negative integer."
+            )
+        if self.native_content_schema != SPECTRAL_RECORD_CONTENT_SCHEMA:
+            raise ValueError(
+                "Producer admission binding native_content_schema is unknown."
+            )
+        _require_sha256("native_content_sha256", self.native_content_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionLedgerRecord:
+    """One admitted source and its producer binding in intake order."""
+
+    record_id: str
+    binding: ProducerAdmissionBinding
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.record_id, str) or not self.record_id.strip():
+            raise ValueError("Admission ledger record_id must be non-blank.")
+        if not isinstance(self.binding, ProducerAdmissionBinding):
+            raise TypeError("Admission ledger binding must be a ProducerAdmissionBinding.")
+        if self.binding.record_id != self.record_id:
+            raise ValueError("Admission ledger binding record_id does not match its record.")
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionLedgerExclusion:
+    """One discovered source excluded from admitted analysis."""
+
+    record_id: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.record_id, str) or not self.record_id.strip():
+            raise ValueError("Admission exclusion record_id must be non-blank.")
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("Admission exclusion reason must be non-blank.")
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionLedgerSnapshot:
+    """Complete immutable intake ledger carried into a staged result."""
+
+    schema_version: Literal["sers-a-admission-ledger/v1"]
+    discovered_record_ids: tuple[str, ...]
+    admitted: tuple[AdmissionLedgerRecord, ...]
+    excluded: tuple[AdmissionLedgerExclusion, ...]
+    selected_record_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.schema_version != "sers-a-admission-ledger/v1":
+            raise ValueError("Unsupported admission ledger schema.")
+        discovered = tuple(self.discovered_record_ids)
+        if not discovered or any(
+            not isinstance(item, str) or not item.strip() for item in discovered
+        ):
+            raise ValueError("Admission ledger discovered IDs must be non-empty strings.")
+        if len(set(discovered)) != len(discovered):
+            raise ValueError("Admission ledger discovered IDs must be unique.")
+        admitted = _typed_tuple("admitted", self.admitted, AdmissionLedgerRecord)
+        excluded = _typed_tuple("excluded", self.excluded, AdmissionLedgerExclusion)
+        selected = tuple(self.selected_record_ids)
+        if any(not isinstance(item, str) or not item.strip() for item in selected):
+            raise ValueError("Admission ledger selected IDs must be non-empty strings.")
+        if len(set(selected)) != len(selected):
+            raise ValueError("Admission ledger selected IDs must be unique.")
+        admitted_ids = tuple(item.record_id for item in admitted)
+        excluded_ids = tuple(item.record_id for item in excluded)
+        if len(set(admitted_ids)) != len(admitted_ids):
+            raise ValueError("Admission ledger admitted IDs must be unique.")
+        if len(set(excluded_ids)) != len(excluded_ids):
+            raise ValueError("Admission ledger excluded IDs must be unique.")
+        if set(admitted_ids) & set(excluded_ids):
+            raise ValueError("Admission ledger admitted and excluded IDs overlap.")
+        if set(admitted_ids) | set(excluded_ids) != set(discovered):
+            raise ValueError("Admission ledger must cover every discovered source exactly once.")
+        order = {record_id: index for index, record_id in enumerate(discovered)}
+        if tuple(sorted(admitted_ids, key=order.__getitem__)) != admitted_ids:
+            raise ValueError("Admission ledger admitted order differs from discovery order.")
+        if tuple(sorted(excluded_ids, key=order.__getitem__)) != excluded_ids:
+            raise ValueError("Admission ledger excluded order differs from discovery order.")
+        if any(item not in set(admitted_ids) for item in selected):
+            raise ValueError("Admission ledger selected IDs must be admitted IDs.")
+        object.__setattr__(self, "discovered_record_ids", discovered)
+        object.__setattr__(self, "admitted", admitted)
+        object.__setattr__(self, "excluded", excluded)
+        object.__setattr__(self, "selected_record_ids", selected)
+
+    @property
+    def admitted_record_ids(self) -> tuple[str, ...]:
+        return tuple(item.record_id for item in self.admitted)
+
+
 @dataclass(frozen=True, slots=True)
 class CandidateSet:
     search_range_cm1: tuple[float, float]
@@ -1266,6 +1385,55 @@ class SpectralRecord:
     wavenumbers: np.ndarray
     intensities: np.ndarray
     metadata: Dict[str, Any] = field(default_factory=dict)
+    admission_binding: ProducerAdmissionBinding | None = None
+
+    def __post_init__(self) -> None:
+        if self.admission_binding is not None and not isinstance(
+            self.admission_binding, ProducerAdmissionBinding
+        ):
+            raise TypeError(
+                "SpectralRecord admission_binding must be a ProducerAdmissionBinding."
+            )
+
+
+def native_record_content_sha256(record: SpectralRecord) -> str:
+    """Hash the established parsed-native ``spectral-record-content/v1`` projection."""
+    x = np.ascontiguousarray(np.asarray(record.wavenumbers, dtype=np.float64))
+    y = np.ascontiguousarray(np.asarray(record.intensities, dtype=np.float64))
+    metadata = {
+        key: record.metadata[key]
+        for key in NATIVE_CONTENT_METADATA_FIELDS
+        if key in record.metadata
+    }
+    payload = {
+        "schema": SPECTRAL_RECORD_CONTENT_SCHEMA,
+        "record_id": record.filepath,
+        "datetime": record.datetime.isoformat() if record.datetime else None,
+        "voltage": float(record.voltage),
+        "suffix": int(record.suffix),
+        "spot_folder": record.spot_folder,
+        "spot_letter": record.spot_letter,
+        "metadata": metadata,
+        "x_float64_le_hex": x.astype("<f8", copy=False).tobytes().hex(),
+        "y_float64_le_hex": y.astype("<f8", copy=False).tobytes().hex(),
+    }
+    return canonical_sha256(payload)
+
+
+def verify_record_admission_binding(record: SpectralRecord) -> None:
+    """Verify a loaded record's binding without consulting its source path."""
+    binding = record.admission_binding
+    if binding is None:
+        raise ValueError("SpectralRecord admission binding is required.")
+    if not isinstance(binding, ProducerAdmissionBinding):
+        raise TypeError(
+            "SpectralRecord admission_binding must be a ProducerAdmissionBinding."
+        )
+    if binding.record_id != record.filepath:
+        raise ValueError("SpectralRecord filepath differs from its admission binding.")
+    native_sha256 = native_record_content_sha256(record)
+    if native_sha256 != binding.native_content_sha256:
+        raise ValueError("SpectralRecord native content differs from its admission binding.")
 
 
 @dataclass(slots=True)
@@ -1361,6 +1529,8 @@ class AnalysisResult:
     voltage_independent_results: tuple[VoltageIndependentRegionResult, ...] = ()
     voltage_independent_finalized: bool = False
     source_records: tuple[SpectralRecord, ...] = ()
+    producer_context: FrozenJsonMap = ()
+    input_admission: AdmissionLedgerSnapshot | None = None
 
     def __post_init__(self) -> None:
         self.source_records = _typed_tuple("source_records", self.source_records, SpectralRecord)
@@ -1375,6 +1545,17 @@ class AnalysisResult:
         self.diagnostics = _string_key_mapping_snapshot(
             "diagnostics", self.diagnostics
         )
+        context = self.producer_context
+        if isinstance(context, Mapping):
+            context = freeze_json_mapping(context)
+        elif context != () and not _is_frozen_json_mapping(context):
+            raise TypeError("producer_context must be a frozen JSON object or empty.")
+        self.producer_context = context
+        if self.input_admission is not None and not isinstance(
+            self.input_admission,
+            AdmissionLedgerSnapshot,
+        ):
+            raise TypeError("input_admission must be an AdmissionLedgerSnapshot.")
         if (self.draft is None) == (self.plan is None):
             raise ValueError("A staged result requires exactly one draft or resolved plan.")
         if self.draft is not None and self.region_results:

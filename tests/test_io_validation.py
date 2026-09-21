@@ -7,6 +7,7 @@ fail with counts the user can act on.
 from __future__ import annotations
 from concurrent.futures import CancelledError
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from sers_core import io as spectral_io
 from sers_core.io import (
     InputAdmissionError,
     MIN_SPECTRAL_POINTS,
@@ -23,6 +25,13 @@ from sers_core.io import (
     load_spectral_record,
     parse_wavenumber_intensity,
     parse_wavenumber_intensity_with_counts,
+    read_asc_text,
+)
+from sers_core.types import (
+    ProducerAdmissionBinding,
+    SPECTRAL_RECORD_CONTENT_SCHEMA,
+    native_record_content_sha256,
+    verify_record_admission_binding,
 )
 
 _VALID_CONTENT = "\n".join(
@@ -39,6 +48,12 @@ _VALID_CONTENT = "\n".join(
 def _write(directory: Path, name: str, content: str) -> Path:
     path = directory / name
     path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _write_bytes(directory: Path, name: str, content: bytes) -> Path:
+    path = directory / name
+    path.write_bytes(content)
     return path
 
 
@@ -79,6 +94,94 @@ class AscCountTests(unittest.TestCase):
 
 
 class LoadRejectionTests(unittest.TestCase):
+    def test_empty_encoding_choices_fail_without_opening_source(self) -> None:
+        with patch("builtins.open", side_effect=AssertionError("Unexpected source read")):
+            with self.assertRaisesRegex(RuntimeError, "Failed to read file: absent.asc"):
+                read_asc_text("absent.asc", encodings=())
+
+    def test_binding_uses_captured_bytes_when_source_changes_during_decode(self) -> None:
+        captured = b"2200 10\n2201 11\n"
+        replacement = b"2200 90\n2201 91\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = _write_bytes(Path(tmpdir), "sample.asc", captured)
+            decode = spectral_io._decode_asc_bytes
+
+            def replace_source(raw_bytes, encodings, *, filepath):
+                path.write_bytes(replacement)
+                return decode(raw_bytes, encodings, filepath=filepath)
+
+            with patch("sers_core.io._decode_asc_bytes", side_effect=replace_source):
+                record = load_spectral_record(str(path))
+
+            self.assertEqual(record.intensities.tolist(), [10.0, 11.0])
+            self.assertEqual(path.read_bytes(), replacement)
+            assert record.admission_binding is not None
+            self.assertEqual(
+                record.admission_binding.raw_bytes_sha256,
+                hashlib.sha256(captured).hexdigest(),
+            )
+            verify_record_admission_binding(record)
+
+    def test_loaded_record_binds_exact_source_bytes_and_native_projection(self) -> None:
+        raw = (
+            b"header\r\n"
+            b"2200 10\r\n"
+            b"2201 11\r\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = _write_bytes(Path(tmpdir), "sample.asc", raw)
+            record = load_spectral_record(str(path))
+
+            binding = record.admission_binding
+            self.assertIsInstance(binding, ProducerAdmissionBinding)
+            assert binding is not None
+            self.assertEqual(binding.record_id, str(path))
+            self.assertEqual(binding.raw_bytes_sha256, hashlib.sha256(raw).hexdigest())
+            self.assertEqual(binding.raw_byte_length, len(raw))
+            self.assertEqual(binding.native_content_schema, SPECTRAL_RECORD_CONTENT_SCHEMA)
+            self.assertEqual(binding.native_content_sha256, native_record_content_sha256(record))
+            self.assertEqual(path.read_bytes(), raw)
+            verify_record_admission_binding(record)
+
+    def test_encoding_fallback_reads_one_byte_buffer_and_keeps_newline_behavior(self) -> None:
+        raw = "헤더\r\n2200 10\r\n2201 11\r\n".encode("cp949")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = _write_bytes(Path(tmpdir), "sample.asc", raw)
+            real_open = open
+            with patch("builtins.open", wraps=real_open) as opened:
+                content, encoding = read_asc_text(str(path))
+
+            self.assertEqual(encoding, "cp949")
+            self.assertEqual(content, "헤더\n2200 10\n2201 11\n")
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual(opened.call_args.args[1], "rb")
+
+    def test_raw_header_and_newline_changes_keep_native_digest_but_change_raw_binding(self) -> None:
+        first = b"header A\r\n2200 10\r\n2201 11\r\n"
+        second = b"header B\n2200 10\n2201 11\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = _write_bytes(Path(tmpdir), "sample.asc", first)
+            before = load_spectral_record(str(path))
+            path.write_bytes(second)
+            after = load_spectral_record(str(path))
+
+            np.testing.assert_array_equal(before.wavenumbers, after.wavenumbers)
+            np.testing.assert_array_equal(before.intensities, after.intensities)
+            assert before.admission_binding is not None
+            assert after.admission_binding is not None
+            self.assertNotEqual(
+                before.admission_binding.raw_bytes_sha256,
+                after.admission_binding.raw_bytes_sha256,
+            )
+            self.assertNotEqual(
+                before.admission_binding.raw_byte_length,
+                after.admission_binding.raw_byte_length,
+            )
+            self.assertEqual(
+                before.admission_binding.native_content_sha256,
+                after.admission_binding.native_content_sha256,
+            )
+
     def test_valid_file_still_loads_identically(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             path = _write(Path(tmpdir), "sample.asc", _VALID_CONTENT)

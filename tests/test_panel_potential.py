@@ -6,6 +6,9 @@ analyst having approved the review that a run is about to act on.
 """
 from __future__ import annotations
 
+import copy
+import json
+
 import pytest
 
 from sers_core.session_workflow import SessionWorkflow
@@ -80,7 +83,9 @@ def test_every_action_is_refused_while_the_form_is_blocked(session, section, tmp
 
     for button in (section.load_button, section.review_button, section.apply_button,
                    section.approve_button, section.run_button,
-                   section.validate_button, section.export_button):
+                   section.validate_button, section.export_button,
+                   section.prepare_result_review_button,
+                   section.approve_result_review_button):
         assert button.disabled is True, button.label
 
 
@@ -112,6 +117,518 @@ def test_the_run_stays_gated_until_review_settings_and_approval_exist(
     assert section.approve_button.disabled is True
     assert section.run_button.disabled is True
     assert "검토" in section.run_reason.object
+
+
+# -- explicit result review --------------------------------------------
+
+
+def test_result_review_handlers_guard_missing_approval_and_result(session, section):
+    assert section.prepare_result_review_button.disabled is True
+    assert section.approve_result_review_button.disabled is True
+
+    section._on_prepare_result_review(None)
+    assert "승인" in session.notice
+    section._on_approve_result_review(None)
+    assert "승인" in session.notice
+    assert session.workflow.potential_result_ref is None
+    assert session.workflow.potential_evidence_ref is None
+    assert session.workflow.potential_result_review is None
+
+
+def test_result_review_preparation_uses_poll_publication_without_a_second_run(
+        tmp_path, monkeypatch):
+    from threading import Event
+
+    from tests.test_session_workflow import (
+        _approved_potential_workflow,
+        _review_result,
+    )
+
+    workflow = _approved_potential_workflow(tmp_path)
+    state = SessionState(workflow)
+    section = PotentialResponseSection(state)
+    try:
+        result = _review_result(workflow)
+        workflow._state.potential_result = result
+        workflow._state.potential_result_approval_identity = (
+            workflow._state.potential_approval_identity
+        )
+        # The result is already published by the fixture; avoid rebuilding
+        # figures while checking the independent review pane.
+        section._result_key = id(result)
+        section._result_figures_key = id(result)
+        section.render()
+        assert section.prepare_result_review_button.disabled is False
+
+        numerical_runs: list[object] = []
+        monkeypatch.setattr(
+            "sers_core.session_workflow.run_reviewed_potential_response",
+            lambda *_args, **_kwargs: numerical_runs.append(object()),
+        )
+        entered, release = Event(), Event()
+        original_prepare = workflow.prepare_potential_result_review
+
+        def delayed_prepare():
+            entered.set()
+            assert release.wait(5)
+            return original_prepare()
+
+        monkeypatch.setattr(
+            workflow, "prepare_potential_result_review", delayed_prepare)
+        section._on_prepare_result_review(None)
+        assert entered.wait(5)
+        assert workflow.potential_result_ref is None
+        assert workflow.potential_evidence_ref is None
+        release.set()
+        worker = workflow._worker
+        assert worker is not None
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        # A worker may compute the references, but only poll publishes them.
+        assert workflow.potential_result_ref is None
+        assert workflow.potential_evidence_ref is None
+
+        assert state.refresh() is True
+        assert workflow.potential_result_ref is not None
+        assert workflow.potential_evidence_ref is not None
+        assert numerical_runs == []
+        assert workflow.potential_result_review is None
+        assert (
+            workflow.potential_result_ref.sha256
+            in section.result_review_evidence.object
+        )
+        assert (
+            workflow.potential_evidence_ref.sha256
+            in section.result_review_evidence.object
+        )
+    finally:
+        workflow.close()
+
+
+def test_result_review_approval_is_owner_thread_action_and_receipt_is_published(
+        tmp_path):
+    from tests.test_session_workflow import (
+        _approved_potential_workflow,
+        _review_result,
+    )
+
+    workflow = _approved_potential_workflow(tmp_path)
+    state = SessionState(workflow)
+    section = PotentialResponseSection(state)
+    try:
+        result = _review_result(workflow)
+        workflow._state.potential_result = result
+        workflow._state.potential_result_approval_identity = (
+            workflow._state.potential_approval_identity
+        )
+        section._result_key = id(result)
+        section._result_figures_key = id(result)
+        section._on_prepare_result_review(None)
+        worker = workflow._worker
+        if worker is not None:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+        state.refresh(force=True)
+        assert workflow.error is None, workflow.error
+        result_ref = workflow.potential_result_ref
+        evidence_ref = workflow.potential_evidence_ref
+        assert result_ref is not None and evidence_ref is not None
+
+        section._on_approve_result_review(None)
+        receipt = workflow.potential_result_review
+        assert receipt is not None
+        assert receipt.result_sha256 == result_ref.sha256
+        assert receipt.evidence_sha256 == evidence_ref.sha256
+        assert receipt.reviewer is None
+        assert receipt.reviewed_at is None
+        assert "potential_result_review" in section.result_review_evidence.object
+        assert receipt.pre_run_approval_identity in section.result_review_evidence.object
+    finally:
+        workflow.close()
+
+
+def test_result_review_receipt_and_refs_survive_save_path_render(tmp_path):
+    from tests.test_session_workflow import (
+        _approved_potential_workflow,
+        _review_result,
+    )
+
+    workflow = _approved_potential_workflow(tmp_path)
+    state = SessionState(workflow)
+    section = PotentialResponseSection(state)
+    try:
+        result = _review_result(workflow)
+        workflow._state.potential_result = result
+        workflow._state.potential_result_approval_identity = (
+            workflow._state.potential_approval_identity
+        )
+        section._result_key = id(result)
+        section._result_figures_key = id(result)
+        section._on_prepare_result_review(None)
+        worker = workflow._worker
+        if worker is not None:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+        state.refresh(force=True)
+        assert workflow.error is None, workflow.error
+        section._on_approve_result_review(None)
+        result_ref = workflow.potential_result_ref
+        evidence_ref = workflow.potential_evidence_ref
+        receipt = workflow.potential_result_review
+        assert result_ref is not None and evidence_ref is not None
+        assert receipt is not None
+
+        section.export_path.value = str(tmp_path / "different-destination")
+        assert workflow.potential_result_ref is result_ref
+        assert workflow.potential_evidence_ref is evidence_ref
+        assert workflow.potential_result_review is receipt
+    finally:
+        workflow.close()
+
+
+class _PublishedFigurePayload:
+    def __init__(self, payload):
+        self._payload = copy.deepcopy(payload)
+
+    def to_payload(self):
+        return copy.deepcopy(self._payload)
+
+
+def _figure_scope_payload():
+    return {
+        "groups": [
+            {
+                "group_id": "group-first",
+                "models": {
+                    "model-R": {
+                        "model_id": "model-R",
+                        "records": [
+                            {"record_id": "record-a", "voltage": 0.0},
+                            {"record_id": "record-b", "voltage": 0.0},
+                        ],
+                    },
+                },
+            },
+            {
+                "group_id": "group-second",
+                "models": {
+                    "model-S": {
+                        "model_id": "model-S",
+                        "records": [
+                            {"record_id": "record-c", "voltage": 0.2},
+                        ],
+                    },
+                },
+            },
+        ],
+    }
+
+
+def test_figure_scope_controls_keep_published_order_and_duplicate_voltage_identity(
+        session, section):
+    """A one-item scope is still explicit; voltage is never a record key."""
+    workflow = session.workflow
+    workflow._state.potential_result = _PublishedFigurePayload(_figure_scope_payload())
+    workflow.busy = True  # Keep this scope-only test away from ordinary report plotting.
+    section._render_figure_controls()
+    workflow.busy = False
+
+    assert section.figure_type_select.value is None
+    assert section.figure_group_select.value is None
+    assert section.figure_model_select.value is None
+    assert section.figure_record_select.value is None
+
+    section.figure_type_select.value = "native_fit_residual"
+    assert list(section.figure_group_select.options.values()) == [
+        None, "group-first", "group-second",
+    ]
+    assert section.figure_group_select.value is None
+
+    section.figure_group_select.value = "group-first"
+    assert list(section.figure_model_select.options.values()) == [None, "model-R"]
+    assert section.figure_model_select.value is None
+    section.figure_model_select.value = "model-R"
+    assert list(section.figure_record_select.options.values()) == [
+        None, "record-a", "record-b",
+    ]
+    labels = list(section.figure_record_select.options)
+    assert "record-a" in labels[1] and "0 V" in labels[1]
+    assert "record-b" in labels[2] and "0 V" in labels[2]
+    assert section.figure_record_select.value is None
+
+
+def test_figure_prepare_guard_requires_current_stage2_and_explicit_geometry(
+        session, section):
+    workflow = session.workflow
+    workflow._state.potential_result = _PublishedFigurePayload(_figure_scope_payload())
+    workflow.busy = True
+    section._render_figure_controls()
+    workflow.busy = False
+    assert "승인" in section.prepare_figure_blocked_reason()
+
+    section.figure_type_select.value = "native_fit_residual"
+    section.figure_group_select.value = "group-first"
+    section.figure_model_select.value = "model-R"
+    section.figure_record_select.value = "record-a"
+    assert "승인" in section.prepare_figure_blocked_reason()
+    assert section.prepare_figure_button.disabled is True
+
+
+def test_figure_geometry_controls_require_height_and_keep_fixed_export_policy(
+        session, section):
+    workflow = session.workflow
+    workflow._state.potential_result = _PublishedFigurePayload(_figure_scope_payload())
+    section._render_figure_controls()
+    section.figure_type_select.value = "native_fit_residual"
+    section.figure_group_select.value = "group-first"
+    section.figure_model_select.value = "model-R"
+    section.figure_record_select.value = "record-a"
+    section.figure_width_preset.value = 85.0
+    section.figure_height_input.value = 100.0
+    section.figure_svg_checkbox.value = True
+    selection, spec = section._figure_snapshot()
+
+    assert selection.figure_id == "native_fit_residual"
+    assert spec.page.width_mm == 85.0
+    assert spec.page.height_mm == 100.0
+    assert spec.page.formats == ("pdf", "png", "svg")
+    assert section.figure_dpi_input.value == 600
+    assert section.figure_dpi_input.disabled is True
+    section.figure_height_input.value = None
+    assert "그림 높이" in section._figure_dimension_reason(
+        section.figure_height_input.value, "그림 높이")
+
+
+def test_figure_snapshot_captures_geometry_and_publishes_only_after_poll(
+        tmp_path, monkeypatch):
+    from threading import Event
+
+    from tests.test_session_workflow import _receipt_ready_workflow
+
+    workflow, result, _receipt = _receipt_ready_workflow(tmp_path, monkeypatch)
+    state = SessionState(workflow)
+    # Build the section before exposing the result so ordinary multi-figure
+    # report rendering is not part of this preparation-boundary test.
+    workflow._state.potential_result = None
+    section = PotentialResponseSection(state)
+    workflow._state.potential_result = result
+    try:
+        # Render the ordinary published result once before denying its
+        # builder/ACF.  Subsequent visual preparation must reuse this exact
+        # result view across busy, poll, path, and draft-only refreshes.
+        section._render_result()
+        ordinary_figures_before = section.result_figures.object
+        assert ordinary_figures_before
+
+        def deny_ordinary_figure_work(*_args, **_kwargs):
+            raise AssertionError("ordinary result figures rerendered")
+
+        monkeypatch.setattr(
+            "sers_core.potential_response_reporting.build_potential_response_figures",
+            deny_ordinary_figure_work,
+        )
+        monkeypatch.setattr(
+            "sers_core.potential_response_plotting._acf",
+            deny_ordinary_figure_work,
+        )
+        section._render_figure_controls()
+        section.figure_type_select.value = "native_fit_residual"
+        section.figure_group_select.value = "group-0"
+        section.figure_model_select.value = "R"
+        section.figure_record_select.value = "synthetic-0"
+        section.figure_width_input.value = 85.0
+        section.figure_height_input.value = 100.0
+
+        entered, release = Event(), Event()
+        captured = []
+
+        from sers_core.session_workflow import (
+            prepare_potential_response_figure as real_prepare,
+        )
+
+        def delayed_prepare(_references, selection, spec, *, cancel_check=None):
+            captured.append((selection, spec))
+            entered.set()
+            assert release.wait(5)
+            return real_prepare(
+                _references, selection, spec, cancel_check=cancel_check,
+            )
+
+        monkeypatch.setattr(
+            "sers_core.session_workflow.prepare_potential_response_figure",
+            delayed_prepare,
+        )
+        section._on_prepare_figure(None)
+        assert entered.wait(5)
+        assert workflow.potential_prepared_figure is None
+        assert "계산 중에는 결과 그림을 잠시 쉽니다." in section.result_figures.object
+        assert section.result_figures.object != ordinary_figures_before
+        # Draft edits after start cannot alter the worker's immutable snapshot.
+        section.figure_width_input.value = 180.0
+        section.figure_height_input.value = 140.0
+        release.set()
+        worker = workflow._worker
+        assert worker is not None
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert workflow.potential_prepared_figure is None
+        assert state.refresh() is True
+        assert workflow.potential_prepared_figure is not None
+        assert section.result_figures.object == ordinary_figures_before
+        assert len(captured) == 1
+        selection, spec = captured[0]
+        assert selection.group_id == "group-0"
+        assert selection.model_id == "R"
+        assert selection.record_id == "synthetic-0"
+        assert spec.page.width_mm == 85.0
+        assert spec.page.height_mm == 100.0
+        assert spec.page.dpi == 600
+        prepared = workflow.potential_prepared_figure
+        assert prepared.asset("png")
+        assert prepared.prepared_sha256 in section.prepared_figure_pane.object
+        png_asset = next(asset for asset in prepared.assets if asset.format == "png")
+        assert png_asset.sha256 in section.prepared_figure_pane.object
+
+        # Path and draft edits keep the old published bytes and metadata.
+        before = section.prepared_figure_pane.object
+        section.export_path.value = str(tmp_path / "ordinary-report")
+        section.figure_height_input.value = 160.0
+        section.render()
+        assert section.result_figures.object == ordinary_figures_before
+        assert section.prepared_figure_pane.object == before
+        assert prepared.prepared_sha256 in section.prepared_figure_pane.object
+        assert png_asset.sha256 in section.prepared_figure_pane.object
+    finally:
+        workflow.close()
+
+
+def test_published_result_audit_render_is_read_only_and_keeps_contexts_separate(
+        session, section, tmp_path):
+    class PublishedPayload:
+        def __init__(self, payload):
+            self.payload = copy.deepcopy(payload)
+
+        def to_payload(self):
+            return copy.deepcopy(self.payload)
+
+    class Reference:
+        def __init__(self, digest):
+            self.sha256 = digest
+
+    payload = {
+        "status": "partial",
+        "settings": {"window_cm1": [1700.0, 2400.0], "max_nfev": 1200},
+        "groups": [{
+            "group_id": "g-a",
+            "record_ids": ["native-2", "native-1"],
+            "models": {
+                "RS": {
+                    "status": "qualified",
+                    "flags": ["noise_not_converged"],
+                    "records": [{"record_id": "native-2"}],
+                    "covariance": None,
+                    "wrss": 10.0,
+                    "penalty": 3.0,
+                    "objective": -5.0,
+                    "logdet": 2.0,
+                    "neg2_log_likelihood": 900.0,
+                    "aicc": 901.0,
+                    "bic": 902.0,
+                    "n_points": 12,
+                    "n_parameters": 4,
+                    "information_criterion_scope": "stored scope",
+                    "profile_id": "profile-a",
+                    "background": {"method": "spline"},
+                    "noise": {
+                        "model": "ar1", "rho": 0.2, "sigma": 2.0,
+                        "status": "not_converged", "converged": False,
+                        "history": [{
+                            "iteration": "final_consistency_check_0",
+                            "delta": 0.2,
+                        }],
+                    },
+                    "optimizer": {
+                        "status": "converged", "converged": True,
+                        "starts_requested": 3, "starts_evaluated": 3,
+                        "final_noise_starts": 3, "continuations": 2,
+                        "total_nfev": 40,
+                    },
+                    "starts": [{
+                        "start": 0, "noise_iteration": 0, "success": True,
+                        "optimizer_message": "stored", "nfev": 10,
+                    }],
+                    "continuations": [],
+                    "final_start_solutions": [],
+                },
+            },
+        }],
+    }
+    published = PublishedPayload(payload)
+    workflow = session.workflow
+    workflow._state.potential_result = published
+    workflow._state.potential_result_ref = Reference("result-digest")
+    workflow._state.potential_evidence_ref = Reference("evidence-digest")
+    workflow.busy = True  # Skip existing figure work; this test exercises only UI.
+    before_payload = json.dumps(
+        published.payload, ensure_ascii=False, sort_keys=True,
+    )
+    refs = (workflow.potential_result_ref, workflow.potential_evidence_ref)
+
+    section.render()
+
+    details = section.result_details.object
+    assert "objective = WRSS + penalty" in details
+    assert "neg2_log_likelihood = objective - penalty" in details
+    assert "-5.0" in details
+    assert "final_consistency_check_0" in details
+    assert "not an independent start" in details
+    assert "noise_status" in details
+    assert "optimizer_status" in details
+    assert "unavailable" in details
+    assert json.dumps(published.payload, ensure_ascii=False, sort_keys=True) == before_payload
+    assert (workflow.potential_result_ref, workflow.potential_evidence_ref) == refs
+
+    section.export_path.value = str(tmp_path / "different-destination")
+
+    assert json.dumps(published.payload, ensure_ascii=False, sort_keys=True) == before_payload
+    assert (workflow.potential_result_ref, workflow.potential_evidence_ref) == refs
+
+    payload["groups"][0]["models"]["RS"]["flags"] = []
+    workflow._state.potential_result = PublishedPayload(payload)
+    section.render()
+    assert section.result_warnings.object == ""
+    del payload["groups"][0]["models"]["RS"]["flags"]
+    workflow._state.potential_result = PublishedPayload(payload)
+    section.render()
+    assert section.result_warnings.object == ""
+
+
+def test_attempt_audit_keeps_exact_producer_noise_and_score_fields():
+    from sers_panel.sections.potential import _audit_entry_fields, _audit_sequence_html
+
+    entry = {
+        "objective": 11.0,
+        "evidence": {
+            "start": 0, "noise_iteration": 5, "noise_rho": 0.0,
+            "noise_sigma": 2.5, "final_noise_pass": True,
+            "success": False, "optimizer_message": "budget exhausted",
+            "nfev": 0, "objective": 99.0,
+        },
+    }
+    fields = _audit_entry_fields(entry, final_solution=True)
+    assert fields["label"] == 0
+    assert fields["noise_rho"] == 0.0
+    assert fields["noise_sigma"] == 2.5
+    assert fields["nfev"] == 0
+    assert fields["success"] is False
+    assert fields["objective"] == 11.0
+    html = _audit_sequence_html("final_start_solutions", [entry], final_solution=True)
+    assert "<th>noise_rho</th>" in html
+    assert "<th>noise_sigma</th>" in html
+    assert "<td>11.0</td>" in html
+    missing = _audit_entry_fields({"label": "unqualified", "message": "unqualified"})
+    assert missing["label"] == "not recorded"
+    assert missing["message"] == "not recorded"
 
 
 # -- bootstrap model intersection --------------------------------------

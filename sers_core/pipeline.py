@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 from time import perf_counter
-from typing import TYPE_CHECKING, Callable, TypedDict
+from typing import TYPE_CHECKING, Callable, Mapping, TypedDict
 
 import numpy as np
 
@@ -35,7 +35,7 @@ from .fitters import (
     assess_region_models,
     build_region_assessment_scope,
 )
-from .io import load_spectral_data
+from .io import AdmissionResult, load_spectral_data
 from .spot_combination import SpotCombinationSpec, build_spot_combination_spec, combine_spot_records
 from .preprocess import (
     ProjectBaselineProvider,
@@ -48,6 +48,9 @@ from .preprocess import (
 )
 from .types import (
     AcquisitionProfile,
+    AdmissionLedgerExclusion,
+    AdmissionLedgerRecord,
+    AdmissionLedgerSnapshot,
     AnalysisPlanDraft,
     BaselineResult,
     BaselineSpec,
@@ -59,11 +62,13 @@ from .types import (
     FitResult,
     FrozenJsonMap,
     MatrixFitProvenance,
+    NATIVE_CONTENT_METADATA_FIELDS,
     PeakCandidate,
     RegionAnalysisResult,
     ResolvedAnalysisPlan,
     SelectedRegion,
     SpectralRecord,
+    SPECTRAL_RECORD_CONTENT_SCHEMA,
     VoltageIndependentRegionResult,
     VoltageSetMatrix,
     canonical_sha256,
@@ -157,6 +162,77 @@ def score_publication_real_comparison(request: RealComparisonInput) -> RealCompa
 def _check_staged_cancel(cancel_check: CancelCheck | None) -> None:
     if cancel_check is not None:
         cancel_check()
+
+
+_A_PRODUCER_CONTEXT_SCHEMA = "sers-a-producer-context/v1"
+_A_PRODUCER_POLICY_VERSION = "sers-a-producer-policy/v1"
+
+
+def _admission_ledger_snapshot(
+    input_admission: AdmissionResult,
+    selected_records: tuple[SpectralRecord, ...],
+) -> AdmissionLedgerSnapshot:
+    if not isinstance(input_admission, AdmissionResult):
+        raise TypeError("input_admission must be an io.AdmissionResult.")
+    admitted: list[AdmissionLedgerRecord] = []
+    for entry in input_admission.loaded:
+        if entry.record is None:
+            raise ValueError("Loaded admission entry lacks its record.")
+        if entry.record.filepath != entry.filepath:
+            raise ValueError("Admission entry filepath differs from its record filepath.")
+        binding = entry.record.admission_binding
+        if binding is None:
+            raise ValueError(
+                "input_admission loaded records require producer admission bindings."
+            )
+        admitted.append(AdmissionLedgerRecord(entry.filepath, binding))
+    excluded = tuple(
+        AdmissionLedgerExclusion(entry.filepath, entry.reason or "")
+        for entry in input_admission.skipped
+    )
+    selected_ids = tuple(record.filepath for record in selected_records)
+    return AdmissionLedgerSnapshot(
+        schema_version="sers-a-admission-ledger/v1",
+        discovered_record_ids=tuple(input_admission.discovered),
+        admitted=tuple(admitted),
+        excluded=excluded,
+        selected_record_ids=selected_ids,
+    )
+
+
+def _a_producer_context(
+    records: tuple[SpectralRecord, ...],
+    config: AnalysisConfig,
+) -> FrozenJsonMap:
+    """Capture producer identity before staged work can derive virtual records."""
+    bindings: list[dict[str, object]] = []
+    for record in records:
+        binding = record.admission_binding
+        bindings.append({
+            "record_id": record.filepath,
+            "raw_bytes_sha256": (
+                binding.raw_bytes_sha256 if binding is not None else None
+            ),
+            "raw_byte_length": (
+                binding.raw_byte_length if binding is not None else None
+            ),
+            "native_content_schema": (
+                binding.native_content_schema if binding is not None else None
+            ),
+            "native_content_sha256": (
+                binding.native_content_sha256 if binding is not None else None
+            ),
+        })
+    return freeze_json_mapping({
+        "schema": _A_PRODUCER_CONTEXT_SCHEMA,
+        "producer_policy_version": _A_PRODUCER_POLICY_VERSION,
+        "native_content_schema": SPECTRAL_RECORD_CONTENT_SCHEMA,
+        "source_record_ids": [record.filepath for record in records],
+        "source_bindings": bindings,
+        "profile_sha256": config.acquisition_profile_sha256,
+        "profile_source_kind": config.profile_source_kind,
+        "profile_base_id": config.profile_base_id,
+    })
 
 
 def _emit_staged_progress(
@@ -321,15 +397,13 @@ def _validate_staged_working_evidence(
     # Excluded records may retain an unknown (NaN) voltage. Keep the same
     # acquisition identity and native-array checks without serializing NaN or
     # substituting a numeric voltage into a content attestation.
-    from .candidate_discovery import _ACQUISITION_METADATA_FIELDS
-
     def identity_without_voltage(record: SpectralRecord) -> str:
         return canonical_sha256({
             "record_id": record.filepath,
             "datetime": record.datetime.isoformat() if record.datetime is not None else None,
             "suffix": int(record.suffix), "spot_folder": record.spot_folder,
             "spot_letter": record.spot_letter,
-            "metadata": {key: record.metadata[key] for key in _ACQUISITION_METADATA_FIELDS if key in record.metadata},
+            "metadata": {key: record.metadata[key] for key in NATIVE_CONTENT_METADATA_FIELDS if key in record.metadata},
         })
 
     for actual, authenticated in zip(working_records, expected):
@@ -766,6 +840,146 @@ def _thaw_staged_json(value: object) -> object:
     return value
 
 
+def _audit_sha256(value: object) -> object:
+    # Preserve malformed producer values for the closed evidence validator; do
+    # not coerce them into an unavailable value at the pipeline boundary.
+    return value
+
+
+def _assessment_optimization_audit(
+    region: SelectedRegion,
+    recommendation: ComponentRecommendation,
+    raw_audit: Mapping[str, object],
+) -> dict[str, object]:
+    """Normalize fitter-owned matrix histories into one evidence-only leaf."""
+    choices: list[dict[str, object]] = []
+    for assessment in recommendation.assessments:
+        choice_id = f"{assessment.choice.family}_{assessment.choice.component_count}"
+        source = raw_audit.get(choice_id)
+        source_map = source if isinstance(source, Mapping) else {}
+        matrices: list[dict[str, object]] = []
+        for matrix_id, value in source_map.items():
+            if matrix_id == "record_runs" or not isinstance(matrix_id, str):
+                continue
+            entry = value if isinstance(value, Mapping) else {}
+            optimization = entry.get("optimization_audit")
+            if not isinstance(optimization, Mapping):
+                optimization = {
+                    "schema": "sers-a-optimization-audit/v1",
+                    "scope": "matrix",
+                    "matrix_id": matrix_id,
+                    "matrix_input_sha256": None,
+                    "region_id": region.region_id,
+                    "choice_id": choice_id,
+                    "execution": "not_executed",
+                    "nonexecution_reason": "producer_audit_unavailable",
+                    "fit_attempts": None,
+                    "fit_maxfev": None,
+                    "rng": {
+                        "kind": "collective_unit_stream",
+                        "seed": None,
+                        "seed_reason": "producer_audit_unavailable",
+                        "schedule": "round_then_attempt_slot",
+                    },
+                    "rounds": [],
+                }
+            matrices.append({
+                "matrix_id": matrix_id,
+                "matrix_input_sha256": _audit_sha256(
+                    optimization.get("matrix_input_sha256")
+                ),
+                "fit_status": entry.get("fit_status", "not_executed"),
+                "optimization_rounds": entry.get("optimization_rounds"),
+                "optimization_termination": entry.get(
+                    "optimization_termination", "not_executed"
+                ),
+                "optimization_round_history": entry.get(
+                    "optimization_round_history", []
+                ),
+                "optimization": dict(optimization),
+            })
+        record_runs = source_map.get("record_runs")
+        choices.append({
+            "choice_id": choice_id,
+            "fit_status": assessment.fit_status,
+            "eligible": bool(assessment.eligible),
+            "rejection_reasons": list(assessment.rejection_reasons),
+            "scope": "pooled_matrix" if matrices else "independent_record",
+            "matrices": matrices,
+            "record_runs": (
+                [dict(item) for item in record_runs]
+                if isinstance(record_runs, (list, tuple))
+                else []
+            ),
+        })
+    return {
+        "schema": "sers-a-optimization-audit/v1",
+        "stage": "assessment",
+        "regions": [{
+            "region_id": region.region_id,
+            "assessment_input_sha256": recommendation.assessment_input_sha256,
+            "choices": choices,
+        }],
+    }
+
+
+def _merge_assessment_optimization_audit(
+    provenance: dict[str, object],
+    leaf: Mapping[str, object],
+) -> None:
+    """Replace one region's producer audit without creating competing stores."""
+    existing = provenance.get("optimization_audit")
+    if not isinstance(existing, dict):
+        existing = {
+            "schema": "sers-a-optimization-audit/v1",
+            "stage": "assessment",
+            "regions": [],
+        }
+    regions = existing.get("regions")
+    if not isinstance(regions, list):
+        regions = []
+    incoming_regions = leaf.get("regions")
+    if not isinstance(incoming_regions, list):
+        return
+    incoming = incoming_regions[0] if incoming_regions else None
+    if not isinstance(incoming, Mapping):
+        return
+    region_id = incoming.get("region_id")
+    regions = [
+        item for item in regions
+        if not isinstance(item, Mapping) or item.get("region_id") != region_id
+    ]
+    regions.append(dict(incoming))
+    existing["regions"] = regions
+    provenance["optimization_audit"] = existing
+
+
+def _final_optimization_audit(
+    region: SelectedRegion,
+    recommendation: ComponentRecommendation,
+    decision: FinalRegionDecision,
+    raw_audit: Mapping[str, object],
+    record_audit: tuple[dict[str, object], ...] = (),
+) -> dict[str, object]:
+    matrices: list[dict[str, object]] = []
+    for matrix_id, value in raw_audit.items():
+        if not isinstance(matrix_id, str) or not isinstance(value, Mapping):
+            continue
+        matrices.append(dict(value))
+    return {
+        "schema": "sers-a-optimization-audit/v1",
+        "stage": "final",
+        "regions": [{
+            "region_id": region.region_id,
+            "assessment_input_sha256": recommendation.assessment_input_sha256,
+            "choice_id": f"{decision.choice.family}_{decision.choice.component_count}",
+            "decision_status": recommendation.status,
+            "matrices": matrices,
+            "record_runs": [dict(item) for item in record_audit],
+        }],
+    }
+
+
 def _append_iterative_refit_attempt(
     provenance: dict[str, object],
     region: SelectedRegion,
@@ -1148,6 +1362,7 @@ def _run_staged_final_fits(
     fitted_by_region: dict[str, list[FitResult]] = {}
     matrices_by_region: dict[str, tuple[VoltageSetMatrix, ...]] = {}
     provenance_by_region: dict[str, tuple[MatrixFitProvenance, ...]] = {}
+    final_audit_regions: list[dict[str, object]] = []
     for region in plan.selected_regions:
         _check_staged_cancel(cancel_check)
         decision = decision_by_id[region.region_id]
@@ -1176,6 +1391,15 @@ def _run_staged_final_fits(
                 cancel_check=cancel_check,
             )
         ]
+        final_audit_regions.append(
+            _final_optimization_audit(
+                region,
+                recommendation,
+                decision,
+                fitter.last_voltage_audit,
+                fitter.last_record_audit,
+            )["regions"][0]
+        )
         matrices_by_region[region.region_id] = fitter.last_voltage_matrices
         final_provenance = tuple(
             replace(
@@ -1252,6 +1476,11 @@ def _run_staged_final_fits(
             "fit_maxfev": config.fit_maxfev,
             "fit_tolerance": 1e-12,
             "assessment_digest_reused": False,
+        },
+        "final_optimization_audit": {
+            "schema": "sers-a-optimization-audit/v1",
+            "stage": "final",
+            "regions": final_audit_regions,
         },
         "assessment_policy": _assessment_policy_diagnostics(
             config,
@@ -1696,10 +1925,24 @@ def run_analysis_on_records(
     assessment_only: bool = False,
     progress_callback: Callable[[str, int, int], None] | None = None,
     cancel_check: CancelCheck | None = None,
+    input_admission: AdmissionResult | None = None,
 ) -> AnalysisResult:
+    """Run staged analysis and optionally retain the complete intake ledger.
+
+    ``input_admission`` is an intake-owned :class:`io.AdmissionResult`; when
+    supplied, its immutable admitted/excluded/selected snapshot is carried on
+    the result for reviewed reference construction.  Omitted ledgers preserve
+    ordinary direct-call behavior but cannot acquire reviewed references.
+    """
     stage_timings: dict[str, float] = {}
     started = perf_counter()
     sources = tuple(records)
+    producer_context = _a_producer_context(sources, config)
+    admission_snapshot = (
+        None
+        if input_admission is None
+        else _admission_ledger_snapshot(input_admission, sources)
+    )
     active_plan = plan
     inputs = records
     provenance = _thaw_staged_json(plan.preprocessing_provenance) if plan is not None else _staged_preprocessing_provenance(config)
@@ -1743,7 +1986,7 @@ def run_analysis_on_records(
     return replace(result, diagnostics={
         **result.diagnostics,
         "execution_timing_seconds": stage_timings,
-    })
+    }, producer_context=producer_context, input_admission=admission_snapshot)
 
 
 def _attach_voltage_independent_fallback(
@@ -2229,6 +2472,14 @@ def _run_analysis_on_records(
                 optimization_audit=optimization_audit,
             )
             recommendations.append(recommendation)
+            _merge_assessment_optimization_audit(
+                staged_provenance,
+                _assessment_optimization_audit(
+                    region,
+                    recommendation,
+                    optimization_audit,
+                ),
+            )
             _append_iterative_refit_attempt(
                 staged_provenance, region, recommendation, optimization_audit,
             )
@@ -2365,6 +2616,7 @@ def run_analysis(
         plan,
         progress_callback=progress_callback,
         cancel_check=cancel_check,
+        input_admission=admission,
     )
 
 

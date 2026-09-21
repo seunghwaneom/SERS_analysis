@@ -11,8 +11,48 @@ from sers_core.potential_response_plotting import (
     _group_ratio_observations,
     _plot_voltage_trajectories,
     build_potential_response_figures,
+    build_selected_potential_response_figure,
 )
 from sers_core.potential_response_types import BandRole
+
+
+@pytest.mark.parametrize("truth_key", ["truth", "true", "area"])
+def test_reviewed_injection_rejects_unbound_recursive_sidecar(
+    monkeypatch: pytest.MonkeyPatch, truth_key: str,
+) -> None:
+    def denied(*_args, **_kwargs):
+        raise AssertionError("Reviewed rendering traversed ordinary injection evidence.")
+
+    monkeypatch.setattr(
+        "sers_core.potential_response_plotting._injection_cases", denied,
+    )
+    monkeypatch.setattr(
+        "sers_core.potential_response_plotting._plot_injection_recovery", denied,
+    )
+    payload = {
+        "diagnostics": {
+            "nested": {
+                "injection_recovery": {
+                    "cases": [{
+                        "record_id": "unbound-record",
+                        truth_key: 0.0,
+                        "estimated_area": None,
+                        "detected": False,
+                        "status": "ok",
+                    }],
+                },
+            },
+        },
+    }
+    with pytest.raises(ValueError, match="Unsupported reviewed figure ID"):
+        build_selected_potential_response_figure(
+            payload,
+            group_id="unbound-group",
+            model_id="RS",
+            record_id="unbound-record",
+            figure_id="injection_recovery",
+            figsize=(85 / 25.4, 180 / 25.4),
+        )
 
 
 def _model(

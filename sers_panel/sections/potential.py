@@ -8,7 +8,7 @@ The order is the researcher's: source and window first, raw records loaded
 and one experiment chosen explicitly, then the raw review (hash and
 candidates, no fitting), then roles and settings applied against that review,
 then explicit approval of the current source/review/settings, and only then
-the run. Three gates carry real scientific weight and are ported literally.
+the run. The input gates carry real scientific weight and are ported literally.
 
 Submitting the source form is the explicit configuration boundary. Submitting
 it *while a worker runs* does not reconfigure anything: it retires that
@@ -19,9 +19,14 @@ Roles reach the core only through the lossless form adapter, and the core's
 ``BandRole``/``PotentialResponseSettings`` loaders stay the sole validators.
 Nothing here duplicates a numerical rule or borrows a neighbouring candidate.
 
-Approval lives in the workflow, bound to the current review and settings.
+The input approval lives in the workflow, bound to the current review and
+settings.
 Changing a relevant input clears it; an identical re-apply does not. The run
 is refused until that approval holds.
+
+After an approved result is published, result/evidence references and their
+review receipt are a separate explicit Stage 2 acknowledgement. Preparing that
+snapshot never refits; the workflow remains the authority for currentness.
 """
 
 from __future__ import annotations
@@ -29,7 +34,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
+from collections.abc import Mapping
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -44,6 +51,11 @@ from sers_core.potential_response_form import (
     parse_potential_response_form,
     potential_response_form_from_settings,
 )
+from sers_core.potential_response_reporting import (
+    PotentialFigureSelection,
+    PotentialFigureSpec,
+)
+from sers_core.publication_export import FixedPageSpec
 
 from .. import theme
 from ..state import SessionState, SubmitForm
@@ -57,12 +69,34 @@ CANDIDATE_COLUMNS = ["candidate_id", "center_cm1", "width_cm1", "bounds",
 SOURCE_COLUMNS = ["record", "voltage", "calibration", "conflicts", "unverified",
                   "raw_file_sha256"]
 MODEL_COLUMNS = ["group_id", "model_id", "status", "fit_records",
-                 "covariance_available", "flags"]
+                 "covariance_available", "flags", "wrss", "penalty", "objective",
+                 "logdet", "neg2_log_likelihood", "aicc", "bic", "n_points",
+                 "n_parameters", "information_criterion_scope", "record_ids",
+                 "declared_window_cm1", "profile_id", "background",
+                 "background_method",
+                 "noise_model", "noise_rho", "noise_sigma", "noise_status",
+                 "noise_converged", "declared_noise_max_iterations",
+                 "optimizer_status", "optimizer_converged",
+                 "optimizer_starts_requested",
+                 "optimizer_starts_evaluated", "optimizer_final_noise_starts",
+                 "optimizer_continuations", "optimizer_total_nfev",
+                 "declared_max_nfev"]
 FIGURE_ORDER = (
     "native_fit_residual", "voltage_trajectories", "envelope_shift",
     "area_widths", "component_slopes", "counterfactual_shapley",
     "injection_recovery",
 )
+PREPARABLE_FIGURES = {
+    "native_fit_residual": "Native fit residual",
+    "counterfactual_shapley": "Counterfactual Shapley",
+    "area_widths": "선택 성분의 면적·폭",
+    "voltage_trajectories": "저장된 중심 궤적·registration",
+    "component_metrics": "전위별 위치·높이·면적·FWHM",
+}
+FIGURE_TYPE_PLACEHOLDER = "선택 · 그림 종류"
+FIGURE_GROUP_PLACEHOLDER = "선택 · group ID"
+FIGURE_MODEL_PLACEHOLDER = "선택 · model ID"
+FIGURE_RECORD_PLACEHOLDER = "선택 · record ID"
 
 
 def default_source() -> str:
@@ -109,9 +143,355 @@ def _frame(rows: Any, columns: list[str]) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns) if rows else pd.DataFrame(columns=columns)
 
 
+def _potential_figure_payload(result: Any) -> Mapping[str, Any] | None:
+    """Return the published result payload without projecting or sorting it."""
+    if result is None:
+        return None
+    to_payload = getattr(result, "to_payload", None)
+    if not callable(to_payload):
+        return None
+    payload = to_payload()
+    return payload if isinstance(payload, Mapping) else None
+
+
+def _figure_groups(payload: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], ...]:
+    """Keep the producer's group order for explicit figure scope controls."""
+    if payload is None:
+        return ()
+    groups = payload.get("groups")
+    if not isinstance(groups, (list, tuple)):
+        return ()
+    return tuple(group for group in groups if isinstance(group, Mapping))
+
+
+def _figure_group_options(
+    payload: Mapping[str, Any] | None,
+) -> dict[str, str | None]:
+    options: dict[str, str | None] = {FIGURE_GROUP_PLACEHOLDER: None}
+    for index, group in enumerate(_figure_groups(payload), start=1):
+        group_id = group.get("group_id")
+        if not isinstance(group_id, str) or not group_id.strip():
+            continue
+        label = f"{index} · {group_id}"
+        while label in options:
+            label += " · duplicate"
+        options[label] = group_id
+    return options
+
+
+def _figure_model_options(
+    payload: Mapping[str, Any] | None,
+    group_id: str | None,
+) -> dict[str, str | None]:
+    options: dict[str, str | None] = {FIGURE_MODEL_PLACEHOLDER: None}
+    if not group_id:
+        return options
+    groups = [
+        group for group in _figure_groups(payload)
+        if group.get("group_id") == group_id
+    ]
+    if len(groups) != 1:
+        return options
+    models = groups[0].get("models")
+    if not isinstance(models, Mapping):
+        return options
+    for index, (model_key, model) in enumerate(models.items(), start=1):
+        model_id = model_key
+        if isinstance(model, Mapping) and isinstance(model.get("model_id"), str):
+            model_id = model.get("model_id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        label = f"{index} · {model_id}"
+        while label in options:
+            label += " · duplicate"
+        options[label] = model_id
+    return options
+
+
+def _figure_record_options(
+    payload: Mapping[str, Any] | None,
+    group_id: str | None,
+    model_id: str | None,
+) -> dict[str, str | None]:
+    options: dict[str, str | None] = {FIGURE_RECORD_PLACEHOLDER: None}
+    if not group_id or not model_id:
+        return options
+    groups = [
+        group for group in _figure_groups(payload)
+        if group.get("group_id") == group_id
+    ]
+    if len(groups) != 1:
+        return options
+    models = groups[0].get("models")
+    if not isinstance(models, Mapping):
+        return options
+    model = models.get(model_id)
+    if not isinstance(model, Mapping):
+        return options
+    records = model.get("records")
+    if not isinstance(records, (list, tuple)):
+        return options
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, Mapping):
+            continue
+        record_id = record.get("record_id")
+        if not isinstance(record_id, str) or not record_id.strip():
+            continue
+        voltage = record.get("voltage")
+        voltage_text = ""
+        if isinstance(voltage, (int, float)) and not isinstance(voltage, bool):
+            if math.isfinite(float(voltage)):
+                voltage_text = f" · {float(voltage):g} V"
+        # The ordinal and record ID both remain visible.  Voltage is context,
+        # never the identity, so equal voltages cannot collapse into one row.
+        label = f"{index} · {record_id}{voltage_text}"
+        while label in options:
+            label += " · duplicate"
+        options[label] = record_id
+    return options
+
+
 def _json_bytes(payload: Any) -> io.BytesIO:
     return io.BytesIO(json.dumps(payload, ensure_ascii=False, indent=2,
                                  allow_nan=False).encode("utf-8"))
+
+
+def _audit_text(value: Any, *, missing: str = "unavailable") -> str:
+    """Render stored evidence without changing or deriving its value."""
+    if value is None:
+        return missing
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=False, allow_nan=False, default=str,
+        )
+    return str(value)
+
+
+def _audit_entry_fields(entry: Any, *, final_solution: bool = False) -> dict[str, Any]:
+    """Select producer fields for a compact, ordered attempt table."""
+    raw = entry if isinstance(entry, dict) else {}
+    if final_solution:
+        evidence = raw.get("evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        source = {**raw, **evidence}
+    else:
+        source = raw
+    return {
+        "label": source.get("start", "not recorded"),
+        "noise_iteration": source.get("noise_iteration", "not recorded"),
+        "noise_rho": source.get("noise_rho", "not recorded"),
+        "noise_sigma": source.get("noise_sigma", "not recorded"),
+        "final_noise_pass": source.get("final_noise_pass", "not recorded"),
+        "success": source.get("success", "not recorded"),
+        "message": source.get("optimizer_message", "not recorded"),
+        "nfev": source.get("nfev", "not recorded"),
+        "objective": raw.get("objective", "not recorded"),
+    }
+
+
+def _audit_sequence_html(
+    title: str,
+    values: Any,
+    *,
+    final_solution: bool = False,
+) -> str:
+    """Render one producer sequence, preserving its stored order."""
+    if values == "not recorded":
+        return f"<p><b>{escape(title)}</b>: not recorded</p>"
+    if not isinstance(values, (list, tuple)):
+        return (
+            f"<p><b>{escape(title)}</b>: "
+            f"{escape(_audit_text(values))}</p>"
+        )
+    if not values:
+        return f"<p><b>{escape(title)}</b>: recorded empty</p>"
+    rows: list[str] = []
+    for entry in values:
+        fields = _audit_entry_fields(entry, final_solution=final_solution)
+        rows.append(
+            "<tr>"
+            + "".join(
+                f"<td>{escape(_audit_text(fields[key], missing='not recorded'))}</td>"
+                for key in (
+                    "label", "noise_iteration", "noise_rho", "noise_sigma",
+                    "final_noise_pass", "success",
+                    "message", "nfev", "objective",
+                )
+            )
+            + "</tr>"
+        )
+    headings = (
+        "label/start", "noise_iteration", "noise_rho", "noise_sigma",
+        "final_noise_pass", "success",
+        "message", "nfev", "stored objective",
+    )
+    header = "".join(f"<th>{escape(item)}</th>" for item in headings)
+    raw = "".join(
+        f"<details><summary>producer record {index + 1}</summary>"
+        f"<pre>{escape(_audit_text(entry, missing='not recorded'))}</pre></details>"
+        for index, entry in enumerate(values)
+    )
+    return (
+        f"<p><b>{escape(title)}</b> · producer order; no ranking or counts inferred</p>"
+        '<table class="sers-evidence"><thead><tr>'
+        f"{header}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        f"{raw}"
+    )
+
+
+def _noise_history_html(values: Any) -> str:
+    """Render noise updates and consistency checks, never as solve counts."""
+    if values == "not recorded":
+        return "<p><b>noise.history</b>: not recorded</p>"
+    if not isinstance(values, (list, tuple)):
+        return f"<p><b>noise.history</b>: {escape(_audit_text(values))}</p>"
+    if not values:
+        return "<p><b>noise.history</b>: recorded empty</p>"
+    rows: list[str] = []
+    raw: list[str] = []
+    for entry in values:
+        item = entry if isinstance(entry, dict) else {}
+        iteration = item.get("iteration", "not recorded")
+        kind = (
+            "consistency check · not an independent start"
+            if str(iteration).startswith("final_consistency_check_")
+            else "noise update · not a solve count"
+        )
+        rows.append(
+            "<tr>"
+            + "".join(
+                f"<td>{escape(_audit_text(item.get(key), missing='not recorded'))}</td>"
+                for key in (
+                    "iteration", "rho", "sigma", "updated_rho",
+                    "updated_sigma", "delta",
+                )
+            )
+            + f"<td>{escape(kind)}</td></tr>"
+        )
+        raw.append(
+            f"<details><summary>producer noise record {len(raw) + 1}</summary>"
+            f"<pre>{escape(_audit_text(entry, missing='not recorded'))}</pre></details>"
+        )
+    header = "".join(
+        f"<th>{escape(item)}</th>"
+        for item in (
+            "iteration", "rho", "sigma", "updated_rho", "updated_sigma",
+            "delta", "classification",
+        )
+    )
+    return (
+        "<p><b>noise.history</b> · producer order; a noise iteration is not a "
+        "solve count</p>"
+        '<table class="sers-evidence"><thead><tr>'
+        f"{header}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        + "".join(raw)
+    )
+
+
+def _record_context_html(row: dict[str, Any]) -> str:
+    context = row.get("record_context")
+    if context == "not recorded":
+        return "<p><b>residual/native context</b>: not recorded</p>"
+    if not isinstance(context, (list, tuple)) or not context:
+        return (
+            "<p><b>residual/native context</b>: "
+            f"{escape(_audit_text(context))}</p>"
+        )
+    rows = []
+    for item in context:
+        item = item if isinstance(item, dict) else {}
+        rows.append(
+            "<tr>"
+            + "".join(
+                f"<td>{escape(_audit_text(item.get(key), missing='not recorded'))}</td>"
+                for key in (
+                    "record_id", "native_indices", "raw_residual",
+                    "whitened_residual", "lag_pairs", "pair_diagnostics",
+                )
+            )
+            + "</tr>"
+        )
+    header = "".join(
+        f"<th>{escape(item)}</th>"
+        for item in (
+            "native record_id", "native_indices", "raw residual",
+            "whitened residual", "lag pairs", "pair diagnostics",
+        )
+    )
+    return (
+        "<p><b>residual/native context</b> · raw and whitened values are "
+        "separate stored fields; no lag/pair diagnostics are computed</p>"
+        '<table class="sers-evidence"><thead><tr>'
+        f"{header}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
+def _model_audit_html(rows: Any) -> str:
+    """Build collapsed retained-evidence details for each model row."""
+    if not rows:
+        return (
+            '<p class="sers-muted-note">retained model audit: unavailable</p>'
+        )
+    parts: list[str] = [
+        "<p><b>Stored comparison formulas</b>: "
+        "objective = WRSS + penalty; "
+        "neg2_log_likelihood = objective - penalty + logdet + n * log(2*pi). "
+        "Stored producer numbers are authoritative; this pane does not "
+        "recompute scores or rank noise contexts.</p>",
+        '<p class="sers-muted-note">A noise iteration is not a solve count. '
+        "final_consistency_check_* history entries are checks, not independent "
+        "starts. Missing evidence is shown as unavailable or not recorded.</p>",
+    ]
+    for row in rows:
+        group_id = _audit_text(row.get("group_id"), missing="unavailable")
+        model_id = _audit_text(row.get("model_id"), missing="unavailable")
+        score_fields = (
+            "wrss", "penalty", "objective", "logdet", "neg2_log_likelihood",
+            "aicc", "bic", "n_points", "n_parameters",
+            "information_criterion_scope",
+        )
+        score_rows = "".join(
+            "<tr>"
+            f"<td>{escape(field)}</td>"
+            f"<td>{escape(_audit_text(row.get(field), missing='unavailable'))}</td>"
+            "</tr>"
+            for field in score_fields
+        )
+        context_rows = "".join(
+            "<tr>"
+            f"<td>{escape(field)}</td>"
+            f"<td>{escape(_audit_text(row.get(field), missing='unavailable'))}</td>"
+            "</tr>"
+            for field in (
+                "record_ids", "declared_window_cm1", "profile_id",
+                "background", "background_method", "noise_model", "noise_rho",
+                "noise_sigma", "noise_status", "noise_converged",
+                "declared_noise_max_iterations", "optimizer_status", "optimizer_converged",
+                "optimizer_starts_requested", "optimizer_starts_evaluated",
+                "optimizer_final_noise_starts", "optimizer_continuations",
+                "optimizer_total_nfev", "declared_max_nfev",
+            )
+        )
+        parts.append(
+            f"<details><summary>{escape(group_id)} / {escape(model_id)} · "
+            "stored model/noise/optimizer audit</summary>"
+            '<p class="sers-muted-note">Values below are read from this one '
+            "group/model record; unrelated noise contexts are not mixed.</p>"
+            '<table class="sers-evidence"><caption>stored scores and counts'
+            "</caption><tbody>" + score_rows + "</tbody></table>"
+            '<table class="sers-evidence"><caption>native/window/model/noise/'
+            "optimizer context</caption><tbody>" + context_rows + "</tbody></table>"
+            + _record_context_html(row)
+            + _audit_sequence_html("starts", row.get("starts"))
+            + _audit_sequence_html("continuations", row.get("continuations"))
+            + _audit_sequence_html(
+                "final_start_solutions", row.get("final_start_solutions"),
+                final_solution=True,
+            )
+            + _noise_history_html(row.get("noise_history"))
+            + "</details>"
+        )
+    return "".join(parts)
 
 
 class RoleRow:
@@ -208,7 +588,7 @@ class RoleRow:
 
 
 class PotentialResponseSection:
-    """Intake, raw review, guided roles, explicit approval, run, validation, export."""
+    """Intake, review, roles, approvals, run, validation, and export."""
 
     def __init__(self, state: SessionState) -> None:
         self.state = state
@@ -218,6 +598,11 @@ class PotentialResponseSection:
         self._source_rows: tuple[dict[str, Any], ...] = ()
         self._experiment_options: dict[str, str] = {}
         self._result_key: Any = None
+        self._result_figures_key: Any = None
+        self._result_figures_html: str | None = None
+        self._figure_scope_render_key: tuple[Any, ...] | None = None
+        self._figure_payload_cache_key: int | None = None
+        self._figure_payload_cache: Mapping[str, Any] | None = None
 
         # -- intake -----------------------------------------------------
         metadata_widgets = {
@@ -352,10 +737,99 @@ class PotentialResponseSection:
         self.result_summary = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.model_table = pn.widgets.Tabulator(
             _frame((), MODEL_COLUMNS), show_index=False, page_size=12, disabled=True,
-            sizing_mode="stretch_width", stylesheets=css, visible=False)
+            sizing_mode="stretch_width", stylesheets=css, visible=False,
+            configuration={"columnDefaults": {"headerSort": False}})
         self.result_warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.result_figures = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.result_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.prepare_result_review_button = pn.widgets.Button(
+            label="결과 검토 reference 준비 (no refit)", color="primary",
+            disabled=True, stylesheets=css,
+            description="현재 승인된 결과가 있어야 reference를 준비할 수 있습니다.")
+        self.prepare_result_review_button.on_click(self._on_prepare_result_review)
+        self.approve_result_review_button = pn.widgets.Button(
+            label="현재 결과·근거 검토 승인", color="success", disabled=True,
+            stylesheets=css,
+            description="먼저 현재 결과와 근거 reference를 준비하세요.")
+        self.approve_result_review_button.on_click(self._on_approve_result_review)
+        self.result_review_reason = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css)
+        self.result_review_evidence = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css)
+
+        # -- reviewed figure preparation -------------------------------
+        # These controls are deliberately separate from the ordinary report
+        # figures above.  Values are captured by _on_prepare_figure before
+        # SessionWorkflow.start() creates its private worker snapshot.
+        self._figure_scope_syncing = False
+        self.figure_type_select = pn.widgets.Select(
+            label="준비할 그림 종류 (명시적 선택)",
+            options={
+                FIGURE_TYPE_PLACEHOLDER: None,
+                **{label: figure_id for figure_id, label in PREPARABLE_FIGURES.items()},
+            },
+            value=None, sizing_mode="stretch_width", stylesheets=css)
+        self.figure_group_select = pn.widgets.Select(
+            label="그룹 ID (published result에서 선택)",
+            options={FIGURE_GROUP_PLACEHOLDER: None},
+            value=None, sizing_mode="stretch_width", stylesheets=css)
+        self.figure_model_select = pn.widgets.Select(
+            label="모형 ID (published result에서 선택)",
+            options={FIGURE_MODEL_PLACEHOLDER: None},
+            value=None, sizing_mode="stretch_width", stylesheets=css)
+        self.figure_record_select = pn.widgets.Select(
+            label="record ID (published result에서 선택)",
+            options={FIGURE_RECORD_PLACEHOLDER: None},
+            value=None, sizing_mode="stretch_width", stylesheets=css)
+        self.figure_records_select = pn.widgets.MultiChoice(
+            label="전위별 records (개별 ID · 선택 순서 유지)", options={}, value=[],
+            sizing_mode="stretch_width", stylesheets=css)
+        self.figure_component_select = pn.widgets.Select(
+            label="성분 role · candidate ID", options={"선택 · 성분": None},
+            value=None, sizing_mode="stretch_width", stylesheets=css)
+        self.figure_type_select.param.watch(self._on_figure_scope_changed, "value")
+        self.figure_group_select.param.watch(self._on_figure_scope_changed, "value")
+        self.figure_model_select.param.watch(self._on_figure_scope_changed, "value")
+        self.figure_record_select.param.watch(self._on_figure_scope_changed, "value")
+        self.figure_records_select.param.watch(self._on_figure_scope_changed, "value")
+        self.figure_component_select.param.watch(self._on_figure_scope_changed, "value")
+        self.figure_width_preset = pn.widgets.Select(
+            label="그림 폭 preset (mm, 선택 사항)",
+            options={"Custom": None, "85 mm": 85.0, "180 mm": 180.0},
+            value=None, stylesheets=css)
+        self.figure_width_preset.param.watch(self._on_figure_width_preset, "value")
+        self.figure_width_input = pn.widgets.FloatInput(
+            label="그림 폭 (mm, 필수)", value=None, start=0.0,
+            sizing_mode="stretch_width", stylesheets=css)
+        self.figure_height_input = pn.widgets.FloatInput(
+            label="그림 높이 (mm, 필수)", value=None, start=0.0,
+            sizing_mode="stretch_width", stylesheets=css)
+        self.figure_dpi_input = pn.widgets.IntInput(
+            label="DPI (고정)", value=600, disabled=True, start=600, end=600,
+            stylesheets=css)
+        self.figure_svg_checkbox = pn.widgets.Checkbox(
+            label="SVG companion 추가 (PDF·PNG는 항상 필수)", value=False,
+            stylesheets=css)
+        for widget in (
+            self.figure_width_input, self.figure_height_input, self.figure_svg_checkbox,
+        ):
+            widget.param.watch(self._on_figure_draft_changed, "value")
+        self.figure_form = SubmitForm(
+            {
+                "family": self.figure_type_select, "group": self.figure_group_select,
+                "model": self.figure_model_select, "record": self.figure_record_select,
+                "records": self.figure_records_select, "component": self.figure_component_select,
+                "width": self.figure_width_input, "height": self.figure_height_input,
+                "svg": self.figure_svg_checkbox,
+            },
+            submit_label="선택 snapshot 그림 준비 (no refit)",
+            on_submit=self._on_figure_submitted, stylesheets=css)
+        self.prepare_figure_button = self.figure_form.submit_button
+        self.figure_prepare_reason = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css)
+        self._prepared_figure_key: str | None = None
+        self.prepared_figure_pane = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css)
 
         self.replicates = pn.widgets.IntInput(
             label="moving-block bootstrap replicates (0=disabled)",
@@ -380,17 +854,32 @@ class PotentialResponseSection:
         self.validate_button.on_click(self._on_validate)
 
         self.export_path = pn.widgets.TextInput(
-            label="새 potential-response report 폴더", value=default_export_dir(),
+            label="새 C 검토 패키지 폴더", value=default_export_dir(),
             sizing_mode="stretch_width", stylesheets=css)
-        self.export_path.param.watch(lambda _e: self.render(), "value")
-        self.export_button = pn.widgets.Button(
-            label="Potential-response report 저장 (no refit)",
-            disabled=True, stylesheets=css,
-            description="실행 결과와 저장 폴더가 있어야 활성화됩니다.")
-        self.export_button.on_click(lambda _e: self.state.execute(
-            lambda: self.state.workflow.export_potential_response(
-                str(self.export_path.value or "").strip()),
-            "Potential-response report export"))
+        self._ordinary_export_form = SubmitForm(
+            {"destination": self.export_path},
+            submit_label="Potential-response report 저장 (no refit)",
+            on_submit=lambda values: self.state.execute(
+                lambda destination=str(values["destination"]).strip():
+                    self.state.workflow.export_potential_response(destination),
+                "별도 Potential-response report export"),
+            stylesheets=css)
+        self.export_button = self._ordinary_export_form.submit_button
+        self.figure_approval_form = SubmitForm(
+            {"destination": self.export_path},
+            submit_label="C 그림·CSV·새 폴더 최종 승인",
+            on_submit=self._on_approve_figure, stylesheets=css)
+        self.approve_figure_button = self.figure_approval_form.submit_button
+        self.reviewed_export_button = pn.widgets.Button(
+            label="승인한 C PDF·PNG·CSV 패키지 저장", color="success",
+            disabled=True, stylesheets=css)
+        self.reviewed_export_button.on_click(self._on_reviewed_export)
+        self.reviewed_export_reason = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css)
+        self.data_download = pn.widgets.FileDownload(
+            label="C 그림의 정확한 CSV 확인", filename="plotted-data.csv",
+            callback=self._prepared_data_bytes, disabled=True, stylesheets=css)
+        self.export_path.param.watch(self._on_reviewed_destination_changed, "value")
         self.export_paths = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         self.state.subscribe(self.render)
@@ -578,6 +1067,313 @@ class PotentialResponseSection:
         self.state.execute(self.state.workflow.run_approved_potential_response,
                            "Potential-response 관측 profile 피팅")
 
+    def _on_prepare_result_review(self, _event: Any) -> None:
+        reason = self.prepare_result_review_blocked_reason()
+        if reason is not None:
+            self.state.notice = reason
+            self.state.refresh(force=True)
+            return
+        self.state.execute(
+            self.state.workflow.prepare_potential_result_review,
+            "Potential-response 결과 검토 reference 준비",
+        )
+
+    def _on_approve_result_review(self, _event: Any) -> None:
+        reason = self.approve_result_review_blocked_reason()
+        if reason is not None:
+            self.state.notice = reason
+            self.state.refresh(force=True)
+            return
+        self.state.execute(
+            self.state.workflow.approve_potential_result_review,
+            "Potential-response 결과 검토 승인",
+            background=False,
+        )
+
+    def _on_figure_width_preset(self, event: Any) -> None:
+        value = getattr(event, "new", None)
+        if value in (85.0, 180.0):
+            self.figure_width_input.value = value
+        self._sync_figure_button()
+
+    def _on_figure_scope_changed(self, _event: Any) -> None:
+        if self._figure_scope_syncing:
+            return
+        self._sync_figure_scope()
+        workflow = self.state.workflow
+        self._figure_scope_render_key = (
+            id(workflow.potential_result),
+            self.figure_type_select.value,
+            self.figure_group_select.value,
+            self.figure_model_select.value,
+        )
+        self._on_figure_draft_changed(_event)
+
+    def _on_figure_draft_changed(self, _event: Any) -> None:
+        if self._figure_scope_syncing:
+            return
+        self.figure_form.invalidate()
+        self.figure_approval_form.invalidate()
+        workflow = self.state.workflow
+        if not workflow.busy and workflow.potential_figure_review is not None:
+            workflow.clear_potential_figure_review()
+        self._sync_figure_button()
+        self._sync_reviewed_save()
+
+    def _on_reviewed_destination_changed(self, _event: Any) -> None:
+        self.figure_approval_form.invalidate()
+        workflow = self.state.workflow
+        if not workflow.busy and workflow.potential_figure_review is not None:
+            workflow.clear_potential_figure_review()
+        self.render()
+
+    def _figure_payload(self) -> Mapping[str, Any] | None:
+        result = self.state.workflow.potential_result
+        key = id(result)
+        if key != self._figure_payload_cache_key:
+            self._figure_payload_cache_key = key
+            self._figure_payload_cache = _potential_figure_payload(result)
+        return self._figure_payload_cache
+
+    def _sync_figure_scope(self) -> None:
+        """Refresh dependent IDs without ever selecting a first item."""
+        self._figure_scope_syncing = True
+        try:
+            self._set_figure_scope_options()
+        finally:
+            self._figure_scope_syncing = False
+
+    def _set_figure_scope_options(self) -> None:
+        payload = self._figure_payload()
+        if self.figure_type_select.value not in PREPARABLE_FIGURES:
+            group_options: dict[str, str | None] = {FIGURE_GROUP_PLACEHOLDER: None}
+        else:
+            group_options = _figure_group_options(payload)
+        if group_options != self.figure_group_select.options:
+            self.figure_group_select.options = group_options
+        if self.figure_group_select.value not in group_options.values():
+            self.figure_group_select.value = None
+
+        model_options = _figure_model_options(payload, self.figure_group_select.value)
+        if model_options != self.figure_model_select.options:
+            self.figure_model_select.options = model_options
+        if self.figure_model_select.value not in model_options.values():
+            self.figure_model_select.value = None
+
+        record_options = _figure_record_options(
+            payload, self.figure_group_select.value, self.figure_model_select.value)
+        if record_options != self.figure_record_select.options:
+            self.figure_record_select.options = record_options
+        if self.figure_record_select.value not in record_options.values():
+            self.figure_record_select.value = None
+        self.figure_records_select.options = {
+            label: value for label, value in record_options.items() if value is not None
+        }
+        self.figure_records_select.value = [
+            value for value in self.figure_records_select.value if value in record_options.values()
+        ]
+        settings = payload.get("settings", {}) if payload is not None else {}
+        bands = settings.get("bands", ()) if isinstance(settings, Mapping) else ()
+        component_options = {"선택 · 성분": None}
+        for band in bands:
+            if isinstance(band, Mapping):
+                role, candidate = band.get("role"), band.get("candidate_id")
+                if isinstance(role, str) and isinstance(candidate, str):
+                    component_options[f"{role} · {candidate}"] = (role, candidate)
+        self.figure_component_select.options = component_options
+        if self.figure_component_select.value not in component_options.values():
+            self.figure_component_select.value = None
+        family = self.figure_type_select.value
+        multiple = family in {"voltage_trajectories", "component_metrics"}
+        self.figure_records_select.visible = multiple
+        self.figure_record_select.visible = not multiple
+        self.figure_component_select.visible = multiple or family == "area_widths"
+
+    @staticmethod
+    def _figure_dimension_reason(value: Any, label: str) -> str | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"{label}을(를) 양의 수로 명시하세요 (positive finite value required)."
+        if not math.isfinite(float(value)) or float(value) <= 0:
+            return f"{label}을(를) 양의 수로 명시하세요 (positive finite value required)."
+        return None
+
+    def prepare_figure_blocked_reason(self) -> str | None:
+        """Return the first missing authority for reviewed preparation."""
+        workflow = self.state.workflow
+        if workflow.busy:
+            return "계산 중에는 선택 그림을 준비할 수 없습니다."
+        if workflow.potential_form_blocked:
+            return "설정 변경으로 근거가 폐기되었습니다. 설정을 다시 제출하세요."
+        if not workflow.potential_approved:
+            return "현재 source·review·역할/설정을 먼저 승인하세요 (current approval required)."
+        result = workflow.potential_result
+        result_ref = workflow.potential_result_ref
+        evidence_ref = workflow.potential_evidence_ref
+        receipt = workflow.potential_result_review
+        if result is None:
+            return "먼저 승인된 설정으로 결과를 실행하세요."
+        if result_ref is None or evidence_ref is None or receipt is None:
+            return "먼저 현재 결과·근거 reference를 준비하고 Stage 2를 승인하세요."
+        if (
+            getattr(receipt, "result_sha256", None) != getattr(result_ref, "sha256", None)
+            or getattr(receipt, "evidence_sha256", None)
+            != getattr(evidence_ref, "sha256", None)
+        ):
+            return "Stage 2 receipt가 현재 published result/evidence와 다릅니다."
+        if workflow.potential_settings is None or workflow.potential_review is None:
+            return "현재 제출된 source·review·설정이 필요합니다."
+        receipt_identity = getattr(receipt, "pre_run_approval_identity", None)
+        if not isinstance(receipt_identity, str) or not receipt_identity.strip():
+            return "현재 결과에 bound 된 pre-run approval이 없습니다."
+        if self.figure_type_select.value not in PREPARABLE_FIGURES:
+            return "준비할 그림 종류를 명시적으로 선택하세요."
+        scope_values = (self.figure_group_select.value, self.figure_model_select.value)
+        if any(not isinstance(value, str) or not value.strip() for value in scope_values):
+            return "group·model ID를 명시적으로 선택하세요."
+        payload = self._figure_payload()
+        group_options = _figure_group_options(payload)
+        model_options = _figure_model_options(payload, scope_values[0])
+        record_options = _figure_record_options(
+            payload, scope_values[0], scope_values[1])
+        if (
+            scope_values[0] not in group_options.values()
+            or scope_values[1] not in model_options.values()
+        ):
+            return "선택한 group·model이 현재 published result scope에 없습니다."
+        multiple = self.figure_type_select.value in {"voltage_trajectories", "component_metrics"}
+        records = (
+            self.figure_records_select.value if multiple
+            else [self.figure_record_select.value]
+        )
+        if not records or any(
+            value is None or value not in record_options.values() for value in records
+        ):
+            return "현재 model의 record ID를 명시적으로 선택하세요."
+        if (
+            multiple or self.figure_type_select.value == "area_widths"
+        ) and self.figure_component_select.value is None:
+            return "성분 role과 candidate ID를 선택하세요."
+        for value, label in (
+            (self.figure_width_input.value, "width (그림 폭)"),
+            (self.figure_height_input.value, "height (그림 높이)"),
+        ):
+            reason = self._figure_dimension_reason(value, label)
+            if reason is not None:
+                return reason
+        return None
+
+    def _figure_snapshot(
+        self, values: dict[str, Any] | None = None,
+    ) -> tuple[PotentialFigureSelection, PotentialFigureSpec]:
+        """Project a submission, or inspect the current draft without running work."""
+        if values is None:
+            values = {name: widget.value for name, widget in self.figure_form.widgets.items()}
+        family = values["family"]
+        multiple = family in {"voltage_trajectories", "component_metrics"}
+        component = values["component"]
+        component_scope = multiple or family == "area_widths"
+        selection = PotentialFigureSelection(
+            "voltage_trajectories" if multiple else family,
+            values["group"], values["model"],
+            record_id=None if multiple else values["record"],
+            record_ids=tuple(values["records"]) if multiple else (),
+            component_role=component[0] if component_scope and component else None,
+            component_candidate_id=component[1] if component_scope and component else None,
+            trajectory_content="component_metrics" if family == "component_metrics" else None,
+        )
+        formats = ("pdf", "png", "svg") if values["svg"] else ("pdf", "png")
+        page = FixedPageSpec(
+            float(values["width"]), float(values["height"]),
+            dpi=600,
+            formats=formats,
+        )
+        return selection, PotentialFigureSpec.for_figure(selection.figure_id, page=page)
+
+    def _on_prepare_figure(self, _event: Any) -> None:
+        self.figure_form._submit()
+
+    def _on_figure_submitted(self, values: dict[str, Any]) -> None:
+        reason = self.prepare_figure_blocked_reason()
+        if reason is not None:
+            self.state.notice = reason
+            self.state.refresh(force=True)
+            return
+        try:
+            selection, spec = self._figure_snapshot(values)
+        except (TypeError, ValueError) as error:
+            self.state.notice = str(error)
+            self.state.refresh(force=True)
+            return
+        workflow = self.state.workflow
+        self.figure_approval_form.invalidate()
+        # selection/spec are immutable and captured now; the worker never reads
+        # mutable widgets after this point.
+        self.state.execute(
+            lambda selection=selection, spec=spec: workflow.prepare_potential_figure(
+                selection, spec
+            ),
+            "Potential-response selected figure preparation",
+        )
+
+    def _prepared_matches_submission(self) -> bool:
+        prepared = self.state.workflow.potential_prepared_figure
+        values = self.figure_form.value
+        if prepared is None or values is None:
+            return False
+        try:
+            selection, spec = self._figure_snapshot(values)
+        except (TypeError, ValueError):
+            return False
+        return prepared.selection == selection and prepared.spec == spec
+
+    def _on_approve_figure(self, values: dict[str, Any]) -> None:
+        if not self._prepared_matches_submission():
+            self.state.notice = "현재 선택과 크기의 그림·CSV를 먼저 준비하세요."
+            self.state.refresh(force=True)
+            return
+        destination = str(values["destination"])
+        self.state.execute(
+            lambda: self.state.workflow.approve_potential_figure_review(destination),
+            "C 그림·데이터·목적지 최종 승인", background=False)
+
+    def _on_reviewed_export(self, _event: Any) -> None:
+        receipt = self.state.workflow.potential_figure_review
+        if (
+            receipt is None or self.figure_approval_form.value is None
+            or not self._prepared_matches_submission()
+        ):
+            self.state.notice = "현재 그림·CSV와 새 저장 폴더를 최종 승인하세요."
+            self.state.refresh(force=True)
+            return
+        destination = receipt.destination
+        self.state.execute(
+            lambda: self.state.workflow.export_reviewed_potential_package(destination),
+            "승인한 C 패키지 저장")
+
+    def _prepared_data_bytes(self) -> io.BytesIO:
+        data = self.state.workflow.potential_prepared_data
+        if data is None:
+            raise ValueError("현재 그림·CSV를 먼저 준비하세요.")
+        return io.BytesIO(data.csv_bytes)
+
+    def _sync_reviewed_save(self) -> None:
+        workflow = self.state.workflow
+        current = self._prepared_matches_submission()
+        self.approve_figure_button.disabled = workflow.busy or not current
+        self.reviewed_export_button.disabled = (
+            workflow.busy or not current or workflow.potential_figure_review is None
+            or self.figure_approval_form.value is None
+        )
+        self.data_download.disabled = workflow.busy or workflow.potential_prepared_data is None
+        reason = (
+            "선택한 그림·CSV를 준비하고 원자료·상태·불확실성 의미를 확인하세요."
+            if not current else
+            "그림과 CSV를 확인한 뒤 입력 폴더 밖의 새 저장 폴더를 최종 승인하세요."
+            if workflow.potential_figure_review is None else
+            "승인된 바이트만 저장합니다. 재피팅·재렌더링·덮어쓰기는 없습니다."
+        )
+        self.reviewed_export_reason.object = f'<p class="sers-muted-note">{escape(reason)}</p>'
+
     def _validation_ready(self) -> bool:
         workflow = self.state.workflow
         valid = valid_bootstrap_models(workflow.potential_result,
@@ -659,6 +1455,27 @@ class PotentialResponseSection:
             review=workflow.potential_review, settings=workflow.potential_settings,
             approved=workflow.potential_approved)
 
+    def prepare_result_review_blocked_reason(self) -> str | None:
+        workflow = self.state.workflow
+        if workflow.busy:
+            return "계산 중에는 결과 검토 reference를 준비할 수 없습니다."
+        if workflow.potential_form_blocked:
+            return "설정 변경으로 근거가 폐기되었습니다. 설정을 다시 제출하세요."
+        if not workflow.potential_approved:
+            return "현재 source·review·역할/설정을 먼저 승인하세요."
+        if workflow.potential_result is None:
+            return "먼저 승인된 설정으로 결과를 실행하세요."
+        return None
+
+    def approve_result_review_blocked_reason(self) -> str | None:
+        workflow = self.state.workflow
+        reason = self.prepare_result_review_blocked_reason()
+        if reason is not None:
+            return reason
+        if workflow.potential_result_ref is None or workflow.potential_evidence_ref is None:
+            return "먼저 현재 결과의 result/evidence reference를 준비하세요."
+        return None
+
     # -- rendering -----------------------------------------------------
 
     def render(self) -> None:
@@ -667,8 +1484,21 @@ class PotentialResponseSection:
         self._render_roles()
         self._render_approval()
         self._render_result()
+        self._render_result_review()
+        self._render_figure_controls()
         self._sync_validation()
         self._sync_buttons()
+
+    def _sync_figure_button(self) -> None:
+        reason = self.prepare_figure_blocked_reason()
+        self.prepare_figure_button.disabled = reason is not None
+        self.prepare_figure_button.description = (
+            reason
+            or "현재 Stage 2 receipt와 명시적 scope·geometry에서 no-refit 준비를 시작합니다."
+        )
+        self.figure_prepare_reason.object = (
+            f'<p class="sers-muted-note">{escape(reason)}</p>' if reason else ""
+        )
 
     def _sync_buttons(self) -> None:
         workflow = self.state.workflow
@@ -699,15 +1529,30 @@ class PotentialResponseSection:
         self.run_button.disabled = run_reason is not None
         self.run_reason.object = (
             f'<p class="sers-muted-note">{escape(run_reason)}</p>' if run_reason else "")
+        prepare_reason = self.prepare_result_review_blocked_reason()
+        self.prepare_result_review_button.disabled = prepare_reason is not None
+        self.prepare_result_review_button.description = (
+            prepare_reason or "현재 승인된 결과에서 reference를 준비합니다. no refit.")
+        approve_result_reason = self.approve_result_review_blocked_reason()
+        self.approve_result_review_button.disabled = approve_result_reason is not None
+        self.approve_result_review_button.description = (
+            approve_result_reason or "현재 published result/evidence pair를 검토 승인합니다.")
+        result_review_reason = approve_result_reason or prepare_reason
+        self.result_review_reason.object = (
+            f'<p class="sers-muted-note">{escape(result_review_reason)}</p>'
+            if result_review_reason else "")
         destination = str(self.export_path.value or "").strip()
         self.export_button.disabled = (
             workflow.busy or workflow.potential_form_blocked
             or workflow.potential_result is None or not destination
         )
-        self.export_paths.object = (
-            f'<p class="sers-evidence">{escape(str(workflow.potential_last_export))}</p>'
-            if workflow.potential_last_export else ""
+        self.export_paths.object = "".join(
+            f'<p class="sers-evidence">{escape(str(path))}</p>'
+            for path in (workflow.potential_last_export, workflow.potential_reviewed_export)
+            if path is not None
         )
+        self._sync_figure_button()
+        self._sync_reviewed_save()
 
     def _render_intake(self) -> None:
         workflow = self.state.workflow
@@ -853,6 +1698,8 @@ class PotentialResponseSection:
         result = workflow.potential_result
         if result is None:
             self._result_key = None
+            self._result_figures_key = None
+            self._result_figures_html = None
             self.result_summary.object = (
                 '<p class="sers-muted-note">실행 후 진단과 결과 그림이 표시됩니다.</p>')
             self.model_table.visible = False
@@ -860,8 +1707,14 @@ class PotentialResponseSection:
             self.result_figures.object = ""
             self.result_details.object = ""
             return
-        key = (id(result), workflow.busy)
-        if key == self._result_key:
+        key = id(result)
+        if key == self._result_key and workflow.busy:
+            self.result_figures.object = (
+                '<p class="sers-muted-note">계산 중에는 결과 그림을 잠시 쉽니다.</p>')
+            return
+        if key == self._result_key and key == self._result_figures_key:
+            if self._result_figures_html is not None:
+                self.result_figures.object = self._result_figures_html
             return
         self._result_key = key
 
@@ -871,22 +1724,35 @@ class PotentialResponseSection:
         groups = payload.get("groups", ()) or ()
         models = valid_bootstrap_models(result, None)
         model_rows = ux.potential_model_rows(payload)
+        provenance = payload.get("provenance", {})
+        provenance = provenance if isinstance(provenance, dict) else {}
+        audit = payload.get("audit", {})
+        audit = audit if isinstance(audit, dict) else {}
         summary = [
-            ("status", payload.get("status")),
+            ("status", payload.get("status") or "unavailable"),
             ("calibration_status", "observed_profile_uncalibrated"),
-            ("input_sha256", payload.get("provenance", {}).get("input_sha256")),
-            ("settings_sha256", payload.get("settings_sha256")),
+            ("input_sha256", provenance.get("input_sha256") or "unavailable"),
+            ("settings_sha256", payload.get("settings_sha256") or "unavailable"),
             ("groups", len(groups)),
-            ("원자료 record 수", len(payload.get("audit", {}).get("records", ()))),
+            ("원자료 record 수", len(audit.get("records", ()) or ())),
             ("적합 모형", ", ".join(models) or "없음"),
             ("validation_status", validation.get("status", "not_requested")
              if isinstance(validation, dict) else "unavailable"),
-            ("bootstrap_replicates", config.get("n_replicates", 0)
-             if isinstance(config, dict) else 0),
+            ("bootstrap_replicates", config.get("n_replicates", "not recorded")
+             if isinstance(config, dict) else "not recorded"),
         ]
-        scope = payload.get("diagnostics", {}).get("voltage_scope", {})
+        declared_window = (
+            payload.get("settings", {}).get("window_cm1", "unavailable")
+            if isinstance(payload.get("settings"), dict)
+            else "unavailable"
+        )
+        summary.append(("declared_window_cm1", declared_window))
+        diagnostics = payload.get("diagnostics", {})
+        diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+        scope = diagnostics.get("voltage_scope", {})
+        scope = scope if isinstance(scope, dict) else {}
         scope_rows = [
-            (label, json.dumps(scope.get(key), ensure_ascii=False, allow_nan=False))
+            (label, _audit_text(scope.get(key)))
             for label, key in (
                 ("Au/Ag 비교 상태", "status"),
                 ("금속별 전체 측정 전위 범위 (V)", "full_ranges"),
@@ -897,7 +1763,8 @@ class PotentialResponseSection:
         ]
 
         def table(caption: str, pairs: list[tuple[str, Any]]) -> str:
-            body = "".join(f"<tr><td>{escape(str(k))}</td><td>{escape(str(v))}</td></tr>"
+            body = "".join(
+                f"<tr><td>{escape(str(k))}</td><td>{escape(_audit_text(v))}</td></tr>"
                            for k, v in pairs)
             return (f'<table class="sers-evidence"><caption>{caption}</caption>'
                     f"<tbody>{body}</tbody></table>")
@@ -909,14 +1776,15 @@ class PotentialResponseSection:
         self.model_table.value = _frame(model_rows, MODEL_COLUMNS)
         self.model_table.visible = bool(model_rows)
         flagged = [f"{row['group_id']} / {row['model_id']}: {row['status']} · {row['flags']}"
-                   for row in model_rows if row["flags"]]
+                   for row in model_rows if row["has_recorded_flags"]]
         self.result_warnings.object = (
             '<div class="sers-error" role="alert">수치 경고를 확인하세요. 실행 완료는 모형 '
             "수렴이나 불확도 검증을 뜻하지 않습니다.\n"
             + "\n".join(escape(line) for line in flagged) + "</div>" if flagged else ""
         )
         self.result_details.object = (
-            "<details><summary>상세 진단·제외·해석 범위</summary>"
+            _model_audit_html(model_rows)
+            + "<details><summary>상세 진단·제외·해석 범위</summary>"
             '<pre class="sers-evidence">' + escape(json.dumps(
                 {key: payload.get(key) for key in
                  ("exclusions", "failures", "interpretation_scope", "diagnostics")},
@@ -950,6 +1818,116 @@ class PotentialResponseSection:
                     'style="width:100%;height:auto;">'
                 )
         self.result_figures.object = "".join(parts)
+        self._result_figures_key = key
+        self._result_figures_html = self.result_figures.object
+
+    def _render_result_review(self) -> None:
+        """Render only published C reference and review-receipt state.
+
+        Reference preparation and approval are explicit handlers.  Rendering
+        this pane is deliberately read-only so a result or save-path refresh
+        cannot start either action.
+        """
+        workflow = self.state.workflow
+        result_ref = workflow.potential_result_ref
+        evidence_ref = workflow.potential_evidence_ref
+        receipt = workflow.potential_result_review
+        receipt_payload = (
+            receipt.to_dict() if receipt is not None else None
+        )
+        receipt_text = (
+            escape(json.dumps(
+                receipt_payload, ensure_ascii=False, sort_keys=True, allow_nan=False,
+            ))
+            if receipt_payload is not None else "없음"
+        )
+        self.result_review_evidence.object = (
+            '<div class="sers-evidence">'
+            "<p>result_ref.sha256: "
+            f"{escape(result_ref.sha256 if result_ref is not None else '없음')}</p>"
+            "<p>evidence_ref.sha256: "
+            f"{escape(evidence_ref.sha256 if evidence_ref is not None else '없음')}</p>"
+            f"<p>potential_result_review: {receipt_text}</p>"
+            "</div>"
+        )
+
+    def _render_figure_controls(self) -> None:
+        """Refresh scope options and render only the published prepared bytes."""
+        workflow = self.state.workflow
+        scope_key = (
+            id(workflow.potential_result),
+            self.figure_type_select.value,
+            self.figure_group_select.value,
+            self.figure_model_select.value,
+        )
+        if scope_key != self._figure_scope_render_key:
+            self._sync_figure_scope()
+            self._figure_scope_render_key = (
+                id(workflow.potential_result),
+                self.figure_type_select.value,
+                self.figure_group_select.value,
+                self.figure_model_select.value,
+            )
+        prepared = workflow.potential_prepared_figure
+        result_ref = workflow.potential_result_ref
+        evidence_ref = workflow.potential_evidence_ref
+        receipt = workflow.potential_result_review
+        if (
+            prepared is not None
+            and (
+                result_ref is None
+                or evidence_ref is None
+                or receipt is None
+                or getattr(receipt, "result_sha256", None)
+                != getattr(prepared, "result_sha256", None)
+                or getattr(receipt, "evidence_sha256", None)
+                != getattr(prepared, "evidence_sha256", None)
+            )
+        ):
+            prepared = None
+        if prepared is None:
+            if self._prepared_figure_key is None:
+                self.prepared_figure_pane.object = (
+                    '<p class="sers-muted-note">published prepared PNG가 아직 없습니다. '
+                    "이 준비 단계는 최종 figure·package 승인이나 저장이 아닙니다 "
+                    "(not final figure/package approval).</p>"
+                )
+            else:
+                # Currentness retirement intentionally removes old bytes; a
+                # draft control edit never reaches this branch.
+                self._prepared_figure_key = None
+                self.prepared_figure_pane.object = (
+                    '<p class="sers-muted-note">현재 Stage 2 근거가 폐기되어 '
+                    "prepared preview를 표시할 수 없습니다.</p>"
+                )
+            return
+        key = prepared.prepared_sha256
+        if key == self._prepared_figure_key:
+            return
+        png = prepared.asset("png")
+        data = workflow.potential_prepared_data
+        metadata = json.dumps(
+            {"prepared": prepared.to_dict(), "data": data.to_dict() if data else None},
+            ensure_ascii=False, indent=2, allow_nan=False,
+        )
+        asset = next(asset for asset in prepared.assets if asset.format == "png")
+        encoded = base64.b64encode(png).decode("ascii")
+        self.prepared_figure_pane.object = (
+            '<div class="sers-evidence">'
+            "<p><b>Published prepared PNG</b> · "
+            "최종 figure·package 승인 또는 저장이 아닙니다 "
+            "(not final figure/package approval).</p>"
+            f'<img src="data:image/png;base64,{encoded}" '
+            f'alt="{escape(prepared.selection.figure_id)} published prepared '
+            'potential-response figure" '
+            'style="width:100%;height:auto;">'
+            f"<p>prepared_sha256: {escape(prepared.prepared_sha256)}</p>"
+            f"<p>PNG asset sha256: {escape(asset.sha256)} · "
+            f"bytes: {asset.byte_length}</p>"
+            f"<pre>{escape(metadata)}</pre>"
+            "</div>"
+        )
+        self._prepared_figure_key = key
 
     def _sync_validation(self) -> None:
         workflow = self.state.workflow
@@ -1070,7 +2048,47 @@ class PotentialResponseSection:
                          '중심 이동(cm⁻¹/V)은 모두 모형 조건부 관측량입니다. 보정되지 않은 '
                          'observed profile이므로 기기 응답·절대 농도·메커니즘 정체성을 뜻하지 '
                          '않습니다.</p>', stylesheets=css),
+            pn.pane.HTML('<h3 class="sers-heading">C · 결과 reference 검토</h3>',
+                         stylesheets=css),
+            pn.pane.HTML(
+                '<p class="sers-muted-note">결과와 근거 reference를 별도로 확인한 뒤 '
+                '명시적으로 승인합니다. 이 receipt는 아직 최종 그림·figure 또는 '
+                'package 저장 승인이 아닙니다.</p>', stylesheets=css),
+            pn.Row(self.prepare_result_review_button,
+                   self.approve_result_review_button, stylesheets=css),
+            self.result_review_reason,
+            self.result_review_evidence,
 
+            pn.pane.HTML(
+                '<h3 class="sers-heading">C · 선택한 그림 snapshot 준비 · no refit</h3>'
+                '<p class="sers-muted-note">현재 published C result에서 native·Shapley·'
+                '성분 면적/폭·전위별 저장값을 선택합니다. group·model·record ID는 '
+                'producer 순서와 record identity를 유지하며 전위가 같아도 합치지 않습니다. '
+                '현재 Stage 2 result/evidence receipt와 원래 source·설정 승인만 권한입니다. '
+                '이 준비 자체는 최종 승인이나 저장이 아닙니다. 그림과 정확한 CSV를 검토한 뒤 '
+                '아래에서 새 폴더를 최종 승인하고 해당 snapshot만 저장합니다.</p>',
+                stylesheets=css),
+            pn.Row(self.figure_type_select, self.figure_group_select,
+                   stylesheets=css),
+            pn.Row(self.figure_model_select, self.figure_record_select,
+                   stylesheets=css),
+            self.figure_records_select,
+            self.figure_component_select,
+            pn.Row(self.figure_width_preset, self.figure_width_input,
+                   self.figure_height_input, self.figure_dpi_input,
+                   stylesheets=css),
+            self.figure_svg_checkbox,
+            self.prepare_figure_button,
+            self.figure_prepare_reason,
+            self.prepared_figure_pane,
+            self.data_download,
+            self.export_path,
+            self.approve_figure_button,
+            self.reviewed_export_button,
+            self.reviewed_export_reason,
+            self.export_paths,
+
+            pn.Accordion(("선택 · 별도 검증 / 전체 진단 보고서", pn.Column(
             pn.pane.HTML('<h3 class="sers-heading">Optional validation (no automatic '
                          'bootstrap)</h3>', stylesheets=css),
             pn.Row(self.replicates, self.block_size, self.seed, stylesheets=css),
@@ -1081,9 +2099,8 @@ class PotentialResponseSection:
                          'observed-profile uncertainty only; it does not certify '
                          'calibration, reference covariance, or mechanism identity.</p>',
                          stylesheets=css),
-            self.export_path,
             self.export_button,
-            self.export_paths,
+            )), stylesheets=css, sizing_mode="stretch_width"),
             sizing_mode="stretch_width",
             stylesheets=css,
         )

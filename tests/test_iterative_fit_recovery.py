@@ -85,6 +85,32 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
         recovered_diagnostics["optimization_round_history"][:3]
         == current_diagnostics["optimization_round_history"]
     )
+    current_audit = current_diagnostics["optimization_audit"]
+    recovered_audit = recovered_diagnostics["optimization_audit"]
+    assert current_audit["schema"] == recovered_audit["schema"] == (
+        "sers-a-optimization-audit/v1"
+    )
+    assert [item["round"] for item in recovered_audit["rounds"]][:3] == [1, 2, 3]
+    assert recovered_audit["rounds"][:3] == current_audit["rounds"]
+    assert all(item["eligibility"] is not None for item in recovered_audit["rounds"])
+    assert all(
+        item["requested_start_count"] == item["round"]
+        and item["evaluation_budget"] == item["round"]
+        for item in recovered_audit["rounds"]
+    )
+    assert any(
+        event["start_kind"] == "continuation"
+        and event["parent_event_id"] is not None
+        for item in recovered_audit["rounds"][1:]
+        for event in item["events"]
+    )
+    assert {
+        phase
+        for item in recovered_audit["rounds"]
+        for event in item["events"]
+        for phase in ("warm", "full")
+        if event[phase] is not None
+    } == {"warm", "full"}
     json.dumps(recovered_diagnostics["optimization_round_history"], allow_nan=False)
 
     assert current_matrix.matrix_id == recovered_matrix.matrix_id == DEEP_MATRIX_ID
@@ -283,4 +309,21 @@ def test_recovery_retains_competitive_minima_through_round_six() -> None:
     assert all(
         "multi_start_excess_center_spread" in item["rejection_reasons"]
         for item in diagnostics["optimization_round_history"]
+    )
+    audit = diagnostics["optimization_audit"]
+    assert [item["round"] for item in audit["rounds"]] == list(range(1, 7))
+    assert all(
+        item["requested_start_count"] == 3 * item["round"]
+        and item["evaluation_budget"] == fitter.fit_maxfev * item["round"]
+        for item in audit["rounds"]
+    )
+    assert all(
+        event["start_kind"] in {
+            "independent_generated",
+            "independent_generated_jitter",
+            "continuation",
+            "regenerated_start",
+        }
+        for item in audit["rounds"]
+        for event in item["events"]
     )

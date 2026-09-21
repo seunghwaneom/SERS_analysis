@@ -27,6 +27,8 @@ from sers_core.fitters import (
     build_voltage_matrices,
 )
 from sers_core.pipeline import run_analysis_on_records
+from sers_core.io import load_spectral_data
+from sers_core.reporting import _a_preprocessing_payload
 from sers_core.preprocess import (
     ProjectBaselineProvider,
     background_match_normalize_records,
@@ -136,6 +138,44 @@ def _no_eligible_recommendation(
     )
 
 
+def test_production_retains_complete_intake_and_selected_source_bindings(tmp_path):
+    x = np.linspace(2175.0, 2305.0, 521)
+    y = 10.0 + 0.03 * np.sin(x) + 2.0 * np.exp(-0.5 * ((x - 2240.0) / 3.0) ** 2)
+    np.savetxt(tmp_path / "first_0V.asc", np.column_stack((x, y)))
+    np.savetxt(tmp_path / "second_0.1V.asc", np.column_stack((x, y + 1.0)))
+    (tmp_path / "broken.asc").write_text("unreadable spectrum", encoding="utf-8")
+    admission = load_spectral_data(str(tmp_path))
+    selected = admission.records[0]
+    profile = built_in_acquisition_profile()
+    result = run_analysis_on_records(
+        [selected],
+        AnalysisConfig(
+            base_dir=str(tmp_path),
+            acquisition_profile=profile,
+            acquisition_profile_sha256=acquisition_profile_sha256(profile),
+            profile_source_kind="built_in",
+            profile_base_id=profile.profile_id,
+            spectrum_normalization="none",
+            verbose=False,
+        ),
+        input_admission=admission,
+    )
+    ledger = result.input_admission
+    assert ledger is not None
+    assert ledger.discovered_record_ids == admission.discovered
+    assert ledger.admitted_record_ids == tuple(entry.filepath for entry in admission.loaded)
+    assert ledger.selected_record_ids == (selected.filepath,)
+    assert ledger.excluded[0].record_id == admission.skipped[0].filepath
+    assert ledger.excluded[0].reason == admission.skipped[0].reason
+    assert ledger.admitted[0].binding == selected.admission_binding
+    assert result.draft is not None
+    projected = _a_preprocessing_payload(result.draft.preprocessing_provenance)
+    assert (
+        projected["discovery_execution"]["primary_records"][0]["record_id"]
+        == selected.filepath
+    )
+
+
 @pytest.mark.parametrize("fit_normalization", ["none", "minmax", "background_match"])
 def test_discovery_provenance_describes_background_noise_and_peak_detection(fit_normalization: str) -> None:
     base_profile = built_in_acquisition_profile()
@@ -207,11 +247,18 @@ def test_discovery_provenance_describes_background_noise_and_peak_detection(fit_
     ):
         result = run_analysis_on_records([record], config)
 
+    producer_context = json.loads(canonical_json_bytes(result.producer_context))
+    assert producer_context["schema"] == "sers-a-producer-context/v1"
+    assert producer_context["producer_policy_version"] == "sers-a-producer-policy/v1"
+    assert producer_context["source_record_ids"] == [record.filepath]
+    assert producer_context["source_bindings"][0]["record_id"] == record.filepath
+    assert producer_context["source_bindings"][0]["raw_bytes_sha256"] is None
+
     assert result.draft is not None
     assert result.draft.lifecycle == "discovered"
     assert result.draft.candidates is not None
     assert result.draft.candidates.candidates
-    provenance = json.loads(canonical_json_bytes(result.draft.preprocessing_provenance))
+    provenance = _a_preprocessing_payload(result.draft.preprocessing_provenance)
     execution = provenance["discovery_execution"]
     assert execution["schema"] == "nir-discovery-execution/v2"
     assert len(execution["primary_records"]) == 1
@@ -762,6 +809,7 @@ def test_final_run_after_bounded_assessment_uses_all_records() -> None:
         assessments=(SimpleNamespace(choice=choice),),
         assessment_operation="ready",
         assessment_input_sha256=None,
+        status="recommended",
     )
     plan = SimpleNamespace(
         recommendations=(recommendation,),
@@ -775,6 +823,8 @@ def test_final_run_after_bounded_assessment_uses_all_records() -> None:
     class _FakeFitter:
         last_voltage_matrices = ()
         last_matrix_fit_provenance = ()
+        last_voltage_audit = {}
+        last_record_audit = ()
 
         def __init__(
             self,

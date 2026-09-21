@@ -1122,16 +1122,209 @@ def applied_settings_rows(settings: Any) -> tuple[dict[str, Any], ...]:
 
 
 def potential_model_rows(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-    """Expose recorded model states without inferring eligibility or uncertainty."""
-    return tuple(
-        {
-            "group_id": group["group_id"],
-            "model_id": model_id,
-            "status": model.get("status", "unavailable"),
-            "fit_records": len(model.get("records", ())),
-            "covariance_available": model.get("covariance") is not None,
-            "flags": ", ".join(model.get("flags", ())),
-        }
-        for group in payload.get("groups", ())
-        for model_id, model in group.get("models", {}).items()
-    )
+    """Expose the stored C model evidence in producer order.
+
+    This is a presentation projection only.  In particular, it does not
+    compare objectives, derive counts from histories, or fill a failed model's
+    missing noise/optimizer fields from settings.  ``"unavailable"`` and
+    ``"not recorded"`` therefore remain visible in rows rather than becoming
+    zeroes or inferred convergence.
+    """
+    if not isinstance(payload, Mapping):
+        return ()
+
+    settings = payload.get("settings")
+    settings = settings if isinstance(settings, Mapping) else {}
+    declared_window = payload.get("window_cm1")
+    if declared_window is None:
+        declared_window = settings.get("window_cm1", "unavailable")
+    groups = payload.get("groups", ())
+    if not isinstance(groups, (list, tuple)):
+        return ()
+
+    def _recorded(mapping: Mapping[str, Any], key: str, missing: str) -> Any:
+        value = mapping.get(key)
+        return missing if value is None else value
+
+    def _flags(model: Mapping[str, Any]) -> str:
+        if "flags" not in model or model.get("flags") is None:
+            return "not recorded"
+        flags = model.get("flags")
+        if isinstance(flags, (list, tuple)):
+            return ", ".join(str(flag) for flag in flags) or "none recorded"
+        return str(flags)
+
+    def _ordered_record_ids(group: Mapping[str, Any],
+                            model: Mapping[str, Any]) -> Any:
+        if "record_ids" in group and group.get("record_ids") is not None:
+            return group.get("record_ids")
+        for owner in (group, model):
+            records = owner.get("records")
+            if not isinstance(records, (list, tuple)):
+                continue
+            ids = [
+                record.get("record_id")
+                for record in records
+                if isinstance(record, Mapping) and record.get("record_id") is not None
+            ]
+            if ids:
+                return ids
+        return "unavailable"
+
+    def _record_context(model: Mapping[str, Any]) -> Any:
+        records = model.get("records")
+        if not isinstance(records, (list, tuple)):
+            return "not recorded"
+        context: list[dict[str, Any]] = []
+        for record in records:
+            if not isinstance(record, Mapping):
+                context.append({"record_id": "unavailable"})
+                continue
+            context.append({
+                "record_id": _recorded(record, "record_id", "unavailable"),
+                "native_indices": (
+                    "recorded" if "native_indices" in record
+                    and record.get("native_indices") is not None
+                    else "not recorded"
+                ),
+                "raw_residual": (
+                    "recorded" if "residual" in record
+                    and record.get("residual") is not None
+                    else "not recorded"
+                ),
+                "whitened_residual": (
+                    "recorded" if "whitened_residual" in record
+                    and record.get("whitened_residual") is not None
+                    else "not recorded"
+                ),
+                "lag_pairs": (
+                    "recorded" if "lag_pairs" in record
+                    and record.get("lag_pairs") is not None
+                    else "unavailable"
+                ),
+                "pair_diagnostics": (
+                    "recorded" if "pair_diagnostics" in record
+                    and record.get("pair_diagnostics") is not None
+                    else "unavailable"
+                ),
+            })
+        return context
+
+    rows: list[dict[str, Any]] = []
+    for group in groups:
+        if not isinstance(group, Mapping):
+            continue
+        group_id = _recorded(group, "group_id", "unavailable")
+        models = group.get("models", {})
+        if not isinstance(models, Mapping):
+            continue
+        group_window = group.get("window_cm1", declared_window)
+        for model_id, raw_model in models.items():
+            model = raw_model if isinstance(raw_model, Mapping) else {}
+            records = model.get("records")
+            fit_records = (
+                len(records) if isinstance(records, (list, tuple))
+                else "not recorded"
+            )
+            covariance_available = (
+                "not recorded"
+                if "covariance" not in model
+                else model.get("covariance") is not None
+            )
+            noise = model.get("noise")
+            noise = noise if isinstance(noise, Mapping) else {}
+            optimizer = model.get("optimizer")
+            optimizer = optimizer if isinstance(optimizer, Mapping) else {}
+            background = model.get("background")
+            background = background if isinstance(background, Mapping) else {}
+            record_ids = _ordered_record_ids(group, model)
+            rows.append({
+                "group_id": group_id,
+                "model_id": model_id,
+                "status": _recorded(model, "status", "unavailable"),
+                "fit_records": fit_records,
+                "covariance_available": covariance_available,
+                "flags": _flags(model),
+                "has_recorded_flags": bool(model.get("flags")),
+                "wrss": _recorded(model, "wrss", "unavailable"),
+                "penalty": _recorded(model, "penalty", "unavailable"),
+                "objective": _recorded(model, "objective", "unavailable"),
+                "logdet": _recorded(model, "logdet", "unavailable"),
+                "neg2_log_likelihood": _recorded(
+                    model, "neg2_log_likelihood", "unavailable"
+                ),
+                "aicc": _recorded(model, "aicc", "unavailable"),
+                "bic": _recorded(model, "bic", "unavailable"),
+                "n_points": _recorded(model, "n_points", "not recorded"),
+                "n_parameters": _recorded(model, "n_parameters", "not recorded"),
+                "information_criterion_scope": _recorded(
+                    model, "information_criterion_scope", "not recorded"
+                ),
+                "record_ids": record_ids,
+                "native_record_ids": record_ids,
+                "declared_window_cm1": group_window,
+                "window_cm1": group_window,
+                "profile_id": _recorded(model, "profile_id", "not recorded"),
+                "background": (
+                    background if background else "not recorded"
+                ),
+                "background_method": _recorded(
+                    background, "method", "not recorded"
+                ),
+                "noise_model": _recorded(noise, "model", "unavailable"),
+                "noise_rho": _recorded(noise, "rho", "unavailable"),
+                "noise_sigma": _recorded(noise, "sigma", "unavailable"),
+                "noise_status": _recorded(noise, "status", "unavailable"),
+                "noise_converged": _recorded(
+                    noise, "converged", "not recorded"
+                ),
+                "declared_noise_max_iterations": _recorded(
+                    settings, "noise_max_iterations", "not recorded"
+                ),
+                "optimizer_status": _recorded(
+                    optimizer, "status", "unavailable"
+                ),
+                "optimizer_converged": _recorded(
+                    optimizer, "converged", "not recorded"
+                ),
+                "optimizer_starts_requested": _recorded(
+                    optimizer, "starts_requested", "not recorded"
+                ),
+                "optimizer_starts_evaluated": _recorded(
+                    optimizer, "starts_evaluated", "not recorded"
+                ),
+                "optimizer_final_noise_starts": _recorded(
+                    optimizer, "final_noise_starts", "not recorded"
+                ),
+                "optimizer_continuations": _recorded(
+                    optimizer, "continuations", "not recorded"
+                ),
+                "optimizer_total_nfev": _recorded(
+                    optimizer, "total_nfev", "not recorded"
+                ),
+                "declared_max_nfev": _recorded(
+                    settings, "max_nfev", "not recorded"
+                ),
+                # Keep each producer-owned sequence separate.  In particular,
+                # noise-history checks are not independent starts.
+                "starts": (
+                    model["starts"] if "starts" in model
+                    and model.get("starts") is not None else "not recorded"
+                ),
+                "continuations": (
+                    model["continuations"] if "continuations" in model
+                    and model.get("continuations") is not None else "not recorded"
+                ),
+                "final_start_solutions": (
+                    model["final_start_solutions"]
+                    if "final_start_solutions" in model
+                    and model.get("final_start_solutions") is not None
+                    else "not recorded"
+                ),
+                "noise_history": (
+                    noise["history"] if "history" in noise
+                    and noise.get("history") is not None else "not recorded"
+                ),
+                "record_context": _record_context(model),
+            })
+    return tuple(rows)

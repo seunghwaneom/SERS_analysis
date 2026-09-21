@@ -1,5 +1,6 @@
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -39,6 +40,66 @@ def _raw(
 
 def _settings(**kw):
     return SimpleNamespace(window_cm1=(1700, 2400), review_input_sha256=None, **kw)
+
+
+def test_source_review_uses_the_producer_buffer_for_native_indices(tmp_path, monkeypatch):
+    from sers_core import io
+
+    raw = _raw(tmp_path, descending=True)
+    read_bytes = io._read_asc_bytes
+    reads = []
+
+    def capture(filepath):
+        reads.append(filepath)
+        return read_bytes(filepath)
+
+    def forbid_redecode(*args, **kwargs):
+        raise AssertionError("Source text must come from the producer buffer")
+
+    monkeypatch.setattr("sers_core.io._read_asc_bytes", capture)
+    monkeypatch.setattr("sers_core.io.read_asc_text", forbid_redecode)
+    review = review_records([raw])
+    assert reads == [raw.filepath]
+    assert not review["exclusions"]
+    source = review["records"][0]
+    assert source["native_indices"][69:72] == [69, 71, 72]
+    assert source["raw_file_sha256"] == raw.admission_binding.raw_bytes_sha256
+
+
+def test_changed_source_bytes_require_reload_even_when_native_values_match(tmp_path):
+    raw = _raw(tmp_path)
+    path = Path(raw.filepath)
+    path.write_bytes(path.read_bytes() + b"\nChanged header\n")
+    review = review_records([raw])
+    assert review["records"] == []
+    assert "stale producer admission binding" in review["exclusions"][0]["reason"]
+
+    refreshed = load_spectral_record(raw.filepath)
+    np.testing.assert_array_equal(refreshed.intensities, raw.intensities)
+    fresh_review = review_records([refreshed])
+    assert not fresh_review["exclusions"]
+    assert fresh_review["records"][0]["raw_file_sha256"] == sha256(path.read_bytes()).hexdigest()
+
+
+def test_source_change_after_buffer_capture_is_excluded(tmp_path, monkeypatch):
+    from sers_core import potential_response_inputs
+
+    raw = _raw(tmp_path)
+    load_source = potential_response_inputs.load_spectral_record_source
+
+    def change_after_capture(filepath):
+        captured = load_source(filepath)
+        path = Path(filepath)
+        path.write_bytes(path.read_bytes() + b"\nChanged after capture\n")
+        return captured
+
+    monkeypatch.setattr(
+        "sers_core.potential_response_inputs.load_spectral_record_source",
+        change_after_capture,
+    )
+    review = review_records([raw])
+    assert review["records"] == []
+    assert review["exclusions"][0]["reason"] == "raw file changed during admission"
 
 
 def test_raw_hash_gap_sort_and_metadata_conflict_are_preserved(tmp_path):

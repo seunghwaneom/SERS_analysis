@@ -11,12 +11,15 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from copy import copy, deepcopy
+from hashlib import sha256
 import math
+import os
+import stat
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Event, Thread, local
-from typing import Any, Callable, Literal, Mapping, Sequence
+from threading import Event, Thread, current_thread, local
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -62,6 +65,41 @@ from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, Spec
 
 P0_BATCH_REVISION = "sers-p0-session-batch/v1"
 
+if TYPE_CHECKING:
+    from .potential_response_reporting import (
+        CReference,
+        CReferenceBundle,
+        PotentialFigureSelection,
+        PotentialFigureSpec,
+        PreparedPotentialFigure,
+        PreparedPotentialFigureData,
+    )
+    from .publication_export import FixedPageSpec
+    from .reporting import AReference, AReferenceBundle
+    from .reviewed_a_publication import (
+        AFigureSelection,
+        PreparedAFigure,
+        PreparedAFigureData,
+    )
+
+
+def build_c_references(result: PotentialResponseResult) -> CReferenceBundle:
+    """Lazily delegate immutable C reference construction to its owner."""
+    from .potential_response_reporting import (
+        build_c_references as _build_c_references,
+    )
+
+    return _build_c_references(result)
+
+
+def prepare_potential_response_figure(*args: Any, **kwargs: Any) -> Any:
+    """Lazily delegate reviewed figure preparation to its reporting owner."""
+    from .potential_response_reporting import (
+        prepare_potential_response_figure as _prepare_potential_response_figure,
+    )
+
+    return _prepare_potential_response_figure(*args, **kwargs)
+
 
 @dataclass(frozen=True, slots=True)
 class CPABatchContext:
@@ -75,6 +113,172 @@ class CPABatchContext:
     log: tuple[str, ...] = ()
     html: str = ""
     last_export: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PotentialResultReviewReceipt:
+    """A reviewer acknowledgement bound to one published C result snapshot."""
+
+    result_sha256: str
+    evidence_sha256: str
+    pre_run_approval_identity: str
+    reviewer: str | None = None
+    reviewed_at: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("result_sha256", "evidence_sha256", "pre_run_approval_identity"):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise ValueError(f"{name} must be a lowercase SHA-256 digest.")
+        for name in ("reviewer", "reviewed_at"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{name} must be a non-empty string or None.")
+            if isinstance(value, str):
+                object.__setattr__(self, name, value.strip())
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {
+            "result_sha256": self.result_sha256,
+            "evidence_sha256": self.evidence_sha256,
+            "pre_run_approval_identity": self.pre_run_approval_identity,
+            "reviewer": self.reviewer,
+            "reviewed_at": self.reviewed_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AResultReviewReceipt:
+    """A reviewer acknowledgement bound to one published A result snapshot."""
+
+    result_sha256: str
+    evidence_sha256: str
+    reviewer: str | None = None
+    reviewed_at: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("result_sha256", "evidence_sha256"):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise ValueError(f"{name} must be a lowercase SHA-256 digest.")
+        for name in ("reviewer", "reviewed_at"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, str) or not value.strip()
+            ):
+                raise ValueError(f"{name} must be a non-empty string or None.")
+            if isinstance(value, str):
+                object.__setattr__(self, name, value.strip())
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {
+            "result_sha256": self.result_sha256,
+            "evidence_sha256": self.evidence_sha256,
+            "reviewer": self.reviewer,
+            "reviewed_at": self.reviewed_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedFigureApprovalReceipt:
+    """Immutable final approval for exact prepared bytes and one destination."""
+
+    schema_version: Literal["sers-reviewed-figure-approval/v1"]
+    domain: Literal["A", "C"]
+    result_sha256: str
+    evidence_sha256: str
+    result_review_sha256: str
+    prepared_sha256: str
+    data_sha256: str
+    destination: str
+    reviewer: str | None = None
+    reviewed_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.schema_version != "sers-reviewed-figure-approval/v1":
+            raise ValueError("Reviewed figure approval schema is unsupported.")
+        if self.domain not in {"A", "C"}:
+            raise ValueError("Reviewed figure approval domain is unsupported.")
+        for name in (
+            "result_sha256",
+            "evidence_sha256",
+            "result_review_sha256",
+            "prepared_sha256",
+            "data_sha256",
+        ):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise ValueError(f"{name} must be a lowercase SHA-256 digest.")
+        if not isinstance(self.destination, str) or not self.destination.strip():
+            raise ValueError("Reviewed figure destination must be non-empty.")
+        object.__setattr__(self, "destination", self.destination.strip())
+        for name in ("reviewer", "reviewed_at"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, str) or not value.strip()
+            ):
+                raise ValueError(f"{name} must be a non-empty string or None.")
+            if isinstance(value, str):
+                object.__setattr__(self, name, value.strip())
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "domain": self.domain,
+            "result_sha256": self.result_sha256,
+            "evidence_sha256": self.evidence_sha256,
+            "result_review_sha256": self.result_review_sha256,
+            "prepared_sha256": self.prepared_sha256,
+            "data_sha256": self.data_sha256,
+            "destination": self.destination,
+            "reviewer": self.reviewer,
+            "reviewed_at": self.reviewed_at,
+        }
+
+
+class _SourceScopeError(ValueError):
+    """A captured source path, identity, type, canonical path or ancestry changed."""
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceScopeEntry:
+    path: Path
+    kind: Literal["file", "directory", "other"]
+    identity: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _PotentialSourceAdmission:
+    """Immutable source scope captured when potential-response input is configured."""
+
+    canonical_path: Path
+    kind: Literal["file", "directory", "other"]
+    directory_identity: tuple[int, int] | None = None
+    source_identity: tuple[int, int] | None = None
+    ancestry_identities: tuple[tuple[Path, tuple[int, int]], ...] | None = None
+    scope_entries: tuple[_SourceScopeEntry, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewedFigureAuthority:
+    """Owner-held, epoch-bound authority deliberately excluded from workflow state."""
+
+    owner: object
+    domain: Literal["A", "C"]
+    receipt: ReviewedFigureApprovalReceipt
+    epoch: int
 
 
 @dataclass
@@ -91,11 +295,22 @@ class _WorkflowState:
     result: AnalysisResult | None = None
     publication_package: object | None = None
     last_export: Path | None = None
+    a_source_admission: _PotentialSourceAdmission | None = None
+    a_result_ref: AReference | None = None
+    a_evidence_ref: AReference | None = None
+    a_result_ref_result: AnalysisResult | None = None
+    a_result_review: AResultReviewReceipt | None = None
+    a_prepared_figure: PreparedAFigure | None = None
+    a_prepared_data: PreparedAFigureData | None = None
+    a_figure_review: ReviewedFigureApprovalReceipt | None = None
+    a_reviewed_export: Path | None = None
     # Potential-response state is deliberately task-local.  It never shares
     # the staged draft/result/export fields above.
     potential_source: str = ""
+    potential_source_admission: _PotentialSourceAdmission | None = None
     potential_metadata: dict[str, Any] = field(default_factory=dict)
     potential_ancillary_bindings: tuple[PotentialJSONFileBinding, ...] = ()
+    potential_ancillary_admissions: tuple[_PotentialSourceAdmission, ...] = ()
     potential_window_cm1: tuple[float, float] = (1700.0, 2400.0)
     potential_intake_records: tuple[SpectralRecord, ...] = ()
     potential_experiment_id: str | None = None
@@ -103,6 +318,15 @@ class _WorkflowState:
     potential_review: dict[str, Any] | None = None
     potential_settings: PotentialResponseSettings | None = None
     potential_result: PotentialResponseResult | None = None
+    potential_result_ref: CReference | None = None
+    potential_evidence_ref: CReference | None = None
+    potential_result_ref_result: PotentialResponseResult | None = None
+    potential_result_approval_identity: str | None = None
+    potential_result_review: PotentialResultReviewReceipt | None = None
+    potential_prepared_figure: PreparedPotentialFigure | None = None
+    potential_prepared_data: PreparedPotentialFigureData | None = None
+    potential_figure_review: ReviewedFigureApprovalReceipt | None = None
+    potential_reviewed_export: Path | None = None
     potential_last_export: Path | None = None
     potential_warnings: tuple[str, ...] = ()
     potential_approval_identity: str | None = None
@@ -115,6 +339,15 @@ class _PotentialExportCommit:
 
     report_path: Path
 
+
+@dataclass(frozen=True)
+class _ReviewedExportCommit:
+    """Evidence that an atomic reviewed package was published."""
+
+    domain: Literal["A", "C"]
+    manifest_path: Path
+
+
 _WorkerTask = Literal["staged", "potential_response"]
 
 
@@ -126,6 +359,12 @@ class SessionWorkflow:
     """
 
     def __init__(self) -> None:
+        self._owner_thread = current_thread()
+        self._approval_owner = object()
+        self._a_figure_authority_epoch = 0
+        self._potential_figure_authority_epoch = 0
+        self._a_figure_authority: _ReviewedFigureAuthority | None = None
+        self._potential_figure_authority: _ReviewedFigureAuthority | None = None
         self._published = _WorkflowState()
         self._local = local()
         self._events: Queue = Queue()
@@ -197,6 +436,36 @@ class SessionWorkflow:
         return self._state.last_export
 
     @property
+    def a_result_references(self) -> AReferenceBundle | None:
+        result_ref = self._state.a_result_ref
+        evidence_ref = self._state.a_evidence_ref
+        if result_ref is None or evidence_ref is None:
+            return None
+        from .reporting import AReferenceBundle as _AReferenceBundle
+
+        return _AReferenceBundle(result_ref, evidence_ref)
+
+    @property
+    def a_result_review(self) -> AResultReviewReceipt | None:
+        return self._state.a_result_review
+
+    @property
+    def a_prepared_figure(self) -> PreparedAFigure | None:
+        return self._state.a_prepared_figure
+
+    @property
+    def a_prepared_data(self) -> PreparedAFigureData | None:
+        return self._state.a_prepared_data
+
+    @property
+    def a_figure_review(self) -> ReviewedFigureApprovalReceipt | None:
+        return self._state.a_figure_review
+
+    @property
+    def a_reviewed_export(self) -> Path | None:
+        return self._state.a_reviewed_export
+
+    @property
     def cpa_batch(self) -> CPABatchContext:
         return self._state.cpa_batch
 
@@ -252,6 +521,45 @@ class SessionWorkflow:
         return self._state.potential_result
 
     @property
+    def potential_result_ref(self) -> CReference | None:
+        return self._state.potential_result_ref
+
+    @property
+    def potential_evidence_ref(self) -> CReference | None:
+        return self._state.potential_evidence_ref
+
+    @property
+    def potential_result_references(self) -> CReferenceBundle | None:
+        result_ref = self._state.potential_result_ref
+        evidence_ref = self._state.potential_evidence_ref
+        if result_ref is None or evidence_ref is None:
+            return None
+        from .potential_response_reporting import CReferenceBundle as _CReferenceBundle
+
+        return _CReferenceBundle(result_ref, evidence_ref)
+
+    @property
+    def potential_result_review(self) -> PotentialResultReviewReceipt | None:
+        return self._state.potential_result_review
+
+    @property
+    def potential_prepared_figure(self) -> PreparedPotentialFigure | None:
+        """The last successfully prepared reviewed figure, if still current."""
+        return self._state.potential_prepared_figure
+
+    @property
+    def potential_prepared_data(self) -> PreparedPotentialFigureData | None:
+        return self._state.potential_prepared_data
+
+    @property
+    def potential_figure_review(self) -> ReviewedFigureApprovalReceipt | None:
+        return self._state.potential_figure_review
+
+    @property
+    def potential_reviewed_export(self) -> Path | None:
+        return self._state.potential_reviewed_export
+
+    @property
     def potential_last_export(self) -> Path | None:
         return self._state.potential_last_export
 
@@ -285,6 +593,59 @@ class SessionWorkflow:
             ],
         })
 
+    def _retire_potential_result_review(self) -> None:
+        self._state.potential_result_ref = None
+        self._state.potential_evidence_ref = None
+        self._state.potential_result_ref_result = None
+        self._state.potential_result_review = None
+        self._state.potential_prepared_figure = None
+        self._state.potential_prepared_data = None
+        self._retire_potential_figure_review()
+
+    def _revoke_a_figure_authority(self) -> None:
+        self._a_figure_authority_epoch += 1
+        self._a_figure_authority = None
+
+    def _revoke_potential_figure_authority(self) -> None:
+        self._potential_figure_authority_epoch += 1
+        self._potential_figure_authority = None
+
+    def _retire_potential_figure_review(self) -> None:
+        self._state.potential_figure_review = None
+        self._state.potential_reviewed_export = None
+        if not hasattr(self._local, "state"):
+            self._revoke_potential_figure_authority()
+
+    def _retire_a_result_review(self) -> None:
+        self._state.a_result_ref = None
+        self._state.a_evidence_ref = None
+        self._state.a_result_ref_result = None
+        self._state.a_result_review = None
+        self._state.a_prepared_figure = None
+        self._state.a_prepared_data = None
+        self._retire_a_figure_review()
+
+    def _retire_a_figure_review(self) -> None:
+        self._state.a_figure_review = None
+        self._state.a_reviewed_export = None
+        if not hasattr(self._local, "state"):
+            self._revoke_a_figure_authority()
+
+    def _sync_reviewed_authorities(self) -> None:
+        a_authority = self._a_figure_authority
+        if (
+            a_authority is not None
+            and self._published.a_figure_review is not a_authority.receipt
+        ):
+            self._revoke_a_figure_authority()
+        potential_authority = self._potential_figure_authority
+        if (
+            potential_authority is not None
+            and self._published.potential_figure_review
+            is not potential_authority.receipt
+        ):
+            self._revoke_potential_figure_authority()
+
     def _guard(self) -> None:
         if self._closed:
             raise ValueError("This workflow is closed.")
@@ -311,6 +672,483 @@ class SessionWorkflow:
         event = getattr(self._local, "cancel", None)
         if event is not None and event.is_set():
             raise CancelledError("Operation cancelled.")
+
+    @staticmethod
+    def _directory_identity(path: Path) -> tuple[int, int] | None:
+        try:
+            metadata = path.stat()
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISDIR(metadata.st_mode):
+            return None
+        try:
+            device = int(metadata.st_dev)
+            inode = int(metadata.st_ino)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if device < 0 or inode <= 0:
+            return None
+        return device, inode
+
+    @staticmethod
+    def _source_identity(path: Path) -> tuple[int, int] | None:
+        try:
+            metadata = path.stat()
+            device = int(metadata.st_dev)
+            inode = int(metadata.st_ino)
+        except (OSError, AttributeError, TypeError, ValueError):
+            return None
+        if device < 0 or inode <= 0:
+            return None
+        return device, inode
+
+    @staticmethod
+    def _same_path(left: Path, right: Path) -> bool:
+        return os.path.normcase(os.path.normpath(str(left))) == os.path.normcase(
+            os.path.normpath(str(right))
+        )
+
+    @staticmethod
+    def _lexical_absolute(path: str | Path) -> Path:
+        return Path(os.path.abspath(os.fspath(Path(path).expanduser())))
+
+    @classmethod
+    def _capture_source_ancestry(
+        cls,
+        source_path: Path,
+    ) -> tuple[tuple[Path, tuple[int, int]], ...] | None:
+        ancestry: list[tuple[Path, tuple[int, int]]] = []
+        for parent in source_path.parents:
+            identity = cls._directory_identity(parent)
+            if identity is None:
+                return None
+            ancestry.append((parent, identity))
+        return tuple(ancestry)
+
+    @classmethod
+    def _capture_scope_entries(
+        cls,
+        source_path: Path,
+        kind: Literal["file", "directory", "other"],
+    ) -> tuple[_SourceScopeEntry, ...] | None:
+        try:
+            info = source_path.lstat()
+            resolved = source_path.resolve(strict=True)
+            mode = resolved.stat().st_mode
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if stat.S_ISLNK(info.st_mode) or not cls._same_path(
+            resolved,
+            source_path,
+        ):
+            return None
+        actual_kind: Literal["file", "directory", "other"]
+        if stat.S_ISREG(mode):
+            actual_kind = "file"
+        elif stat.S_ISDIR(mode):
+            actual_kind = "directory"
+        else:
+            actual_kind = "other"
+        identity = cls._source_identity(resolved)
+        if actual_kind != kind or identity is None:
+            return None
+        return (_SourceScopeEntry(source_path, actual_kind, identity),)
+
+    @classmethod
+    def _capture_potential_source_admission(
+        cls, source_path: Path,
+    ) -> _PotentialSourceAdmission:
+        try:
+            mode = source_path.stat().st_mode
+        except (OSError, ValueError):
+            return _PotentialSourceAdmission(source_path, "other")
+        if stat.S_ISDIR(mode):
+            return _PotentialSourceAdmission(
+                source_path,
+                "directory",
+                cls._directory_identity(source_path),
+                cls._source_identity(source_path),
+                cls._capture_source_ancestry(source_path),
+                cls._capture_scope_entries(source_path, "directory"),
+            )
+        if stat.S_ISREG(mode):
+            return _PotentialSourceAdmission(
+                source_path,
+                "file",
+                source_identity=cls._source_identity(source_path),
+                ancestry_identities=cls._capture_source_ancestry(source_path),
+                scope_entries=cls._capture_scope_entries(source_path, "file"),
+            )
+        return _PotentialSourceAdmission(source_path, "other")
+
+    @classmethod
+    def _validate_source_admission(
+        cls,
+        admission: _PotentialSourceAdmission | None,
+        *,
+        label: str,
+    ) -> Path:
+        if admission is None or admission.kind not in {"file", "directory"}:
+            raise _SourceScopeError(
+                f"Reviewed {label} intake scope was not captured."
+            )
+        if (
+            admission.source_identity is None
+            or admission.ancestry_identities is None
+            or admission.scope_entries is None
+        ):
+            raise _SourceScopeError(
+                f"Reviewed {label} intake scope is not stable."
+            )
+        lexical = admission.canonical_path
+        try:
+            info = lexical.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise _SourceScopeError(
+                    f"Reviewed {label} intake scope became an alias."
+                )
+            current = lexical.resolve(strict=True)
+            mode = current.stat().st_mode
+        except _SourceScopeError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            raise _SourceScopeError(
+                f"Reviewed {label} intake scope is unavailable."
+            ) from error
+        if not cls._same_path(current, lexical):
+            raise _SourceScopeError(
+                f"Reviewed {label} intake scope has been replaced by an alias."
+            )
+        if (
+            admission.kind == "file" and not stat.S_ISREG(mode)
+        ) or (
+            admission.kind == "directory" and not stat.S_ISDIR(mode)
+        ):
+            raise _SourceScopeError(
+                f"Reviewed {label} intake type has changed."
+            )
+        if cls._source_identity(current) != admission.source_identity:
+            raise _SourceScopeError(
+                f"Reviewed {label} intake identity is not current."
+            )
+        for ancestor, expected_identity in admission.ancestry_identities:
+            try:
+                info = ancestor.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    raise _SourceScopeError(
+                        f"Reviewed {label} intake ancestry became an alias."
+                    )
+                resolved = ancestor.resolve(strict=True)
+            except _SourceScopeError:
+                raise
+            except (OSError, RuntimeError, ValueError) as error:
+                raise _SourceScopeError(
+                    f"Reviewed {label} intake ancestry is unavailable."
+                ) from error
+            if (
+                not cls._same_path(resolved, ancestor)
+                or cls._directory_identity(resolved) != expected_identity
+            ):
+                raise _SourceScopeError(
+                    f"Reviewed {label} intake ancestry has changed."
+                )
+        return current
+
+    @classmethod
+    def _capture_admitted_scope(
+        cls,
+        admission: _PotentialSourceAdmission | None,
+        paths: Sequence[str | Path],
+        *,
+        label: str,
+    ) -> _PotentialSourceAdmission:
+        root = cls._validate_source_admission(admission, label=label)
+        assert admission is not None
+        entries = {
+            os.path.normcase(os.path.normpath(str(entry.path))): entry
+            for entry in admission.scope_entries or ()
+        }
+
+        def capture(
+            path: Path,
+            expected_kind: Literal["file", "directory"],
+        ) -> None:
+            try:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    raise _SourceScopeError(
+                        f"Reviewed {label} source became an alias: {path}"
+                    )
+                resolved = path.resolve(strict=True)
+                mode = resolved.stat().st_mode
+            except _SourceScopeError:
+                raise
+            except (OSError, RuntimeError, ValueError) as error:
+                raise _SourceScopeError(
+                    f"Reviewed {label} source is unavailable: {path}"
+                ) from error
+            if not cls._same_path(resolved, path):
+                raise _SourceScopeError(
+                    f"Reviewed {label} source ancestry became an alias: {path}"
+                )
+            actual_kind: Literal["file", "directory", "other"]
+            if stat.S_ISREG(mode):
+                actual_kind = "file"
+            elif stat.S_ISDIR(mode):
+                actual_kind = "directory"
+            else:
+                actual_kind = "other"
+            identity = cls._source_identity(resolved)
+            if actual_kind != expected_kind or identity is None:
+                raise _SourceScopeError(
+                    f"Reviewed {label} source identity or type is unstable: {path}"
+                )
+            key = os.path.normcase(os.path.normpath(str(path)))
+            prior = entries.get(key)
+            current = _SourceScopeEntry(path, actual_kind, identity)
+            if prior is not None and prior != current:
+                raise _SourceScopeError(
+                    f"Reviewed {label} source identity changed during intake: {path}"
+                )
+            entries[key] = current
+
+        for raw_path in paths:
+            lexical = cls._lexical_absolute(raw_path)
+            if admission.kind == "file":
+                if not cls._same_path(lexical, root):
+                    raise _SourceScopeError(
+                        f"Reviewed {label} source is outside its file intake."
+                    )
+            elif not lexical.is_relative_to(root):
+                raise _SourceScopeError(
+                    f"Reviewed {label} source is outside its directory intake."
+                )
+            capture(lexical, "file")
+            if admission.kind == "directory":
+                parent = lexical.parent
+                while True:
+                    capture(parent, "directory")
+                    if cls._same_path(parent, root):
+                        break
+                    next_parent = parent.parent
+                    if next_parent == parent:
+                        raise _SourceScopeError(
+                            f"Reviewed {label} source ancestry escaped its intake."
+                        )
+                    parent = next_parent
+        ordered = tuple(
+            entries[key]
+            for key in sorted(entries)
+        )
+        return replace(admission, scope_entries=ordered)
+
+    @classmethod
+    def _validate_admitted_file(
+        cls,
+        admission: _PotentialSourceAdmission,
+        path: str | Path,
+        *,
+        label: str,
+    ) -> Path:
+        root = cls._validate_source_admission(admission, label=label)
+        lexical = cls._lexical_absolute(path)
+        try:
+            info = lexical.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise _SourceScopeError(
+                    f"Reviewed {label} source became an alias: {lexical}"
+                )
+            current = lexical.resolve(strict=True)
+        except _SourceScopeError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            raise _SourceScopeError(
+                f"Reviewed {label} source is unavailable: {lexical}"
+            ) from error
+        if not cls._same_path(current, lexical):
+            raise _SourceScopeError(
+                f"Reviewed {label} source ancestry became an alias: {lexical}"
+            )
+        if admission.kind == "file":
+            if not cls._same_path(lexical, root):
+                raise _SourceScopeError(
+                    f"Reviewed {label} source is outside its captured file intake."
+                )
+        elif not lexical.is_relative_to(root):
+            raise _SourceScopeError(
+                f"Reviewed {label} source is outside its captured directory intake."
+            )
+        entries = {
+            os.path.normcase(os.path.normpath(str(entry.path))): entry
+            for entry in admission.scope_entries or ()
+        }
+        key = os.path.normcase(os.path.normpath(str(lexical)))
+        expected = entries.get(key)
+        if expected is None or expected.kind != "file":
+            raise _SourceScopeError(
+                f"Reviewed {label} source was not present in the captured intake."
+            )
+        if (
+            not lexical.is_file()
+            or cls._source_identity(lexical) != expected.identity
+        ):
+            raise _SourceScopeError(
+                f"Reviewed {label} source identity or type has changed: {lexical}"
+            )
+        if admission.kind == "directory":
+            parent = lexical.parent
+            while True:
+                parent_key = os.path.normcase(os.path.normpath(str(parent)))
+                expected_parent = entries.get(parent_key)
+                if expected_parent is None or expected_parent.kind != "directory":
+                    raise _SourceScopeError(
+                        f"Reviewed {label} source ancestry was not captured."
+                    )
+                try:
+                    parent_info = parent.lstat()
+                    resolved_parent = parent.resolve(strict=True)
+                except (OSError, RuntimeError, ValueError) as error:
+                    raise _SourceScopeError(
+                        f"Reviewed {label} source ancestry is unavailable."
+                    ) from error
+                if (
+                    stat.S_ISLNK(parent_info.st_mode)
+                    or not cls._same_path(resolved_parent, parent)
+                    or cls._directory_identity(parent)
+                    != expected_parent.identity
+                ):
+                    raise _SourceScopeError(
+                        f"Reviewed {label} source ancestry has changed."
+                    )
+                if cls._same_path(parent, root):
+                    break
+                parent = parent.parent
+        return current
+
+    @staticmethod
+    def _resolve_reviewed_destination(
+        destination: Path,
+    ) -> tuple[Path, bool]:
+        """Resolve output ancestry without creating anything.
+
+        The second return value records whether the requested final path
+        already has a directory entry, including a dangling link.
+        """
+        try:
+            final_info = destination.lstat()
+        except FileNotFoundError:
+            final_exists = False
+        except OSError as error:
+            raise ValueError(
+                "Reviewed potential-response destination ancestry is unavailable."
+            ) from error
+        else:
+            final_exists = True
+            # A dangling final link is rejected as an existing destination,
+            # but its parent still needs a resolvable ancestry.
+            if stat.S_ISLNK(final_info.st_mode):
+                destination_for_ancestry = destination.parent
+            else:
+                destination_for_ancestry = destination
+
+        probe = destination_for_ancestry if final_exists else destination
+        while True:
+            try:
+                probe.lstat()
+            except FileNotFoundError:
+                parent = probe.parent
+                if parent == probe:
+                    raise ValueError(
+                        "Reviewed potential-response destination ancestry is unavailable."
+                    )
+                probe = parent
+                continue
+            except OSError as error:
+                raise ValueError(
+                    "Reviewed potential-response destination ancestry is unavailable."
+                ) from error
+            try:
+                probe.resolve(strict=True)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise ValueError(
+                    "Reviewed potential-response destination ancestry is unavailable."
+                ) from error
+            break
+        try:
+            canonical = destination.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ValueError(
+                "Reviewed potential-response destination cannot be resolved."
+            ) from error
+        return canonical, final_exists
+
+    def validate_reviewed_potential_destination(
+        self, destination: str | Path,
+    ) -> Path:
+        """Validate a fresh reviewed output path without granting save authority.
+
+        This check is metadata-only and does not create, delete, or write any
+        path; the eventual writer remains responsible for atomic no-replace
+        publication.
+        """
+        self._guard()
+        self._mark_worker_task("potential_response")
+        admission = self._state.potential_source_admission
+        if admission is None or admission.kind != "directory":
+            raise ValueError(
+                "Reviewed potential-response destinations require a captured directory intake."
+            )
+        try:
+            return self._validate_reviewed_destination_scope(
+                admission,
+                destination,
+                label="potential-response",
+            )
+        except _SourceScopeError:
+            self._invalidate_potential_evidence()
+            raise
+
+    def _validate_reviewed_destination_scope(
+        self,
+        admission: _PotentialSourceAdmission | None,
+        destination: str | Path,
+        *,
+        label: str,
+    ) -> Path:
+        current_root = self._validate_source_admission(admission, label=label)
+        if isinstance(destination, str):
+            raw_destination = destination.strip()
+            if not raw_destination:
+                raise ValueError(f"Provide a reviewed {label} destination.")
+        elif isinstance(destination, Path):
+            raw_destination = destination
+        else:
+            raise TypeError(f"Reviewed {label} destination must be a path.")
+        try:
+            destination_path = Path(raw_destination).expanduser()
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"Reviewed {label} destination must be a valid path."
+            ) from error
+        canonical_destination, final_exists = self._resolve_reviewed_destination(
+            destination_path,
+        )
+        if (
+            canonical_destination == current_root
+            or (
+                admission is not None
+                and admission.kind == "directory"
+                and canonical_destination.is_relative_to(current_root)
+            )
+        ):
+            raise ValueError(
+                f"Reviewed {label} destination must be outside the original intake."
+            )
+        if final_exists:
+            raise FileExistsError(
+                f"Reviewed {label} destination already exists."
+            )
+        return canonical_destination
 
     def _changed(self, message: str) -> None:
         if hasattr(self._local, "state"):
@@ -380,9 +1218,16 @@ class SessionWorkflow:
         prior = self._state
         state = _WorkflowState(
             source=str(source_path), controller=controller,
+            a_source_admission=self._capture_potential_source_admission(
+                source_path
+            ),
+            potential_source_admission=prior.potential_source_admission,
             potential_source=prior.potential_source,
             potential_metadata=deepcopy(prior.potential_metadata),
             potential_ancillary_bindings=tuple(prior.potential_ancillary_bindings),
+            potential_ancillary_admissions=tuple(
+                prior.potential_ancillary_admissions
+            ),
             potential_window_cm1=prior.potential_window_cm1,
             potential_intake_records=tuple(prior.potential_intake_records),
             potential_experiment_id=prior.potential_experiment_id,
@@ -392,6 +1237,15 @@ class SessionWorkflow:
             ),
             potential_settings=prior.potential_settings,
             potential_result=prior.potential_result,
+            potential_result_ref=prior.potential_result_ref,
+            potential_evidence_ref=prior.potential_evidence_ref,
+            potential_result_ref_result=prior.potential_result_ref_result,
+            potential_result_approval_identity=prior.potential_result_approval_identity,
+            potential_result_review=prior.potential_result_review,
+            potential_prepared_figure=prior.potential_prepared_figure,
+            potential_prepared_data=prior.potential_prepared_data,
+            potential_figure_review=prior.potential_figure_review,
+            potential_reviewed_export=prior.potential_reviewed_export,
             potential_last_export=prior.potential_last_export,
             potential_warnings=prior.potential_warnings,
             potential_approval_identity=prior.potential_approval_identity,
@@ -402,6 +1256,7 @@ class SessionWorkflow:
             self._local.state = state
         else:
             self._published = state
+            self._sync_reviewed_authorities()
         self._changed("Source configured; discover candidates next.")
 
     def block_form_submission_while_busy(self) -> None:
@@ -424,9 +1279,16 @@ class SessionWorkflow:
         self._state.potential_records = ()
         self._state.potential_review = None
         self._state.potential_result = None
+        self._retire_potential_result_review()
+        self._state.potential_result_approval_identity = None
         self._state.potential_last_export = None
         self._state.potential_warnings = ()
         self._state.potential_approval_identity = None
+
+    def _invalidate_a_evidence(self) -> None:
+        if hasattr(self._local, "state"):
+            self._local.a_evidence_invalidated = True
+        self._invalidate_result()
 
     @staticmethod
     def _without_potential_evidence(state: _WorkflowState) -> _WorkflowState:
@@ -437,9 +1299,35 @@ class SessionWorkflow:
             potential_records=(),
             potential_review=None,
             potential_result=None,
+            potential_result_ref=None,
+            potential_evidence_ref=None,
+            potential_result_ref_result=None,
+            potential_result_approval_identity=None,
+            potential_result_review=None,
+            potential_prepared_figure=None,
+            potential_prepared_data=None,
+            potential_figure_review=None,
+            potential_reviewed_export=None,
             potential_last_export=None,
             potential_warnings=(),
             potential_approval_identity=None,
+        )
+
+    @staticmethod
+    def _without_a_evidence(state: _WorkflowState) -> _WorkflowState:
+        return replace(
+            state,
+            result=None,
+            publication_package=None,
+            last_export=None,
+            a_result_ref=None,
+            a_evidence_ref=None,
+            a_result_ref_result=None,
+            a_result_review=None,
+            a_prepared_figure=None,
+            a_prepared_data=None,
+            a_figure_review=None,
+            a_reviewed_export=None,
         )
 
     def configure_potential_response(
@@ -470,6 +1358,12 @@ class SessionWorkflow:
             binding for binding in (settings_binding, metadata_binding)
             if binding is not None
         )
+        ancillary_admissions = tuple(
+            self._capture_potential_source_admission(
+                Path(binding.path).resolve(strict=True)
+            )
+            for binding in bindings
+        )
         if window_cm1 is None:
             potential_window = (
                 tuple(float(value) for value in potential_settings.window_cm1)
@@ -487,11 +1381,14 @@ class SessionWorkflow:
             if (potential_settings is not None
                     and tuple(potential_settings.window_cm1) != potential_window):
                 raise ValueError("Potential-response window conflicts with settings.window_cm1.")
+        potential_source_admission = self._capture_potential_source_admission(source_path)
         state = replace(
             self._state,
             potential_source=str(source_path),
+            potential_source_admission=potential_source_admission,
             potential_metadata=dict(metadata),
             potential_ancillary_bindings=bindings,
+            potential_ancillary_admissions=ancillary_admissions,
             potential_window_cm1=potential_window,
             potential_intake_records=(),
             potential_experiment_id=None,
@@ -499,6 +1396,15 @@ class SessionWorkflow:
             potential_review=None,
             potential_settings=potential_settings,
             potential_result=None,
+            potential_result_ref=None,
+            potential_evidence_ref=None,
+            potential_result_ref_result=None,
+            potential_result_approval_identity=None,
+            potential_result_review=None,
+            potential_prepared_figure=None,
+            potential_prepared_data=None,
+            potential_figure_review=None,
+            potential_reviewed_export=None,
             potential_last_export=None,
             potential_warnings=(),
             potential_approval_identity=None,
@@ -507,6 +1413,7 @@ class SessionWorkflow:
             self._local.state = state
         else:
             self._published = state
+            self._sync_reviewed_authorities()
         if not hasattr(self._local, "state"):
             self._potential_form_blocked = False
         self._changed("Potential-response source configured; review candidates next.")
@@ -534,16 +1441,24 @@ class SessionWorkflow:
             verify_potential_response_ancillary_bindings(
                 self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
             )
+            scoped_admission = self._capture_admitted_scope(
+                self._state.potential_source_admission,
+                tuple(record.filepath for record in records),
+                label="potential-response",
+            )
         except CancelledError:
             raise
         except (OSError, InputAdmissionError, ValueError):
             self._invalidate_potential_evidence()
             raise
+        self._state.potential_source_admission = scoped_admission
         self._state.potential_intake_records = tuple(records)
         self._state.potential_experiment_id = None
         self._state.potential_records = ()
         self._state.potential_review = None
         self._state.potential_result = None
+        self._retire_potential_result_review()
+        self._state.potential_result_approval_identity = None
         self._state.potential_last_export = None
         self._state.potential_warnings = ()
         self._state.potential_approval_identity = None
@@ -572,6 +1487,8 @@ class SessionWorkflow:
         self._state.potential_records = selected
         self._state.potential_review = None
         self._state.potential_result = None
+        self._retire_potential_result_review()
+        self._state.potential_result_approval_identity = None
         self._state.potential_last_export = None
         self._state.potential_warnings = ()
         self._state.potential_approval_identity = None
@@ -637,6 +1554,8 @@ class SessionWorkflow:
         self._state.potential_review = deepcopy(dict(review))
         self._state.potential_warnings = warnings
         self._state.potential_result = None
+        self._retire_potential_result_review()
+        self._state.potential_result_approval_identity = None
         self._state.potential_last_export = None
         self._state.potential_approval_identity = None
         self._changed(
@@ -675,6 +1594,8 @@ class SessionWorkflow:
             return current
         self._state.potential_settings = candidate
         self._state.potential_result = None
+        self._retire_potential_result_review()
+        self._state.potential_result_approval_identity = None
         self._state.potential_last_export = None
         self._state.potential_approval_identity = None
         self._changed("Reviewed potential-response settings applied; approval is required.")
@@ -691,19 +1612,449 @@ class SessionWorkflow:
             self._state.potential_settings, self._state.potential_review
         )
         try:
-            verify_potential_response_ancillary_bindings(
-                self._state.potential_ancillary_bindings, cancel_check=self._check_cancel,
-            )
-            verify_potential_response_source_current(
-                self._state.potential_review, cancel_check=self._check_cancel,
-            )
+            self._verify_potential_current_files(self._state)
         except CancelledError:
             raise
         except (OSError, ValueError):
             self._invalidate_potential_evidence()
             raise
+        if self._state.potential_approval_identity != identity:
+            self._retire_potential_result_review()
         self._state.potential_approval_identity = identity
         self._changed("Current potential-response inputs approved.")
+
+    def _verify_a_result_current_state(
+        self,
+        state: _WorkflowState,
+    ) -> AReferenceBundle:
+        result = state.result
+        if not isinstance(result, AnalysisResult) or result.plan is None:
+            raise ValueError("A current resolved A result is required.")
+        admission = state.a_source_admission
+        self._validate_source_admission(admission, label="A")
+        assert admission is not None
+        ledger = result.input_admission
+        if ledger is None:
+            raise ValueError("The A result is missing its input admission ledger.")
+        if state.native_admission is None:
+            raise ValueError("The retained intake admission ledger is missing.")
+        from .pipeline import _admission_ledger_snapshot
+
+        retained = _admission_ledger_snapshot(
+            state.native_admission, tuple(state.records),
+        )
+        if ledger != retained:
+            raise ValueError("The A result ledger differs from retained intake and selection.")
+        for admitted in ledger.admitted:
+            self._check_cancel()
+            path = self._validate_admitted_file(
+                admission,
+                admitted.record_id,
+                label="A",
+            )
+            try:
+                raw = path.read_bytes()
+            except OSError as error:
+                raise ValueError(
+                    f"A raw source changed since analysis: {admitted.record_id}"
+                ) from error
+            if (
+                len(raw) != admitted.binding.raw_byte_length
+                or sha256(raw).hexdigest()
+                != admitted.binding.raw_bytes_sha256
+            ):
+                raise ValueError(
+                    f"A raw source changed since analysis: {admitted.record_id}"
+                )
+            self._check_cancel()
+        from .reporting import build_a_references
+
+        return build_a_references(result)
+
+    def _current_a_references(self) -> AReferenceBundle:
+        try:
+            return self._verify_a_result_current_state(self._state)
+        except CancelledError:
+            raise
+        except (OSError, TypeError, ValueError):
+            self._invalidate_a_evidence()
+            raise
+
+    def prepare_a_result_review(self) -> AReferenceBundle:
+        """Build current A references without fitting or granting approval."""
+        self._guard()
+        self._mark_worker_task("staged")
+        self._retire_a_result_review()
+        references = self._current_a_references()
+        state = self._state
+        state.a_result_ref = references.result_ref
+        state.a_evidence_ref = references.evidence_ref
+        state.a_result_ref_result = state.result
+        self._changed("Stored A result references prepared for review.")
+        return references
+
+    def approve_a_result_review(
+        self,
+        *,
+        reviewer: str | None = None,
+        reviewed_at: str | None = None,
+    ) -> AResultReviewReceipt:
+        """Acknowledge the exact current A result/evidence on the owner thread."""
+        self._guard()
+        if self.busy or hasattr(self._local, "state"):
+            raise ValueError(
+                "Result review approval is allowed only on the published idle state."
+            )
+        if current_thread() is not self._owner_thread:
+            raise ValueError(
+                "Result review approval requires the workflow owner thread."
+            )
+        self._mark_worker_task("staged")
+        state = self._published
+        if (
+            not isinstance(state.result, AnalysisResult)
+            or state.a_result_ref is None
+            or state.a_evidence_ref is None
+            or state.a_result_ref_result is not state.result
+        ):
+            self._retire_a_result_review()
+            raise ValueError(
+                "Prepare the current A result references before approval."
+            )
+        references = self._current_a_references()
+        if (
+            references.result_ref.sha256 != state.a_result_ref.sha256
+            or references.evidence_ref.sha256 != state.a_evidence_ref.sha256
+        ):
+            self._invalidate_a_evidence()
+            raise ValueError("The prepared A result references are stale.")
+        receipt = AResultReviewReceipt(
+            result_sha256=state.a_result_ref.sha256,
+            evidence_sha256=state.a_evidence_ref.sha256,
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+        )
+        state.a_result_review = receipt
+        self._retire_a_figure_review()
+        self._changed("Current A result review acknowledged.")
+        return receipt
+
+    def prepare_a_figure(
+        self,
+        selection: AFigureSelection,
+        spec: FixedPageSpec,
+    ) -> PreparedAFigure:
+        """Prepare exact reviewed A figure and CSV bytes without refitting."""
+        self._guard()
+        self._mark_worker_task("staged")
+        state = self._state
+        receipt = state.a_result_review
+        if (
+            not isinstance(state.result, AnalysisResult)
+            or state.a_result_ref is None
+            or state.a_evidence_ref is None
+            or receipt is None
+            or state.a_result_ref_result is not state.result
+        ):
+            raise ValueError(
+                "A current acknowledged A result/evidence receipt is required "
+                "before preparing a reviewed figure."
+            )
+        references = self._current_a_references()
+        if (
+            receipt.result_sha256 != references.result_ref.sha256
+            or receipt.evidence_sha256 != references.evidence_ref.sha256
+            or references.result_ref.sha256 != state.a_result_ref.sha256
+            or references.evidence_ref.sha256 != state.a_evidence_ref.sha256
+        ):
+            self._invalidate_a_evidence()
+            raise ValueError(
+                "The A result review is not bound to the current result."
+            )
+        previous = state.a_prepared_figure
+        if previous is not None and previous.selection != selection:
+            previous = None
+        from .reviewed_a_publication import (
+            prepare_a_figure as prepare_reviewed,
+            prepare_a_figure_data,
+        )
+
+        prepared = prepare_reviewed(
+            state.result,
+            references,
+            selection,
+            spec,
+            cancel_check=self._check_cancel,
+            previous=previous,
+        )
+        data = prepare_a_figure_data(prepared)
+        current = self._current_a_references()
+        if (
+            current.result_ref.sha256 != prepared.result_ref.sha256
+            or current.evidence_ref.sha256 != prepared.evidence_ref.sha256
+        ):
+            self._invalidate_a_evidence()
+            raise ValueError("The A result changed during figure preparation.")
+        self._check_cancel()
+        state.a_prepared_figure = prepared
+        state.a_prepared_data = data
+        self._retire_a_figure_review()
+        self._changed("Reviewed A figure and data prepared.")
+        return prepared
+
+    def clear_a_figure_review(self) -> None:
+        """Retire only final A approval and its export marker."""
+        self._guard()
+        self._mark_worker_task("staged")
+        self._retire_a_figure_review()
+        self._changed("Reviewed A figure approval cleared.")
+
+    def approve_a_figure_review(
+        self,
+        destination: str | Path,
+        *,
+        reviewer: str | None = None,
+        reviewed_at: str | None = None,
+    ) -> ReviewedFigureApprovalReceipt:
+        """Approve exact prepared A figure/data bytes and one destination."""
+        self._guard()
+        if self.busy or hasattr(self._local, "state"):
+            raise ValueError(
+                "Figure approval is allowed only on the published idle state."
+            )
+        if current_thread() is not self._owner_thread:
+            raise ValueError(
+                "Figure approval requires the workflow owner thread."
+            )
+        self._mark_worker_task("staged")
+        state = self._published
+        prepared = state.a_prepared_figure
+        data = state.a_prepared_data
+        result_review = state.a_result_review
+        if prepared is None or data is None or result_review is None:
+            raise ValueError(
+                "Prepare and review the current A figure before approval."
+            )
+        if data.prepared is not prepared:
+            raise ValueError(
+                "Prepared A data is not bound to the current figure."
+            )
+        references = self._current_a_references()
+        if (
+            prepared.result_ref.sha256 != references.result_ref.sha256
+            or prepared.evidence_ref.sha256
+            != references.evidence_ref.sha256
+            or result_review.result_sha256
+            != references.result_ref.sha256
+            or result_review.evidence_sha256
+            != references.evidence_ref.sha256
+        ):
+            self._invalidate_a_evidence()
+            raise ValueError("Prepared A figure bindings are stale.")
+        try:
+            canonical_destination = self._validate_reviewed_destination_scope(
+                state.a_source_admission,
+                destination,
+                label="A",
+            )
+        except _SourceScopeError:
+            self._invalidate_a_evidence()
+            raise
+        receipt = ReviewedFigureApprovalReceipt(
+            schema_version="sers-reviewed-figure-approval/v1",
+            domain="A",
+            result_sha256=prepared.result_ref.sha256,
+            evidence_sha256=prepared.evidence_ref.sha256,
+            result_review_sha256=canonical_sha256(
+                result_review.to_dict()
+            ),
+            prepared_sha256=prepared.prepared_sha256,
+            data_sha256=data.csv_sha256,
+            destination=str(canonical_destination),
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+        )
+        self._revoke_a_figure_authority()
+        state.a_figure_review = receipt
+        self._a_figure_authority = _ReviewedFigureAuthority(
+            self._approval_owner,
+            "A",
+            receipt,
+            self._a_figure_authority_epoch,
+        )
+        state.a_reviewed_export = None
+        self._changed("Reviewed A figure, data and destination approved.")
+        return receipt
+
+    def _require_a_figure_approval(
+        self,
+        destination: str | Path,
+    ) -> tuple[
+        PreparedAFigure,
+        PreparedAFigureData,
+        ReviewedFigureApprovalReceipt,
+        Path,
+    ]:
+        state = self._state
+        prepared = state.a_prepared_figure
+        data = state.a_prepared_data
+        result_review = state.a_result_review
+        receipt = state.a_figure_review
+        authority = self._a_figure_authority
+        if (
+            prepared is None
+            or data is None
+            or result_review is None
+            or receipt is None
+        ):
+            raise ValueError("Current reviewed A figure approval is required.")
+        if (
+            authority is None
+            or authority.owner is not self._approval_owner
+            or authority.domain != "A"
+            or authority.receipt is not receipt
+            or authority.epoch != self._a_figure_authority_epoch
+        ):
+            raise ValueError("A live figure approval is required.")
+        if data.prepared is not prepared:
+            raise ValueError(
+                "Prepared A data is not bound to the current figure."
+            )
+        references = self._current_a_references()
+        expected = {
+            "result_sha256": references.result_ref.sha256,
+            "evidence_sha256": references.evidence_ref.sha256,
+            "result_review_sha256": canonical_sha256(
+                result_review.to_dict()
+            ),
+            "prepared_sha256": prepared.prepared_sha256,
+            "data_sha256": data.csv_sha256,
+        }
+        if any(
+            getattr(receipt, name) != value
+            for name, value in expected.items()
+        ):
+            self._invalidate_a_evidence()
+            raise ValueError("The reviewed A figure approval is stale.")
+        try:
+            canonical_destination = self._validate_reviewed_destination_scope(
+                state.a_source_admission,
+                destination,
+                label="A",
+            )
+        except _SourceScopeError:
+            self._invalidate_a_evidence()
+            raise
+        if receipt.destination != str(canonical_destination):
+            raise ValueError(
+                "The destination does not match the approved destination."
+            )
+        return prepared, data, receipt, canonical_destination
+
+    def export_reviewed_a_package(
+        self,
+        destination: str | Path,
+    ) -> Path:
+        """Atomically publish exact approved A bytes without rendering."""
+        self._guard()
+        self._mark_worker_task("staged")
+        prepared, data, receipt, output = (
+            self._require_a_figure_approval(destination)
+        )
+
+        def before_commit() -> None:
+            self._check_cancel()
+            self._require_a_figure_approval(output)
+
+        from .reviewed_a_publication import save_reviewed_a_package
+
+        manifest = save_reviewed_a_package(
+            prepared,
+            data,
+            receipt.to_dict(),
+            output,
+            cancel_check=self._check_cancel,
+            before_commit=before_commit,
+        )
+        manifest_path = Path(manifest)
+        self._state.a_reviewed_export = manifest_path
+        if hasattr(self._local, "state"):
+            self._local.reviewed_export_commit = _ReviewedExportCommit(
+                "A",
+                manifest_path,
+            )
+        self._changed(f"Reviewed A package saved: {manifest_path}")
+        return manifest_path
+
+    def approve_potential_result_review(
+        self,
+        *,
+        reviewer: str | None = None,
+        reviewed_at: str | None = None,
+    ) -> PotentialResultReviewReceipt:
+        """Acknowledge the currently published C result/evidence snapshot.
+
+        This is intentionally an owner-thread action.  A receipt is created
+        from the current references and pre-run approval identity only after
+        the existing source and ancillary bindings are rechecked.
+        """
+        self._guard()
+        if self.busy or hasattr(self._local, "state"):
+            raise ValueError("Result review approval is allowed only on the published idle state.")
+        if current_thread() is not self._owner_thread:
+            raise ValueError("Result review approval requires the workflow owner thread.")
+        self._mark_worker_task("potential_response")
+        state = self._published
+        result = state.potential_result
+        result_ref = state.potential_result_ref
+        evidence_ref = state.potential_evidence_ref
+        identity = (
+            self._potential_approval_identity()
+            if isinstance(state.potential_settings, PotentialResponseSettings)
+            else None
+        )
+        if identity is None or identity != state.potential_approval_identity:
+            self._retire_potential_result_review()
+            raise ValueError("Current pre-run potential-response approval is required.")
+        if (
+            result is None
+            or result_ref is None
+            or evidence_ref is None
+            or state.potential_result_ref_result is not result
+            or state.potential_review is None
+            or state.potential_settings is None
+        ):
+            self._retire_potential_result_review()
+            raise ValueError("Run the reviewed potential-response path before approving its result.")
+        try:
+            validate_potential_response_settings(
+                state.potential_settings, state.potential_review
+            )
+            if result.to_payload().get("settings_sha256") != state.potential_settings.settings_hash:
+                raise ValueError(
+                    "The published potential-response result is not bound to current settings."
+                )
+            from .potential_response_reporting import CReferenceBundle as _CReferenceBundle
+
+            _CReferenceBundle(result_ref, evidence_ref)
+            self._verify_potential_current_files(
+                state,
+                result=result,
+            )
+        except (OSError, ValueError):
+            self._invalidate_potential_evidence()
+            raise
+        receipt = PotentialResultReviewReceipt(
+            result_sha256=result_ref.sha256,
+            evidence_sha256=evidence_ref.sha256,
+            pre_run_approval_identity=identity,
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+        )
+        state.potential_result_review = receipt
+        self._retire_potential_figure_review()
+        self._changed("Current potential-response result review acknowledged.")
+        return receipt
 
     def run_approved_potential_response(self) -> PotentialResponseResult:
         """Run through the existing direct API only while current approval holds."""
@@ -713,10 +2064,558 @@ class SessionWorkflow:
             raise ValueError("Approve the current potential-response inputs before running.")
         return self.run_potential_response()
 
-    def run_potential_response(self) -> PotentialResponseResult:
-        """Fit reviewed native records only after explicit bands and hash confirmation."""
+    def _capture_potential_result_review(self) -> CReferenceBundle:
+        """Capture refs for the stored result after currentness/authority checks."""
+        state = self._state
+        result = state.potential_result
+        settings = state.potential_settings
+        review = state.potential_review
+        identity = (
+            self._potential_approval_identity()
+            if isinstance(settings, PotentialResponseSettings)
+            else None
+        )
+        self._retire_potential_result_review()
+        if not isinstance(result, PotentialResponseResult):
+            raise ValueError("A current immutable potential-response result is required.")
+        if (
+            not isinstance(settings, PotentialResponseSettings)
+            or not isinstance(review, Mapping)
+            or identity is None
+            or identity != state.potential_approval_identity
+            or identity != state.potential_result_approval_identity
+        ):
+            raise ValueError(
+                "The stored potential-response result is not bound to current approved inputs."
+            )
+        # Keep this linkage check limited to the existing reviewed-settings
+        # contract.  The C result's input hash and the review's input hash are
+        # separate producer domains; do not compare them here.
+        validate_potential_response_settings(settings, review)
+        payload = result.to_payload()
+        if payload.get("settings_sha256") != settings.settings_hash:
+            raise ValueError(
+                "The stored potential-response result is not bound to current settings."
+            )
+        self._check_cancel()
+        try:
+            self._verify_potential_current_files(
+                state,
+                result=result,
+            )
+        except CancelledError:
+            raise
+        except (OSError, ValueError):
+            self._invalidate_potential_evidence()
+            raise
+        references = build_c_references(result)
+        self._check_cancel()
+        state.potential_result_ref = references.result_ref
+        state.potential_evidence_ref = references.evidence_ref
+        state.potential_result_ref_result = result
+        state.potential_result_review = None
+        return references
+
+    def prepare_potential_result_review(self) -> CReferenceBundle:
+        """Prepare refs for a stored result without rerunning or approving it."""
         self._guard()
         self._mark_worker_task("potential_response")
+        references = self._capture_potential_result_review()
+        self._changed("Stored potential-response result references prepared for review.")
+        return references
+
+    def prepare_potential_figure(
+        self,
+        selection: PotentialFigureSelection | Mapping[str, Any],
+        spec: PotentialFigureSpec,
+    ) -> PreparedPotentialFigure:
+        """Prepare one reviewed figure from the currently acknowledged C result.
+
+        This method never accepts a receipt from the caller.  The published
+        state must already contain the current Stage2 receipt and its matching
+        references; private worker snapshots attach the prepared bytes only
+        through the normal ``start``/``poll`` generation boundary.
+        """
+
+        self._guard()
+        self._mark_worker_task("potential_response")
+        state = self._state
+        references, _receipt = self._current_potential_review_context()
+        prepared = prepare_potential_response_figure(
+            references,
+            selection,
+            spec,
+            cancel_check=self._check_cancel,
+        )
+        from .potential_response_reporting import (
+            prepare_potential_response_figure_data,
+        )
+
+        data = prepare_potential_response_figure_data(prepared)
+        current, _receipt = self._current_potential_review_context()
+        if (
+            prepared.result_sha256 != current.result_ref.sha256
+            or prepared.evidence_sha256 != current.evidence_ref.sha256
+        ):
+            self._invalidate_potential_evidence()
+            raise ValueError("The C result changed during figure preparation.")
+        self._check_cancel()
+        state.potential_prepared_figure = prepared
+        state.potential_prepared_data = data
+        self._retire_potential_figure_review()
+        self._changed("Reviewed potential-response figure and data prepared.")
+        return prepared
+
+    @staticmethod
+    def _potential_memory_source(row: Mapping[str, Any]) -> bool:
+        markers = [row.get("source_kind")]
+        metadata = row.get("metadata")
+        if isinstance(metadata, Mapping):
+            markers.append(metadata.get("source_kind"))
+        return any(
+            isinstance(marker, str)
+            and marker.strip().casefold()
+            in {"synthetic", "in_memory_raw"}
+            for marker in markers
+        )
+
+    def _verify_c_producer_source_coverage(
+        self,
+        state: _WorkflowState,
+        result: PotentialResponseResult,
+        *,
+        require_final_sources: bool,
+    ) -> None:
+        review = state.potential_review
+        if not isinstance(review, Mapping):
+            raise ValueError(
+                "Current reviewed source evidence is required for C publication."
+            )
+        payload = result.to_payload()
+        audit = payload.get("audit")
+        producer_rows = (
+            audit.get("records")
+            if isinstance(audit, Mapping)
+            else None
+        )
+        if not isinstance(producer_rows, list) or not producer_rows:
+            raise ValueError(
+                "C producer evidence omits its source records."
+            )
+        source_review = review.get("source_review")
+        review_rows = (
+            source_review.get("records")
+            if isinstance(source_review, Mapping)
+            else None
+        )
+        if not isinstance(review_rows, (list, tuple)):
+            review_rows = ()
+
+        admission = state.potential_source_admission
+        if admission is None:
+            if (
+                not require_final_sources
+                and all(
+                    isinstance(row, Mapping)
+                    and self._potential_memory_source(row)
+                    for row in producer_rows
+                )
+            ):
+                return
+            raise _SourceScopeError(
+                "Reviewed C final publication requires a captured intake scope."
+            )
+
+        producer_by_id: dict[str, Mapping[str, Any]] = {}
+        for row in producer_rows:
+            if not isinstance(row, Mapping):
+                raise ValueError("C producer source evidence is malformed.")
+            record_id = row.get("record_id")
+            if (
+                not isinstance(record_id, str)
+                or not record_id
+                or record_id in producer_by_id
+            ):
+                raise ValueError(
+                    "C producer source identities are missing or duplicated."
+                )
+            if self._potential_memory_source(row):
+                raise ValueError(
+                    "C final publication cannot omit a producer file source."
+                )
+            producer_by_id[record_id] = row
+
+        review_by_id: dict[str, Mapping[str, Any]] = {}
+        for row in review_rows:
+            if not isinstance(row, Mapping):
+                raise ValueError("C reviewed source evidence is malformed.")
+            record_id = row.get("record_id")
+            if (
+                not isinstance(record_id, str)
+                or not record_id
+                or record_id in review_by_id
+            ):
+                raise ValueError(
+                    "C reviewed source identities are missing or duplicated."
+                )
+            review_by_id[record_id] = row
+        if set(producer_by_id) != set(review_by_id):
+            raise ValueError(
+                "C producer source coverage differs from the reviewed sources."
+            )
+
+        for record_id, producer in producer_by_id.items():
+            self._check_cancel()
+            reviewed = review_by_id[record_id]
+            producer_hash = producer.get("raw_file_sha256")
+            reviewed_hash = reviewed.get("raw_file_sha256")
+            if (
+                not isinstance(producer_hash, str)
+                or len(producer_hash) != 64
+                or producer_hash != reviewed_hash
+            ):
+                raise ValueError(
+                    "C producer raw-byte binding differs from source review."
+                )
+            producer_source = producer.get("source_id", record_id)
+            reviewed_source = reviewed.get("source_id", record_id)
+            if (
+                not isinstance(producer_source, str)
+                or not isinstance(reviewed_source, str)
+                or not self._same_path(
+                    self._lexical_absolute(producer_source),
+                    self._lexical_absolute(reviewed_source),
+                )
+            ):
+                raise ValueError(
+                    "C producer source identity differs from source review."
+                )
+            self._validate_admitted_file(
+                admission,
+                producer_source,
+                label="potential-response",
+            )
+        self._check_cancel()
+
+    def _verify_potential_current_files(
+        self,
+        state: _WorkflowState,
+        *,
+        result: PotentialResponseResult | None = None,
+        require_final_sources: bool = False,
+    ) -> None:
+        admission = state.potential_source_admission
+        if admission is not None:
+            self._validate_source_admission(
+                admission,
+                label="potential-response",
+            )
+        elif require_final_sources:
+            raise _SourceScopeError(
+                "Reviewed C final publication requires a captured intake scope."
+            )
+
+        bindings = state.potential_ancillary_bindings
+        ancillary_admissions = state.potential_ancillary_admissions
+        if len(bindings) != len(ancillary_admissions):
+            if bindings:
+                raise _SourceScopeError(
+                    "Potential ancillary source scope is incomplete."
+                )
+        for binding, ancillary_admission in zip(
+            bindings,
+            ancillary_admissions,
+            strict=True,
+        ):
+            self._validate_admitted_file(
+                ancillary_admission,
+                binding.path,
+                label=f"potential-response ancillary {binding.field}",
+            )
+        verify_potential_response_ancillary_bindings(
+            bindings,
+            cancel_check=self._check_cancel,
+        )
+
+        review = state.potential_review
+        if isinstance(review, Mapping):
+            verify_potential_response_source_current(
+                review,
+                cancel_check=self._check_cancel,
+            )
+            if admission is not None:
+                source_review = review.get("source_review")
+                rows = (
+                    source_review.get("records", ())
+                    if isinstance(source_review, Mapping)
+                    else ()
+                )
+                for row in rows:
+                    if (
+                        isinstance(row, Mapping)
+                        and row.get("raw_file_sha256") is not None
+                    ):
+                        source_id = row.get(
+                            "source_id",
+                            row.get("record_id"),
+                        )
+                        if not isinstance(source_id, str):
+                            raise ValueError(
+                                "Potential source review is missing a source identity."
+                            )
+                        self._validate_admitted_file(
+                            admission,
+                            source_id,
+                            label="potential-response",
+                        )
+        if result is not None:
+            self._verify_c_producer_source_coverage(
+                state,
+                result,
+                require_final_sources=require_final_sources,
+            )
+
+    def _current_potential_review_context(
+        self,
+        *,
+        require_final_sources: bool = False,
+    ) -> tuple[CReferenceBundle, PotentialResultReviewReceipt]:
+        state = self._state
+        result = state.potential_result
+        result_ref = state.potential_result_ref
+        evidence_ref = state.potential_evidence_ref
+        receipt = state.potential_result_review
+        settings = state.potential_settings
+        review = state.potential_review
+        if (
+            not isinstance(result, PotentialResponseResult)
+            or result_ref is None
+            or evidence_ref is None
+            or receipt is None
+            or state.potential_result_ref_result is not result
+            or not isinstance(settings, PotentialResponseSettings)
+            or not isinstance(review, Mapping)
+        ):
+            raise ValueError(
+                "A current acknowledged C result/evidence receipt is required."
+            )
+        identity = self._potential_approval_identity()
+        if (
+            identity is None
+            or identity != state.potential_approval_identity
+            or identity != state.potential_result_approval_identity
+            or receipt.pre_run_approval_identity != identity
+        ):
+            raise ValueError(
+                "Current pre-run approval is not bound to the reviewed C result."
+            )
+        try:
+            validate_potential_response_settings(settings, review)
+            self._verify_potential_current_files(
+                state,
+                result=result,
+                require_final_sources=require_final_sources,
+            )
+            current = build_c_references(result)
+        except CancelledError:
+            raise
+        except (OSError, TypeError, ValueError):
+            self._invalidate_potential_evidence()
+            raise
+        if (
+            receipt.result_sha256 != result_ref.sha256
+            or receipt.evidence_sha256 != evidence_ref.sha256
+            or current.result_ref.sha256 != result_ref.sha256
+            or current.evidence_ref.sha256 != evidence_ref.sha256
+        ):
+            self._invalidate_potential_evidence()
+            raise ValueError(
+                "The Stage2 receipt is not bound to the current C result."
+            )
+        return current, receipt
+
+    def clear_potential_figure_review(self) -> None:
+        """Retire only final C approval and its export marker."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        self._retire_potential_figure_review()
+        self._changed("Reviewed potential-response figure approval cleared.")
+
+    def approve_potential_figure_review(
+        self,
+        destination: str | Path,
+        *,
+        reviewer: str | None = None,
+        reviewed_at: str | None = None,
+    ) -> ReviewedFigureApprovalReceipt:
+        """Approve exact prepared C figure/data bytes and one destination."""
+        self._guard()
+        if self.busy or hasattr(self._local, "state"):
+            raise ValueError(
+                "Figure approval is allowed only on the published idle state."
+            )
+        if current_thread() is not self._owner_thread:
+            raise ValueError(
+                "Figure approval requires the workflow owner thread."
+            )
+        self._mark_worker_task("potential_response")
+        state = self._published
+        prepared = state.potential_prepared_figure
+        data = state.potential_prepared_data
+        if prepared is None or data is None:
+            raise ValueError(
+                "Prepare the current potential-response figure before approval."
+            )
+        if data.prepared is not prepared:
+            raise ValueError(
+                "Prepared C data is not bound to the current figure."
+            )
+        references, result_review = self._current_potential_review_context(
+            require_final_sources=True,
+        )
+        if (
+            prepared.result_sha256 != references.result_ref.sha256
+            or prepared.evidence_sha256 != references.evidence_ref.sha256
+        ):
+            self._invalidate_potential_evidence()
+            raise ValueError("Prepared C figure bindings are stale.")
+        try:
+            canonical_destination = self.validate_reviewed_potential_destination(
+                destination,
+            )
+        except _SourceScopeError:
+            self._invalidate_potential_evidence()
+            raise
+        receipt = ReviewedFigureApprovalReceipt(
+            schema_version="sers-reviewed-figure-approval/v1",
+            domain="C",
+            result_sha256=prepared.result_sha256,
+            evidence_sha256=prepared.evidence_sha256,
+            result_review_sha256=canonical_sha256(
+                result_review.to_dict()
+            ),
+            prepared_sha256=prepared.prepared_sha256,
+            data_sha256=data.csv_sha256,
+            destination=str(canonical_destination),
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+        )
+        self._revoke_potential_figure_authority()
+        state.potential_figure_review = receipt
+        self._potential_figure_authority = _ReviewedFigureAuthority(
+            self._approval_owner,
+            "C",
+            receipt,
+            self._potential_figure_authority_epoch,
+        )
+        state.potential_reviewed_export = None
+        self._changed(
+            "Reviewed potential-response figure, data and destination approved."
+        )
+        return receipt
+
+    def _require_potential_figure_approval(
+        self,
+        destination: str | Path,
+    ) -> tuple[
+        PreparedPotentialFigure,
+        PreparedPotentialFigureData,
+        ReviewedFigureApprovalReceipt,
+        Path,
+    ]:
+        state = self._state
+        prepared = state.potential_prepared_figure
+        data = state.potential_prepared_data
+        receipt = state.potential_figure_review
+        authority = self._potential_figure_authority
+        if prepared is None or data is None or receipt is None:
+            raise ValueError(
+                "Current reviewed potential-response figure approval is required."
+            )
+        if (
+            authority is None
+            or authority.owner is not self._approval_owner
+            or authority.domain != "C"
+            or authority.receipt is not receipt
+            or authority.epoch != self._potential_figure_authority_epoch
+        ):
+            raise ValueError("A live figure approval is required.")
+        if data.prepared is not prepared:
+            raise ValueError(
+                "Prepared C data is not bound to the current figure."
+            )
+        references, result_review = self._current_potential_review_context(
+            require_final_sources=True,
+        )
+        expected = {
+            "result_sha256": references.result_ref.sha256,
+            "evidence_sha256": references.evidence_ref.sha256,
+            "result_review_sha256": canonical_sha256(
+                result_review.to_dict()
+            ),
+            "prepared_sha256": prepared.prepared_sha256,
+            "data_sha256": data.csv_sha256,
+        }
+        if any(
+            getattr(receipt, name) != value
+            for name, value in expected.items()
+        ):
+            self._invalidate_potential_evidence()
+            raise ValueError("The reviewed C figure approval is stale.")
+        try:
+            canonical_destination = self.validate_reviewed_potential_destination(
+                destination,
+            )
+        except _SourceScopeError:
+            self._invalidate_potential_evidence()
+            raise
+        if receipt.destination != str(canonical_destination):
+            raise ValueError(
+                "The destination does not match the approved destination."
+            )
+        return prepared, data, receipt, canonical_destination
+
+    def export_reviewed_potential_package(
+        self,
+        destination: str | Path,
+    ) -> Path:
+        """Atomically publish exact approved C bytes without fitting or rendering."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        prepared, data, receipt, output = (
+            self._require_potential_figure_approval(destination)
+        )
+
+        def before_commit() -> None:
+            self._check_cancel()
+            self._require_potential_figure_approval(output)
+
+        from .potential_response_reporting import (
+            save_reviewed_potential_response_package,
+        )
+
+        manifest = save_reviewed_potential_response_package(
+            prepared,
+            data,
+            receipt.to_dict(),
+            output,
+            cancel_check=self._check_cancel,
+            before_commit=before_commit,
+        )
+        manifest_path = Path(manifest)
+        self._state.potential_reviewed_export = manifest_path
+        if hasattr(self._local, "state"):
+            self._local.reviewed_export_commit = _ReviewedExportCommit(
+                "C",
+                manifest_path,
+            )
+        self._changed(
+            f"Reviewed potential-response package saved: {manifest_path}"
+        )
+        return manifest_path
+
+    def _run_potential_response_result(self) -> PotentialResponseResult:
+        """Run the existing reviewed solver without publishing its result."""
         if not self._state.potential_records or self._state.potential_review is None:
             raise ValueError("Review potential-response candidates before running.")
         settings = self._state.potential_settings
@@ -753,15 +2652,50 @@ class SessionWorkflow:
             )
         except CancelledError:
             raise
+        except OSError:
+            self._invalidate_potential_evidence()
+            raise
         except ValueError as error:
             if "stale" in str(error).casefold() or "changed" in str(error).casefold():
                 self._invalidate_potential_evidence()
             raise
         self._check_cancel()
+        return result
+
+    def run_potential_response(self) -> PotentialResponseResult:
+        """Fit reviewed native records only after explicit bands and hash confirmation."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        result = self._run_potential_response_result()
         self._state.potential_result = result
+        self._state.potential_result_approval_identity = (
+            self._potential_approval_identity()
+            if isinstance(self._state.potential_settings, PotentialResponseSettings)
+            and self.potential_approved
+            else None
+        )
+        self._retire_potential_result_review()
         self._state.potential_last_export = None
         status = result.to_payload().get("status", "complete")
         self._changed(f"Potential-response run {status}; observed profile remains uncalibrated.")
+        return result
+
+    def run_potential_response_for_review(self) -> PotentialResponseResult:
+        """Run an approved C analysis and publish immutable refs with its result."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        if not self.potential_approved:
+            raise ValueError("Approve the current potential-response inputs before running.")
+        result = self._run_potential_response_result()
+        self._retire_potential_result_review()
+        self._state.potential_last_export = None
+        self._state.potential_result = result
+        self._state.potential_result_approval_identity = self._potential_approval_identity()
+        self._capture_potential_result_review()
+        self._check_cancel()
+        self._state.potential_last_export = None
+        status = result.to_payload().get("status", "complete")
+        self._changed(f"Potential-response review run {status}; immutable references ready.")
         return result
 
     def validate_potential_response(
@@ -803,6 +2737,8 @@ class SessionWorkflow:
                 self._invalidate_potential_evidence()
             else:
                 self._state.potential_result = None
+                self._retire_potential_result_review()
+                self._state.potential_result_approval_identity = None
                 self._state.potential_last_export = None
             raise
         self._check_cancel()
@@ -816,6 +2752,7 @@ class SessionWorkflow:
             self._invalidate_potential_evidence()
             raise
         self._state.potential_result = validated
+        self._retire_potential_result_review()
         self._state.potential_last_export = None
         self._changed(
             "Potential-response validation "
@@ -1334,6 +3271,7 @@ class SessionWorkflow:
                         reason = fit.error or "staged CN fit failed"
                         plan = plan.mark_failed(ledger_record.target_id, "CN", reason)
                         log.append(f"CN {ledger_record.target_id}: failed: {reason}")
+                self._invalidate_result()
                 self._state.result = cn_result
                 self.controller.resolved_plan = current_cn
                 self.controller.result = cn_result
@@ -1409,6 +3347,7 @@ class SessionWorkflow:
             self.records, config, plan if plan is not None else controller.draft,
             assessment_only=assessment_only, cancel_check=self._check_cancel,
             progress_callback=self._progress,
+            input_admission=self.native_admission,
         )
 
     def _discover_in_window(self):
@@ -1458,6 +3397,15 @@ class SessionWorkflow:
             admission = load_spectral_data(
                 self._state.source, cancel_check=self._check_cancel
             )
+        try:
+            self._state.a_source_admission = self._capture_admitted_scope(
+                self._state.a_source_admission,
+                tuple(record.filepath for record in admission.records),
+                label="A",
+            )
+        except (OSError, ValueError):
+            self._invalidate_a_evidence()
+            raise
         controller.invalidate_for_source_change((self._state.source,))
         self._state.native_admission = admission
         self._state.native_exclusions_acknowledged = False
@@ -1526,9 +3474,7 @@ class SessionWorkflow:
         controller.preview((self._state.source,))
         self._invalidate_cpa_batch()
         self._state.warnings = warnings + controller.draft.candidates.warnings
-        self._state.result = None
-        self._state.publication_package = None
-        self._state.last_export = None
+        self._invalidate_result()
         self._changed(f"Discovered candidates in {len(self.records)} native spectra.")
         return self.draft
 
@@ -1536,6 +3482,7 @@ class SessionWorkflow:
         self._state.result = None
         self._state.publication_package = None
         self._state.last_export = None
+        self._retire_a_result_review()
 
     def _invalidate_cpa_batch(self) -> None:
         self._state.cpa_batch = CPABatchContext()
@@ -1581,6 +3528,7 @@ class SessionWorkflow:
         controller = self._require_controller()
         controller.assess((self._state.source,))
         self._invalidate_cpa_batch()
+        self._invalidate_result()
         self._state.result = controller.result
         self._changed("Assessment complete; confirm an eligible model for each region.")
         return self.draft
@@ -1679,6 +3627,9 @@ class SessionWorkflow:
             records=list(self.records),
             potential_metadata=deepcopy(self._published.potential_metadata),
             potential_ancillary_bindings=tuple(self._published.potential_ancillary_bindings),
+            potential_ancillary_admissions=tuple(
+                self._published.potential_ancillary_admissions
+            ),
             potential_records=tuple(self._published.potential_records),
             potential_review=(
                 None if self._published.potential_review is None
@@ -1694,34 +3645,53 @@ class SessionWorkflow:
             self._local.generation, self._local.message = generation, f"{label} complete."
             self._local.task = None
             self._local.potential_evidence_invalidated = False
+            self._local.a_evidence_invalidated = False
             self._local.cpa_batch_invalidated = False
             self._local.potential_export_commit = None
+            self._local.reviewed_export_commit = None
             try:
                 operation()
-                commit = self._local.potential_export_commit
+                commit = (
+                    self._local.reviewed_export_commit
+                    or self._local.potential_export_commit
+                )
                 if commit is None:
                     self._check_cancel()
                 outcome = (self._local.state, self._local.message, None, commit)
             except CancelledError:
-                commit = self._local.potential_export_commit
+                commit = (
+                    self._local.reviewed_export_commit
+                    or self._local.potential_export_commit
+                )
                 if commit is None:
                     outcome = (None, "Operation cancelled; previous valid state retained.", None, None)
                 else:
                     outcome = (self._local.state, self._local.message, None, commit)
             except Exception as error:
+                commit = (
+                    self._local.reviewed_export_commit
+                    or self._local.potential_export_commit
+                )
                 outcome = (
                     self._local.state,
                     f"{label} failed.",
                     f"{type(error).__name__}: {error}",
-                    None,
+                    commit,
                 )
             task = self._local.task or "staged"
             invalidated = bool(self._local.potential_evidence_invalidated)
+            a_invalidated = bool(self._local.a_evidence_invalidated)
             cpa_invalidated = bool(self._local.cpa_batch_invalidated)
             self._events.put((
                 generation,
                 "complete",
-                (*outcome, task, invalidated, cpa_invalidated),
+                (
+                    *outcome,
+                    task,
+                    invalidated,
+                    a_invalidated,
+                    cpa_invalidated,
+                ),
             ))
 
         self._worker = Thread(target=run, daemon=True, name="sers-session-workflow")
@@ -1756,55 +3726,186 @@ class SessionWorkflow:
                     self.status = payload
                     changed = True
             else:
-                state, message, error, commit, task, invalidated, cpa_invalidated = payload
+                (
+                    state,
+                    message,
+                    error,
+                    commit,
+                    task,
+                    invalidated,
+                    a_invalidated,
+                    cpa_invalidated,
+                ) = payload
                 if self._cancel.is_set() and commit is None:
+                    candidate = self._published
+                    if invalidated:
+                        candidate = self._without_potential_evidence(candidate)
+                    if a_invalidated:
+                        candidate = self._without_a_evidence(candidate)
+                    try:
+                        if candidate.potential_result_ref is not None:
+                            self._verify_potential_current_files(
+                                candidate,
+                                result=candidate.potential_result,
+                                require_final_sources=(
+                                    candidate.potential_figure_review is not None
+                                ),
+                            )
+                    except (OSError, TypeError, ValueError):
+                        candidate = self._without_potential_evidence(candidate)
+                    try:
+                        if candidate.a_result_ref is not None:
+                            current_a = self._verify_a_result_current_state(
+                                candidate
+                            )
+                            if (
+                                current_a.result_ref.sha256
+                                != candidate.a_result_ref.sha256
+                                or current_a.evidence_ref.sha256
+                                != candidate.a_evidence_ref.sha256
+                            ):
+                                raise ValueError(
+                                    "A references became stale after cancellation."
+                                )
+                    except (OSError, TypeError, ValueError):
+                        candidate = self._without_a_evidence(candidate)
+                    if cpa_invalidated:
+                        candidate = replace(
+                            candidate,
+                            cpa_batch=CPABatchContext(),
+                        )
+                    self._published = candidate
                     self.status = "Operation cancelled; previous valid state retained."
+                    self.error = None
                 elif commit is not None:
-                    # Do not reattach the worker's fit snapshot just to retain
-                    # an export committed after that snapshot was taken.
-                    self._published = replace(
-                        self._published, potential_last_export=commit.report_path
-                    )
+                    # Retain only the commit path. Never reattach a worker
+                    # snapshot merely because publication already committed.
+                    candidate = self._published
+                    if invalidated:
+                        candidate = self._without_potential_evidence(candidate)
+                    if a_invalidated:
+                        candidate = self._without_a_evidence(candidate)
+                    try:
+                        if candidate.potential_result_ref is not None:
+                            self._verify_potential_current_files(
+                                candidate,
+                                result=candidate.potential_result,
+                                require_final_sources=(
+                                    candidate.potential_figure_review is not None
+                                ),
+                            )
+                    except (OSError, TypeError, ValueError):
+                        candidate = self._without_potential_evidence(candidate)
+                    try:
+                        if candidate.a_result_ref is not None:
+                            current_a = self._verify_a_result_current_state(
+                                candidate
+                            )
+                            if (
+                                current_a.result_ref.sha256
+                                != candidate.a_result_ref.sha256
+                                or current_a.evidence_ref.sha256
+                                != candidate.a_evidence_ref.sha256
+                            ):
+                                raise ValueError(
+                                    "A references became stale after commit."
+                                )
+                    except (OSError, TypeError, ValueError):
+                        candidate = self._without_a_evidence(candidate)
+                    if cpa_invalidated:
+                        candidate = replace(
+                            candidate,
+                            cpa_batch=CPABatchContext(),
+                        )
+                    if isinstance(commit, _PotentialExportCommit):
+                        candidate = replace(
+                            candidate,
+                            potential_last_export=commit.report_path,
+                        )
+                    elif commit.domain == "A":
+                        candidate = replace(
+                            candidate,
+                            a_reviewed_export=commit.manifest_path,
+                        )
+                    else:
+                        candidate = replace(
+                            candidate,
+                            potential_reviewed_export=commit.manifest_path,
+                        )
+                    self._published = candidate
                     self.status, self.error = message, error
                 else:
-                    attach_error: OSError | ValueError | None = None
+                    potential_attach_error: OSError | ValueError | None = None
+                    a_attach_error: OSError | ValueError | None = None
                     if state is not None:
                         try:
                             if state.potential_review is not None:
-                                verify_potential_response_source_current(
-                                    state.potential_review
+                                self._verify_potential_current_files(
+                                    state,
+                                    result=state.potential_result,
+                                    require_final_sources=(
+                                        state.potential_figure_review is not None
+                                    ),
                                 )
-                            verify_potential_response_ancillary_bindings(
-                                state.potential_ancillary_bindings
+                        except (OSError, TypeError, ValueError) as caught_error:
+                            potential_attach_error = caught_error
+                        try:
+                            if state.a_result_ref is not None:
+                                current_a = self._verify_a_result_current_state(
+                                    state
+                                )
+                                if (
+                                    current_a.result_ref.sha256
+                                    != state.a_result_ref.sha256
+                                    or current_a.evidence_ref.sha256
+                                    != state.a_evidence_ref.sha256
+                                ):
+                                    raise ValueError(
+                                        "A references became stale before attachment."
+                                    )
+                        except (OSError, TypeError, ValueError) as caught_error:
+                            a_attach_error = caught_error
+
+                    own_domain_stale = (
+                        task == "potential_response"
+                        and potential_attach_error is not None
+                    ) or (
+                        task == "staged"
+                        and a_attach_error is not None
+                    )
+                    if error is None and state is not None and not own_domain_stale:
+                        candidate = state
+                        if invalidated or potential_attach_error is not None:
+                            candidate = self._without_potential_evidence(
+                                candidate
                             )
-                        except (OSError, ValueError) as caught_error:
-                            attach_error = caught_error
+                        if a_invalidated or a_attach_error is not None:
+                            candidate = self._without_a_evidence(candidate)
+                        self._published = candidate
+                    else:
+                        candidate = self._published
+                        if invalidated or potential_attach_error is not None:
+                            candidate = self._without_potential_evidence(
+                                candidate
+                            )
+                        if a_invalidated or a_attach_error is not None:
+                            candidate = self._without_a_evidence(candidate)
+                        self._published = candidate
+
+                    attach_error = potential_attach_error or a_attach_error
                     if attach_error is not None:
-                        if error is None and task == "staged" and state is not None:
-                            # Publish the completed staged work while retiring
-                            # stale optional evidence carried by its snapshot.
-                            self._published = self._without_potential_evidence(state)
-                        else:
-                            # Potential work with stale inputs, and failed work
-                            # of either task, must not replace published state.
-                            self._published = self._without_potential_evidence(
-                                self._published
-                            )
-                        message = "Potential-response result became stale before attachment."
-                        error = f"{type(attach_error).__name__}: {attach_error}"
-                    elif error is None and state is not None:
-                        self._published = state
-                    elif error is not None and invalidated:
-                        # The potential task explicitly retired its evidence
-                        # before failing; propagate only that retirement.
-                        self._published = self._without_potential_evidence(
-                            self._published
+                        message = (
+                            "Reviewed evidence became stale before attachment."
+                        )
+                        error = (
+                            f"{type(attach_error).__name__}: {attach_error}"
                         )
                     if error is not None and cpa_invalidated:
                         self._published = replace(
                             self._published, cpa_batch=CPABatchContext()
                         )
                     self.status, self.error = message, error
+                self._sync_reviewed_authorities()
         if changed:
             self.revision += 1
         return changed
@@ -1813,6 +3914,8 @@ class SessionWorkflow:
         self.cancel()
         self._generation += 1
         self._published = _WorkflowState()
+        self._revoke_a_figure_authority()
+        self._revoke_potential_figure_authority()
         self._potential_form_blocked = False
         self.status, self.error = "Workflow reset. Configure a source to begin again.", None
         self.revision += 1

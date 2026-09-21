@@ -17,6 +17,7 @@ from .types import (
     CancelCheck,
     CandidateFlag,
     CandidateSet,
+    native_record_content_sha256,
     PeakCandidate,
     PeakObservation,
     RecordContentDigest,
@@ -35,15 +36,6 @@ _FLAG_ORDER: tuple[CandidateFlag, ...] = (
     "width_unavailable",
     "irregular_grid",
 )
-
-_ACQUISITION_METADATA_FIELDS = (
-    "instrument_ceiling",
-    "is_voltage_applied",
-    "metal_group_path",
-    "sam_compound",
-    "voltage_label",
-)
-
 
 _BASELINE_EXECUTION_PREFIX = "baseline_execution:v1:"
 _BASELINE_NOT_RUN_REASONS = {"insufficient_context_points", "insufficient_search_points"}
@@ -349,38 +341,13 @@ def record_content_digests(
     records: list[SpectralRecord],
 ) -> tuple[RecordContentDigest, ...]:
     """Return deterministic content identities for acquired spectral records."""
-    evidence: list[RecordContentDigest] = []
-    for record in sorted(records, key=lambda item: item.filepath):
-        x = np.ascontiguousarray(
-            np.asarray(record.wavenumbers, dtype=np.float64)
+    return tuple(
+        RecordContentDigest(
+            record_id=record.filepath,
+            sha256=native_record_content_sha256(record),
         )
-        y = np.ascontiguousarray(
-            np.asarray(record.intensities, dtype=np.float64)
-        )
-        metadata = {
-            key: record.metadata[key]
-            for key in _ACQUISITION_METADATA_FIELDS
-            if key in record.metadata
-        }
-        payload = {
-            "schema": "spectral-record-content/v1",
-            "record_id": record.filepath,
-            "datetime": record.datetime.isoformat() if record.datetime else None,
-            "voltage": float(record.voltage),
-            "suffix": int(record.suffix),
-            "spot_folder": record.spot_folder,
-            "spot_letter": record.spot_letter,
-            "metadata": metadata,
-            "x_float64_le_hex": x.astype("<f8", copy=False).tobytes().hex(),
-            "y_float64_le_hex": y.astype("<f8", copy=False).tobytes().hex(),
-        }
-        evidence.append(
-            RecordContentDigest(
-                record_id=record.filepath,
-                sha256=canonical_sha256(payload),
-            )
-        )
-    return tuple(evidence)
+        for record in sorted(records, key=lambda item: item.filepath)
+    )
 
 
 def _common_working_domain(

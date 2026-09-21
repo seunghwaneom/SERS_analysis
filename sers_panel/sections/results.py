@@ -8,13 +8,16 @@ superseded by a later edit and must not be written out.
 from __future__ import annotations
 
 import base64
+from html import escape
+import io
+import json
 from pathlib import Path
 from typing import Any
 
 import panel as pn
 
 from .. import theme
-from ..state import SessionState
+from ..state import SessionState, SubmitForm
 
 
 def default_export_dir() -> str:
@@ -28,6 +31,11 @@ class ResultSection:
     def __init__(self, state: SessionState) -> None:
         self.state = state
         self._registry: Any = None
+        self._registry_key = None
+        self._preview_key = None
+        self._preview_html = ""
+        self._review_syncing = False
+        self._prepared_key = None
         css = [theme.component_css()]
 
         self.final_button = pn.widgets.Button(
@@ -59,23 +67,308 @@ class ResultSection:
         self.export_path = pn.widgets.TextInput(
             label="새 저장 폴더", value=default_export_dir(),
             sizing_mode="stretch_width", stylesheets=css)
-        self.export_button = pn.widgets.Button(
-            label="분석 결과 저장", disabled=True, stylesheets=css,
-            description="최종 분석을 완료해야 활성화됩니다.")
-        self.export_button.on_click(lambda _e: self.state.execute(
-            lambda: self.state.workflow.export_result(self.export_path.value),
-            "결과 저장"))
-        self.publication_button = pn.widgets.Button(
-            label="출판 패키지 저장", disabled=True, stylesheets=css,
-            description="최종 분석을 완료해야 활성화됩니다.")
-        self.publication_button.on_click(lambda _e: self.state.execute(
-            lambda: self.state.workflow.export_publication(self.export_path.value),
-            "출판 패키지 · 민감도 분석"))
+        self._ordinary_form = SubmitForm(
+            {"destination": self.export_path}, submit_label="분석 결과 저장",
+            on_submit=lambda values: self.state.execute(
+                lambda destination=str(values["destination"]):
+                    self.state.workflow.export_result(destination),
+                "별도 분석 보고서 저장"),
+            stylesheets=css)
+        self.export_button = self._ordinary_form.submit_button
+        self._sensitivity_form = SubmitForm(
+            {"destination": self.export_path}, submit_label="출판 패키지 저장",
+            on_submit=lambda values: self.state.execute(
+                lambda destination=str(values["destination"]):
+                    self.state.workflow.export_publication(destination),
+                "별도 출판 패키지 · 민감도 분석"),
+            stylesheets=css)
+        self.publication_button = self._sensitivity_form.submit_button
         self.export_paths = pn.pane.HTML(sizing_mode="stretch_width",
                                          stylesheets=css)
+        self._build_reviewed_controls(css)
 
         self.state.subscribe(self.render)
         self.render()
+
+    def _build_reviewed_controls(self, css: list[str]) -> None:
+        workflow = self.state.workflow
+        self.prepare_result_review_button = pn.widgets.Button(
+            label="A 결과 검토 reference 준비 (no refit)", stylesheets=css)
+        self.prepare_result_review_button.on_click(lambda _event: self.state.execute(
+            workflow.prepare_a_result_review, "A 결과·근거 준비"))
+        self.approve_result_review_button = pn.widgets.Button(
+            label="현재 A 결과·근거 검토 승인", color="success", stylesheets=css)
+        self.approve_result_review_button.on_click(lambda _event: self.state.execute(
+            workflow.approve_a_result_review, "A 결과 검토 승인", background=False))
+        self.result_review_evidence = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css)
+        self.reference_download = pn.widgets.FileDownload(
+            label="A 결과·근거 JSON 확인", filename="a-result-evidence.json",
+            callback=self._reference_bytes, disabled=True, stylesheets=css)
+        self.figure_type_select = pn.widgets.Select(
+            label="A 준비할 그림", options={
+                "선택 · 그림 종류": None,
+                "Native fit / residual": "native_fit_residual",
+                "전위별 위치·높이": "potential_position_intensity",
+                "전위별 ROI 면적·FWHM": "area_fwhm",
+            }, stylesheets=css)
+        self.figure_region_select = pn.widgets.Select(
+            label="A 그림 영역", options={"선택 · 영역": None}, stylesheets=css)
+        self.figure_record_select = pn.widgets.Select(
+            label="A native record", options={"선택 · record": None},
+            sizing_mode="stretch_width", stylesheets=css)
+        self.figure_records_select = pn.widgets.MultiChoice(
+            label="A 전위별 records (개별 ID)", options={}, value=[],
+            sizing_mode="stretch_width", stylesheets=css)
+        self.figure_components_select = pn.widgets.MultiChoice(
+            label="A 성분", options={}, value=[], stylesheets=css)
+        self.figure_width_input = pn.widgets.FloatInput(
+            label="A 그림 폭 (mm)", value=None, start=0, stylesheets=css)
+        self.figure_height_input = pn.widgets.FloatInput(
+            label="A 그림 높이 (mm)", value=None, start=0, stylesheets=css)
+        self.figure_svg_checkbox = pn.widgets.Checkbox(
+            label="SVG 추가 (PDF·600 dpi PNG 필수)", value=False, stylesheets=css)
+        self.figure_form = SubmitForm(
+            {
+                "family": self.figure_type_select, "region": self.figure_region_select,
+                "record": self.figure_record_select, "records": self.figure_records_select,
+                "components": self.figure_components_select,
+                "width": self.figure_width_input, "height": self.figure_height_input,
+                "svg": self.figure_svg_checkbox,
+            },
+            submit_label="A 선택 그림·CSV 준비 (no refit)",
+            on_submit=self._on_prepare_reviewed_figure, stylesheets=css)
+        self.prepare_figure_button = self.figure_form.submit_button
+        self.figure_approval_form = SubmitForm(
+            {"destination": self.export_path},
+            submit_label="A 그림·CSV·새 폴더 최종 승인",
+            on_submit=self._on_approve_reviewed_figure, stylesheets=css)
+        self.approve_figure_button = self.figure_approval_form.submit_button
+        self.reviewed_export_button = pn.widgets.Button(
+            label="승인한 A PDF·PNG·CSV 패키지 저장", color="success",
+            disabled=True, stylesheets=css)
+        self.reviewed_export_button.on_click(self._on_save_reviewed)
+        self.reviewed_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.prepared_figure_pane = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css)
+        self.data_download = pn.widgets.FileDownload(
+            label="그림의 정확한 CSV 확인", filename="plotted-data.csv",
+            callback=self._prepared_data_bytes, disabled=True, stylesheets=css)
+        for widget in self.figure_form.widgets.values():
+            widget.param.watch(self._on_figure_draft_changed, "value")
+        self.export_path.param.watch(self._on_destination_changed, "value")
+
+    def _reference_bytes(self) -> io.BytesIO:
+        references = self.state.workflow.a_result_references
+        if references is None:
+            raise ValueError("현재 A 결과 reference를 먼저 준비하세요.")
+        return io.BytesIO(json.dumps({
+            "result": references.result_ref.to_dict(),
+            "evidence": references.evidence_ref.to_dict(),
+        }, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8"))
+
+    def _prepared_data_bytes(self) -> io.BytesIO:
+        data = self.state.workflow.a_prepared_data
+        if data is None:
+            raise ValueError("그림·CSV를 먼저 준비하세요.")
+        return io.BytesIO(data.csv_bytes)
+
+    def _sync_reviewed_scope(self) -> None:
+        workflow = self.state.workflow
+        result = workflow.result
+        self._review_syncing = True
+        try:
+            regions = (
+                result.region_results
+                if result is not None and result.plan is not None and result.draft is None
+                else ()
+            )
+            options = {"선택 · 영역": None}
+            options.update({region.region.region_id: region.region.region_id for region in regions})
+            self.figure_region_select.options = options
+            if self.figure_region_select.value not in options.values():
+                self.figure_region_select.value = None
+            region = next((
+                item for item in regions
+                if item.region.region_id == self.figure_region_select.value
+            ), None)
+            records = {}
+            if region is not None:
+                for index, fit in enumerate(region.fits, start=1):
+                    label = (
+                        f"{index} · {fit.spot_folder}/{Path(fit.filepath).name} · "
+                        f"{fit.voltage_label} · {'fit_success' if fit.success else 'fit_failed'}"
+                    )
+                    records[label] = fit.filepath
+            self.figure_record_select.options = {"선택 · record": None, **records}
+            if self.figure_record_select.value not in records.values():
+                self.figure_record_select.value = None
+            self.figure_records_select.options = records
+            self.figure_records_select.value = [
+                value for value in self.figure_records_select.value if value in records.values()
+            ]
+            count = 0
+            if region is not None:
+                decision = next(
+                    item for item in result.plan.final_decisions
+                    if item.region_id == region.region.region_id
+                )
+                count = decision.choice.component_count
+            self.figure_components_select.options = {
+                f"component {index + 1}": index for index in range(count)
+            }
+            self.figure_components_select.value = [
+                index for index in self.figure_components_select.value if index < count
+            ]
+            native = self.figure_type_select.value == "native_fit_residual"
+            self.figure_record_select.visible = native
+            self.figure_records_select.visible = not native
+        finally:
+            self._review_syncing = False
+
+    def _figure_snapshot(self, values: dict[str, Any]):
+        from sers_core.publication_export import FixedPageSpec
+        from sers_core.reviewed_a_publication import AFigureSelection
+
+        result = self.state.workflow.result
+        if result is None or result.plan is None or result.draft is not None:
+            raise ValueError("일반 A 최종 결과가 필요합니다.")
+        decisions = [
+            item for item in result.plan.final_decisions
+            if item.region_id == values["region"]
+        ]
+        if len(decisions) != 1:
+            raise ValueError("현재 결과의 영역을 선택하세요.")
+        choice = decisions[0].choice
+        record_ids = (
+            (values["record"],) if values["family"] == "native_fit_residual"
+            else tuple(values["records"])
+        )
+        selection = AFigureSelection(
+            values["family"], values["region"],
+            f"{choice.family}/{choice.component_count}",
+            record_ids, tuple(values["components"]),
+        )
+        spec = FixedPageSpec(
+            float(values["width"]), float(values["height"]),
+            formats=("pdf", "png", "svg") if values["svg"] else ("pdf", "png"),
+        )
+        return selection, spec
+
+    def _on_figure_draft_changed(self, _event: Any) -> None:
+        if self._review_syncing:
+            return
+        self._sync_reviewed_scope()
+        self.figure_form.invalidate()
+        self.figure_approval_form.invalidate()
+        workflow = self.state.workflow
+        if not workflow.busy and workflow.a_figure_review is not None:
+            workflow.clear_a_figure_review()
+        self._render_reviewed()
+
+    def _on_destination_changed(self, _event: Any) -> None:
+        self.figure_approval_form.invalidate()
+        workflow = self.state.workflow
+        if not workflow.busy and workflow.a_figure_review is not None:
+            workflow.clear_a_figure_review()
+        self._render_reviewed()
+
+    def _on_prepare_reviewed_figure(self, values: dict[str, Any]) -> None:
+        try:
+            selection, spec = self._figure_snapshot(values)
+        except (TypeError, ValueError) as error:
+            self.state.notice = str(error)
+            self.state.refresh(force=True)
+            return
+        self.figure_approval_form.invalidate()
+        self.state.execute(
+            lambda: self.state.workflow.prepare_a_figure(selection, spec),
+            "A 선택 그림·CSV 준비")
+
+    def _prepared_matches_submission(self) -> bool:
+        prepared = self.state.workflow.a_prepared_figure
+        values = self.figure_form.value
+        if prepared is None or values is None:
+            return False
+        try:
+            selection, spec = self._figure_snapshot(values)
+        except (TypeError, ValueError):
+            return False
+        return prepared.selection == selection and prepared.spec == spec
+
+    def _on_approve_reviewed_figure(self, values: dict[str, Any]) -> None:
+        if not self._prepared_matches_submission():
+            self.state.notice = "현재 선택·크기의 그림과 CSV를 먼저 준비하세요."
+            self.state.refresh(force=True)
+            return
+        destination = str(values["destination"])
+        self.state.execute(
+            lambda: self.state.workflow.approve_a_figure_review(destination),
+            "A 그림·데이터·목적지 최종 승인", background=False)
+
+    def _on_save_reviewed(self, _event: Any) -> None:
+        receipt = self.state.workflow.a_figure_review
+        if (
+            receipt is None or self.figure_approval_form.value is None
+            or not self._prepared_matches_submission()
+        ):
+            self.state.notice = "현재 그림·CSV와 새 저장 폴더를 최종 승인하세요."
+            self.state.refresh(force=True)
+            return
+        destination = receipt.destination
+        self.state.execute(
+            lambda: self.state.workflow.export_reviewed_a_package(destination),
+            "승인한 A 패키지 저장")
+
+    def _render_reviewed(self) -> None:
+        workflow = self.state.workflow
+        if not workflow.busy:
+            self._sync_reviewed_scope()
+        references = workflow.a_result_references
+        result_review = workflow.a_result_review
+        self.prepare_result_review_button.disabled = self._export_blocked()
+        self.approve_result_review_button.disabled = workflow.busy or references is None
+        self.reference_download.disabled = workflow.busy or references is None
+        self.result_review_evidence.object = '<pre class="sers-evidence">' + escape(
+            json.dumps({
+                "result_sha256": references.result_ref.sha256 if references else None,
+                "evidence_sha256": references.evidence_ref.sha256 if references else None,
+                "result_review": result_review.to_dict() if result_review else None,
+            }, ensure_ascii=False, indent=2)
+        ) + "</pre>"
+        for widget in self.figure_form.widgets.values():
+            widget.disabled = workflow.busy or result_review is None
+        self.prepare_figure_button.disabled = workflow.busy or result_review is None
+        current = self._prepared_matches_submission()
+        self.approve_figure_button.disabled = workflow.busy or not current
+        self.reviewed_export_button.disabled = (
+            workflow.busy or not current or workflow.a_figure_review is None
+            or self.figure_approval_form.value is None
+        )
+        data = workflow.a_prepared_data
+        prepared = workflow.a_prepared_figure
+        self.data_download.disabled = workflow.busy or data is None
+        if prepared is None:
+            self._prepared_key = None
+            self.prepared_figure_pane.object = ""
+        elif prepared.prepared_sha256 != self._prepared_key:
+            encoded = base64.b64encode(prepared.asset("png")).decode("ascii")
+            metadata = {"prepared": prepared.to_dict(), "data": data.to_dict() if data else None}
+            self.prepared_figure_pane.object = (
+                f'<img src="data:image/png;base64,{encoded}" alt="준비된 A 출판 그림" '
+                'style="width:100%;height:auto;">'
+                '<details><summary>그림·수치 데이터 binding</summary><pre class="sers-evidence">'
+                + escape(json.dumps(metadata, ensure_ascii=False, indent=2)) + "</pre></details>"
+            )
+            self._prepared_key = prepared.prepared_sha256
+        reason = (
+            "현재 A 결과·근거를 먼저 검토·승인하세요." if result_review is None else
+            "그림 종류·영역·record·성분·물리 크기를 정하고 준비하세요." if not current else
+            "그림과 정확한 CSV를 확인한 뒤 새 저장 폴더를 최종 승인하세요."
+            if workflow.a_figure_review is None else
+            "승인된 바이트만 저장합니다. 재피팅·재렌더링·덮어쓰기는 없습니다."
+        )
+        self.reviewed_reason.object = f'<p class="sers-muted-note">{escape(reason)}</p>'
 
     # -- gates ---------------------------------------------------------
 
@@ -108,16 +401,24 @@ class ResultSection:
             paths.append(str(workflow.last_export))
         if workflow.publication_package is not None:
             paths.append(str(workflow.publication_package.output_dir))
+        if workflow.a_reviewed_export:
+            paths.append(str(workflow.a_reviewed_export))
         self.export_paths.object = (
-            "".join(f'<p class="sers-evidence">{path}</p>' for path in paths)
+            "".join(f'<p class="sers-evidence">{escape(path)}</p>' for path in paths)
             if paths else ""
         )
+        self._render_reviewed()
 
     def _refresh_registry(self) -> None:
         from sers_core.gallery_rendering import AnalysisGalleryRegistry
 
         workflow = self.state.workflow
         result = workflow.result
+        key = (id(result), id(workflow.publication_package))
+        if key == self._registry_key:
+            self.render_preview()
+            return
+        self._registry_key = key
         if result is not None and result.plan is not None and result.draft is None:
             package = workflow.publication_package
             self._registry = AnalysisGalleryRegistry(
@@ -202,6 +503,13 @@ class ResultSection:
                 self.figure_select.value, self.spot_select.value,
                 self.voltage_select.value,
             )
+            key = (
+                id(registry), self.region_select.value, self.category_select.value,
+                self.figure_select.value, self.spot_select.value, self.voltage_select.value,
+            )
+            if key == self._preview_key:
+                self.preview.object = self._preview_html
+                return
             png, caption = gallery_preview(registry, selection)
         except (ValueError, RuntimeError) as error:
             self.preview.object = f'<div class="sers-error" role="alert">{error}</div>'
@@ -212,6 +520,8 @@ class ResultSection:
             'alt="선택한 분석 결과 그림" style="width:100%;height:auto;">'
             f'<p class="sers-muted-note">{caption}</p>'
         )
+        self._preview_key = key
+        self._preview_html = self.preview.object
 
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
@@ -233,12 +543,27 @@ class ResultSection:
             pn.Row(self.figure_select, self.spot_select, self.voltage_select,
                    stylesheets=css),
             self.preview,
+            pn.pane.HTML('<h3 class="sers-heading">A · 결과·근거 검토</h3>', stylesheets=css),
+            pn.Row(self.prepare_result_review_button, self.approve_result_review_button,
+                   self.reference_download, stylesheets=css),
+            self.result_review_evidence,
+            pn.pane.HTML('<h3 class="sers-heading">A · 그림과 수치 데이터 준비</h3>',
+                         stylesheets=css),
+            pn.Row(self.figure_type_select, self.figure_region_select, stylesheets=css),
+            self.figure_record_select, self.figure_records_select,
+            self.figure_components_select,
+            pn.Row(self.figure_width_input, self.figure_height_input, stylesheets=css),
+            self.figure_svg_checkbox, self.prepare_figure_button,
+            self.prepared_figure_pane, self.data_download,
             self.export_path,
+            self.approve_figure_button, self.reviewed_export_button, self.reviewed_reason,
+            pn.Accordion(("선택 · 별도 전체 보고서 / 민감도 분석", pn.Column(
             pn.pane.HTML(
                 '<p class="sers-muted-note">각 내보내기에는 새 폴더 이름을 '
-                '지정하세요. 출판 패키지는 민감도 재피팅을 포함하여 시간이 더 '
-                '걸릴 수 있습니다.</p>', stylesheets=css),
+                '지정하세요. 아래 기존 출판 패키지는 별도 민감도 재피팅을 포함합니다. '
+                '위의 승인된 그림·CSV 저장과 다른 작업입니다.</p>', stylesheets=css),
             pn.Row(self.export_button, self.publication_button, stylesheets=css),
+            )), sizing_mode="stretch_width", stylesheets=css),
             self.export_paths,
             sizing_mode="stretch_width",
             stylesheets=css,

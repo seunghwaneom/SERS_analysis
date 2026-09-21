@@ -3,25 +3,36 @@ from __future__ import annotations
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from datetime import datetime
+import hashlib
 import inspect
 
 import numpy as np
 import pytest
 from scipy.signal import find_peaks, peak_prominences, peak_widths
 
-from sers_core.candidate_discovery import discover_peak_candidates
+from sers_core.candidate_discovery import (
+    discover_peak_candidates,
+    record_content_digests,
+)
 from sers_core.config import built_in_acquisition_profile, validate_acquisition_profile
 from sers_core.preprocess import ProjectBaselineProvider, first_difference_mad_sigma
 from sers_core.types import (
     BaselineChallengeSpec,
     BaselineResult,
     BaselineSpec,
+    ProducerAdmissionBinding,
+    SPECTRAL_RECORD_CONTENT_SCHEMA,
     SpectralRecord,
+    canonical_sha256,
     freeze_json_mapping,
+    native_record_content_sha256,
+    verify_record_admission_binding,
 )
 
 
-def _record(name: str, x: np.ndarray, y: np.ndarray, *, ceiling: float | None = None) -> SpectralRecord:
+def _record(
+    name: str, x: np.ndarray, y: np.ndarray, *, ceiling: float | None = None
+) -> SpectralRecord:
     metadata: dict[str, float] = {}
     if ceiling is not None:
         metadata["instrument_ceiling"] = ceiling
@@ -36,6 +47,106 @@ def _record(name: str, x: np.ndarray, y: np.ndarray, *, ceiling: float | None = 
         intensities=np.asarray(y, dtype=float),
         metadata=metadata,
     )
+
+
+def test_record_content_digest_keeps_the_existing_native_projection() -> None:
+    x = np.asarray([2200.0, 2201.0], dtype=float)
+    y = np.asarray([10.0, 11.5], dtype=float)
+    record = _record("digest", x, y, ceiling=4095.0)
+    record.metadata.update(
+        {
+            "is_voltage_applied": True,
+            "metal_group_path": "Au",
+            "sam_compound": "4-MBA",
+            "voltage_label": "0.00V",
+        }
+    )
+    expected = canonical_sha256(
+        {
+            "schema": "spectral-record-content/v1",
+            "record_id": record.filepath,
+            "datetime": record.datetime.isoformat() if record.datetime else None,
+            "voltage": float(record.voltage),
+            "suffix": int(record.suffix),
+            "spot_folder": record.spot_folder,
+            "spot_letter": record.spot_letter,
+            "metadata": {
+                "instrument_ceiling": 4095.0,
+                "is_voltage_applied": True,
+                "metal_group_path": "Au",
+                "sam_compound": "4-MBA",
+                "voltage_label": "0.00V",
+            },
+            "x_float64_le_hex": x.astype("<f8", copy=False).tobytes().hex(),
+            "y_float64_le_hex": y.astype("<f8", copy=False).tobytes().hex(),
+        }
+    )
+
+    digest = record_content_digests([record])
+    assert digest[0].record_id == record.filepath
+    assert digest[0].sha256 == expected
+    assert digest[0].sha256 == native_record_content_sha256(record)
+
+
+def test_admission_binding_is_strict_and_verification_is_source_free() -> None:
+    record = _record(
+        "bound",
+        np.asarray([2200.0, 2201.0]),
+        np.asarray([10.0, 11.0]),
+    )
+    raw = b"2200 10\n2201 11\n"
+    record.admission_binding = ProducerAdmissionBinding(
+        record_id=record.filepath,
+        raw_bytes_sha256=hashlib.sha256(raw).hexdigest(),
+        raw_byte_length=len(raw),
+        native_content_schema=SPECTRAL_RECORD_CONTENT_SCHEMA,
+        native_content_sha256=native_record_content_sha256(record),
+    )
+    verify_record_admission_binding(record)
+
+    original_filepath = record.filepath
+    record.filepath = "/synthetic/changed.asc"
+    with pytest.raises(ValueError, match="filepath"):
+        verify_record_admission_binding(record)
+    record.filepath = original_filepath
+    record.intensities[0] = 12.0
+    with pytest.raises(ValueError, match="native content"):
+        verify_record_admission_binding(record)
+
+    with pytest.raises(ValueError, match="required"):
+        verify_record_admission_binding(
+            _record(
+                "unbound",
+                np.asarray([2200.0, 2201.0]),
+                np.asarray([10.0, 11.0]),
+            )
+        )
+
+    valid_hash = "0" * 64
+    with pytest.raises(ValueError, match="non-blank"):
+        ProducerAdmissionBinding(
+            record_id=" ",
+            raw_bytes_sha256=valid_hash,
+            raw_byte_length=0,
+            native_content_schema=SPECTRAL_RECORD_CONTENT_SCHEMA,
+            native_content_sha256=valid_hash,
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        ProducerAdmissionBinding(
+            record_id="record",
+            raw_bytes_sha256=valid_hash,
+            raw_byte_length=True,
+            native_content_schema=SPECTRAL_RECORD_CONTENT_SCHEMA,
+            native_content_sha256=valid_hash,
+        )
+    with pytest.raises(ValueError, match="unknown"):
+        ProducerAdmissionBinding(
+            record_id="record",
+            raw_bytes_sha256=valid_hash,
+            raw_byte_length=0,
+            native_content_schema="spectral-record-content/v0",
+            native_content_sha256=valid_hash,
+        )
 
 
 def _endpoint_profile(**discovery_overrides: object):

@@ -16,6 +16,7 @@ import sers_core.reporting as reporting
 from sers_core.assessment_reporting import _redact_paths
 
 from sers_core.config import (
+    AnalysisConfig,
     acquisition_profile_sha256,
     analysis_plan_content_sha256,
     build_analysis_plan_draft,
@@ -23,15 +24,29 @@ from sers_core.config import (
     resolve_analysis_plan,
     validate_acquisition_profile,
 )
+from sers_core.pipeline import _staged_preprocessing_provenance
 from sers_core.reporting import (
+    AReference,
+    AReferenceBundle,
     REPORT_MANIFEST_SCHEMA_VERSION,
+    SERS_A_EVIDENCE_PROJECTION_SCHEMA,
+    SERS_A_RESULT_PROJECTION_SCHEMA,
+    a_reference_sha256,
     LegacyReportManifestView,
     ReportPublicationError,
     all_data_summary_to_png,
+    build_a_evidence_reference,
+    build_a_references,
+    build_a_result_reference,
     load_report_manifest,
+    validate_a_evidence_reference,
+    validate_a_result_reference,
     write_report_manifest,
 )
 from sers_core.types import (
+    AdmissionLedgerExclusion,
+    AdmissionLedgerRecord,
+    AdmissionLedgerSnapshot,
     AggregateSlopeResult,
     AnalysisResult,
     BaselineChallengeSpec,
@@ -48,6 +63,7 @@ from sers_core.types import (
     PeakCandidate,
     PeakObservation,
     PeakComponentFit,
+    ProducerAdmissionBinding,
     RegionAnalysisResult,
     ResidualDiagnostics,
     SelectedRegion,
@@ -58,7 +74,9 @@ from sers_core.types import (
     VoltageMatrixQCCell,
     VoltageMatrixRow,
     VoltageSetMatrix,
+    canonical_json_bytes as frozen_json_bytes,
     freeze_json_mapping,
+    native_record_content_sha256,
 )
 
 
@@ -337,7 +355,487 @@ def _global_reporting_result(source_path: str, *, interval_available: bool = Tru
     return replace(result, plan=plan, region_results=(region_result,))
 
 
+def _a_reference_result(source_path: str) -> AnalysisResult:
+    result = _staged_reporting_result(source_path)
+    record = result.raw_records[0]
+    raw = b"header\r\n2210 1\r\n2250 2\r\n"
+    binding = ProducerAdmissionBinding(
+        record_id=record.filepath,
+        raw_bytes_sha256=hashlib.sha256(raw).hexdigest(),
+        raw_byte_length=len(raw),
+        native_content_schema="spectral-record-content/v1",
+        native_content_sha256=native_record_content_sha256(record),
+    )
+    record.admission_binding = binding
+    profile = result.plan.acquisition_profile
+    preprocessing = _staged_preprocessing_provenance(AnalysisConfig(
+        base_dir=str(Path(source_path).parent),
+        acquisition_profile=profile,
+        acquisition_profile_sha256=acquisition_profile_sha256(profile),
+        profile_source_kind="built_in",
+        profile_base_id="nir-cn-v1",
+        spectrum_normalization="minmax",
+        assessment_fit_attempts=2,
+        assessment_fit_maxfev=100,
+        fit_attempts=2,
+        fit_maxfev=100,
+        verbose=False,
+    ))
+    plan = replace(
+        result.plan,
+        candidates=replace(result.plan.candidates, record_ids=(record.filepath,)),
+        preprocessing_provenance=freeze_json_mapping(preprocessing),
+    )
+    plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
+    context = freeze_json_mapping({
+        "schema": "sers-a-producer-context/v1",
+        "producer_policy_version": "sers-a-producer-policy/v1",
+        "native_content_schema": "spectral-record-content/v1",
+        "source_record_ids": [record.filepath],
+        "source_bindings": [{
+            "record_id": binding.record_id,
+            "raw_bytes_sha256": binding.raw_bytes_sha256,
+            "raw_byte_length": binding.raw_byte_length,
+            "native_content_schema": binding.native_content_schema,
+            "native_content_sha256": binding.native_content_sha256,
+        }],
+        "profile_sha256": acquisition_profile_sha256(profile),
+        "profile_source_kind": "built_in",
+        "profile_base_id": "nir-cn-v1",
+    })
+    input_admission = AdmissionLedgerSnapshot(
+        schema_version="sers-a-admission-ledger/v1",
+        discovered_record_ids=(record.filepath,),
+        admitted=(AdmissionLedgerRecord(record.filepath, binding),),
+        excluded=(),
+        selected_record_ids=(record.filepath,),
+    )
+    return replace(
+        result,
+        plan=plan,
+        records=(record,),
+        raw_records=(record,),
+        producer_context=context,
+        input_admission=input_admission,
+        diagnostics={"record_count": 1, "region_count": 1, "fit_count": 1, "success_count": 1},
+    )
+
+
 class StagedReportingV2Tests(unittest.TestCase):
+    def test_reference_hash_preserves_json_object_and_array_types(self) -> None:
+        mapping = {"nested": {"first": 1, "second": 2}}
+        pairs = {"nested": [["first", 1], ["second", 2]]}
+        object_hash = a_reference_sha256(SERS_A_RESULT_PROJECTION_SCHEMA, mapping)
+        self.assertNotEqual(
+            object_hash,
+            a_reference_sha256(SERS_A_RESULT_PROJECTION_SCHEMA, pairs),
+        )
+        self.assertEqual(
+            object_hash,
+            a_reference_sha256(SERS_A_RESULT_PROJECTION_SCHEMA, freeze_json_mapping(mapping)),
+        )
+        expected = {
+            "domain": "sers-reviewed-result/a/v1",
+            "projection": mapping,
+        }
+        self.assertEqual(
+            object_hash,
+            hashlib.sha256(json.dumps(
+                expected, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, allow_nan=False,
+            ).encode("utf-8")).hexdigest(),
+        )
+
+    def test_a_reference_projection_is_closed_and_domain_separated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            bundle = build_a_references(result)
+
+            self.assertEqual(
+                bundle.result_ref.schema_version,
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+            )
+            self.assertEqual(
+                bundle.evidence_ref.schema_version,
+                SERS_A_EVIDENCE_PROJECTION_SCHEMA,
+            )
+            self.assertNotEqual(
+                bundle.result_ref.sha256,
+                bundle.evidence_ref.sha256,
+            )
+            reordered_projection = dict(
+                reversed(tuple(bundle.result_ref.to_dict()["projection"].items()))
+            )
+            reordered = AReference(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                bundle.result_ref.sha256,
+                reordered_projection,
+            )
+            self.assertEqual(reordered.sha256, bundle.result_ref.sha256)
+            result_projection = bundle.result_ref.to_dict()["projection"]
+            evidence_projection = bundle.evidence_ref.to_dict()["projection"]
+            self.assertNotIn("content_sha256", result_projection)
+            self.assertNotIn("decided_by", result_projection)
+            self.assertIn("content_sha256", evidence_projection["plan"])
+            self.assertIn("final_decisions", evidence_projection["plan"])
+            self.assertIs(
+                validate_a_result_reference(bundle.result_ref),
+                bundle.result_ref,
+            )
+            self.assertIs(
+                validate_a_evidence_reference(bundle.evidence_ref),
+                bundle.evidence_ref,
+            )
+
+            swapped = copy.deepcopy(bundle.result_ref.to_dict())
+            swapped["projection"]["working_records"].append(
+                copy.deepcopy(swapped["projection"]["working_records"][0])
+            )
+            swapped["sha256"] = a_reference_sha256(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                swapped["projection"],
+            )
+            with self.assertRaises(ValueError):
+                validate_a_result_reference(swapped)
+
+            unknown = copy.deepcopy(bundle.result_ref.to_dict())
+            unknown["projection"]["unexpected"] = True
+            unknown["sha256"] = a_reference_sha256(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                unknown["projection"],
+            )
+            with self.assertRaisesRegex(ValueError, "unknown field"):
+                validate_a_result_reference(unknown)
+
+    def test_frozen_pair_arrays_remain_arrays_and_source_datetime_keeps_isoformat(self) -> None:
+        frozen = freeze_json_mapping({
+            "ordered_pairs": [("first", 1), ("second", 2)],
+        })
+        plain = reporting._a_plain(frozen, "frozen")
+        self.assertEqual(
+            plain,
+            {"ordered_pairs": [["first", 1], ["second", 2]]},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            reference = build_a_result_reference(result)
+            serialized_datetime = reference.to_dict()["projection"]["source_records"][0]["datetime"]
+            self.assertEqual(serialized_datetime, "2026-08-28T00:00:00+00:00")
+
+    def test_a_reference_rejects_unbound_native_mutation_and_ambiguous_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "source.asc"
+            result = _a_reference_result(str(source))
+            with self.assertRaisesRegex(ValueError, "admission binding"):
+                result.raw_records[0].admission_binding = None
+                build_a_result_reference(result)
+
+            result = _a_reference_result(str(source))
+            result.raw_records[0].metadata["sam_compound"] = "changed"
+            with self.assertRaisesRegex(ValueError, "native content"):
+                build_a_result_reference(result)
+
+            result = _a_reference_result(str(source))
+            result.plan = replace(
+                result.plan,
+                preprocessing_provenance=freeze_json_mapping({
+                    **dict(result.plan.preprocessing_provenance),
+                    "unsupported_variant": {"value": 1},
+                }),
+            )
+            with self.assertRaisesRegex(ValueError, "unsupported source variant"):
+                build_a_result_reference(result)
+
+            result = _a_reference_result(str(source))
+            result.raw_records[0].filepath = str(source.with_name("changed.asc"))
+            with self.assertRaisesRegex(ValueError, "source record order"):
+                build_a_result_reference(result)
+
+            result = _a_reference_result(str(source))
+            context = dict(result.producer_context)
+            context["producer_policy_version"] = "untrusted-build-hash"
+            result.producer_context = freeze_json_mapping(context)
+            with self.assertRaisesRegex(ValueError, "producer_policy_version"):
+                build_a_result_reference(result)
+
+            result = _a_reference_result(str(source))
+            reference = build_a_result_reference(result)
+            malformed = reference.to_dict()
+            malformed["projection"]["regions"][0]["fits"][0]["success"] = 1
+            malformed["sha256"] = a_reference_sha256(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                malformed["projection"],
+            )
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                validate_a_result_reference(malformed)
+
+            malformed = reference.to_dict()
+            malformed["projection"]["regions"][0]["fits"][0]["components"] = [1]
+            malformed["sha256"] = a_reference_sha256(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                malformed["projection"],
+            )
+            with self.assertRaises(ValueError):
+                validate_a_result_reference(malformed)
+
+            mismatched_binding = reference.to_dict()
+            mismatched_binding["projection"]["source_records"][0]["admission_binding"][
+                "raw_bytes_sha256"
+            ] = "f" * 64
+            mismatched_binding["sha256"] = a_reference_sha256(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                mismatched_binding["projection"],
+            )
+            with self.assertRaisesRegex(ValueError, "source binding"):
+                validate_a_result_reference(mismatched_binding)
+
+            mismatched_selected = reference.to_dict()
+            mismatched_selected["projection"]["selected_record_ids"] = ["other-source.asc"]
+            mismatched_selected["sha256"] = a_reference_sha256(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                mismatched_selected["projection"],
+            )
+            with self.assertRaisesRegex(ValueError, "selected IDs"):
+                validate_a_result_reference(mismatched_selected)
+
+            forged_native = reference.to_dict()
+            forged_native["projection"]["source_records"][0]["wavenumbers"]["values"][0] += 0.25
+            forged_native["sha256"] = a_reference_sha256(
+                SERS_A_RESULT_PROJECTION_SCHEMA,
+                forged_native["projection"],
+            )
+            with self.assertRaisesRegex(ValueError, "native content digest"):
+                validate_a_result_reference(forged_native)
+            with self.assertRaisesRegex(ValueError, "native content digest"):
+                AReference(
+                    SERS_A_RESULT_PROJECTION_SCHEMA,
+                    forged_native["sha256"],
+                    freeze_json_mapping(forged_native["projection"]),
+                )
+
+            malformed = reference.to_dict()
+            malformed["projection"]["regions"][0]["fits"][0]["metrics"]["rmse"]["value"] = float("nan")
+            with self.assertRaises(ValueError):
+                AReference(
+                    SERS_A_RESULT_PROJECTION_SCHEMA,
+                    a_reference_sha256(
+                        SERS_A_RESULT_PROJECTION_SCHEMA,
+                        malformed["projection"],
+                    ),
+                    freeze_json_mapping(malformed["projection"]),
+                )
+
+    def test_a_reference_requires_complete_intake_ledger_and_preserves_exclusion_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            result.input_admission = None
+            with self.assertRaisesRegex(ValueError, "admission ledger"):
+                build_a_result_reference(result)
+
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            extra_id = str(Path(tmpdir) / "not-selected.asc")
+            excluded_id = str(Path(tmpdir) / "excluded.asc")
+            extra_binding = ProducerAdmissionBinding(
+                record_id=extra_id,
+                raw_bytes_sha256="1" * 64,
+                raw_byte_length=12,
+                native_content_schema="spectral-record-content/v1",
+                native_content_sha256="2" * 64,
+            )
+            result.input_admission = AdmissionLedgerSnapshot(
+                schema_version="sers-a-admission-ledger/v1",
+                discovered_record_ids=(
+                    result.raw_records[0].filepath,
+                    extra_id,
+                    excluded_id,
+                ),
+                admitted=(
+                    AdmissionLedgerRecord(
+                        result.raw_records[0].filepath,
+                        result.raw_records[0].admission_binding,
+                    ),
+                    AdmissionLedgerRecord(extra_id, extra_binding),
+                ),
+                excluded=(
+                    AdmissionLedgerExclusion(excluded_id, "malformed"),
+                ),
+                selected_record_ids=(result.raw_records[0].filepath,),
+            )
+            with patch("sers_core.reporting.Path.read_bytes", side_effect=AssertionError("source read")):
+                first = build_a_references(result)
+            self.assertEqual(
+                first.evidence_ref.to_dict()["projection"]["input_admission"]["excluded"][0]["reason"],
+                "malformed",
+            )
+            missing_ledger = first.evidence_ref.to_dict()
+            missing_ledger["projection"].pop("input_admission")
+            missing_ledger["sha256"] = a_reference_sha256(
+                SERS_A_EVIDENCE_PROJECTION_SCHEMA,
+                missing_ledger["projection"],
+            )
+            with self.assertRaisesRegex(ValueError, "input_admission"):
+                validate_a_evidence_reference(missing_ledger)
+            changed_ledger = replace(
+                result,
+                input_admission=AdmissionLedgerSnapshot(
+                    schema_version="sers-a-admission-ledger/v1",
+                    discovered_record_ids=(
+                        result.raw_records[0].filepath,
+                        extra_id,
+                        excluded_id,
+                    ),
+                    admitted=(
+                        AdmissionLedgerRecord(
+                            result.raw_records[0].filepath,
+                            result.raw_records[0].admission_binding,
+                        ),
+                        AdmissionLedgerRecord(extra_id, extra_binding),
+                    ),
+                    excluded=(
+                        AdmissionLedgerExclusion(excluded_id, "different_reason"),
+                    ),
+                    selected_record_ids=(result.raw_records[0].filepath,),
+                ),
+            )
+            second = build_a_references(changed_ledger)
+            self.assertEqual(first.result_ref.sha256, second.result_ref.sha256)
+            self.assertNotEqual(first.evidence_ref.sha256, second.evidence_ref.sha256)
+
+    def test_audit_only_enrichment_changes_evidence_not_result_and_excludes_render_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            first = build_a_references(result)
+            changed_decision = replace(
+                result.plan.final_decisions[0],
+                decided_at="2026-09-21T12:34:56+09:00",
+            )
+            changed_plan = replace(
+                result.plan,
+                final_decisions=(changed_decision,),
+            )
+            changed_plan = replace(
+                changed_plan,
+                content_sha256=analysis_plan_content_sha256(changed_plan),
+            )
+            second = build_a_references(replace(result, plan=changed_plan))
+            self.assertEqual(first.result_ref.sha256, second.result_ref.sha256)
+            self.assertNotEqual(first.evidence_ref.sha256, second.evidence_ref.sha256)
+            self.assertNotIn("figure", second.result_ref.to_dict()["projection"])
+            self.assertNotIn("path", second.result_ref.to_dict()["projection"])
+            self.assertNotIn("dpi", second.result_ref.to_dict()["projection"])
+            self.assertNotIn("save_time", second.result_ref.to_dict()["projection"])
+            rendered = replace(
+                result,
+                gallery_result={"path": "plot.png", "dpi": 600, "figure": "rendered"},
+            )
+            rendered_refs = build_a_references(rendered)
+            self.assertEqual(first.result_ref.sha256, rendered_refs.result_ref.sha256)
+            self.assertEqual(first.evidence_ref.sha256, rendered_refs.evidence_ref.sha256)
+            scientific = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            scientific.plan = replace(
+                scientific.plan,
+                preprocessing_provenance=freeze_json_mapping({
+                    **json.loads(frozen_json_bytes(scientific.plan.preprocessing_provenance)),
+                    "normalization": "none",
+                }),
+            )
+            scientific.plan = replace(
+                scientific.plan,
+                content_sha256=analysis_plan_content_sha256(scientific.plan),
+            )
+            scientific_refs = build_a_references(scientific)
+            self.assertNotEqual(first.result_ref.sha256, scientific_refs.result_ref.sha256)
+            self.assertNotEqual(first.evidence_ref.sha256, scientific_refs.evidence_ref.sha256)
+
+            audit = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            audit.diagnostics = {
+                **audit.diagnostics,
+                "execution_timing_seconds": {"total": 1.0},
+            }
+            audit_refs = build_a_references(audit)
+            self.assertEqual(first.result_ref.sha256, audit_refs.result_ref.sha256)
+            self.assertNotEqual(first.evidence_ref.sha256, audit_refs.evidence_ref.sha256)
+            invalid_diagnostics = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            invalid_diagnostics.diagnostics = {"record_count": {"nested": "arbitrary"}}
+            with self.assertRaises(ValueError):
+                build_a_evidence_reference(invalid_diagnostics)
+            with self.assertRaises(ValueError):
+                build_a_evidence_reference(
+                    result,
+                    audit={
+                        "schema": "sers-a-audit/v1",
+                        "entries": [{"field": "operator_note", "value": "reviewed"}],
+                    },
+                )
+
+    def test_rehashed_portable_references_reject_plan_links_and_fit_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            bundle = build_a_references(result)
+
+            def rehash(schema: str, payload: dict[str, object]) -> AReference:
+                return AReference(
+                    schema,
+                    a_reference_sha256(schema, payload),
+                    freeze_json_mapping(payload),
+                )
+
+            invalid_plan = copy.deepcopy(bundle.evidence_ref.to_dict()["projection"])
+            invalid_plan["plan"]["final_decisions"][0]["origin"] = "unknown_origin"
+            with self.assertRaises(ValueError):
+                rehash(SERS_A_EVIDENCE_PROJECTION_SCHEMA, invalid_plan)
+
+            stale_hash = copy.deepcopy(bundle.evidence_ref.to_dict()["projection"])
+            stale_hash["plan"]["content_sha256"] = "0" * 64
+            with self.assertRaises(ValueError):
+                rehash(SERS_A_EVIDENCE_PROJECTION_SCHEMA, stale_hash)
+
+            duplicate_preprocessing = copy.deepcopy(
+                bundle.evidence_ref.to_dict()["projection"]
+            )
+            duplicate_preprocessing["preprocessing"]["normalization"] = "none"
+            with self.assertRaisesRegex(ValueError, "preprocessing"):
+                rehash(SERS_A_EVIDENCE_PROJECTION_SCHEMA, duplicate_preprocessing)
+
+            unknown_preprocessing = copy.deepcopy(bundle.result_ref.to_dict()["projection"])
+            unknown_preprocessing["preprocessing"]["schema"] = "unknown-preprocessing/v9"
+            with self.assertRaisesRegex(ValueError, "schema"):
+                rehash(SERS_A_RESULT_PROJECTION_SCHEMA, unknown_preprocessing)
+
+            malformed_fitting = copy.deepcopy(bundle.result_ref.to_dict()["projection"])
+            malformed_fitting["preprocessing"]["fitting"]["random_seed"] = {
+                "unexpected": 1,
+            }
+            with self.assertRaisesRegex(ValueError, "random_seed"):
+                rehash(SERS_A_RESULT_PROJECTION_SCHEMA, malformed_fitting)
+
+            stale_profile_hash = copy.deepcopy(bundle.result_ref.to_dict()["projection"])
+            stale_profile_hash["producer_context"]["profile_sha256"] = "0" * 64
+            stale_profile_hash["preprocessing"]["profile_sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "profile hash"):
+                rehash(SERS_A_RESULT_PROJECTION_SCHEMA, stale_profile_hash)
+
+            wrong_profile_id = copy.deepcopy(bundle.result_ref.to_dict()["projection"])
+            wrong_profile_id["preprocessing"]["profile_id"] = "unrelated-profile"
+            with self.assertRaisesRegex(ValueError, "profile ID"):
+                rehash(SERS_A_RESULT_PROJECTION_SCHEMA, wrong_profile_id)
+
+            changed_result = _a_reference_result(str(Path(tmpdir) / "other.asc"))
+            changed_bundle = build_a_references(changed_result)
+            relinked = copy.deepcopy(changed_bundle.evidence_ref.to_dict()["projection"])
+            relinked["result_ref_sha256"] = bundle.result_ref.sha256
+            relinked_evidence = rehash(SERS_A_EVIDENCE_PROJECTION_SCHEMA, relinked)
+            with self.assertRaisesRegex(ValueError, "producer context"):
+                AReferenceBundle(bundle.result_ref, relinked_evidence)
+
+            invalid_bounds = copy.deepcopy(bundle.result_ref.to_dict()["projection"])
+            invalid_bounds["regions"][0]["fits"][0]["region_bounds_cm1"] = [
+                2211.0,
+                2250.0,
+            ]
+            with self.assertRaisesRegex(ValueError, "fit bounds"):
+                rehash(SERS_A_RESULT_PROJECTION_SCHEMA, invalid_bounds)
+
     def test_historical_fixed_count_report_retains_immutable_plan_and_rejects_tampering(self) -> None:
         from sers_core.scenarios import (
             analysis_plan_from_dict,

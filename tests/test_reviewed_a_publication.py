@@ -1,0 +1,237 @@
+from importlib import import_module
+from importlib.util import find_spec
+from hashlib import sha256
+from io import BytesIO
+import json
+from math import exp, sqrt
+import struct
+
+import numpy as np
+import pytest
+from pypdf import PdfReader
+from scipy.integrate import quad
+
+from sers_core.models import pseudo_voigt
+from sers_core.publication_export import FixedPageSpec
+from sers_core.reporting import build_a_references
+from sers_core.explorer_redesign import build_staged_decision_cards
+from sers_core.session_workflow import SessionWorkflow
+from tests.test_reporting import _a_reference_result
+
+
+def resolved_a_workflow(tmp_path):
+    source = tmp_path / "Spot A"
+    source.mkdir()
+    x = np.linspace(2160, 2320, 321)
+    rng = np.random.default_rng(47)
+    for voltage in (-0.4, -0.2, 0.0, 0.2):
+        intensity = 80 + 0.025 * (x - 2240)
+        intensity += pseudo_voigt(x, 160, 2240 + 2 * voltage, 4.0, 0.45)
+        intensity += rng.normal(0, 0.08, x.size)
+        np.savetxt(source / f"sample_{voltage:+.1f}V.asc", np.c_[x, intensity])
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200, 2280, "endpoint")
+    workflow.discover()
+    candidate = min(
+        workflow.draft.candidates.candidates,
+        key=lambda item: abs(item.center_cm1 - 2240),
+    )
+    workflow.select_candidates((candidate.candidate_id,))
+    workflow.assess()
+    card, = build_staged_decision_cards(workflow.draft)
+    workflow.decide(card.region_id, card.recommendation or card.eligible_choices[0])
+    workflow.run_final()
+    return workflow
+
+
+def test_real_a_result_preserves_candidate_window_without_audit_ids_in_science(tmp_path):
+    workflow = resolved_a_workflow(tmp_path)
+    try:
+        references = build_a_references(workflow.result)
+        science = references.result_ref.to_dict()["projection"]["preprocessing"]
+        evidence = references.evidence_ref.to_dict()["projection"]["preprocessing"]
+        assert science["candidate_window"] == {
+            "policy": "filter_full_domain_candidate_centers",
+            "range_cm1": [2200.0, 2280.0],
+            "source_discovery_range_cm1": [2160.0, 2320.0],
+        }
+        assert evidence["candidate_window"]["included_candidate_ids"]
+        assert "excluded_candidate_ids" in evidence["candidate_window"]
+        assert evidence["explorer_stage"] == "formal_assessment"
+        assert evidence["provisional"] is False
+        assert evidence["record_ids"] == [str(tmp_path / "Spot A")]
+        assert not {"explorer_stage", "provisional", "record_ids"} & science.keys()
+        assert evidence["optimization_audit"]["regions"]
+        assert "optimization_audit" not in science
+        assert references.evidence_ref.to_dict()["projection"]["diagnostics"]["final_optimization_audit"]["regions"]
+    finally:
+        workflow.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"unexpected": True},
+    {"range_cm1": [2280.0, 2200.0]},
+    {"source_discovery_range_cm1": [2210.0, 2280.0]},
+    {"included_candidate_ids": ["same"], "excluded_candidate_ids": ["same"]},
+])
+def test_candidate_window_rejects_unknown_or_inconsistent_evidence(tmp_path, change):
+    from sers_core.reporting import _a_preprocessing_payload
+
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    preprocessing = dict(result.plan.preprocessing_provenance)
+    preprocessing["candidate_window"] = {
+        "policy": "filter_full_domain_candidate_centers",
+        "range_cm1": [2200.0, 2280.0],
+        "source_discovery_range_cm1": [2160.0, 2320.0],
+        "included_candidate_ids": ["candidate-1"],
+        "excluded_candidate_ids": [],
+        **change,
+    }
+    with pytest.raises(ValueError):
+        _a_preprocessing_payload(preprocessing)
+
+
+def _api():
+    assert find_spec("sers_core.reviewed_a_publication") is not None, (
+        "Reviewed A frozen figure preparation is not implemented."
+    )
+    return import_module("sers_core.reviewed_a_publication")
+
+
+def _selection(api, result, family):
+    return api.AFigureSelection(
+        figure_id=family, region_id="region-a", model_id="pseudo_voigt/2",
+        record_ids=(result.raw_records[0].filepath,), component_indices=(0, 1),
+    )
+
+
+def _receipt(prepared, data, destination):
+    return {
+        "schema_version": "sers-reviewed-figure-approval/v1", "domain": "A",
+        "result_sha256": prepared.result_ref.sha256,
+        "evidence_sha256": prepared.evidence_ref.sha256,
+        "result_review_sha256": "a" * 64,
+        "prepared_sha256": prepared.prepared_sha256,
+        "data_sha256": data.csv_sha256,
+        "destination": str(destination.resolve()),
+        "reviewer": "synthetic-reviewer", "reviewed_at": None,
+    }
+
+
+def test_resolved_a_preparation_preserves_native_and_potential_quantities(tmp_path):
+    api = _api()
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    references = build_a_references(result)
+    fit = result.region_results[0].fits[0]
+    prepared = {}
+    for family in ("native_fit_residual", "potential_position_intensity", "area_fwhm"):
+        prepared[family] = api.prepare_a_figure(
+            result, references, _selection(api, result, family), FixedPageSpec(180, 180),
+        )
+    native = prepared["native_fit_residual"]
+    assert [row.y for row in native.rows if row.series == "observed"] == list(fit.y_roi)
+    assert [row.y for row in native.rows if row.series == "model"] == list(fit.fitted_y)
+    position = prepared["potential_position_intensity"]
+    assert [row.y for row in position.rows if row.series == "center_cm1"] == [2228.0, 2240.0]
+    assert [row.y for row in position.rows if row.series == "height"] == [100.0, 70.0]
+    shape = prepared["area_fwhm"]
+    expected_areas = [
+        quad(lambda x: float(pseudo_voigt(x, height, center, sigma, eta)), 2210, 2250)[0]
+        for height, center, sigma, eta in ((100, 2228, 2, 0.3), (70, 2240, 2.5, 0.5))
+    ]
+    assert [row.y for row in shape.rows if row.series == "area"] == pytest.approx(expected_areas, rel=1e-9)
+    expected_widths = []
+    for sigma, eta in ((2.0, 0.3), (2.5, 0.5)):
+        low, high = 0.0, 10.0
+        for _ in range(60):
+            middle = (low + high) / 2
+            if (1 - eta) * exp(-middle / 2) + eta / (1 + middle) > 0.5:
+                low = middle
+            else:
+                high = middle
+        expected_widths.append(2 * sigma * sqrt((low + high) / 2))
+    assert [row.y for row in shape.rows if row.series == "fwhm_cm1"] == pytest.approx(expected_widths, abs=1e-9)
+    assert all(row.standard_error is None for row in shape.rows)
+    assert all(row.uncertainty_status == "unavailable" for row in shape.rows)
+
+
+def test_a_geometry_reuses_prepared_rows_without_quantity_recomputation(tmp_path, monkeypatch):
+    api = _api()
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    references = build_a_references(result)
+    selection = _selection(api, result, "area_fwhm")
+    first = api.prepare_a_figure(result, references, selection, FixedPageSpec(180, 180))
+    monkeypatch.setattr(
+        api, "publication_quantities",
+        lambda *_args: pytest.fail("Geometry change must reuse the frozen numeric rows"),
+    )
+    second = api.prepare_a_figure(
+        result, references, selection, FixedPageSpec(180, 200), previous=first,
+    )
+    assert second.rows is first.rows
+    assert api.prepare_a_figure_data(first).csv_bytes == api.prepare_a_figure_data(second).csv_bytes
+    assert second.asset("png") != first.asset("png")
+
+
+@pytest.mark.parametrize("family", [
+    "native_fit_residual", "potential_position_intensity", "area_fwhm",
+])
+def test_a_single_column_pages_retain_readable_layout(tmp_path, family):
+    api = _api()
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    prepared = api.prepare_a_figure(
+        result, build_a_references(result), _selection(api, result, family),
+        FixedPageSpec(85, 100),
+    )
+    assert struct.unpack(">II", prepared.asset("png")[16:24]) == (2008, 2362)
+    assert len(PdfReader(BytesIO(prepared.asset("pdf"))).pages) == 1
+
+
+def test_a_reviewed_package_saves_exact_bytes_and_refuses_stale_or_colliding_output(
+    tmp_path, monkeypatch,
+):
+    api = _api()
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    prepared = api.prepare_a_figure(
+        result, build_a_references(result), _selection(api, result, "native_fit_residual"),
+        FixedPageSpec(180, 180),
+    )
+    data = api.prepare_a_figure_data(prepared)
+    destination = tmp_path / "reviewed"
+    receipt = _receipt(prepared, data, destination)
+    monkeypatch.setattr(api, "_render_figure", lambda *_args: pytest.fail("Save must not render"))
+    manifest_path = api.save_reviewed_a_package(prepared, data, receipt, destination)
+    manifest = json.loads(manifest_path.read_bytes())
+    assert manifest["receipt"] == receipt
+    assert manifest["references"]["result"] == prepared.result_ref.to_dict()
+    assert manifest["references"]["evidence"] == prepared.evidence_ref.to_dict()
+    for asset in manifest["assets"]:
+        content = (destination / asset["path"]).read_bytes()
+        assert sha256(content).hexdigest() == asset["sha256"]
+        assert len(content) == asset["byte_length"]
+    assert (destination / "figure.pdf").read_bytes() == prepared.asset("pdf")
+    assert (destination / "figure.png").read_bytes() == prepared.asset("png")
+    assert (destination / "plotted-data.csv").read_bytes() == data.csv_bytes
+    page = PdfReader(BytesIO(prepared.asset("pdf"))).pages[0]
+    assert float(page.mediabox.width) == pytest.approx(180 / 25.4 * 72, abs=0.01)
+    png = prepared.asset("png")
+    phys = png.find(b"pHYs")
+    assert struct.unpack(">IIB", png[phys + 4:phys + 13]) == (23623, 23623, 1)
+    with pytest.raises(FileExistsError):
+        api.save_reviewed_a_package(prepared, data, receipt, destination)
+    bad = {**_receipt(prepared, data, tmp_path / "bad"), "data_sha256": "0" * 64}
+    with pytest.raises(ValueError):
+        api.save_reviewed_a_package(prepared, data, bad, tmp_path / "bad")
+    collision = tmp_path / "collision"
+
+    def collide():
+        collision.mkdir()
+        (collision / "prior").write_bytes(b"prior")
+
+    with pytest.raises(FileExistsError):
+        api.save_reviewed_a_package(
+            prepared, data, _receipt(prepared, data, collision), collision,
+            before_commit=collide,
+        )
+    assert (collision / "prior").read_bytes() == b"prior"
+    assert not [path for path in tmp_path.iterdir() if path.name.startswith(".reviewed-a")]

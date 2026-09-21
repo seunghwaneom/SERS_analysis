@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .io import load_spectral_data, load_spectral_record, read_asc_text
+from .io import load_spectral_data, load_spectral_record, load_spectral_record_source
 from concurrent.futures import CancelledError
 from .types import SpectralRecord, canonical_sha256
 
@@ -215,12 +215,15 @@ def _snapshot(record: SpectralRecord, cancel_check: Any) -> dict[str, Any]:
             raise ValueError(
                 "source symlink must be resolved explicitly before admission"
             )
-        before = sha256(path.read_bytes()).hexdigest()
-        original = load_spectral_record(str(path))
-        content, _ = read_asc_text(str(path))
-        raw_hash = sha256(path.read_bytes()).hexdigest()
-        if before != raw_hash:
+        original, content = load_spectral_record_source(str(path))
+        binding = original.admission_binding
+        if binding is None:
+            raise ValueError("raw source producer admission binding is required")
+        raw_hash = binding.raw_bytes_sha256
+        if sha256(path.read_bytes()).hexdigest() != raw_hash:
             raise ValueError("raw file changed during admission")
+        if record.admission_binding is not None and record.admission_binding != binding:
+            raise ValueError("stale producer admission binding; reload the raw source")
         if (
             original.metadata.get("voltage_kind") == "ocv"
             and meta.get("voltage_kind") == "applied"
