@@ -69,6 +69,22 @@ def browse_root() -> str:
     return str(root if root.is_dir() else Path(__file__).resolve().parents[2])
 
 
+def browse_roots() -> list[str]:
+    """Roots the picker may be bound to: the default one, then SERS_BROWSE_ROOTS.
+
+    The picker never opens the whole disk; extra roots are listed explicitly
+    in SERS_BROWSE_ROOTS (os.pathsep-separated) and must be existing folders.
+    """
+    candidates = [browse_root(), str(Path(__file__).resolve().parents[2])]
+    candidates += [p for p in os.environ.get("SERS_BROWSE_ROOTS", "").split(os.pathsep) if p]
+    roots: list[str] = []
+    for candidate in candidates:
+        path = os.path.abspath(os.path.expanduser(candidate))
+        if os.path.isdir(path) and path not in roots:
+            roots.append(path)
+    return roots
+
+
 def _frame(rows: list[dict[str, Any]], columns: list[str]) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns) if rows else pd.DataFrame(columns=columns)
 
@@ -86,6 +102,15 @@ class SourceSection:
             label="서버 로컬 ASC 파일/폴더 선택 (하나만 · 업로드 아님)",
             sizing_mode="stretch_width", stylesheets=css,
         )
+        roots = browse_roots()
+        self.browse_root_select = pn.widgets.Select(
+            label="탐색 허용 루트", options=roots, value=self.browser.root_directory
+            if self.browser.root_directory in roots else roots[0], stylesheets=css)
+        self.browse_root_select.param.watch(self._on_browse_root, "value")
+        self.browse_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        # FileSelector silently reverts a path outside its root; say why instead.
+        self.browser._directory.param.watch(self._on_browse_path, "value")
+        self._render_browse_notice()
         self.form = SubmitForm(
             {
                 "source_mode": pn.widgets.RadioButtonGroup(
@@ -640,6 +665,38 @@ class SourceSection:
             'alt="원 스펙트럼과 후보 피크·선택 영역" style="width:100%;height:auto;">'
         )
 
+    # -- server-local browser roots -------------------------------------
+
+    def _on_browse_root(self, event: Any) -> None:
+        self.browser.root_directory = event.new
+        self.browser.directory = event.new
+        self._render_browse_notice()
+
+    def _on_browse_path(self, event: Any) -> None:
+        path = os.path.abspath(os.path.expanduser(str(event.new or "")))
+        root = self.browser.root_directory
+        inside = os.path.normcase(path) == os.path.normcase(root) or os.path.normcase(
+            path).startswith(os.path.normcase(os.path.join(root, "")))
+        if not inside:
+            reason = f"허용 루트 밖이라 이동하지 않았습니다: {path}"
+        elif not os.path.isdir(path):
+            reason = f"존재하지 않는 폴더라 이동하지 않았습니다: {path}"
+        else:
+            reason = None
+        self._render_browse_notice(reason)
+
+    def _render_browse_notice(self, reason: str | None = None) -> None:
+        root = self.browser.root_directory
+        text = (
+            f'<p class="sers-muted-note">이 브라우저는 {escape(root)} 아래만 탐색합니다. '
+            "다른 폴더·드라이브는 SERS_BROWSE_ROOTS 환경변수(경로를 "
+            f"{escape(os.pathsep)}로 구분)에 추가한 뒤 위 루트 목록에서 고르거나, "
+            "직접 입력 경로를 쓰세요.</p>"
+        )
+        if reason:
+            text = f'<div class="sers-error" role="alert">{escape(reason)}</div>' + text
+        self.browse_notice.object = text
+
     # -- layout --------------------------------------------------------
 
     def layout(self) -> pn.Column:
@@ -651,8 +708,10 @@ class SourceSection:
                          stylesheets=css),
             widgets["source_mode"],
             widgets["source"],
-            pn.Accordion(("서버 로컬 파일 브라우저", widgets["browse"]),
-                         stylesheets=css, sizing_mode="stretch_width"),
+            pn.Accordion(("서버 로컬 파일 브라우저", pn.Column(
+                self.browse_root_select, self.browse_notice, widgets["browse"],
+                sizing_mode="stretch_width", stylesheets=css,
+            )), stylesheets=css, sizing_mode="stretch_width"),
             pn.Row(widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css),
             widgets["endpoint_leveling"],
             pn.Accordion(("고급 · 선별 계산량 (기본값 유지)", pn.Column(
@@ -677,53 +736,54 @@ class SourceSection:
             self.cohort_evidence,
             self.spot_table,
             self.metal_table,
-            pn.pane.HTML('<h3 class="sers-heading">CPA P0 batch review</h3>',
-                         stylesheets=css),
-            pn.pane.HTML(
-                '<p class="sers-muted-note">CC는 기존 CPA 5-model 엔진으로 원시 '
-                'count와 joint background를 사용합니다. CN은 위 A staged 후보·모델 '
-                '검토에서 2190–2260 cm⁻¹ 영역을 확정한 경우에만 실행됩니다.</p>',
-                stylesheets=css),
-            self.batch_form.widgets["bands"],
-            pn.Row(
-                self.batch_form.widgets["display_low"],
-                self.batch_form.widgets["display_high"],
-                stylesheets=css,
-            ),
-            pn.Row(
-                self.batch_form.widgets["cc_low"],
-                self.batch_form.widgets["cc_high"],
-                stylesheets=css,
-            ),
-            pn.Row(
-                self.batch_form.widgets["cn_low"],
-                self.batch_form.widgets["cn_high"],
-                stylesheets=css,
-            ),
-            self.batch_form.widgets["permit_unconfirmed_analysis"],
-            pn.Row(
-                self.batch_form.widgets["source_approved"],
-                self.batch_form.widgets["candidate_model_approved"],
-                self.batch_form.widgets["review_approved"],
-                self.batch_form.widgets["roles_approved"],
-                stylesheets=css,
-            ),
-            pn.Accordion(("고급 · 기존 CPABandSettings", pn.Column(
-                self.batch_form.widgets["maximum_fwhm_cm1"],
-                self.batch_form.widgets["starts"],
-                self.batch_form.widgets["asymmetric_starts"],
-                self.batch_form.widgets["max_nfev"],
-                self.batch_form.widgets["random_seed"],
-                self.batch_form.widgets["check_sensitivity"],
-                self.batch_form.widgets["center_drift_limit_cm1"],
-                self.batch_form.widgets["max_optimization_rounds"],
-                stylesheets=css,
+            pn.Accordion(("CPA P0 batch review (선택 · 고급 배치 분석)", pn.Column(
+                pn.pane.HTML(
+                    '<p class="sers-muted-note">CC는 기존 CPA 5-model 엔진으로 원시 '
+                    'count와 joint background를 사용합니다. CN은 위 A staged 후보·모델 '
+                    '검토에서 2190–2260 cm⁻¹ 영역을 확정한 경우에만 실행됩니다.</p>',
+                    stylesheets=css),
+                self.batch_form.widgets["bands"],
+                pn.Row(
+                    self.batch_form.widgets["display_low"],
+                    self.batch_form.widgets["display_high"],
+                    stylesheets=css,
+                ),
+                pn.Row(
+                    self.batch_form.widgets["cc_low"],
+                    self.batch_form.widgets["cc_high"],
+                    stylesheets=css,
+                ),
+                pn.Row(
+                    self.batch_form.widgets["cn_low"],
+                    self.batch_form.widgets["cn_high"],
+                    stylesheets=css,
+                ),
+                self.batch_form.widgets["permit_unconfirmed_analysis"],
+                pn.Row(
+                    self.batch_form.widgets["source_approved"],
+                    self.batch_form.widgets["candidate_model_approved"],
+                    self.batch_form.widgets["review_approved"],
+                    self.batch_form.widgets["roles_approved"],
+                    stylesheets=css,
+                ),
+                pn.Accordion(("고급 · 기존 CPABandSettings", pn.Column(
+                    self.batch_form.widgets["maximum_fwhm_cm1"],
+                    self.batch_form.widgets["starts"],
+                    self.batch_form.widgets["asymmetric_starts"],
+                    self.batch_form.widgets["max_nfev"],
+                    self.batch_form.widgets["random_seed"],
+                    self.batch_form.widgets["check_sensitivity"],
+                    self.batch_form.widgets["center_drift_limit_cm1"],
+                    self.batch_form.widgets["max_optimization_rounds"],
+                    stylesheets=css,
+                )), stylesheets=css, sizing_mode="stretch_width"),
+                self.batch_form.submit_button,
+                pn.Row(self.batch_run_button, self.batch_cancel_button, stylesheets=css),
+                self.batch_status,
+                self.batch_export_path,
+                self.batch_export_button,
+                sizing_mode="stretch_width", stylesheets=css,
             )), stylesheets=css, sizing_mode="stretch_width"),
-            self.batch_form.submit_button,
-            pn.Row(self.batch_run_button, self.batch_cancel_button, stylesheets=css),
-            self.batch_status,
-            self.batch_export_path,
-            self.batch_export_button,
             sizing_mode="stretch_width",
             stylesheets=css,
         )

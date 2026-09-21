@@ -143,7 +143,6 @@ def test_the_ledger_lists_excluded_files_with_their_reason(session, tmp_path):
 
 
 def test_browser_mode_uses_the_picked_path_not_the_typed_one(session, tmp_path):
-    section = SourceSection(session)
     values = {
         "source_mode": "browser", "source": str(tmp_path / "typed"),
         "browse": [str(tmp_path / "picked")],
@@ -281,6 +280,76 @@ def test_restoring_the_inputs_or_rebuilding_clears_the_stale_mark(session, tmp_p
     # Endpoint targets are irrelevant to raw mode and must not mark it stale.
     section.low_target.value = 999.0
     assert section.download.disabled is False
+
+
+def test_baseline_mode_uses_the_loaded_draft_and_is_blocked_up_front_without_one(
+        session, tmp_path, monkeypatch):
+    write_spot(tmp_path, "SPOT A1")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    # Loading already creates a draft carrying the submitted baseline method,
+    # so B's baseline mode does not need A's candidate discovery.
+    assert session.workflow.draft is not None
+    section.display_select.value = "baseline"
+    assert section.build_button.disabled is False
+
+    monkeypatch.setattr(SessionWorkflow, "draft", property(lambda _self: None))
+    section.display_select.value = "raw"
+    section.display_select.value = "baseline"
+    assert section.build_button.disabled is True
+    assert "후보 탐색" in section.build_button.description
+    section.display_select.value = "raw"
+    assert section.build_button.disabled is False
+
+
+# -- server-local browser roots --------------------------------------------
+
+
+def test_the_browser_offers_configured_roots_and_explains_refusals(
+        session, tmp_path, monkeypatch):
+    allowed = tmp_path / "측정 자료"
+    allowed.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    monkeypatch.setenv("SERS_BROWSE_ROOTS", str(allowed))
+    section = SourceSection(session)
+    assert str(allowed) in section.browse_root_select.options
+
+    section.browse_root_select.value = str(allowed)
+    assert section.browser.root_directory == str(allowed)
+    assert section.browser.directory == str(allowed)
+    assert str(allowed) in section.browse_notice.object
+
+    section.browser._directory.value = str(outside)
+    assert section.browser.directory == str(allowed)
+    assert 'role="alert"' in section.browse_notice.object
+    assert "SERS_BROWSE_ROOTS" in section.browse_notice.object
+
+    section.browser._directory.value = str(allowed / "missing")
+    assert 'role="alert"' in section.browse_notice.object
+
+    inside = allowed / "SPOT A1"
+    inside.mkdir()
+    section.browser._directory.value = str(inside)
+    assert 'role="alert"' not in section.browse_notice.object
+
+
+# -- layout: advanced batch work stays out of the basic path --------------
+
+
+def test_the_cpa_batch_review_is_collapsed_behind_one_accordion(session):
+    import panel as pn
+
+    section = SourceSection(session)
+    column = section.layout()
+    assert section.batch_form.submit_button not in column.objects
+    batch = [obj for obj in column.objects
+             if isinstance(obj, pn.Accordion) and "CPA" in obj._names[0]]
+    assert len(batch) == 1
+    assert batch[0].active == []
+    inner = batch[0].objects[0]
+    assert section.batch_form.submit_button in inner.objects
+    assert section.batch_export_button in inner.objects
 
 
 def test_the_mean_is_gated_while_busy(session, tmp_path):

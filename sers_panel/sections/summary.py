@@ -113,6 +113,9 @@ class SummarySection:
             return "먼저 자료를 불러오고 코호트를 적용하세요."
         if not self.selected_ids():
             return "평균할 SPOT을 하나 이상 체크하세요."
+        if self.display_select.value == "baseline" and workflow.draft is None:
+            return ("배경 제거 평균에는 확정된 배경 보정 방식이 필요합니다. "
+                    "A에서 후보 탐색을 먼저 실행하거나 원 강도 표시를 쓰세요.")
         return None
 
     def _on_build(self, _event: Any) -> None:
