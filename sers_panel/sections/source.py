@@ -36,6 +36,11 @@ BASELINES = {"arPLS (기본)": "arpls", "Endpoint": "endpoint"}
 LEDGER_COLUMNS = ["file", "status", "cohort", "spot", "voltage", "coverage_cm1",
                   "metadata", "reason", "path"]
 SPOT_COLUMNS = ["spot_id", "SPOT", "원 스펙트럼 수", "전위 수"]
+PROCESSING_RECORD_PREFIXES = (
+    "baseline_execution:",
+    "full_shared_spectral_range:",
+    "relative_prominence_filter_applied:",
+)
 
 
 class _AccessibleCheckbox(pn.widgets.Checkbox):
@@ -146,8 +151,8 @@ class SourceSection:
         self.intake_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.ledger = pn.widgets.Tabulator(
             _frame([], LEDGER_COLUMNS), hidden_columns=["path"], show_index=False,
-            page_size=10, disabled=True, sizing_mode="stretch_width",
-            stylesheets=css,
+            page_size=10, pagination="local", disabled=True,
+            sizing_mode="stretch_width", stylesheets=css,
         )
         self.warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.exclusion_acknowledgement = _AccessibleCheckbox(
@@ -174,8 +179,8 @@ class SourceSection:
         self.cohort_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.spot_table = pn.widgets.Tabulator(
             _frame([], SPOT_COLUMNS), hidden_columns=["spot_id"], show_index=False,
-            page_size=8, disabled=True, sizing_mode="stretch_width",
-            stylesheets=css, visible=False,
+            page_size=8, pagination="local", disabled=True,
+            sizing_mode="stretch_width", stylesheets=css, visible=False,
         )
         self.metal_table = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
@@ -499,22 +504,31 @@ class SourceSection:
         )
 
         warnings = tuple(workflow.warnings)
-        if warnings:
-            digest = ux.warning_digest(warnings)
-            headlines = "\n".join(escape(line) for line in digest["headlines"])
-            detail = ""
-            if digest["abbreviated"]:
-                detail = (
-                    f"<details><summary>불러오기 경고 상세 {digest['count']}건</summary>"
-                    f"<pre class=\"sers-evidence\">{escape(chr(10).join(warnings))}</pre>"
-                    "</details>"
-                )
-            self.warnings.object = (
-                f'<div class="sers-error" role="alert">불러오기 경고 {digest["count"]}건\n'
-                f"{headlines}</div>{detail}"
+        processing_records = tuple(
+            warning for warning in warnings
+            if warning.startswith(PROCESSING_RECORD_PREFIXES)
+        )
+        real_warnings = tuple(
+            warning for warning in warnings
+            if not warning.startswith(PROCESSING_RECORD_PREFIXES)
+        )
+        alert = ""
+        if real_warnings:
+            warning_rows = "".join(
+                f"<li>{escape(warning)}</li>" for warning in real_warnings
             )
-        else:
-            self.warnings.object = ""
+            alert = (
+                f'<div class="sers-error" role="alert">경고 {len(real_warnings)}건'
+                f"<ul>{warning_rows}</ul></div>"
+            )
+        processing_detail = ""
+        if processing_records:
+            processing_detail = (
+                f"<details><summary>처리 기록 {len(processing_records)}건</summary>"
+                f"<pre class=\"sers-evidence\">"
+                f"{escape(chr(10).join(processing_records))}</pre></details>"
+            )
+        self.warnings.object = alert + processing_detail
 
     def _render_cohort(self) -> None:
         workflow = self.state.workflow
@@ -546,15 +560,19 @@ class SourceSection:
         spot_rows = ux.spot_rows(records, spot_record_id)
         voltages = ux.voltage_ledger(records)
         coverage = ux.common_coverage(records)
+        if coverage:
+            coverage_text = f"공통 관측 범위 {coverage[0]:g}–{coverage[1]:g} cm⁻¹"
+        elif records:
+            coverage_text = "공통 관측 범위 없음 (파일마다 측정 구간이 다릅니다)"
+        else:
+            coverage_text = "공통 관측 범위: 코호트 적용 전"
         self.cohort_evidence.object = (
             f'<p class="sers-evidence">선택된 cohort: {escape(workflow.native_cohort_id or "없음")} · '
             f"기록 {len(records)}개 · SPOT {len(spot_rows)}개 · "
             f"인가 전위 {escape(', '.join(voltages['applied']) or '없음')} "
             f"({voltages['applied_records']}개 기록) · OCV "
             f"{escape(', '.join(voltages['ocv']) or '없음')} ({voltages['ocv_records']}개 기록) · "
-            + (f"공통 관측 범위 {coverage[0]:g}–{coverage[1]:g} cm⁻¹" if coverage
-               else "공통 관측 범위 없음 (파일마다 측정 구간이 다릅니다)")
-            + "</p>"
+            f"{coverage_text}</p>"
         )
         if spot_rows != self._spot_rows:
             self._spot_rows = spot_rows

@@ -6,6 +6,7 @@ from io import BytesIO
 import csv
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import zipfile
 
 import numpy as np
@@ -172,8 +173,45 @@ def test_endpoint_matching_is_one_positive_display_scale() -> None:
     _, near_audit = match_endpoint_intensities(x, near_y, (102, 49), window_cm1=2)
     assert near_audit["scale"] == pytest.approx((100 * 102 + 50 * 49) / (100**2 + 50**2))
 
-    with pytest.raises(ValueError, match="ratios disagree"):
+    with pytest.raises(ValueError) as exc_info:
         match_endpoint_intensities(x, y, (300, 300), window_cm1=2)
+    message = str(exc_info.value)
+    assert "비율 0.75" in message
+    assert "비율 1.5" in message
+
+
+def test_endpoint_failure_names_record_observations_and_ratios() -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    record = _record("A", 0, [400, 400, 400, 300, 200, 200, 200])
+    with pytest.raises(ValueError) as exc_info:
+        summarize_spots([record], endpoint_targets=(300, 300), endpoint_window_cm1=2)
+
+    message = str(exc_info.value)
+    assert "끝점 비율이 서로 맞지 않습니다" in message
+    assert record.filepath in message
+    assert "낮은 끝 관측 400 counts -> 목표 300, 비율 0.75" in message
+    assert "높은 끝 관측 200 counts -> 목표 300, 비율 1.5" in message
+
+
+def test_baseline_failure_names_record_in_korean(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    record = _record("A", 0, np.arange(7, dtype=float))
+    spec = BaselineSpec(
+        method="endpoint", parameters=freeze_json_mapping({}), context_pad_cm1=0,
+        provider="project_endpoint", provider_version="project-endpoint/v1",
+        irregular_grid_policy="uniform_baseline_interpolation",
+    )
+    monkeypatch.setattr(
+        "sers_core.preprocess.estimate_baseline",
+        lambda *_args, **_kwargs: SimpleNamespace(converged=False),
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        summarize_spots([record], baseline=spec)
+
+    assert str(exc_info.value) == f"배경 보정이 수렴하지 않았습니다: {record.filepath}"
 
 
 @pytest.mark.parametrize("kwargs", [

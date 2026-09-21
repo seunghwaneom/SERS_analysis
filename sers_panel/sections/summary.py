@@ -42,12 +42,13 @@ class SummarySection:
         self._records_key: tuple[int, ...] = ()
         self._summary: Any = None
         self._built_inputs: tuple[Any, ...] | None = None
+        self._build_error_inputs: tuple[Any, ...] | None = None
         css = [theme.component_css()]
 
         self.table = pn.widgets.Tabulator(
             pd.DataFrame(columns=SPOT_COLUMNS),
             selectable="checkbox", hidden_columns=["spot_id"], show_index=False,
-            page_size=10, disabled=True, sizing_mode="stretch_width",
+            page_size=10, pagination="local", disabled=True, sizing_mode="stretch_width",
             stylesheets=css,
         )
         self.table.param.watch(self._on_selection, "selection")
@@ -66,6 +67,7 @@ class SummarySection:
             label="선택한 SPOT 평균 그림 만들기", color="success", disabled=True,
             stylesheets=css, description="코호트를 적용하고 SPOT을 하나 이상 체크해야 합니다.")
         self.build_button.on_click(self._on_build)
+        self.build_error = pn.pane.HTML("", sizing_mode="stretch_width", stylesheets=css)
 
         self.figure = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -122,6 +124,16 @@ class SummarySection:
         if self.blocked_reason() is not None:
             return
         self.state.execute(self._build, "SPOT 평균 그림", background=False)
+        if self.state.notice:
+            self._build_error_inputs = self.current_inputs()
+            self.build_error.object = (
+                '<div class="sers-error" role="alert"><strong>평균 그림을 만들지 못했습니다.</strong> '
+                f'{escape(self.state.notice)} 이전 그림이 있다면 현재 설정의 결과가 아닙니다. '
+                "원 강도 표시 또는 다른 처리 설정을 사용할 수 있습니다.</div>"
+            )
+        else:
+            self._build_error_inputs = None
+            self.build_error.object = ""
 
     def _build(self) -> None:
         from sers_core.spot_summary import summarize_spots
@@ -180,6 +192,10 @@ class SummarySection:
         self._sync_button()
 
     def _sync_button(self) -> None:
+        if (self._build_error_inputs is not None
+                and self._build_error_inputs != self.current_inputs()):
+            self._build_error_inputs = None
+            self.build_error.object = ""
         reason = self.blocked_reason()
         self.build_button.disabled = reason is not None
         if reason:
@@ -252,6 +268,7 @@ class SummarySection:
                 stylesheets=css,
             )), stylesheets=css, sizing_mode="stretch_width"),
             self.build_button,
+            self.build_error,
             self.figure,
             self.evidence,
             self.stale_notice,

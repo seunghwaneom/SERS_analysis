@@ -105,13 +105,18 @@ class ConsoleShell:
         workflow = self.state.workflow
         notice = self.state.notice
         word = _state_word(workflow, notice)
+        status_text = (
+            f"{self.state.notice_label} 실패 - 상세 내용은 아래 경고"
+            if notice
+            else workflow.status
+        )
         self.status.object = (
             '<div class="sers-status" role="status" aria-live="polite" '
             'aria-atomic="true">'
             '<span class="sers-status-dot" aria-hidden="true" '
             f'style="background:{_dot_color(workflow, notice)};"></span>'
             f'<span class="sers-state-word">{word}</span>'
-            f"<span>{workflow.status}</span></div>"
+            f"<span>{status_text}</span></div>"
         )
 
         message = self.state.notice or workflow.error
@@ -280,6 +285,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         # path, never its records, review, result or exporter.
         "potential": PotentialResponseSection(session),
     }
+    theme.bind_disabled_descriptions(shell, *sections.values())
     css = [theme.component_css()]
     columns = {
         "intake": pn.Column(sections["source"].layout(), sizing_mode="stretch_width",

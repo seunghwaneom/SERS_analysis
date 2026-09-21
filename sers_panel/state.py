@@ -30,6 +30,8 @@ class SessionState:
         self._last_revision = -1
         #: A refusal from the last action, shown until the next one succeeds.
         self.notice: str = ""
+        #: The analyst action label paired with the displayed refusal.
+        self.notice_label: str = ""
         if self._owns_workflow:
             atexit.register(self.close)
 
@@ -75,8 +77,10 @@ class SessionState:
             else:
                 action()
             self.notice = ""
+            self.notice_label = ""
         except (ValueError, RuntimeError, OSError) as error:
             self.notice = str(error)
+            self.notice_label = label
         self.refresh(force=True)
 
     # -- lifecycle -----------------------------------------------------

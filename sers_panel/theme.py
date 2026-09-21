@@ -8,6 +8,8 @@ the DESIGN.md table before using it here.
 
 from __future__ import annotations
 
+from typing import Any
+
 #: DESIGN.md section 2. Keys match ``sers_local_gui.frames.COLORS`` exactly.
 COLORS: dict[str, str] = {
     "canvas": "#F2F0E9",
@@ -193,3 +195,37 @@ def component_css() -> str:
         f":host {{\n{_token_block()}\n}}\n"
         f"{MOTION_CSS}{FOCUS_CSS}{_COMPONENT_CLASSES}"
     )
+
+
+def bind_disabled_descriptions(*objects: Any) -> None:
+    """Keep Button descriptions on unavailable controls, where they explain a gate.
+
+    Panel 1.9.4 maps ``description`` to a Bokeh Tooltip whose frontend view
+    only hides on ``mouseleave``. An async action can rebuild the button while
+    its hover timer is live, leaving an enabled button's old description on
+    screen. Clearing descriptions whenever a button is enabled removes that
+    tooltip model; restoring the original description when it is disabled
+    preserves the unavailable-control explanation.
+
+    ``objects`` may be Buttons or owners whose direct attributes are Buttons.
+    """
+    import panel as pn
+
+    def bind(button: Any) -> None:
+        initial_description = button.description
+
+        def sync(_event: Any = None) -> None:
+            if button.disabled:
+                if button.description is None:
+                    button.description = initial_description
+            elif button.description is not None:
+                button.description = None
+
+        button.param.watch(sync, ["disabled", "description"])
+        sync()
+
+    for object_ in objects:
+        candidates = (object_,) if isinstance(object_, pn.widgets.Button) else vars(object_).values()
+        for candidate in candidates:
+            if isinstance(candidate, pn.widgets.Button):
+                bind(candidate)

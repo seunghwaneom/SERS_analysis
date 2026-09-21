@@ -573,9 +573,18 @@ class RoleRow:
         return pn.Column(
             pn.pane.HTML(f'<p class="sers-muted-note"><b>{escape(self.role)}</b> · '
                          f'{escape(self.meaning)}</p>', stylesheets=css),
-            pn.Row(self.use, self.candidate, self.use_candidate_bounds, self.low,
-                   self.high, self.confirmed_by, stylesheets=css),
-            pn.Row(self.origin, self.manual_candidate, self.rationale, stylesheets=css),
+            pn.Row(
+                self.use, self.candidate, self.use_candidate_bounds,
+                sizing_mode="stretch_width", stylesheets=css,
+            ),
+            pn.Row(
+                self.low, self.high, self.confirmed_by,
+                sizing_mode="stretch_width", stylesheets=css,
+            ),
+            pn.Row(
+                self.origin, self.manual_candidate, self.rationale,
+                sizing_mode="stretch_width", stylesheets=css,
+            ),
             sizing_mode="stretch_width", stylesheets=css,
         )
 

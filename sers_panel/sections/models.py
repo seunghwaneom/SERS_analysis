@@ -163,6 +163,7 @@ class ModelSection:
             description="적격 모델이 없는 영역에서만 활성화됩니다.")
         widen.on_click(lambda _e, region_id=card.region_id: self.state.execute(
             lambda: self.state.workflow.widen_region(region_id), "범위 확장 · 재평가"))
+        theme.bind_disabled_descriptions(confirm, refit, widen)
 
         return pn.Row(select, confirm, refit, widen,
                       sizing_mode="stretch_width", stylesheets=css)
