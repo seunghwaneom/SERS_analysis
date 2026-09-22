@@ -13,10 +13,10 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-from textwrap import fill
 from typing import Literal
 
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib import __version__ as matplotlib_version
 import numpy as np
@@ -170,7 +170,7 @@ def _spec_dict(spec: FixedPageSpec) -> dict[str, object]:
         "formats": list(spec.formats),
         "pixel_size": list(spec.pixel_size),
         "png_density_ppm": spec.png_density_ppm,
-        "renderer_revision": "sers-reviewed-a/v1",
+        "renderer_revision": "sers-reviewed-a/v2",
         "matplotlib_version": matplotlib_version,
         "style_policy": "PublicationStyle/v1",
     }
@@ -396,6 +396,38 @@ def _resolved_rows(
     return tuple(rows)
 
 
+def _wrap_to_width(text: str, fontsize: float, max_width: float, renderer) -> str:
+    """Greedy word wrap measured with the renderer, not a glyph-width guess.
+
+    File names are single long tokens without spaces, so a token wider than
+    the line is split at the last character that still fits.
+    """
+    font = FontProperties(size=fontsize)
+
+    def width(value: str) -> float:
+        return renderer.get_text_width_height_descent(value, font, ismath=False)[0]
+
+    lines: list[str] = []
+    for paragraph in text.split("\n"):
+        line = ""
+        for word in paragraph.split(" "):
+            candidate = f"{line} {word}" if line else word
+            if width(candidate) <= max_width:
+                line = candidate
+                continue
+            if line:
+                lines.append(line)
+            while width(word) > max_width and len(word) > 1:
+                cut = len(word) - 1
+                while cut > 1 and width(word[:cut]) > max_width:
+                    cut -= 1
+                lines.append(word[:cut])
+                word = word[cut:]
+            line = word
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def _render_figure(
     selection: AFigureSelection,
     rows: Sequence[AFigureRow],
@@ -449,12 +481,14 @@ def _render_figure(
         residual_axis.set_xlabel("Raman shift (cm$^{-1}$)")
         fit_axis.legend(fontsize=7)
     else:
+        # Short labels: a rotated label longer than its axis overlaps the
+        # neighbouring panel on narrow single-column pages.
         series_names = (
-            ("center_cm1", "Peak center (cm$^{-1}$)"),
-            ("height", "Peak height"),
+            ("center_cm1", "Center\n(cm$^{-1}$)"),
+            ("height", "Height"),
         ) if selection.figure_id == "potential_position_intensity" else (
-            ("area", "ROI model area"),
-            ("fwhm_cm1", "FWHM (cm$^{-1}$)"),
+            ("area", "ROI area"),
+            ("fwhm_cm1", "FWHM\n(cm$^{-1}$)"),
         )
         axes = figure.subplots(2, 1, sharex=True)
         for axis, (series, label) in zip(axes, series_names, strict=True):
@@ -507,11 +541,13 @@ def _render_figure(
             axis.set_ylabel(label)
             axis.ticklabel_format(axis="y", useOffset=False, style="plain")
             axis.grid(color="#d9e2ec", linewidth=0.8)
-            axis.legend(
-                fontsize=7, loc="lower left", bbox_to_anchor=(0, 1.01),
-                ncol=min(2, len(selection.component_indices)),
-                frameon=False, borderaxespad=0,
-            )
+        # Both panels share the component markers, so one legend suffices.
+        axes[0].legend(
+            fontsize=7, loc="lower left", bbox_to_anchor=(0, 1.01),
+            ncol=min(2, len(selection.component_indices)),
+            frameon=False, borderaxespad=0,
+        )
+        figure.align_ylabels(axes)
         axes[-1].set_xlabel("Potential (V)")
         if spec.width_mm < 100:
             axes[-1].locator_params(axis="x", nbins=4)
@@ -519,20 +555,22 @@ def _render_figure(
     if selection.figure_id == "native_fit_residual":
         source = Path(selection.record_ids[0])
         title += f" / {source.parent.name}/{source.name}"
-    wrap_columns = max(18, int(spec.width_mm / 2))
-    title_artist = figure.suptitle(fill(title, width=wrap_columns), fontsize=8)
-    caption = "\n".join(
-        fill(line, width=wrap_columns)
-        for line in (
-            "Conditional local errors (1 SE); unavailable uncertainty is not zero.",
-            "Descriptive fitted response, not a mechanism claim. Exact rows and status accompany this figure.",
-        )
+    FigureCanvasAgg(figure)
+    measure = figure.canvas.get_renderer()
+    line_width = 0.96 * figure.bbox.width
+    title_artist = figure.suptitle(
+        _wrap_to_width(title, 8, line_width, measure), fontsize=8,
+    )
+    caption = _wrap_to_width(
+        "Conditional local errors (1 SE); unavailable uncertainty is not zero.\n"
+        "Descriptive fitted response, not a mechanism claim. Exact rows and status "
+        "accompany this figure.",
+        7, line_width, measure,
     )
     caption_artist = figure.text(
         0.02, 0.02, caption,
         fontsize=7, va="bottom",
     )
-    FigureCanvasAgg(figure)
     figure.canvas.draw()
     renderer = figure.canvas.get_renderer()
     inverse = figure.transFigure.inverted()
@@ -542,7 +580,9 @@ def _render_figure(
         figure.clear()
         figure.set_canvas(None)
         raise ValueError("Reviewed A caption leaves no fixed-page plotting area.")
-    figure.get_layout_engine().set(rect=(0.0, bottom, 1.0, 0.94 - bottom))
+    # Constrained layout already reserves room for the suptitle inside the
+    # rect, so the rect reaches the page top instead of stopping at 0.94.
+    figure.get_layout_engine().set(rect=(0.0, bottom, 1.0, 1.0 - bottom))
     figure.canvas.draw()
     renderer = figure.canvas.get_renderer()
     boxes = [axis.get_tightbbox(renderer) for axis in figure.axes]

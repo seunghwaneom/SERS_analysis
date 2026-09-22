@@ -235,3 +235,64 @@ def test_a_reviewed_package_saves_exact_bytes_and_refuses_stale_or_colliding_out
         )
     assert (collision / "prior").read_bytes() == b"prior"
     assert not [path for path in tmp_path.iterdir() if path.name.startswith(".reviewed-a")]
+
+
+@pytest.mark.parametrize("figure_id", ["potential_position_intensity", "area_fwhm"])
+def test_single_column_trend_page_keeps_axis_labels_apart(figure_id):
+    from sers_core.reviewed_a_publication import (
+        AFigureRow, AFigureSelection, _render_figure,
+    )
+    from sers_core.visuals import PublicationStyle, publication_rc_context
+
+    upper, lower = (
+        ("center_cm1", "height") if figure_id == "potential_position_intensity"
+        else ("area", "fwhm_cm1")
+    )
+    rows = []
+    for index, voltage in enumerate((-0.4, -0.2, 0.0, 0.2, 0.4)):
+        for series, value in ((upper, 2210.0 + 2 * voltage), (lower, 1500.0 + 900 * voltage)):
+            rows.append(AFigureRow(
+                series, "region-1", f"record-{index}", "model/1", 0, voltage,
+                voltage, value, 0.3, "available", None, "ok", "track-0",
+            ))
+    selection = AFigureSelection(
+        figure_id, "region-1", "model/1",
+        tuple(f"record-{index}" for index in range(5)), (0,),
+    )
+    with publication_rc_context(PublicationStyle(font_size=8.0)):
+        figure = _render_figure(selection, rows, FixedPageSpec(85, 70))
+        renderer = figure.canvas.get_renderer()
+        top, bottom = figure.axes
+        top_label = top.yaxis.label.get_window_extent(renderer)
+        bottom_label = bottom.yaxis.label.get_window_extent(renderer)
+        # A rotated label taller than its panel runs into the neighbouring one.
+        assert not top_label.overlaps(bottom_label)
+        assert top_label.height <= top.get_window_extent(renderer).height
+        # Both panels share the component markers, so one legend is enough.
+        assert sum(axis.get_legend() is not None for axis in figure.axes) == 1
+
+
+@pytest.mark.parametrize("width_mm", [60, 85])
+def test_native_page_wraps_a_long_unbroken_file_name(width_mm):
+    from sers_core.reviewed_a_publication import (
+        AFigureRow, AFigureSelection, _render_figure,
+    )
+    from sers_core.visuals import PublicationStyle, publication_rc_context
+
+    record = "D:/Data/EXP_2026_09_15_NIR_785NM/SPOT_A1_POTENTIAL_MINUS_0400MV_ACQ.ASC"
+    x = np.linspace(2200.0, 2250.0, 60)
+    y = np.exp(-(((x - 2225.0) / 8.0) ** 2))
+    rows = [
+        AFigureRow(series, "region-1", record, "model/1",
+                   0 if series == "component" else None, 0.0,
+                   float(xx), float(yy), None, "n", None, "ok", None)
+        for series in ("observed", "model", "residual", "component")
+        for xx, yy in zip(x, y)
+    ]
+    selection = AFigureSelection(
+        "native_fit_residual", "region-1", "model/1", (record,), (0,),
+    )
+    with publication_rc_context(PublicationStyle(font_size=8.0)):
+        # The fixed-page bounds check raises if the wrapped title overflows.
+        figure = _render_figure(selection, rows, FixedPageSpec(width_mm, 70))
+    assert "\n" in figure._suptitle.get_text()
