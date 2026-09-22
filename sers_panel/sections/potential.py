@@ -59,6 +59,7 @@ from sers_core.publication_export import FixedPageSpec
 
 from .. import theme
 from ..state import SessionState, SubmitForm
+from ..widgets import AccessibleCheckbox
 
 BOOTSTRAP_MODELS = {
     "Choose a fitted model": None,
@@ -505,13 +506,13 @@ class RoleRow:
     def __init__(self, role: str, meaning: str, css: list[str]) -> None:
         self.role = role
         self.meaning = meaning
-        self.use = pn.widgets.Checkbox(label=f"{role} 사용", value=False, stylesheets=css)
+        self.use = AccessibleCheckbox(label=f"{role} 사용", value=False, stylesheets=css)
         # Wide enough to read "peak-<hash> · 1949.96 cm⁻¹": the reviewed
         # identity is the evidence the analyst confirms.
         self.candidate = pn.widgets.Select(
             label="후보 (ID · 중심 cm⁻¹)", options={"선택 안 함": None}, value=None,
             width=420, stylesheets=css)
-        self.use_candidate_bounds = pn.widgets.Checkbox(
+        self.use_candidate_bounds = AccessibleCheckbox(
             label="검토된 후보 bounds 사용", value=False, stylesheets=css)
         self.low = pn.widgets.FloatInput(label="하한 (cm⁻¹)", value=None, stylesheets=css)
         self.high = pn.widgets.FloatInput(label="상한 (cm⁻¹)", value=None, stylesheets=css)
@@ -816,7 +817,7 @@ class PotentialResponseSection:
         self.figure_dpi_input = pn.widgets.IntInput(
             label="DPI (고정)", value=600, disabled=True, start=600, end=600,
             stylesheets=css)
-        self.figure_svg_checkbox = pn.widgets.Checkbox(
+        self.figure_svg_checkbox = AccessibleCheckbox(
             label="SVG companion 추가 (PDF·PNG는 항상 필수)", value=False,
             stylesheets=css)
         for widget in (
@@ -850,7 +851,7 @@ class PotentialResponseSection:
         self.model = pn.widgets.Select(
             label="bootstrap model (select a fitted model)",
             options=BOOTSTRAP_MODELS, value=None, stylesheets=css)
-        self.shared = pn.widgets.Checkbox(
+        self.shared = AccessibleCheckbox(
             label="compatible native grids: share blocks across voltages",
             value=False, stylesheets=css)
         for widget in (self.replicates, self.model):
@@ -929,10 +930,10 @@ class PotentialResponseSection:
             "noise_tolerance": number("noise_tolerance", "잡음 수렴 허용오차"),
             "minimum_points": integer("minimum_points", "최소 관측점 수", start=1, step=1),
             "eta": number("eta", "eta"),
-            "fit_eta": pn.widgets.Checkbox(label="fit_eta", value=bool(values["fit_eta"]),
+            "fit_eta": AccessibleCheckbox(label="fit_eta", value=bool(values["fit_eta"]),
                                            stylesheets=css),
             "asymmetry": number("asymmetry", "asymmetry"),
-            "fit_asymmetry": pn.widgets.Checkbox(
+            "fit_asymmetry": AccessibleCheckbox(
                 label="fit_asymmetry", value=bool(values["fit_asymmetry"]), stylesheets=css),
             "u0": pn.widgets.TextInput(label="u0 (V, 비우면 없음)", value=values["u0"],
                                        stylesheets=css),

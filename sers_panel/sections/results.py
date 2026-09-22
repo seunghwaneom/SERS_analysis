@@ -18,6 +18,7 @@ import panel as pn
 
 from .. import theme
 from ..state import SessionState, SubmitForm
+from ..widgets import AccessibleCheckbox
 
 
 def default_export_dir() -> str:
@@ -126,7 +127,7 @@ class ResultSection:
             label="A 그림 폭 (mm)", value=None, start=0, stylesheets=css)
         self.figure_height_input = pn.widgets.FloatInput(
             label="A 그림 높이 (mm)", value=None, start=0, stylesheets=css)
-        self.figure_svg_checkbox = pn.widgets.Checkbox(
+        self.figure_svg_checkbox = AccessibleCheckbox(
             label="SVG 추가 (PDF·600 dpi PNG 필수)", value=False, stylesheets=css)
         self.figure_form = SubmitForm(
             {

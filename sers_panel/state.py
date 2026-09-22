@@ -140,6 +140,7 @@ class SubmitForm:
         *,
         submit_label: str,
         on_submit: Callable[[dict[str, Any]], None] | None = None,
+        before_submit: Callable[[dict[str, Any]], bool] | None = None,
         stylesheets: list[str] | None = None,
     ) -> None:
         import panel as pn
@@ -148,6 +149,8 @@ class SubmitForm:
         self._value: dict[str, Any] | None = None
         self._subscribers: list[Callable[[], None]] = []
         self._on_submit = on_submit
+        # A veto keeps the previous snapshot: a declined submit was never applied.
+        self._before_submit = before_submit
         self.submit_button = pn.widgets.Button(
             label=submit_label, color="primary",
             stylesheets=stylesheets or [],
@@ -167,7 +170,10 @@ class SubmitForm:
         self._subscribers.append(callback)
 
     def _submit(self, _event: Any = None) -> None:
-        self._value = {name: widget.value for name, widget in self._widgets.items()}
+        snapshot = {name: widget.value for name, widget in self._widgets.items()}
+        if self._before_submit is not None and not self._before_submit(dict(snapshot)):
+            return
+        self._value = snapshot
         if self._on_submit is not None:
             self._on_submit(dict(self._value))
         for callback in self._subscribers:

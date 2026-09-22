@@ -20,7 +20,6 @@ from typing import Any
 
 import pandas as pd
 import panel as pn
-from bokeh.models import CheckboxGroup as _BkCheckboxGroup
 
 from sers_core import workspace_ux as ux
 from sers_core.cpa_band import CPABandSettings
@@ -30,6 +29,7 @@ from sers_core.spot_combination import spot_record_id
 
 from .. import theme
 from ..state import SessionState, SubmitForm
+from ..widgets import AccessibleCheckbox
 
 BASELINES = {"arPLS (기본)": "arpls", "Endpoint": "endpoint"}
 
@@ -41,26 +41,6 @@ PROCESSING_RECORD_PREFIXES = (
     "full_shared_spectral_range:",
     "relative_prominence_filter_applied:",
 )
-
-
-class _AccessibleCheckbox(pn.widgets.Checkbox):
-    """Boolean Panel checkbox rendered with Bokeh's native labelled input."""
-
-    _widget_type = _BkCheckboxGroup
-    _rename = {**pn.widgets.Checkbox._rename, "label": "labels"}
-
-    def _process_param_change(self, params: dict[str, Any]) -> dict[str, Any]:
-        properties = super()._process_param_change(params)
-        if "labels" in properties:
-            properties["labels"] = [properties["labels"]]
-        if "active" in properties:
-            properties["active"] = [0] if properties["active"] else []
-        return properties
-
-    def _process_property_change(self, properties: dict[str, Any]) -> dict[str, Any]:
-        if "active" in properties:
-            properties = {**properties, "active": bool(properties["active"])}
-        return super()._process_property_change(properties)
 
 
 def default_source() -> str:
@@ -130,13 +110,13 @@ class SourceSection:
                     label="탐색 시작 (cm⁻¹)", value=2200.0, stylesheets=css),
                 "high": pn.widgets.FloatInput(
                     label="탐색 끝 (cm⁻¹)", value=2280.0, stylesheets=css),
-                "auto_range": _AccessibleCheckbox(
+                "auto_range": AccessibleCheckbox(
                     label="전체 파수 범위 자동 (불러온 파일의 공통 관측 범위 · 직접 고치면 해제)",
                     value=True, stylesheets=css),
                 "baseline": pn.widgets.Select(
                     label="배경 보정", options=BASELINES, value="arpls",
                     stylesheets=css),
-                "endpoint_leveling": pn.widgets.Checkbox(
+                "endpoint_leveling": AccessibleCheckbox(
                     label="끝점 기반 선형 기울기 제거 (선택사항 · 강도 정규화 아님)",
                     value=False, stylesheets=css),
                 "assessment_fit_attempts": pn.widgets.IntInput(
@@ -146,6 +126,7 @@ class SourceSection:
             },
             submit_label="설정 적용 · 자료 불러오기",
             on_submit=self._on_apply,
+            before_submit=self._before_apply,
             stylesheets=css,
         )
         self.form.subscribe(self.render)
@@ -165,7 +146,7 @@ class SourceSection:
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
-        self.exclusion_acknowledgement = _AccessibleCheckbox(
+        self.exclusion_acknowledgement = AccessibleCheckbox(
             label="현재 exclusion ledger의 제외 경로와 사유를 검토하고 인정",
             value=False,
             disabled=True,
@@ -186,6 +167,22 @@ class SourceSection:
         )
         self.cohort_button.on_click(self._on_cohort)
         self.cohort_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        # Reloading or re-selecting a cohort retires the A result. When that
+        # result was never saved, the first press only warns; the same press
+        # again (same inputs, same result) confirms the discard.
+        self._discard_armed: tuple[Any, ...] | None = None
+        self.load_discard_notice = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
+        self.cohort_discard_notice = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
+        self.discover_discard_notice = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
+        self.batch_discard_notice = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
         self.cohort_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.spot_table = pn.widgets.Tabulator(
             _frame([], SPOT_COLUMNS), hidden_columns=["spot_id"], show_index=False,
@@ -212,17 +209,17 @@ class SourceSection:
                     label="CN staged 시작 (cm⁻¹)", value=2190.0, stylesheets=css),
                 "cn_high": pn.widgets.FloatInput(
                     label="CN staged 끝 (cm⁻¹)", value=2260.0, stylesheets=css),
-                "permit_unconfirmed_analysis": _AccessibleCheckbox(
+                "permit_unconfirmed_analysis": AccessibleCheckbox(
                     label=UNCONFIRMED_ANALYSIS_PERMISSION_LABEL,
                     value=False, stylesheets=css,
                 ),
-                "source_approved": _AccessibleCheckbox(
+                "source_approved": AccessibleCheckbox(
                     label="source 승인", value=False, stylesheets=css),
-                "candidate_model_approved": _AccessibleCheckbox(
+                "candidate_model_approved": AccessibleCheckbox(
                     label="CPA 5-model 후보군 승인", value=False, stylesheets=css),
-                "review_approved": _AccessibleCheckbox(
+                "review_approved": AccessibleCheckbox(
                     label="범위·검토 승인", value=False, stylesheets=css),
-                "roles_approved": _AccessibleCheckbox(
+                "roles_approved": AccessibleCheckbox(
                     label="역할·해석 경계 승인", value=False, stylesheets=css),
                 "maximum_fwhm_cm1": pn.widgets.FloatInput(
                     label="최대 FWHM (cm⁻¹)", value=80.0, stylesheets=css),
@@ -234,7 +231,7 @@ class SourceSection:
                     label="CPA 최적화 한도", value=650, start=2, stylesheets=css),
                 "random_seed": pn.widgets.IntInput(
                     label="재현 seed", value=1337, start=0, stylesheets=css),
-                "check_sensitivity": _AccessibleCheckbox(
+                "check_sensitivity": AccessibleCheckbox(
                     label="배경·창 민감도 검사", value=True, stylesheets=css),
                 "center_drift_limit_cm1": pn.widgets.FloatInput(
                     label="중심 drift 한도 (cm⁻¹)", value=2.0, stylesheets=css),
@@ -304,6 +301,59 @@ class SourceSection:
 
     # -- actions -------------------------------------------------------
 
+    def unsaved_result_warning(self) -> str | None:
+        """Why the next reload or cohort change would lose unsaved A work."""
+        workflow = self.state.workflow
+        if (
+            workflow.result is None
+            or workflow.last_export is not None
+            or workflow.publication_package is not None
+            or workflow.a_reviewed_export is not None
+        ):
+            return None
+        return (
+            "저장하지 않은 A 최종 결과가 있습니다. 계속하면 최종 결과·모델 결정·"
+            "피팅 영역이 모두 지워집니다. 먼저 5단계에서 저장하거나, 그대로 "
+            "진행하려면 이 버튼을 한 번 더 누르세요."
+        )
+
+    def _confirm_discard(self, key: tuple[Any, ...], notice: Any) -> bool:
+        warning = self.unsaved_result_warning()
+        if warning is None:
+            self._clear_discard()
+            return True
+        result = self.state.workflow.result
+        # Compare the result object itself: an id() can be reused by a rerun.
+        if (
+            self._discard_armed is not None
+            and self._discard_armed[0] == key
+            and self._discard_armed[1] is result
+        ):
+            self._clear_discard()
+            return True
+        self._clear_discard()
+        self._discard_armed = (key, result)
+        notice.object = f'<div class="sers-error" role="alert">{escape(warning)}</div>'
+        return False
+
+    def _clear_discard(self) -> None:
+        self._discard_armed = None
+        for notice in (
+            self.load_discard_notice,
+            self.cohort_discard_notice,
+            self.discover_discard_notice,
+            self.batch_discard_notice,
+        ):
+            notice.object = ""
+
+    def _before_apply(self, values: dict[str, Any]) -> bool:
+        selection = self.selection_of(values)
+        if selection is None or selection["error"] is not None:
+            # Nothing would be discarded; let the apply report the path error.
+            return True
+        key = ("load", tuple(sorted((name, repr(value)) for name, value in values.items())))
+        return self._confirm_discard(key, self.load_discard_notice)
+
     def _on_apply(self, values: dict[str, Any]) -> None:
         selection = self.selection_of(values)
         assert selection is not None
@@ -344,6 +394,8 @@ class SourceSection:
         cohort = self.cohort_select.value
         if not cohort:
             return
+        if not self._confirm_discard(("cohort", cohort), self.cohort_discard_notice):
+            return
         self.state.execute(
             lambda: self.state.workflow.select_native_cohort(
                 cohort,
@@ -356,6 +408,8 @@ class SourceSection:
 
     def _on_discover(self, _event: Any) -> None:
         if self.discover_blocked_reason() is not None:
+            return
+        if not self._confirm_discard(("discover",), self.discover_discard_notice):
             return
         self.state.execute(self.state.workflow.discover, "후보 탐색")
 
@@ -401,6 +455,8 @@ class SourceSection:
 
     def _on_batch_run(self, _event: Any) -> None:
         if self.batch_run_blocked_reason() is not None:
+            return
+        if not self._confirm_discard(("batch",), self.batch_discard_notice):
             return
         self.state.execute(self.state.workflow.run_cpa_batch, "CPA batch 실행")
 
@@ -462,6 +518,8 @@ class SourceSection:
     # -- rendering -----------------------------------------------------
 
     def render(self) -> None:
+        if self._discard_armed is not None and self.unsaved_result_warning() is None:
+            self._clear_discard()
         self._sync_auto_range()
         self._render_intake()
         self._render_cohort()
@@ -800,6 +858,7 @@ class SourceSection:
                 stylesheets=css,
             )), stylesheets=css, sizing_mode="stretch_width"),
             self.form.submit_button,
+            self.load_discard_notice,
             self.intake_state,
             self.intake_evidence,
             self.ledger,
@@ -809,6 +868,7 @@ class SourceSection:
                          stylesheets=css),
             self.cohort_select,
             self.cohort_button,
+            self.cohort_discard_notice,
             self.cohort_notice,
             self.cohort_evidence,
             self.spot_table,
@@ -856,6 +916,7 @@ class SourceSection:
                 )), stylesheets=css, sizing_mode="stretch_width"),
                 self.batch_form.submit_button,
                 pn.Row(self.batch_run_button, self.batch_cancel_button, stylesheets=css),
+                self.batch_discard_notice,
                 self.batch_status,
                 self.batch_export_path,
                 self.batch_export_button,
@@ -873,6 +934,7 @@ class SourceSection:
                          stylesheets=css),
             self.discover_button,
             self.discover_reason,
+            self.discover_discard_notice,
             pn.pane.HTML(
                 '<p class="sers-muted-note">B(SPOT 요약)는 후보 탐색 없이 위의 '
                 '불러오기·코호트 선택만 사용합니다.</p>', stylesheets=css),

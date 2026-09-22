@@ -15,6 +15,7 @@ import panel as pn
 
 from .. import theme
 from ..state import SelectionTracker, SessionState, SubmitForm
+from ..widgets import AccessibleCheckbox
 
 
 class CandidateSection:
@@ -39,7 +40,7 @@ class CandidateSection:
         )
         self.table.param.watch(self._on_selection, "selection")
 
-        self.merge_checkbox = pn.widgets.Checkbox(
+        self.merge_checkbox = AccessibleCheckbox(
             label="선택한 후보를 하나의 다중 피크 영역으로 묶기", stylesheets=css)
 
         self.add_button = pn.widgets.Button(

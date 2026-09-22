@@ -426,3 +426,118 @@ def test_the_summary_sits_between_the_staged_path_and_the_optional_one(session):
     app = build_app(session)
     assert list(app.sections) == ["source", "candidates", "models", "results",
                                   "summary", "potential"]
+
+
+# -- an unsaved A result is never discarded by a single click ------------
+
+
+def _with_unsaved_result(session):
+    # Only the presence of a result matters to the intake gate, not its content.
+    session.workflow._state.result = object()
+
+
+def test_cohort_change_over_an_unsaved_result_needs_a_second_press(session, tmp_path):
+    write_spot(tmp_path / "exp-1", "SPOT A1")
+    write_spot(tmp_path / "exp-2", "SPOT A1")
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    session.refresh(force=True)
+    first, second = section.cohort_select.options.values()
+    section.cohort_select.value = first
+    section._on_cohort(None)
+    _with_unsaved_result(session)
+
+    section.cohort_select.value = second
+    section._on_cohort(None)
+    assert session.workflow.native_cohort_id == first
+    assert 'role="alert"' in section.cohort_discard_notice.object
+
+    section._on_cohort(None)
+    assert session.workflow.native_cohort_id == second
+    assert section.cohort_discard_notice.object == ""
+
+
+def test_reload_over_an_unsaved_result_needs_a_second_press(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    section = SourceSection(session)
+    load_and_apply(session, section, tmp_path)
+    _with_unsaved_result(session)
+    revision = session.workflow.revision
+    applied = section.form.value
+
+    section.form.widgets["endpoint_leveling"].value = True
+    section.form._submit()
+    assert session.workflow._worker is None
+    assert session.workflow.revision == revision
+    assert 'role="alert"' in section.load_discard_notice.object
+    # A declined submit was never applied, so the reported snapshot is unchanged.
+    assert section.form.value == applied
+
+    # Changing an input between presses asks again instead of confirming.
+    section.form.widgets["endpoint_leveling"].value = False
+    section.form._submit()
+    assert session.workflow._worker is None
+    assert section.form.value == applied
+
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    session.refresh(force=True)
+    assert section.load_discard_notice.object == ""
+    assert session.workflow.result is None
+
+
+def test_a_saved_result_does_not_ask_before_a_cohort_change(session, tmp_path):
+    write_spot(tmp_path / "exp-1", "SPOT A1")
+    write_spot(tmp_path / "exp-2", "SPOT A1")
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    session.refresh(force=True)
+    first, second = section.cohort_select.options.values()
+    section.cohort_select.value = first
+    section._on_cohort(None)
+    _with_unsaved_result(session)
+    session.workflow._state.last_export = tmp_path / "summary_manifest.json"
+
+    section.cohort_select.value = second
+    section._on_cohort(None)
+    assert session.workflow.native_cohort_id == second
+    assert section.cohort_discard_notice.object == ""
+
+
+def test_every_console_checkbox_has_an_accessible_name(session):
+    import panel as pn
+    from bokeh.document import Document
+    from sers_panel.widgets import AccessibleCheckbox
+
+    app = build_app(session)
+    boxes = [
+        box
+        for column in app.columns.values()
+        for box in column.select(pn.widgets.Checkbox)
+    ]
+    assert boxes
+    for box in boxes:
+        assert isinstance(box, AccessibleCheckbox), box.name
+        model = box.get_root(Document())
+        assert model.labels == [box.name]
+
+
+def test_rediscovery_over_an_unsaved_result_needs_a_second_press(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    section = SourceSection(session)
+    load_and_apply(session, section, tmp_path)
+    _with_unsaved_result(session)
+
+    section._on_discover(None)
+    assert session.workflow._worker is None
+    assert 'role="alert"' in section.discover_discard_notice.object
+
+    section._on_discover(None)
+    session.workflow._worker.join(timeout=60)
+    session.refresh(force=True)
+    assert section.discover_discard_notice.object == ""
+    assert session.workflow.result is None
