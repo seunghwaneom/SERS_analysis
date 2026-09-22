@@ -1,7 +1,7 @@
 ---
 id: SPEC-API-001
 title: "Closed reader and validator for reviewed A and C publication packages"
-version: 0.1.0
+version: 0.1.1
 status: draft
 created: 2026-09-23
 updated: 2026-09-23
@@ -20,6 +20,7 @@ non_goals_ref: SPEC-CPA-004 (future, CPA package)
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1.0 | 2026-09-23 | 승환 | 최초 draft. HEAD `2f50a90` 기준 소스 확인 후 작성. 제품 코드 변경·시험 실행 없음. |
+| 0.1.1 | 2026-09-23 | 승환 | Run 시작 시 run-plan.md의 교정 7건 적용(C1-C7). 인용 줄 번호는 모두 `2f50a90` 소스로 재확인했으며 틀린 인용은 없었다. 구현 중 확인 사항: A `spec.renderer_revision`은 `1d78085`에서 `sers-reviewed-a/v1`→`/v2`로 바뀌었으므로 reader는 이 값과 `matplotlib_version`을 고정하지 않고 기록값으로만 보고한다. |
 
 # SPEC-API-001: Reviewed A/C publication package의 closed reader 및 validator
 
@@ -34,6 +35,7 @@ W4c 체크리스트(`docs/SERS_AC_checklist_revision_proposal_20260921.md` §10)
 ### 2.1 A writer
 
 - `sers_core/reviewed_a_publication.py:768` `save_reviewed_a_package(prepared, data, receipt, destination, *, cancel_check=None, before_commit=None) -> Path`
+  - 반환값은 package root가 아니라 `<pkg>/manifest.json`이다(`:850`). reader는 package root 디렉터리를 받으므로 호출자는 반환값의 부모를 넘긴다(C1).
 - manifest (`:800-816`) top-level key 집합: `{schema_version, domain, references, selection, spec, prepared, data, receipt, assets}`
   - `schema_version = "sers-reviewed-a-package/v1"`, `domain = "A"`
   - `references = {result: AReference.to_dict(), evidence: AReference.to_dict()}`; `AReference.to_dict()`는 `{schema_version, sha256, projection}`이며 projection 전체를 inline으로 포함한다(`sers_core/reporting.py:276-281`).
@@ -41,7 +43,7 @@ W4c 체크리스트(`docs/SERS_AC_checklist_revision_proposal_20260921.md` §10)
   - `prepared` (`PreparedAFigure.to_dict`, `:227-236`): `selection, spec, result_sha256, evidence_sha256, row_count, assets[{format, sha256, byte_length}], prepared_sha256`
   - `data` (`PreparedAFigureData.to_dict`, `:699-709`): `schema_version="sers-reviewed-a-data/v1", columns, row_count, byte_length, sha256, result_sha256, evidence_sha256, prepared_sha256`
   - `receipt` (`_validated_receipt`, `:717-757`): 10개 closed field `schema_version="sers-reviewed-figure-approval/v1", domain="A", result_sha256, evidence_sha256, result_review_sha256, prepared_sha256, data_sha256, destination, reviewer, reviewed_at`
-  - `assets` (`_asset_descriptor`, `:760-765`): `{path, byte_length, sha256}` 목록, 순서는 dict 삽입 순서(정렬 보장 없음).
+  - `assets` (`_asset_descriptor`, `:760-765`): `{path, byte_length, sha256}` 목록. 순서는 결정적이다: `prepared.assets` 순서의 `figure.{fmt}` 다음 `plotted-data.csv`(`:795-799`) (C7). reader는 순서가 아니라 path→descriptor mapping으로 비교한다(REQ-I-2).
 - 파일: `figure.{fmt}` (fmt ∈ `{pdf, png, svg}`, `:150`; 실제 집합은 `spec.formats`), `plotted-data.csv`, `manifest.json`.
 - manifest bytes = `types.canonical_json_bytes(manifest)` (`:817`, import `:29`).
 - Commit: 동일 parent의 staging dir → `_atomic_rename_noreplace` (`sers_core/_atomic_publication.py:12`).
@@ -49,9 +51,13 @@ W4c 체크리스트(`docs/SERS_AC_checklist_revision_proposal_20260921.md` §10)
 ### 2.2 C writer
 
 - `sers_core/potential_response_reporting.py:4026` `save_reviewed_potential_response_package(prepared, data, receipt, output_dir, *, cancel_check=None, before_commit=None) -> Path`
+  - 반환값은 `<pkg>/manifest.json`(`output / MANIFEST_FILENAME`, `:4126`)이며 reader는 package root를 받는다(C1).
 - manifest (`:4093-4103`) top-level key 집합: `{schema_version, references, prepared, data, receipt, assets}` — **`domain` key가 없다.** domain은 receipt 안(`receipt.domain == "C"`, `:4051-4055`)에만 있다.
   - `schema_version = "sers-reviewed-potential-response-package/v1"`
   - `references = {result: CReference.to_dict(), evidence: CReference.to_dict()}` (`:2024-2029`), evidence projection은 `producer_payload`와 그 digest를 inline 포함(`:7295-7317`).
+  - `prepared` (`PreparedPotentialFigure.to_dict`, `:2644-2652`): `selection, spec, result_sha256, evidence_sha256, assets[{format, sha256, byte_length}], prepared_sha256` — A와 달리 **`row_count`가 없다** (C2).
+  - `prepared.spec` (`PotentialFigureSpec.to_dict`, `:2508-2536`): 15-key 중첩 `page` object(`width_mm, height_mm, formats, dpi, nominal_dpi, pixel_size, pixel_width, pixel_height, rounding_policy, pixel_rounding_policy, density_policy, png_density_policy, png_density_ppm, density_ppm, layout_tolerance_mm`)와 그 밖의 9개 key(`layout_revision, renderer_policy, renderer_environment, style_policy, matplotlib_version, renderer_version, font_size_pt, minimum_font_size_pt, line_width_pt`) (C2). `PotentialFigureSpec.__post_init__`은 설치된 Matplotlib 버전을 요구하므로(`:2473-2476`) reader는 이 객체를 생성하지 않고 `matplotlib_version`을 기록값으로만 보고한다.
+  - `data` (`PreparedPotentialFigureData.descriptor`, `:3965-3975`): `schema_version="sers-reviewed-potential-response-data/v1", columns, row_count, byte_length, sha256, result_sha256, evidence_sha256, prepared_sha256, selection` — A에 없는 **`selection`**이 있다 (C2).
   - `receipt`: A와 같은 10개 closed field, `domain="C"` (`:4043-4074`).
   - `assets`: `{path, sha256, byte_length}` 목록, path 이름순 정렬(`:4085-4092`).
 - 파일: `figure.{fmt}`, `plotted-data.csv`, `manifest.json` (`MANIFEST_FILENAME`, `:64`).
@@ -76,7 +82,7 @@ W4c 체크리스트(`docs/SERS_AC_checklist_revision_proposal_20260921.md` §10)
 | AS-1 | 위 reference validator들은 파일/raw source를 열지 않는 순수 함수다. | Medium | 시그니처와 `CReference` body 확인; A validator body 전체는 미확인. | reader가 source-free 요구를 위반. | run 단계에서 `open`/`Path.read_bytes` spy 시험. |
 | AS-2 | 두 writer 모두 `types.canonical_json_bytes`를 사용한다. | High | import 확인(A `:29`, C `:53-58`). | canonical 재직렬화 비교가 오탐. | round-trip 시험. |
 | AS-3 | 현재 publish된 reviewed package는 개발·시험 산출물뿐이며 외부 배포된 v1 package 호환 부담은 없다. | Medium | reader 부재. | 과거 package 거부 시 사용자 혼란. | 사용자 확인. |
-| AS-4 | `prepared_sha256`은 rows 전체를 포함한 descriptor의 digest(`reviewed_a_publication.py:207-218`)이나 manifest에는 `row_count`만 있다. 따라서 reader는 이를 재계산할 수 없다. | High | 소스 확인. | 과대 주장. | 요구사항에 한계 명시(REQ-C-5). |
+| AS-4 | **A 한정.** A `prepared_sha256`은 rows 전체를 포함한 descriptor의 digest(`reviewed_a_publication.py:207-218`)이나 manifest에는 `row_count`만 있다. 따라서 A reader는 이를 재계산할 수 없다. C `prepared_sha256`은 `canonical_sha256(prepared에서 prepared_sha256을 뺀 것)`이므로(`potential_response_reporting.py:2613-2620`) 재계산할 수 있다 (C3). | High | 소스 확인. | 과대 주장. | 요구사항에 한계 명시(REQ-C-5). |
 
 ## 4. Requirements (EARS)
 
@@ -106,13 +112,13 @@ E/D/C/R/I의 5개 group이 기능 단위이며, plan.md의 5개 파일에 대응
   - `receipt.prepared_sha256 == prepared.prepared_sha256 == data.prepared_sha256`
   - `receipt.data_sha256 == data.sha256`
   - A: `selection == prepared.selection`, `spec == prepared.spec`, `data.row_count == prepared.row_count`, `data.columns`가 writer column 목록과 동일
-- **REQ-C-3 (Ubiquitous)**: 시스템은 **항상** receipt의 10개 closed field와 `schema_version == "sers-reviewed-figure-approval/v1"`, `reviewer`/`reviewed_at`의 text-or-null 규칙을 writer와 같은 기준으로 재검사해야 한다.
+- **REQ-C-3 (Ubiquitous)**: 시스템은 **항상** receipt의 10개 closed field와 `schema_version == "sers-reviewed-figure-approval/v1"`, `reviewer`/`reviewed_at` 규칙을 각 domain writer와 같은 기준으로 재검사해야 한다. 규칙은 domain마다 다르다 (C4): A는 임의의 문자열 또는 null을 허용하고(`reviewed_a_publication.py:742-745`), C는 null 또는 공백만이 아닌 문자열만 허용한다(`potential_response_reporting.py:4071-4074`).
 - **REQ-C-4 (State-driven)**: **IF** package가 기록 당시와 다른 위치에서 읽히면 **THEN** 시스템은 `receipt.destination`을 **기록된 값으로만 보고**하고 현재 경로와 비교하여 거부하지 않아야 한다(portable historical reader; W0 §7 표 4행. current reuse authority를 부여하지 않음).
-- **REQ-C-5 (Ubiquitous)**: `prepared_sha256`은 rows 전체로부터 계산되지만 manifest에는 rows가 없으므로, 시스템은 **항상** 이를 writer-time seal로 취급하고 cross-field 일치만 검증해야 한다. 반환 객체·문서는 "재계산하지 않음"을 명시해야 한다.
+- **REQ-C-5 (Ubiquitous)**: **A**: `prepared_sha256`은 rows 전체로부터 계산되지만 manifest에는 rows가 없으므로, 시스템은 **항상** 이를 writer-time seal로 취급하고 cross-field 일치만 검증해야 한다. 반환 객체·문서는 "재계산하지 않음"을 명시해야 한다(`prepared_sha256_recomputed=False`). **C**: seal이 manifest의 `prepared` metadata만 덮으므로 시스템은 **항상** `canonical_sha256(prepared minus prepared_sha256)`을 재계산해 일치를 요구하고 `prepared_sha256_recomputed=True`를 보고해야 한다 (C3).
 
 ### 4.4 Group R — Reference 재검증
 
-- **REQ-R-1 (Event-driven)**: **WHEN** A package를 읽으면 **THEN** 시스템은 `references.result`/`references.evidence`를 `validate_a_result_reference`/`validate_a_evidence_reference`로 검증하여 embedded projection으로부터 digest를 재계산해야 한다.
+- **REQ-R-1 (Event-driven)**: **WHEN** A package를 읽으면 **THEN** 시스템은 `references.result`/`references.evidence`를 `validate_a_result_reference`/`validate_a_evidence_reference`로 검증하여 embedded projection으로부터 digest를 재계산해야 한다. result-evidence link는 `validate_a_evidence_reference`가 아니라 `AReferenceBundle(result, evidence)` 생성으로 강제한다(`reporting.py:285-302`) (C5).
 - **REQ-R-2 (Event-driven)**: **WHEN** C package를 읽으면 **THEN** 시스템은 `validate_c_result_reference`와 `validate_c_evidence_reference(..., result_ref=...)`로 검증하고 result/evidence link 일치를 확인해야 한다.
 - **REQ-R-3 (Unwanted)**: 시스템은 reference 검증을 위해 원본 raw spectrum, 외부 audit 파일, 코드 provenance 파일 등 package 밖의 어떤 파일도 **열지 않아야 한다**.
 
@@ -122,7 +128,7 @@ E/D/C/R/I의 5개 group이 기능 단위이며, plan.md의 5개 파일에 대응
 - **REQ-I-2 (Unwanted)**: asset `path`가 basename이 아니거나(`/`, `\`, drive prefix, 절대경로), `.`/`..`를 포함하거나, 허용 이름 집합(`figure.{pdf|png|svg}`, `plotted-data.csv`) 밖이거나, 중복되면 시스템은 이를 **수용하지 않아야 한다**. 경로 비교는 목록 순서에 의존하지 않고 path→descriptor mapping으로 한다.
 - **REQ-I-3 (Unwanted)**: package root, `manifest.json`, 또는 asset이 symlink/junction이거나 regular file이 아니면 시스템은 이를 **따라가지 않아야 한다**(`potential_response_reporting.py:1711` 패턴).
 - **REQ-I-4 (Ubiquitous)**: 시스템은 **항상** 각 asset bytes의 길이와 SHA-256을 `assets[]`와 `prepared.assets[]`(format 기준) 양쪽에 대해 검증하고, `plotted-data.csv` bytes의 SHA-256/길이를 `data.sha256`/`data.byte_length`와 대조해야 한다.
-- **REQ-I-5 (Ubiquitous)**: 시스템은 **항상** figure asset format 집합이 `prepared.assets[].format` 집합 및(A의 경우) `spec.formats`와 같은지 확인해야 한다.
+- **REQ-I-5 (Ubiquitous)**: 시스템은 **항상** figure asset format 집합이 `prepared.assets[].format` 집합 및 spec의 format 목록(A: `spec.formats`, C: `prepared.spec.page.formats`)과 같은지 확인해야 한다 (C6).
 
 ### 4.6 공통 Unwanted (source-free)
 
@@ -132,7 +138,7 @@ E/D/C/R/I의 5개 group이 기능 단위이며, plan.md의 5개 파일에 대응
 
 ## 5. Specifications
 
-- **SP-1 반환 계약(제안)**: `ReviewedPackageView`(frozen) — `domain`, `schema_version`, `manifest_sha256`, `references`(검증된 `AReference`/`CReference`), `receipt`(dict copy), `assets`(path→`{sha256, byte_length}`), `recorded_destination`, `prepared_sha256_recomputed=False`. asset bytes 자체는 기본적으로 반환하지 않거나 on-demand read 후 재검증한다.
+- **SP-1 반환 계약**: A `ReviewedAPackageView`, C `ReviewedPotentialPackageView`(둘 다 frozen) — `domain`, `schema_version`, `manifest_sha256`, `references`(`.result`/`.evidence`: 검증된 `AReference`/`CReference`), `selection`, `matplotlib_version`(기록값), `receipt`(read-only mapping), `assets`(path→`ReviewedPackageAsset{sha256, byte_length}`), `recorded_destination`, `prepared_sha256`, `data_sha256`, `row_count`, `prepared_sha256_recomputed`(A `False`, C `True`, REQ-C-5). asset bytes 자체는 반환하지 않는다.
 - **SP-2 오류 type**: A는 `ValueError` 계열, C는 `PotentialResponseReportError`로 각 writer 관례를 따른다. 공통 helper는 호출자가 넘긴 error factory를 사용한다(plan.md 위험 R-3).
 - **SP-3 검증 순서**: filesystem 구조(I-3) → strict decode(D) → schema dispatch(E) → closed structure(C-1) → canonical bytes(D-2) → references(R) → cross-field(C-2..C-5) → inventory bytes(I-1, I-2, I-4, I-5). 어느 단계든 첫 실패에서 중단하며 부분 view를 반환하지 않는다.
 

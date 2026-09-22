@@ -1,7 +1,7 @@
 ---
 id: SPEC-API-001
 title: "Closed reader and validator for reviewed A and C publication packages - Acceptance Criteria"
-version: 0.1.0
+version: 0.1.1
 status: draft
 created: 2026-09-23
 updated: 2026-09-23
@@ -15,6 +15,7 @@ lifecycle_level: spec-first
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1.0 | 2026-09-23 | 승환 | 최초 draft. 모든 시나리오 NOT RUN. |
+| 0.1.1 | 2026-09-23 | 승환 | spec.md 0.1.1 교정 반영: AC-2는 반환 경로의 부모(package root)를 읽고 C는 `prepared_sha256_recomputed is True`(C1, C3); AC-13에 C seal 재계산 시나리오 추가(C3). 시험 위치: `tests/test_reviewed_package_io.py`, `tests/test_reviewed_a_package_reader.py`, `tests/test_reviewed_potential_package_reader.py`. |
 
 # SPEC-API-001 Acceptance Criteria
 
@@ -32,8 +33,9 @@ lifecycle_level: spec-first
 ### AC-2: 새로 작성한 C package의 round-trip (REQ-E-3, REQ-R-2)
 
 - **Given** 기존 C writer 시험(`tests/test_potential_response_reporting.py:4360`)과 같은 방식으로 `save_reviewed_potential_response_package`로 fresh package를 만들었다
-- **When** `load_reviewed_potential_response_package`를 호출하면
+- **When** 반환된 경로(`<pkg>/manifest.json`)의 부모 디렉터리로 `load_reviewed_potential_response_package`를 호출하면
 - **Then** view가 반환되고 result/evidence reference가 `validate_c_*_reference`로 재검증되어 evidence의 `result_ref.sha256`이 result reference와 일치하며, manifest top-level에 `domain` key가 없어도 거부되지 않는다(`receipt.domain == "C"`로 domain 확인)
+- **And** `view.prepared_sha256_recomputed is True`이다(C seal은 manifest metadata로 재계산 가능, REQ-C-5)
 
 ## 2. Tamper와 edge cases
 
@@ -106,6 +108,7 @@ lifecycle_level: spec-first
 - **Given** fresh package
 - **When** `receipt.data_sha256`만 다른 유효 hex로 바꾸거나, A `data.row_count`만 1 증가시켜 canonical bytes로 다시 쓰면
 - **Then** binding 불일치로 거부된다
+- **And** (C 한정) `prepared.prepared_sha256`, `data.prepared_sha256`, `receipt.prepared_sha256`을 같은 다른 유효 hex로 일관되게 바꾸면 모든 등식은 성립하지만 재계산한 seal과 달라 거부된다(REQ-C-5). A에서는 rows가 없어 같은 변조를 탐지할 수 없으며 view가 `prepared_sha256_recomputed is False`로 이 한계를 보고한다.
 
 ### AC-14: 이동된 package (REQ-C-4)
 

@@ -24,12 +24,31 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
+from types import MappingProxyType
 from typing import Any, Callable
 
 import matplotlib
 import numpy as np
 
 from ._atomic_publication import _atomic_rename_noreplace
+from ._reviewed_package_io import (
+    ReviewedPackageAsset,
+    ReviewedPackageReferences,
+    asset_descriptors,
+    canonical_equal,
+    decode_manifest,
+    read_package_file,
+    require_canonical,
+    require_closed,
+    require_int,
+    require_list,
+    require_literal,
+    require_number,
+    require_package_root,
+    require_sha256,
+    require_text,
+    verify_inventory,
+)
 from .plotting import MATPLOTLIB_LOCK
 from .potential_response_plotting import (
     _selected_counterfactual_shapley_records,
@@ -8488,6 +8507,418 @@ def build_c_references(result: "PotentialResponseResult") -> CReferenceBundle:
     return CReferenceBundle(result_ref, evidence_ref)
 
 
+_C_PACKAGE_SCHEMA = "sers-reviewed-potential-response-package/v1"
+_C_PACKAGE_KEYS = frozenset({
+    "schema_version",
+    "references",
+    "prepared",
+    "data",
+    "receipt",
+    "assets",
+})
+_C_PACKAGE_REFERENCE_KEYS = frozenset({"result", "evidence"})
+_C_PACKAGE_PREPARED_KEYS = frozenset({
+    "selection",
+    "spec",
+    "result_sha256",
+    "evidence_sha256",
+    "assets",
+    "prepared_sha256",
+})
+_C_PACKAGE_SPEC_KEYS = frozenset({
+    "page",
+    "layout_revision",
+    "renderer_policy",
+    "renderer_environment",
+    "style_policy",
+    "matplotlib_version",
+    "renderer_version",
+    "font_size_pt",
+    "minimum_font_size_pt",
+    "line_width_pt",
+})
+_C_PACKAGE_PAGE_KEYS = frozenset({
+    "width_mm",
+    "height_mm",
+    "formats",
+    "dpi",
+    "nominal_dpi",
+    "pixel_size",
+    "pixel_width",
+    "pixel_height",
+    "rounding_policy",
+    "pixel_rounding_policy",
+    "density_policy",
+    "png_density_policy",
+    "png_density_ppm",
+    "density_ppm",
+    "layout_tolerance_mm",
+})
+_C_PACKAGE_PREPARED_ASSET_KEYS = frozenset({"format", "sha256", "byte_length"})
+_C_PACKAGE_ASSET_KEYS = frozenset({"path", "sha256", "byte_length"})
+_C_PACKAGE_RECEIPT_KEYS = frozenset({
+    "schema_version",
+    "domain",
+    "result_sha256",
+    "evidence_sha256",
+    "result_review_sha256",
+    "prepared_sha256",
+    "data_sha256",
+    "destination",
+    "reviewer",
+    "reviewed_at",
+})
+_C_PACKAGE_DATA_NAME = "plotted-data.csv"
+_C_PACKAGE_FORMATS = frozenset({"pdf", "png", "svg"})
+_C_PACKAGE_ASSET_NAMES = frozenset(
+    {f"figure.{name}" for name in _C_PACKAGE_FORMATS} | {_C_PACKAGE_DATA_NAME}
+)
+# Data-descriptor versions accepted inside a v1 package: {version: (keys, columns)}.
+# The columns are literal so a later writer column change cannot redefine v1.
+_C_PACKAGE_DATA_DESCRIPTORS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "sers-reviewed-potential-response-data/v1": (
+        frozenset({
+            "schema_version",
+            "columns",
+            "row_count",
+            "byte_length",
+            "sha256",
+            "result_sha256",
+            "evidence_sha256",
+            "prepared_sha256",
+            "selection",
+        }),
+        (
+            "source_id",
+            "spot_id",
+            "group_id",
+            "model_id",
+            "observable",
+            "unit",
+            "status",
+            "reason",
+            "uncertainty_method",
+            "uncertainty_kind",
+            "uncertainty_scope",
+            "confidence_level",
+            "scale_factor",
+            "uncertainty_value",
+            "lower",
+            "upper",
+            "observable_value",
+            "axis_x_cm1",
+            "voltage_V",
+            "role_id",
+            "candidate_id",
+            "ratio_numerator",
+            "ratio_denominator",
+            "feature",
+            "binding_kind",
+            "scope_binding",
+        ),
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedPotentialPackageView:
+    """Validated read-only view of one published reviewed C package.
+
+    The view grants no current reuse authority: ``recorded_destination`` is
+    the path recorded at approval time.  Unlike A, the C ``prepared_sha256``
+    covers only manifest-resident metadata, so the reader recomputes it and
+    ``prepared_sha256_recomputed`` is always True.
+    """
+
+    schema_version: str
+    domain: str
+    manifest_sha256: str
+    references: ReviewedPackageReferences[CReference]
+    selection: PotentialFigureSelection
+    matplotlib_version: str
+    receipt: Mapping[str, object]
+    assets: Mapping[str, ReviewedPackageAsset]
+    recorded_destination: str
+    prepared_sha256: str
+    data_sha256: str
+    row_count: int
+    prepared_sha256_recomputed: bool = True
+
+
+def _c_package_selection(value: object) -> PotentialFigureSelection:
+    try:
+        selection = PotentialFigureSelection.from_dict(value)
+    except (TypeError, ValueError) as error:
+        raise PotentialResponseReportError(
+            f"Reviewed package prepared.selection is invalid: {error}"
+        ) from error
+    if not canonical_equal(selection.to_dict(), value):
+        raise PotentialResponseReportError(
+            "Reviewed package prepared.selection is not in its closed form."
+        )
+    return selection
+
+
+def _c_package_spec(value: object, selection: PotentialFigureSelection) -> tuple[str, ...]:
+    """Check the recorded reviewed spec without constructing PotentialFigureSpec.
+
+    PotentialFigureSpec pins the installed Matplotlib version, which a
+    historical reader must report rather than require.
+    """
+    error = PotentialResponseReportError
+    spec = require_closed(value, _C_PACKAGE_SPEC_KEYS, "prepared.spec", error=error)
+    page = require_closed(spec["page"], _C_PACKAGE_PAGE_KEYS, "prepared.spec.page", error=error)
+    width_mm = require_number(page["width_mm"], "prepared.spec.page.width_mm", error=error)
+    height_mm = require_number(page["height_mm"], "prepared.spec.page.height_mm", error=error)
+    formats = require_list(page["formats"], "prepared.spec.page.formats", error=error)
+    if any(type(item) is not str for item in formats):
+        raise error("Reviewed package prepared.spec.page.formats must contain text.")
+    dpi = require_int(page["dpi"], "prepared.spec.page.dpi", error=error, minimum=1)
+    tolerance = require_number(
+        page["layout_tolerance_mm"], "prepared.spec.page.layout_tolerance_mm", error=error,
+    )
+    try:
+        fixed = FixedPageSpec(width_mm, height_mm, dpi, tuple(formats))
+    except (TypeError, ValueError) as exc:
+        raise error(f"Reviewed package prepared.spec.page is not a fixed page: {exc}") from exc
+    expected_page = {
+        "width_mm": fixed.width_mm,
+        "height_mm": fixed.height_mm,
+        "formats": list(fixed.formats),
+        "dpi": fixed.dpi,
+        "nominal_dpi": fixed.dpi,
+        "pixel_size": list(fixed.pixel_size),
+        "pixel_width": fixed.pixel_width,
+        "pixel_height": fixed.pixel_height,
+        "rounding_policy": "half_up",
+        "pixel_rounding_policy": "half_up",
+        "density_policy": "upward_pixels_per_metre",
+        "png_density_policy": "upward_pixels_per_metre",
+        "png_density_ppm": fixed.png_density_ppm,
+        "density_ppm": fixed.png_density_ppm,
+        "layout_tolerance_mm": page["layout_tolerance_mm"],
+    }
+    if not canonical_equal(expected_page, page):
+        raise error("Reviewed package prepared.spec.page disagrees with its fixed-page geometry.")
+    if (
+        fixed.dpi != _REVIEWED_NOMINAL_DPI
+        or fixed.png_density_ppm != _REVIEWED_PNG_DENSITY_PPM
+        or not {"pdf", "png"} <= set(fixed.formats)
+        or width_mm < 50.0
+        or height_mm < 55.0
+        or tolerance <= 0
+    ):
+        raise error("Reviewed package prepared.spec.page violates the reviewed page policy.")
+    policy = _REVIEWED_FAMILY_POLICIES[selection.figure_id]
+    for name, expected in policy.items():
+        require_literal(spec[name], expected, f"prepared.spec.{name}", error=error)
+    version = require_text(spec["matplotlib_version"], "prepared.spec.matplotlib_version", error=error)
+    if spec["renderer_version"] != version:
+        raise error("Reviewed package prepared.spec.renderer_version differs from matplotlib_version.")
+    font = require_number(spec["font_size_pt"], "prepared.spec.font_size_pt", error=error)
+    minimum = require_number(
+        spec["minimum_font_size_pt"], "prepared.spec.minimum_font_size_pt", error=error,
+    )
+    line = require_number(spec["line_width_pt"], "prepared.spec.line_width_pt", error=error)
+    if minimum < 7.0 or font < minimum or line < 0.8:
+        raise error("Reviewed package prepared.spec violates the reviewed type and line policy.")
+    return fixed.formats
+
+
+def _c_package_prepared_assets(value: object) -> dict[str, tuple[str, int]]:
+    error = PotentialResponseReportError
+    rows = require_list(value, "prepared.assets", error=error)
+    assets: dict[str, tuple[str, int]] = {}
+    for index, entry in enumerate(rows):
+        where = f"prepared.assets[{index}]"
+        row = require_closed(entry, _C_PACKAGE_PREPARED_ASSET_KEYS, where, error=error)
+        name = row["format"]
+        if type(name) is not str or name not in _C_PACKAGE_FORMATS:
+            raise error(f"Reviewed package {where}.format is unsupported.")
+        if name in assets:
+            raise error(f"Reviewed package prepared.assets lists {name} more than once.")
+        assets[name] = (
+            require_sha256(row["sha256"], f"{where}.sha256", error=error),
+            require_int(row["byte_length"], f"{where}.byte_length", error=error),
+        )
+    return assets
+
+
+def _c_package_data(value: object) -> dict[str, object]:
+    error = PotentialResponseReportError
+    version = value.get("schema_version") if type(value) is dict else None
+    if type(version) is not str or version not in _C_PACKAGE_DATA_DESCRIPTORS:
+        raise error(f"Unsupported reviewed C data descriptor schema_version: {version!r}.")
+    keys, columns = _C_PACKAGE_DATA_DESCRIPTORS[version]
+    data = require_closed(value, keys, "data", error=error)
+    if not canonical_equal(data["columns"], list(columns)):
+        raise error("Reviewed package data.columns differ from the descriptor version.")
+    require_int(data["row_count"], "data.row_count", error=error)
+    require_int(data["byte_length"], "data.byte_length", error=error)
+    for name in ("sha256", "result_sha256", "evidence_sha256", "prepared_sha256"):
+        require_sha256(data[name], f"data.{name}", error=error)
+    return data
+
+
+def _c_package_receipt(value: object) -> dict[str, object]:
+    error = PotentialResponseReportError
+    receipt = require_closed(value, _C_PACKAGE_RECEIPT_KEYS, "receipt", error=error)
+    require_literal(
+        receipt["schema_version"],
+        "sers-reviewed-figure-approval/v1",
+        "receipt.schema_version",
+        error=error,
+    )
+    for name in (
+        "result_sha256",
+        "evidence_sha256",
+        "result_review_sha256",
+        "prepared_sha256",
+        "data_sha256",
+    ):
+        require_sha256(receipt[name], f"receipt.{name}", error=error)
+    require_text(receipt["destination"], "receipt.destination", error=error)
+    # Same rule as the C writer: null or non-blank text.
+    for name in ("reviewer", "reviewed_at"):
+        item = receipt[name]
+        if item is not None and (type(item) is not str or not item.strip()):
+            raise error(f"Reviewed package receipt.{name} must be non-blank text or null.")
+    return receipt
+
+
+def _c_package_references(value: object) -> ReviewedPackageReferences[CReference]:
+    error = PotentialResponseReportError
+    references = require_closed(value, _C_PACKAGE_REFERENCE_KEYS, "references", error=error)
+    try:
+        result = validate_c_result_reference(references["result"])
+    except (TypeError, ValueError) as exc:
+        raise error(f"Reviewed package references.result is invalid: {exc}") from exc
+    try:
+        evidence = validate_c_evidence_reference(references["evidence"], result_ref=result)
+    except (TypeError, ValueError) as exc:
+        raise error(f"Reviewed package references.evidence is invalid: {exc}") from exc
+    try:
+        # The bundle also requires the evidence producer payload to project
+        # to exactly the embedded scientific result.
+        bundle = CReferenceBundle(result, evidence)
+    except (TypeError, ValueError) as exc:
+        raise error(f"Reviewed package references do not link: {exc}") from exc
+    return ReviewedPackageReferences(bundle.result_ref, bundle.evidence_ref)
+
+
+def _c_package_require_equal(values: Sequence[tuple[str, object]], subject: str) -> None:
+    reference_location, reference_value = values[0]
+    for location, value in values[1:]:
+        if value != reference_value:
+            raise PotentialResponseReportError(
+                f"Reviewed package {location} does not match {reference_location} ({subject})."
+            )
+
+
+def load_reviewed_potential_response_package(
+    path: str | Path,
+) -> ReviewedPotentialPackageView:
+    """Read and validate one published reviewed C package directory source-free.
+
+    ``path`` is the package root directory (the parent of the manifest path
+    returned by ``save_reviewed_potential_response_package``).  Only the
+    manifest and its listed assets are read; no raw source, renderer, or
+    fitter is touched and nothing is written.  Any violation raises
+    ``PotentialResponseReportError`` and no partial view is returned.  This
+    reader never falls back to ``load_potential_response_report``.
+    """
+    error = PotentialResponseReportError
+    root = require_package_root(path, error=error)
+    raw = read_package_file(root, MANIFEST_FILENAME, error=error)
+    manifest = decode_manifest(raw, error=error)
+    schema = manifest.get("schema_version")
+    if type(schema) is not str or schema != _C_PACKAGE_SCHEMA:
+        raise error(f"Unsupported reviewed C package schema_version: {schema!r}.")
+    # C packages carry their domain only inside the receipt.
+    receipt_value = manifest.get("receipt")
+    domain = receipt_value.get("domain") if type(receipt_value) is dict else None
+    if domain != "C":
+        raise error(f"Reviewed C package receipt.domain must be 'C': {domain!r}.")
+    require_closed(manifest, _C_PACKAGE_KEYS, "manifest", error=error)
+    prepared = require_closed(
+        manifest["prepared"], _C_PACKAGE_PREPARED_KEYS, "prepared", error=error,
+    )
+    selection = _c_package_selection(prepared["selection"])
+    formats = _c_package_spec(prepared["spec"], selection)
+    for name in ("result_sha256", "evidence_sha256", "prepared_sha256"):
+        require_sha256(prepared[name], f"prepared.{name}", error=error)
+    figures = _c_package_prepared_assets(prepared["assets"])
+    data = _c_package_data(manifest["data"])
+    receipt = _c_package_receipt(receipt_value)
+    assets = asset_descriptors(
+        manifest["assets"],
+        _C_PACKAGE_ASSET_KEYS,
+        _C_PACKAGE_ASSET_NAMES,
+        "assets",
+        error=error,
+    )
+    require_canonical(manifest, raw, error=error)
+    references = _c_package_references(manifest["references"])
+
+    _c_package_require_equal((
+        ("references.result.sha256", references.result.sha256),
+        ("prepared.result_sha256", prepared["result_sha256"]),
+        ("data.result_sha256", data["result_sha256"]),
+        ("receipt.result_sha256", receipt["result_sha256"]),
+    ), "result binding")
+    _c_package_require_equal((
+        ("references.evidence.sha256", references.evidence.sha256),
+        ("prepared.evidence_sha256", prepared["evidence_sha256"]),
+        ("data.evidence_sha256", data["evidence_sha256"]),
+        ("receipt.evidence_sha256", receipt["evidence_sha256"]),
+    ), "evidence binding")
+    _c_package_require_equal((
+        ("prepared.prepared_sha256", prepared["prepared_sha256"]),
+        ("data.prepared_sha256", data["prepared_sha256"]),
+        ("receipt.prepared_sha256", receipt["prepared_sha256"]),
+    ), "prepared binding")
+    _c_package_require_equal((
+        ("data.sha256", data["sha256"]),
+        ("receipt.data_sha256", receipt["data_sha256"]),
+    ), "data binding")
+    if not canonical_equal(data["selection"], prepared["selection"]):
+        raise error("Reviewed package data.selection differs from prepared.selection.")
+    # The C seal covers only manifest-resident metadata, so it is recomputable.
+    sealed = {name: item for name, item in prepared.items() if name != "prepared_sha256"}
+    if canonical_sha256(sealed) != prepared["prepared_sha256"]:
+        raise error("Reviewed package prepared.prepared_sha256 does not match its metadata.")
+    if len(figures) != len(formats) or set(figures) != set(formats):
+        raise error("Reviewed package prepared.assets formats differ from prepared.spec.page.formats.")
+    expected_names = {f"figure.{name}" for name in figures} | {_C_PACKAGE_DATA_NAME}
+    if set(assets) != expected_names:
+        raise error(
+            "Reviewed package assets do not list exactly the prepared figures and "
+            f"{_C_PACKAGE_DATA_NAME}."
+        )
+    for name, (digest, byte_length) in figures.items():
+        listed = assets[f"figure.{name}"]
+        if (listed.sha256, listed.byte_length) != (digest, byte_length):
+            raise error(f"Reviewed package figure.{name} differs from prepared.assets.")
+    listed = assets[_C_PACKAGE_DATA_NAME]
+    if (listed.sha256, listed.byte_length) != (data["sha256"], data["byte_length"]):
+        raise error(f"Reviewed package {_C_PACKAGE_DATA_NAME} differs from data.")
+    verify_inventory(root, assets, error=error)
+    return ReviewedPotentialPackageView(
+        schema_version=schema,
+        domain="C",
+        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+        references=references,
+        selection=selection,
+        matplotlib_version=prepared["spec"]["matplotlib_version"],
+        receipt=MappingProxyType(dict(receipt)),
+        assets=MappingProxyType(dict(assets)),
+        recorded_destination=receipt["destination"],
+        prepared_sha256=prepared["prepared_sha256"],
+        data_sha256=data["sha256"],
+        row_count=data["row_count"],
+    )
+
+
 __all__ = [
     "MANIFEST_FILENAME",
     "PAYLOAD_FILENAME",
@@ -8503,6 +8934,7 @@ __all__ = [
     "PreparedFigureAsset",
     "PreparedPotentialFigure",
     "PreparedPotentialFigureData",
+    "ReviewedPotentialPackageView",
     "build_c_references",
     "validate_c_result_reference",
     "validate_c_evidence_reference",
@@ -8510,5 +8942,6 @@ __all__ = [
     "prepare_potential_response_figure_data",
     "build_potential_response_figures",
     "load_potential_response_report",
+    "load_reviewed_potential_response_package",
     "save_potential_response_report",
 ]

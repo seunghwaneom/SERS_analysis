@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+from types import MappingProxyType
 from typing import Literal
 
 from matplotlib.figure import Figure
@@ -22,10 +23,35 @@ from matplotlib import __version__ as matplotlib_version
 import numpy as np
 
 from ._atomic_publication import _atomic_rename_noreplace
+from ._reviewed_package_io import (
+    MANIFEST_NAME,
+    ReviewedPackageAsset,
+    ReviewedPackageReferences,
+    asset_descriptors,
+    canonical_equal,
+    decode_manifest,
+    read_package_file,
+    require_canonical,
+    require_closed,
+    require_int,
+    require_list,
+    require_literal,
+    require_number,
+    require_package_root,
+    require_sha256,
+    require_text,
+    verify_inventory,
+)
 from .nir_publication_quantities import publication_quantities
 from .plotting import MATPLOTLIB_LOCK, component_curve
 from .publication_export import FixedPageSpec, export_fixed_page_figure
-from .reporting import AReference, AReferenceBundle, build_a_references
+from .reporting import (
+    AReference,
+    AReferenceBundle,
+    build_a_references,
+    validate_a_evidence_reference,
+    validate_a_result_reference,
+)
 from .types import AnalysisResult, FitResult, PeakComponentFit, canonical_json_bytes, canonical_sha256
 from .visuals import PublicationStyle, publication_rc_context
 
@@ -848,3 +874,348 @@ def save_reviewed_a_package(
         if not committed and stage.exists():
             shutil.rmtree(stage)
     return output / "manifest.json"
+
+
+_A_PACKAGE_SCHEMA = "sers-reviewed-a-package/v1"
+_A_PACKAGE_KEYS = frozenset({
+    "schema_version",
+    "domain",
+    "references",
+    "selection",
+    "spec",
+    "prepared",
+    "data",
+    "receipt",
+    "assets",
+})
+_A_PACKAGE_REFERENCE_KEYS = frozenset({"result", "evidence"})
+_A_PACKAGE_SELECTION_KEYS = frozenset({
+    "figure_id",
+    "region_id",
+    "model_id",
+    "record_ids",
+    "component_indices",
+})
+_A_PACKAGE_SPEC_KEYS = frozenset({
+    "width_mm",
+    "height_mm",
+    "dpi",
+    "formats",
+    "pixel_size",
+    "png_density_ppm",
+    "renderer_revision",
+    "matplotlib_version",
+    "style_policy",
+})
+_A_PACKAGE_PREPARED_KEYS = frozenset({
+    "selection",
+    "spec",
+    "result_sha256",
+    "evidence_sha256",
+    "row_count",
+    "assets",
+    "prepared_sha256",
+})
+_A_PACKAGE_PREPARED_ASSET_KEYS = frozenset({"format", "sha256", "byte_length"})
+_A_PACKAGE_ASSET_KEYS = frozenset({"path", "byte_length", "sha256"})
+_A_PACKAGE_DATA_NAME = "plotted-data.csv"
+_A_PACKAGE_FORMATS = frozenset({"pdf", "png", "svg"})
+_A_PACKAGE_ASSET_NAMES = frozenset(
+    {f"figure.{name}" for name in _A_PACKAGE_FORMATS} | {_A_PACKAGE_DATA_NAME}
+)
+# Data-descriptor versions accepted inside a v1 package: {version: (keys, columns)}.
+# The columns are literal so a later writer column change cannot redefine v1.
+_A_PACKAGE_DATA_DESCRIPTORS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "sers-reviewed-a-data/v1": (
+        frozenset({
+            "schema_version",
+            "columns",
+            "row_count",
+            "byte_length",
+            "sha256",
+            "result_sha256",
+            "evidence_sha256",
+            "prepared_sha256",
+        }),
+        (
+            "series",
+            "region_id",
+            "record_id",
+            "model_id",
+            "component_index",
+            "potential_v",
+            "x",
+            "y",
+            "standard_error",
+            "uncertainty_status",
+            "unavailable_reason",
+            "status",
+            "track_id",
+        ),
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedAPackageView:
+    """Validated read-only view of one published reviewed A package.
+
+    The view grants no current reuse authority: ``recorded_destination`` is
+    the path recorded at approval time, not a check against the current
+    location.  ``prepared_sha256`` seals the plotted rows, which the package
+    does not carry, so the reader verifies its cross-field bindings only and
+    ``prepared_sha256_recomputed`` is always False.
+    """
+
+    schema_version: str
+    domain: str
+    manifest_sha256: str
+    references: ReviewedPackageReferences[AReference]
+    selection: AFigureSelection
+    matplotlib_version: str
+    receipt: Mapping[str, object]
+    assets: Mapping[str, ReviewedPackageAsset]
+    recorded_destination: str
+    prepared_sha256: str
+    data_sha256: str
+    row_count: int
+    prepared_sha256_recomputed: bool = False
+
+
+def _a_package_selection(value: object) -> AFigureSelection:
+    data = require_closed(value, _A_PACKAGE_SELECTION_KEYS, "selection", error=ValueError)
+    record_ids = require_list(data["record_ids"], "selection.record_ids", error=ValueError)
+    components = require_list(
+        data["component_indices"], "selection.component_indices", error=ValueError,
+    )
+    try:
+        selection = AFigureSelection(
+            figure_id=data["figure_id"],
+            region_id=data["region_id"],
+            model_id=data["model_id"],
+            record_ids=tuple(record_ids),
+            component_indices=tuple(components),
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Reviewed package selection is invalid: {error}") from error
+    if not canonical_equal(selection.to_dict(), data):
+        raise ValueError("Reviewed package selection is not in its closed form.")
+    return selection
+
+
+def _a_package_spec(value: object) -> FixedPageSpec:
+    data = require_closed(value, _A_PACKAGE_SPEC_KEYS, "spec", error=ValueError)
+    width_mm = require_number(data["width_mm"], "spec.width_mm", error=ValueError)
+    height_mm = require_number(data["height_mm"], "spec.height_mm", error=ValueError)
+    dpi = require_int(data["dpi"], "spec.dpi", error=ValueError, minimum=1)
+    formats = require_list(data["formats"], "spec.formats", error=ValueError)
+    if any(type(item) is not str for item in formats):
+        raise ValueError("Reviewed package spec.formats must contain text.")
+    pixel_size = require_list(data["pixel_size"], "spec.pixel_size", error=ValueError)
+    if len(pixel_size) != 2:
+        raise ValueError("Reviewed package spec.pixel_size must have two entries.")
+    for index, item in enumerate(pixel_size):
+        require_int(item, f"spec.pixel_size[{index}]", error=ValueError, minimum=1)
+    require_int(data["png_density_ppm"], "spec.png_density_ppm", error=ValueError, minimum=1)
+    # Renderer revision and Matplotlib version are recorded facts of a
+    # historical package; the reader reports them but does not pin them.
+    require_text(data["renderer_revision"], "spec.renderer_revision", error=ValueError)
+    require_text(data["matplotlib_version"], "spec.matplotlib_version", error=ValueError)
+    try:
+        page = FixedPageSpec(width_mm, height_mm, dpi, tuple(formats))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Reviewed package spec is not a fixed page: {error}") from error
+    expected = {
+        **_spec_dict(page),
+        "renderer_revision": data["renderer_revision"],
+        "matplotlib_version": data["matplotlib_version"],
+    }
+    if not canonical_equal(expected, data):
+        raise ValueError("Reviewed package spec disagrees with its fixed-page geometry.")
+    return page
+
+
+def _a_package_prepared_assets(value: object) -> dict[str, tuple[str, int]]:
+    rows = require_list(value, "prepared.assets", error=ValueError)
+    assets: dict[str, tuple[str, int]] = {}
+    for index, entry in enumerate(rows):
+        where = f"prepared.assets[{index}]"
+        row = require_closed(entry, _A_PACKAGE_PREPARED_ASSET_KEYS, where, error=ValueError)
+        name = row["format"]
+        if type(name) is not str or name not in _A_PACKAGE_FORMATS:
+            raise ValueError(f"Reviewed package {where}.format is unsupported.")
+        if name in assets:
+            raise ValueError(f"Reviewed package prepared.assets lists {name} more than once.")
+        assets[name] = (
+            require_sha256(row["sha256"], f"{where}.sha256", error=ValueError),
+            require_int(row["byte_length"], f"{where}.byte_length", error=ValueError),
+        )
+    return assets
+
+
+def _a_package_data(value: object) -> dict[str, object]:
+    version = value.get("schema_version") if type(value) is dict else None
+    if type(version) is not str or version not in _A_PACKAGE_DATA_DESCRIPTORS:
+        raise ValueError(f"Unsupported reviewed A data descriptor schema_version: {version!r}.")
+    keys, columns = _A_PACKAGE_DATA_DESCRIPTORS[version]
+    data = require_closed(value, keys, "data", error=ValueError)
+    if not canonical_equal(data["columns"], list(columns)):
+        raise ValueError("Reviewed package data.columns differ from the descriptor version.")
+    require_int(data["row_count"], "data.row_count", error=ValueError, minimum=1)
+    require_int(data["byte_length"], "data.byte_length", error=ValueError)
+    for name in ("sha256", "result_sha256", "evidence_sha256", "prepared_sha256"):
+        require_sha256(data[name], f"data.{name}", error=ValueError)
+    return data
+
+
+def _a_package_receipt(value: object) -> dict[str, object]:
+    receipt = require_closed(value, _RECEIPT_FIELDS, "receipt", error=ValueError)
+    require_literal(
+        receipt["schema_version"],
+        "sers-reviewed-figure-approval/v1",
+        "receipt.schema_version",
+        error=ValueError,
+    )
+    require_literal(receipt["domain"], "A", "receipt.domain", error=ValueError)
+    for name in (
+        "result_sha256",
+        "evidence_sha256",
+        "result_review_sha256",
+        "prepared_sha256",
+        "data_sha256",
+    ):
+        require_sha256(receipt[name], f"receipt.{name}", error=ValueError)
+    require_text(receipt["destination"], "receipt.destination", error=ValueError)
+    # Same rule as the A writer's receipt validation: any text or null.
+    for name in ("reviewer", "reviewed_at"):
+        value = receipt[name]
+        if value is not None and type(value) is not str:
+            raise ValueError(f"Reviewed package receipt.{name} must be text or null.")
+    return receipt
+
+
+def _a_package_references(value: object) -> ReviewedPackageReferences[AReference]:
+    references = require_closed(value, _A_PACKAGE_REFERENCE_KEYS, "references", error=ValueError)
+    try:
+        result = validate_a_result_reference(references["result"])
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Reviewed package references.result is invalid: {error}") from error
+    try:
+        evidence = validate_a_evidence_reference(references["evidence"])
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Reviewed package references.evidence is invalid: {error}") from error
+    try:
+        # The bundle enforces the evidence -> result link and cross-projection checks.
+        bundle = AReferenceBundle(result, evidence)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Reviewed package references do not link: {error}") from error
+    return ReviewedPackageReferences(bundle.result_ref, bundle.evidence_ref)
+
+
+def _require_equal(values: Sequence[tuple[str, object]], subject: str) -> None:
+    reference_location, reference_value = values[0]
+    for location, value in values[1:]:
+        if value != reference_value:
+            raise ValueError(
+                f"Reviewed package {location} does not match {reference_location} ({subject})."
+            )
+
+
+def load_reviewed_a_package(path: str | Path) -> ReviewedAPackageView:
+    """Read and validate one published reviewed A package directory source-free.
+
+    ``path`` is the package root directory (the parent of the ``manifest.json``
+    returned by ``save_reviewed_a_package``).  Only the manifest and its
+    listed assets are read; no raw source, renderer, or fitter is touched and
+    nothing is written.  Any violation raises ``ValueError`` and no partial
+    view is returned.
+    """
+    root = require_package_root(path, error=ValueError)
+    raw = read_package_file(root, MANIFEST_NAME, error=ValueError)
+    manifest = decode_manifest(raw, error=ValueError)
+    schema = manifest.get("schema_version")
+    if type(schema) is not str or schema != _A_PACKAGE_SCHEMA:
+        raise ValueError(f"Unsupported reviewed A package schema_version: {schema!r}.")
+    if manifest.get("domain") != "A":
+        raise ValueError(f"Reviewed A package domain must be 'A': {manifest.get('domain')!r}.")
+    require_closed(manifest, _A_PACKAGE_KEYS, "manifest", error=ValueError)
+    selection = _a_package_selection(manifest["selection"])
+    page = _a_package_spec(manifest["spec"])
+    prepared = require_closed(
+        manifest["prepared"], _A_PACKAGE_PREPARED_KEYS, "prepared", error=ValueError,
+    )
+    if not canonical_equal(prepared["selection"], manifest["selection"]):
+        raise ValueError("Reviewed package prepared.selection differs from selection.")
+    if not canonical_equal(prepared["spec"], manifest["spec"]):
+        raise ValueError("Reviewed package prepared.spec differs from spec.")
+    for name in ("result_sha256", "evidence_sha256", "prepared_sha256"):
+        require_sha256(prepared[name], f"prepared.{name}", error=ValueError)
+    row_count = require_int(prepared["row_count"], "prepared.row_count", error=ValueError, minimum=1)
+    figures = _a_package_prepared_assets(prepared["assets"])
+    data = _a_package_data(manifest["data"])
+    receipt = _a_package_receipt(manifest["receipt"])
+    assets = asset_descriptors(
+        manifest["assets"],
+        _A_PACKAGE_ASSET_KEYS,
+        _A_PACKAGE_ASSET_NAMES,
+        "assets",
+        error=ValueError,
+    )
+    require_canonical(manifest, raw, error=ValueError)
+    references = _a_package_references(manifest["references"])
+
+    _require_equal((
+        ("references.result.sha256", references.result.sha256),
+        ("prepared.result_sha256", prepared["result_sha256"]),
+        ("data.result_sha256", data["result_sha256"]),
+        ("receipt.result_sha256", receipt["result_sha256"]),
+    ), "result binding")
+    _require_equal((
+        ("references.evidence.sha256", references.evidence.sha256),
+        ("prepared.evidence_sha256", prepared["evidence_sha256"]),
+        ("data.evidence_sha256", data["evidence_sha256"]),
+        ("receipt.evidence_sha256", receipt["evidence_sha256"]),
+    ), "evidence binding")
+    _require_equal((
+        ("prepared.prepared_sha256", prepared["prepared_sha256"]),
+        ("data.prepared_sha256", data["prepared_sha256"]),
+        ("receipt.prepared_sha256", receipt["prepared_sha256"]),
+    ), "prepared binding")
+    _require_equal((
+        ("data.sha256", data["sha256"]),
+        ("receipt.data_sha256", receipt["data_sha256"]),
+    ), "data binding")
+    _require_equal((
+        ("prepared.row_count", row_count),
+        ("data.row_count", data["row_count"]),
+    ), "row count")
+    if len(figures) != len(page.formats) or set(figures) != set(page.formats):
+        raise ValueError("Reviewed package prepared.assets formats differ from spec.formats.")
+    expected_names = {f"figure.{name}" for name in figures} | {_A_PACKAGE_DATA_NAME}
+    if set(assets) != expected_names:
+        raise ValueError(
+            "Reviewed package assets do not list exactly the prepared figures and "
+            f"{_A_PACKAGE_DATA_NAME}."
+        )
+    for name, (digest, byte_length) in figures.items():
+        listed = assets[f"figure.{name}"]
+        if (listed.sha256, listed.byte_length) != (digest, byte_length):
+            raise ValueError(f"Reviewed package figure.{name} differs from prepared.assets.")
+    listed = assets[_A_PACKAGE_DATA_NAME]
+    if (listed.sha256, listed.byte_length) != (data["sha256"], data["byte_length"]):
+        raise ValueError(f"Reviewed package {_A_PACKAGE_DATA_NAME} differs from data.")
+    verify_inventory(root, assets, error=ValueError)
+    return ReviewedAPackageView(
+        schema_version=schema,
+        domain="A",
+        manifest_sha256=sha256(raw).hexdigest(),
+        references=references,
+        selection=selection,
+        matplotlib_version=manifest["spec"]["matplotlib_version"],
+        receipt=MappingProxyType(dict(receipt)),
+        assets=MappingProxyType(dict(assets)),
+        recorded_destination=receipt["destination"],
+        prepared_sha256=prepared["prepared_sha256"],
+        data_sha256=data["sha256"],
+        row_count=row_count,
+    )
