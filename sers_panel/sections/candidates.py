@@ -42,6 +42,10 @@ class CandidateSection:
         self.merge_checkbox = pn.widgets.Checkbox(
             label="선택한 후보를 하나의 다중 피크 영역으로 묶기", stylesheets=css)
 
+        self.add_button = pn.widgets.Button(
+            label="선택 후보를 기존 피팅 영역에 추가", color="primary", disabled=True,
+            stylesheets=css, description="후보를 하나 이상 선택해야 합니다.")
+        self.add_button.on_click(self._on_add)
         self.select_button = pn.widgets.Button(
             label="2 · 선택 후보로 영역 지정", disabled=True, stylesheets=css,
             description="후보를 하나 이상 선택해야 합니다.")
@@ -95,6 +99,16 @@ class CandidateSection:
         self.state.execute(
             lambda: self.state.workflow.select_candidates(ids, merge=merge),
             "영역 선택", background=False,
+        )
+
+    def _on_add(self, _event: Any) -> None:
+        ids = self.selected_ids()
+        if not ids:
+            return
+        merge = bool(self.merge_checkbox.value)
+        self.state.execute(
+            lambda: self.state.workflow.add_candidate_regions(ids, merge=merge),
+            "영역 추가", background=False,
         )
 
     def _on_padded(self, _event: Any) -> None:
@@ -174,6 +188,7 @@ class CandidateSection:
     def _sync_buttons(self) -> None:
         workflow = self.state.workflow
         has_ids = bool(self.selected_ids())
+        self.add_button.disabled = workflow.busy or not has_ids
         self.select_button.disabled = workflow.busy or not has_ids
         self.padded_button.disabled = workflow.busy or not has_ids
         self.manual_button.disabled = (
@@ -187,7 +202,11 @@ class CandidateSection:
                          stylesheets=css),
             self.table,
             self.merge_checkbox,
-            self.select_button,
+            pn.Row(self.select_button, self.add_button, stylesheets=css),
+            pn.pane.HTML(
+                '<p class="sers-muted-note">영역 지정은 지금 체크한 후보로 영역을 새로 만듭니다(기존 '
+                '영역 대체). 이미 만든 영역을 유지하려면 "기존 피팅 영역에 추가"를 누르세요.</p>',
+                stylesheets=css),
             self.regions,
             self.padding_input,
             self.padded_button,

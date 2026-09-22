@@ -3498,6 +3498,47 @@ class SessionWorkflow:
         self._changed("Regions selected; assess the eligible models next.")
         return self.draft
 
+    def add_candidate_regions(self, ids: tuple[str, ...], merge: bool = False):
+        """Add regions for new candidates while keeping the regions already selected.
+
+        The kept candidate and manual regions are re-derived through the same
+        ``select_regions`` validation; a region of any other origin (for example
+        a padded fit window) cannot be re-derived and blocks the addition.
+        """
+        controller = self._require_controller()
+        draft = self.draft
+        existing = draft.selected_regions if draft.lifecycle == "regions_selected" else ()
+        singles: list[str] = []
+        groups: list[tuple[str, ...]] = []
+        manual: list[tuple[float, float]] = []
+        for region in existing:
+            if region.selection_origin == "manual":
+                manual.append(tuple(region.bounds_cm1))
+            elif region.selection_origin == "automatic" and len(region.candidate_ids) == 1:
+                singles.append(region.candidate_ids[0])
+            elif region.selection_origin == "automatic" and region.candidate_ids:
+                groups.append(tuple(region.candidate_ids))
+            else:
+                raise ValueError(
+                    f"{region.region_id}은 후보에서 다시 만들 수 없는 영역입니다. "
+                    "새로 지정하세요."
+                )
+        assigned = set(singles) | {candidate for group in groups for candidate in group}
+        new = tuple(candidate for candidate in ids if candidate not in assigned)
+        if not new:
+            raise ValueError("선택한 후보는 이미 피팅 영역에 들어 있습니다.")
+        if merge:
+            groups.append(new)
+        else:
+            singles.extend(new)
+        controller.select_regions(candidate_ids=tuple(singles),
+                                  merged_candidate_groups=tuple(groups),
+                                  manual_bounds=tuple(manual))
+        self._invalidate_result()
+        self._invalidate_cpa_batch()
+        self._changed("Regions added; assess the eligible models next.")
+        return self.draft
+
     def select_manual_region(self, low: float, high: float):
         self._require_controller().select_regions(manual_bounds=((low, high),))
         self._invalidate_result()

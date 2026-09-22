@@ -160,6 +160,51 @@ def test_region_actions_need_a_selection(session):
     assert section.padded_button.disabled is False
 
 
+def _discovered_two_peak_section(session):
+    """The repository fixture has two peaks, so discovery yields two candidates."""
+    from pathlib import Path
+
+    source = SourceSection(session)
+    load_cohort(session, source, Path(__file__).parent / "fixtures" / "gui_analysis_visual")
+    source._on_cohort(None)
+    source._on_discover(None)
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=60)
+    session.refresh(force=True)
+    section = CandidateSection(session)
+    assert len(section._rows) >= 2
+    return section
+
+
+def _check_only(section, index):
+    section.table.selection = [index]
+
+
+def test_adding_a_candidate_keeps_the_regions_already_selected(session):
+    section = _discovered_two_peak_section(session)
+    first, second = section._rows[0]["candidate_id"], section._rows[1]["candidate_id"]
+
+    _check_only(section, 0)
+    section._on_add(None)
+    _check_only(section, 1)
+    section._on_add(None)
+
+    regions = session.workflow.draft.selected_regions
+    assert session.notice == ""
+    assert [region.candidate_ids for region in regions] == [(first,), (second,)]
+
+    # Adding a candidate that already has a region changes nothing silently.
+    section._on_add(None)
+    assert session.notice
+    assert len(session.workflow.draft.selected_regions) == 2
+
+    # The replacing action still starts over from the current selection.
+    section._on_select(None)
+    assert [region.candidate_ids for region in session.workflow.draft.selected_regions] == [
+        (second,)]
+
+
 def test_manual_region_is_gated_until_prepared_and_a_draft_exists(session):
     section = CandidateSection(session)
     assert section.manual_button.disabled is True
