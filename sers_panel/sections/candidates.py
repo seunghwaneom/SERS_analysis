@@ -77,6 +77,13 @@ class CandidateSection:
         self.manual_button.on_click(self._on_manual)
 
         self.regions = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        # Region edits retire the A result; SessionState asks before an unsaved one.
+        self.region_discard_notice = state.register_discard_notice(
+            pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
+        self.padded_discard_notice = state.register_discard_notice(
+            pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
+        self.manual_discard_notice = state.register_discard_notice(
+            pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
 
         self.state.subscribe(self.render)
         self.render()
@@ -97,6 +104,10 @@ class CandidateSection:
         if not ids:
             return
         merge = bool(self.merge_checkbox.value)
+        if not self.state.confirm_discard(
+            ("select", ids, merge), self.region_discard_notice
+        ):
+            return
         self.state.execute(
             lambda: self.state.workflow.select_candidates(ids, merge=merge),
             "영역 선택", background=False,
@@ -107,6 +118,10 @@ class CandidateSection:
         if not ids:
             return
         merge = bool(self.merge_checkbox.value)
+        if not self.state.confirm_discard(
+            ("add", ids, merge), self.region_discard_notice
+        ):
+            return
         self.state.execute(
             lambda: self.state.workflow.add_candidate_regions(ids, merge=merge),
             "영역 추가", background=False,
@@ -117,6 +132,10 @@ class CandidateSection:
         if not ids:
             return
         padding = float(self.padding_input.value)
+        if not self.state.confirm_discard(
+            ("padded", ids, padding), self.padded_discard_notice
+        ):
+            return
         self.state.execute(
             lambda: self.state.workflow.select_padded_candidates(ids, padding),
             "넓은 피팅 영역 선택", background=False,
@@ -125,6 +144,10 @@ class CandidateSection:
     def _on_manual(self, _event: Any) -> None:
         bounds = self.manual_form.value
         if bounds is None:
+            return
+        if not self.state.confirm_discard(
+            ("manual", tuple(sorted(bounds.items()))), self.manual_discard_notice
+        ):
             return
         self.state.execute(
             lambda: self.state.workflow.select_manual_region(**bounds),
@@ -204,6 +227,7 @@ class CandidateSection:
             self.table,
             self.merge_checkbox,
             pn.Row(self.select_button, self.add_button, stylesheets=css),
+            self.region_discard_notice,
             pn.pane.HTML(
                 '<p class="sers-muted-note">영역 지정은 지금 체크한 후보로 영역을 새로 만듭니다(기존 '
                 '영역 대체). 이미 만든 영역을 유지하려면 "기존 피팅 영역에 추가"를 누르세요.</p>',
@@ -211,6 +235,7 @@ class CandidateSection:
             self.regions,
             self.padding_input,
             self.padded_button,
+            self.padded_discard_notice,
             pn.pane.HTML(
                 '<p class="sers-muted-note">관측된 FWHM 구간에 여유를 더하고 '
                 '측정 범위에서 자릅니다. 들어온 이웃 피크도 함께 평가합니다. '
@@ -220,6 +245,7 @@ class CandidateSection:
                 *self.manual_form.widgets.values(),
                 self.manual_form.submit_button,
                 self.manual_button,
+                self.manual_discard_notice,
                 stylesheets=css,
             )), stylesheets=css, sizing_mode="stretch_width"),
             sizing_mode="stretch_width",

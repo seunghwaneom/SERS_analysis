@@ -32,6 +32,9 @@ class SessionState:
         self.notice: str = ""
         #: The analyst action label paired with the displayed refusal.
         self.notice_label: str = ""
+        #: The action armed by an unsaved-result warning: (key, result object).
+        self._discard_armed: tuple[Any, Any] | None = None
+        self._discard_notices: list[Any] = []
         if self._owns_workflow:
             atexit.register(self.close)
 
@@ -49,12 +52,76 @@ class SessionState:
         browser or a server.
         """
         changed = bool(self.workflow.poll())
+        if self._discard_armed is not None and self.unsaved_result_warning() is None:
+            self.clear_discard()
         if not (changed or force or self.workflow.revision != self._last_revision):
             return False
         self._last_revision = self.workflow.revision
         for callback in self._subscribers:
             callback()
         return changed
+
+    # -- discarding an unsaved A result --------------------------------
+
+    def unsaved_result_warning(self) -> str | None:
+        """Why the next input change would lose a finished, unsaved A result."""
+        workflow = self.workflow
+        result = workflow.result
+        # Assessment also publishes a draft-bearing result; only a resolved
+        # final result (a plan and no draft, the export condition) is at stake.
+        if (
+            result is None
+            or getattr(result, "plan", None) is None
+            or getattr(result, "draft", None) is not None
+            or workflow.last_export is not None
+            # Every draft edit and run_final retire the batch first, so a saved
+            # batch export means the current result is that batch's CN result.
+            or workflow.cpa_batch.last_export is not None
+            or workflow.publication_package is not None
+            or workflow.a_reviewed_export is not None
+        ):
+            return None
+        return (
+            "저장하지 않은 A 최종 결과가 있습니다. 계속하면 최종 결과·모델 결정·"
+            "피팅 영역이 모두 지워집니다. 먼저 5단계에서 저장하거나, 그대로 "
+            "진행하려면 이 버튼을 한 번 더 누르세요."
+        )
+
+    def register_discard_notice(self, notice: Any) -> Any:
+        """Track a pane that may show the warning, so any confirm clears it."""
+        self._discard_notices.append(notice)
+        return notice
+
+    def confirm_discard(self, key: tuple[Any, ...], notice: Any) -> bool:
+        """True when the action may proceed.
+
+        With an unsaved result, the first press only warns in ``notice``; the
+        same action with the same inputs and the same result confirms.
+        """
+        from html import escape
+
+        warning = self.unsaved_result_warning()
+        result = self.workflow.result
+        if warning is None:
+            self.clear_discard()
+            return True
+        # Compare the result object itself: an id() can be reused by a rerun.
+        if (
+            self._discard_armed is not None
+            and self._discard_armed[0] == key
+            and self._discard_armed[1] is result
+        ):
+            self.clear_discard()
+            return True
+        self.clear_discard()
+        self._discard_armed = (key, result)
+        notice.object = f'<div class="sers-error" role="alert">{escape(warning)}</div>'
+        return False
+
+    def clear_discard(self) -> None:
+        self._discard_armed = None
+        for notice in self._discard_notices:
+            notice.object = ""
 
     # -- running an action ---------------------------------------------
 

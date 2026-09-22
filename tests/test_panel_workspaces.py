@@ -8,6 +8,7 @@ selected cohort that never becomes a fitting input.
 from __future__ import annotations
 
 from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -432,8 +433,8 @@ def test_the_summary_sits_between_the_staged_path_and_the_optional_one(session):
 
 
 def _with_unsaved_result(session):
-    # Only the presence of a result matters to the intake gate, not its content.
-    session.workflow._state.result = object()
+    # A resolved final result: a plan and no draft, as export requires.
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None)
 
 
 def test_cohort_change_over_an_unsaved_result_needs_a_second_press(session, tmp_path):

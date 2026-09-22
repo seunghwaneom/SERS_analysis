@@ -7,6 +7,7 @@ from the core's own rules fails.
 from __future__ import annotations
 
 from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -331,3 +332,127 @@ def test_stage_labels_match_the_surface_being_replaced(session):
         "3 · 모델 적격성 평가",
         "4 · 최종 분석 실행",
     }
+
+
+# -- an unsaved A result is not discarded by a region or model edit ------
+
+
+def _with_unsaved_result(session):
+    # A resolved final result: a plan and no draft, as export requires.
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+
+
+def test_region_edit_over_an_unsaved_result_needs_a_second_press(session):
+    section = _discovered_two_peak_section(session)
+    first = section._rows[0]["candidate_id"]
+    _check_only(section, 0)
+    section._on_add(None)
+    _with_unsaved_result(session)
+
+    _check_only(section, 1)
+    section._on_add(None)
+    assert [r.candidate_ids for r in session.workflow.draft.selected_regions] == [(first,)]
+    assert 'role="alert"' in section.region_discard_notice.object
+
+    # A different region action does not inherit the confirmation.
+    section._on_select(None)
+    assert [r.candidate_ids for r in session.workflow.draft.selected_regions] == [(first,)]
+    assert 'role="alert"' in section.region_discard_notice.object
+
+    section._on_select(None)
+    assert len(session.workflow.draft.selected_regions) == 1
+    assert session.workflow.draft.selected_regions[0].candidate_ids != (first,)
+    assert session.workflow.result is None
+    assert section.region_discard_notice.object == ""
+
+
+def test_saving_the_result_clears_a_pending_warning(session, tmp_path):
+    section = _discovered_two_peak_section(session)
+    _check_only(section, 0)
+    section._on_add(None)
+    _with_unsaved_result(session)
+    _check_only(section, 1)
+    section._on_add(None)
+    assert 'role="alert"' in section.region_discard_notice.object
+
+    session.workflow._state.last_export = tmp_path / "summary_manifest.json"
+    session.refresh(force=True)
+    assert section.region_discard_notice.object == ""
+
+
+def test_reassessment_over_an_unsaved_result_needs_a_second_press(session):
+    section = _discovered_two_peak_section(session)
+    models = ModelSection(session)
+    _check_only(section, 0)
+    section._on_add(None)
+    _with_unsaved_result(session)
+
+    models._on_assess(None)
+    assert session.workflow._worker is None
+    assert 'role="alert"' in models.assess_discard_notice.object
+
+    models._on_assess(None)
+    session.workflow._worker.join(timeout=120)
+    session.refresh(force=True)
+    assert models.assess_discard_notice.object == ""
+    # Reassessment replaced the final result with a draft-bearing one.
+    assert session.workflow.result.draft is not None
+
+
+def test_an_assessment_result_does_not_ask_before_an_edit(session):
+    section = _discovered_two_peak_section(session)
+    models = ModelSection(session)
+    _check_only(section, 0)
+    section._on_add(None)
+    models._on_assess(None)
+    session.workflow._worker.join(timeout=120)
+    session.refresh(force=True)
+    # Assessment publishes a draft-bearing result; nothing final is at stake.
+    assert session.workflow.result.draft is not None
+
+    models._on_assess(None)
+    assert models.assess_discard_notice.object == ""
+    assert session._discard_armed is None
+    if session.workflow._worker is not None:
+        session.workflow._worker.join(timeout=120)
+    session.refresh(force=True)
+
+
+def _confirm_button(models):
+    for row in models.decisions.objects:
+        for widget in getattr(row, "objects", ()):
+            if getattr(widget, "label", "").startswith("모델 확정"):
+                return widget
+    raise AssertionError("no model confirm button")
+
+
+def test_model_decision_over_an_unsaved_result_needs_a_second_press(session):
+    section = _discovered_two_peak_section(session)
+    models = ModelSection(session)
+    _check_only(section, 0)
+    section._on_add(None)
+    models._on_assess(None)
+    session.workflow._worker.join(timeout=120)
+    session.refresh(force=True)
+    _with_unsaved_result(session)
+
+    confirm = _confirm_button(models)
+    confirm.clicks += 1
+    assert session.workflow.result is not None
+    assert 'role="alert"' in models.decision_discard_notice.object
+
+    confirm.clicks += 1
+    assert session.notice == ""
+    assert session.workflow.result is None
+    assert models.decision_discard_notice.object == ""
+
+
+def test_a_saved_cpa_batch_export_counts_as_saved(session, tmp_path):
+    from dataclasses import replace
+
+    _with_unsaved_result(session)
+    assert session.unsaved_result_warning() is not None
+    session.workflow._state.cpa_batch = replace(
+        session.workflow._state.cpa_batch, last_export=tmp_path / "batch"
+    )
+    assert session.unsaved_result_warning() is None

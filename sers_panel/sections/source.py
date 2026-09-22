@@ -167,22 +167,17 @@ class SourceSection:
         )
         self.cohort_button.on_click(self._on_cohort)
         self.cohort_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
-        # Reloading or re-selecting a cohort retires the A result. When that
-        # result was never saved, the first press only warns; the same press
-        # again (same inputs, same result) confirms the discard.
-        self._discard_armed: tuple[Any, ...] | None = None
-        self.load_discard_notice = pn.pane.HTML(
-            sizing_mode="stretch_width", stylesheets=css
-        )
-        self.cohort_discard_notice = pn.pane.HTML(
-            sizing_mode="stretch_width", stylesheets=css
-        )
-        self.discover_discard_notice = pn.pane.HTML(
-            sizing_mode="stretch_width", stylesheets=css
-        )
-        self.batch_discard_notice = pn.pane.HTML(
-            sizing_mode="stretch_width", stylesheets=css
-        )
+        # Reloading, re-selecting a cohort, rediscovering or running the CPA
+        # batch retires the A result; SessionState asks before an unsaved one.
+        def notice() -> pn.pane.HTML:
+            return state.register_discard_notice(
+                pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+            )
+
+        self.load_discard_notice = notice()
+        self.cohort_discard_notice = notice()
+        self.discover_discard_notice = notice()
+        self.batch_discard_notice = notice()
         self.cohort_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.spot_table = pn.widgets.Tabulator(
             _frame([], SPOT_COLUMNS), hidden_columns=["spot_id"], show_index=False,
@@ -301,58 +296,13 @@ class SourceSection:
 
     # -- actions -------------------------------------------------------
 
-    def unsaved_result_warning(self) -> str | None:
-        """Why the next reload or cohort change would lose unsaved A work."""
-        workflow = self.state.workflow
-        if (
-            workflow.result is None
-            or workflow.last_export is not None
-            or workflow.publication_package is not None
-            or workflow.a_reviewed_export is not None
-        ):
-            return None
-        return (
-            "저장하지 않은 A 최종 결과가 있습니다. 계속하면 최종 결과·모델 결정·"
-            "피팅 영역이 모두 지워집니다. 먼저 5단계에서 저장하거나, 그대로 "
-            "진행하려면 이 버튼을 한 번 더 누르세요."
-        )
-
-    def _confirm_discard(self, key: tuple[Any, ...], notice: Any) -> bool:
-        warning = self.unsaved_result_warning()
-        if warning is None:
-            self._clear_discard()
-            return True
-        result = self.state.workflow.result
-        # Compare the result object itself: an id() can be reused by a rerun.
-        if (
-            self._discard_armed is not None
-            and self._discard_armed[0] == key
-            and self._discard_armed[1] is result
-        ):
-            self._clear_discard()
-            return True
-        self._clear_discard()
-        self._discard_armed = (key, result)
-        notice.object = f'<div class="sers-error" role="alert">{escape(warning)}</div>'
-        return False
-
-    def _clear_discard(self) -> None:
-        self._discard_armed = None
-        for notice in (
-            self.load_discard_notice,
-            self.cohort_discard_notice,
-            self.discover_discard_notice,
-            self.batch_discard_notice,
-        ):
-            notice.object = ""
-
     def _before_apply(self, values: dict[str, Any]) -> bool:
         selection = self.selection_of(values)
         if selection is None or selection["error"] is not None:
             # Nothing would be discarded; let the apply report the path error.
             return True
         key = ("load", tuple(sorted((name, repr(value)) for name, value in values.items())))
-        return self._confirm_discard(key, self.load_discard_notice)
+        return self.state.confirm_discard(key, self.load_discard_notice)
 
     def _on_apply(self, values: dict[str, Any]) -> None:
         selection = self.selection_of(values)
@@ -394,7 +344,7 @@ class SourceSection:
         cohort = self.cohort_select.value
         if not cohort:
             return
-        if not self._confirm_discard(("cohort", cohort), self.cohort_discard_notice):
+        if not self.state.confirm_discard(("cohort", cohort), self.cohort_discard_notice):
             return
         self.state.execute(
             lambda: self.state.workflow.select_native_cohort(
@@ -409,7 +359,7 @@ class SourceSection:
     def _on_discover(self, _event: Any) -> None:
         if self.discover_blocked_reason() is not None:
             return
-        if not self._confirm_discard(("discover",), self.discover_discard_notice):
+        if not self.state.confirm_discard(("discover",), self.discover_discard_notice):
             return
         self.state.execute(self.state.workflow.discover, "후보 탐색")
 
@@ -456,7 +406,7 @@ class SourceSection:
     def _on_batch_run(self, _event: Any) -> None:
         if self.batch_run_blocked_reason() is not None:
             return
-        if not self._confirm_discard(("batch",), self.batch_discard_notice):
+        if not self.state.confirm_discard(("batch",), self.batch_discard_notice):
             return
         self.state.execute(self.state.workflow.run_cpa_batch, "CPA batch 실행")
 
@@ -518,8 +468,6 @@ class SourceSection:
     # -- rendering -----------------------------------------------------
 
     def render(self) -> None:
-        if self._discard_armed is not None and self.unsaved_result_warning() is None:
-            self._clear_discard()
         self._sync_auto_range()
         self._render_intake()
         self._render_cohort()
