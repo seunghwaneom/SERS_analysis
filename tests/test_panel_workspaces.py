@@ -154,6 +154,49 @@ def test_browser_mode_uses_the_picked_path_not_the_typed_one(session, tmp_path):
     assert two["error"] and two["path"] == ""
 
 
+def _search_range(session):
+    return tuple(session.workflow.draft.acquisition_profile.region_search.search_range_cm1)
+
+
+def test_the_search_range_defaults_to_the_full_shared_range_of_the_loaded_files(
+        session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")  # native grid 2150-2330 cm-1
+    section = SourceSection(session)
+    widgets = section.form.widgets
+    assert widgets["auto_range"].value is True
+    load_and_apply(session, section, tmp_path)
+    assert _search_range(session) == pytest.approx((2150.0, 2330.0))
+    assert (widgets["low"].value, widgets["high"].value) == pytest.approx((2150.0, 2330.0))
+    assert (section.form.value["low"], section.form.value["high"]) == pytest.approx(
+        (2150.0, 2330.0))
+    assert len(session.workflow.records) == 3
+    # The filled range stays editable, and editing it turns the automatic range off.
+    widgets["low"].value = 2200.0
+    assert widgets["auto_range"].value is False
+
+
+def test_an_edited_search_range_is_used_as_typed(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    section = SourceSection(session)
+    widgets = section.form.widgets
+    widgets["low"].value = 2210.0
+    widgets["high"].value = 2270.0
+    assert widgets["auto_range"].value is False
+    load_and_apply(session, section, tmp_path)
+    assert _search_range(session) == pytest.approx((2210.0, 2270.0))
+    assert (widgets["low"].value, widgets["high"].value) == (2210.0, 2270.0)
+
+
+def test_typing_a_path_or_picking_a_file_selects_the_matching_source_mode(session, tmp_path):
+    section = SourceSection(session)
+    mode = section.form.widgets["source_mode"]
+    mode.value = "browser"
+    section.form.widgets["source"].value = str(tmp_path / "typed")
+    assert mode.value == "text"
+    section.browser.value = [str(tmp_path)]
+    assert mode.value == "browser"
+
+
 def test_pending_edits_are_shown_as_not_yet_applied(session, tmp_path):
     write_spot(tmp_path, "SPOT A1")
     section = SourceSection(session)
@@ -320,10 +363,14 @@ def test_the_browser_offers_configured_roots_and_explains_refusals(
     assert section.browser.directory == str(allowed)
     assert str(allowed) in section.browse_notice.object
 
+    # A typed, existing folder outside the roots is the analyst's explicit
+    # choice: the picker re-roots there instead of silently reverting.
     section.browser._directory.value = str(outside)
-    assert section.browser.directory == str(allowed)
-    assert 'role="alert"' in section.browse_notice.object
-    assert "SERS_BROWSE_ROOTS" in section.browse_notice.object
+    assert section.browser.root_directory == str(outside)
+    assert section.browser.directory == str(outside)
+    assert section.browse_root_select.value == str(outside)
+    assert str(outside) in section.browse_root_select.options
+    assert 'role="alert"' not in section.browse_notice.object
 
     section.browser._directory.value = str(allowed / "missing")
     assert 'role="alert"' in section.browse_notice.object

@@ -130,6 +130,9 @@ class SourceSection:
                     label="탐색 시작 (cm⁻¹)", value=2200.0, stylesheets=css),
                 "high": pn.widgets.FloatInput(
                     label="탐색 끝 (cm⁻¹)", value=2280.0, stylesheets=css),
+                "auto_range": _AccessibleCheckbox(
+                    label="전체 파수 범위 자동 (불러온 파일의 공통 관측 범위 · 직접 고치면 해제)",
+                    value=True, stylesheets=css),
                 "baseline": pn.widgets.Select(
                     label="배경 보정", options=BASELINES, value="arpls",
                     stylesheets=css),
@@ -146,6 +149,13 @@ class SourceSection:
             stylesheets=css,
         )
         self.form.subscribe(self.render)
+        # The input the analyst just used decides the mode, so a typed path is
+        # never silently ignored while the browser tab happens to be active.
+        self.form.widgets["source"].param.watch(self._on_typed_source, "value")
+        self.browser.param.watch(self._on_picked_source, "value")
+        self._syncing_range = False
+        for name in ("low", "high"):
+            self.form.widgets[name].param.watch(self._on_range_edit, "value")
 
         self.intake_state = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.intake_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -307,11 +317,26 @@ class SourceSection:
             "assessment_fit_maxfev": values["assessment_fit_maxfev"],
         }
 
+        auto_range = bool(values.get("auto_range"))
+
         def action() -> None:
             if selection["error"] is not None:
                 raise ValueError(selection["error"])
-            self.state.workflow.configure(**settings)
-            self.state.workflow.load_native_records()
+            workflow = self.state.workflow
+            workflow.configure(**settings)
+            workflow.load_native_records()
+            if not auto_range:
+                return
+            # The search range is part of the configured profile, so the full
+            # shared range is only known after one load; reload once with it.
+            admission = workflow.native_admission
+            coverage = ux.common_coverage(
+                entry.record for entry in getattr(admission, "loaded", ())
+            )
+            if coverage is not None and coverage != (float(settings["low"]),
+                                                     float(settings["high"])):
+                workflow.configure(**{**settings, "low": coverage[0], "high": coverage[1]})
+                workflow.load_native_records()
 
         self.state.execute(action, "자료 불러오기 (admission ledger)")
 
@@ -437,6 +462,7 @@ class SourceSection:
     # -- rendering -----------------------------------------------------
 
     def render(self) -> None:
+        self._sync_auto_range()
         self._render_intake()
         self._render_cohort()
         self._render_batch()
@@ -690,26 +716,58 @@ class SourceSection:
         self.browser.directory = event.new
         self._render_browse_notice()
 
+    def _on_range_edit(self, _event: Any) -> None:
+        if not self._syncing_range:
+            self.form.widgets["auto_range"].value = False
+
+    def _sync_auto_range(self) -> None:
+        """Show the automatically applied range in the editable fields."""
+        submitted = self.form.value
+        draft = self.state.workflow.draft
+        if not submitted or not submitted.get("auto_range") or draft is None:
+            return
+        low, high = (float(v) for v in draft.acquisition_profile.region_search.search_range_cm1)
+        widgets = self.form.widgets
+        if (widgets["low"].value, widgets["high"].value) == (low, high):
+            return
+        self._syncing_range = True
+        try:
+            self.form.adopt({"low": low, "high": high})
+        finally:
+            self._syncing_range = False
+
+    def _on_typed_source(self, _event: Any) -> None:
+        self.form.widgets["source_mode"].value = "text"
+
+    def _on_picked_source(self, event: Any) -> None:
+        if event.new:
+            self.form.widgets["source_mode"].value = "browser"
+
     def _on_browse_path(self, event: Any) -> None:
         path = os.path.abspath(os.path.expanduser(str(event.new or "")))
         root = self.browser.root_directory
         inside = os.path.normcase(path) == os.path.normcase(root) or os.path.normcase(
             path).startswith(os.path.normcase(os.path.join(root, "")))
+        if not os.path.isdir(path):
+            self._render_browse_notice(f"존재하지 않는 폴더라 이동하지 않았습니다: {path}")
+            return
         if not inside:
-            reason = f"허용 루트 밖이라 이동하지 않았습니다: {path}"
-        elif not os.path.isdir(path):
-            reason = f"존재하지 않는 폴더라 이동하지 않았습니다: {path}"
-        else:
-            reason = None
-        self._render_browse_notice(reason)
+            # This server only listens on loopback and the typed-path mode can
+            # already read any local folder, so an explicitly typed existing
+            # folder becomes a browse root instead of being refused.
+            if path not in self.browse_root_select.options:
+                self.browse_root_select.options = [*self.browse_root_select.options, path]
+            self.browse_root_select.value = path
+            return
+        self._render_browse_notice()
 
     def _render_browse_notice(self, reason: str | None = None) -> None:
         root = self.browser.root_directory
         text = (
-            f'<p class="sers-muted-note">이 브라우저는 {escape(root)} 아래만 탐색합니다. '
-            "다른 폴더·드라이브는 SERS_BROWSE_ROOTS 환경변수(경로를 "
-            f"{escape(os.pathsep)}로 구분)에 추가한 뒤 위 루트 목록에서 고르거나, "
-            "직접 입력 경로를 쓰세요.</p>"
+            f'<p class="sers-muted-note">현재 탐색 루트: {escape(root)}. 다른 폴더·드라이브는 '
+            "아래 Directory 칸에 경로를 적고 Enter를 누르면 그 폴더로 이동합니다. 자주 쓰는 "
+            "위치는 SERS_BROWSE_ROOTS 환경변수(경로를 "
+            f"{escape(os.pathsep)}로 구분)에 넣으면 위 루트 목록에 미리 나타납니다.</p>"
         )
         if reason:
             text = f'<div class="sers-error" role="alert">{escape(reason)}</div>' + text
@@ -731,6 +789,7 @@ class SourceSection:
                 sizing_mode="stretch_width", stylesheets=css,
             )), stylesheets=css, sizing_mode="stretch_width"),
             pn.Row(widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css),
+            widgets["auto_range"],
             widgets["endpoint_leveling"],
             pn.Accordion(("고급 · 선별 계산량 (기본값 유지)", pn.Column(
                 widgets["assessment_fit_attempts"], widgets["assessment_fit_maxfev"],

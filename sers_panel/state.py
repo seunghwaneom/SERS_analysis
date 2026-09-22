@@ -173,6 +173,17 @@ class SubmitForm:
         for callback in self._subscribers:
             callback()
 
+    def adopt(self, values: dict[str, Any]) -> None:
+        """Record values an action applied on the analyst's behalf.
+
+        Both the widgets and the submitted snapshot take them, so what the form
+        reports as submitted stays equal to what the workflow actually used.
+        """
+        for name, value in values.items():
+            self._widgets[name].value = value
+        if self._value is not None:
+            self._value.update(values)
+
     def invalidate(self) -> None:
         """Drop the snapshot, so a dependent action is gated again."""
         self._value = None
