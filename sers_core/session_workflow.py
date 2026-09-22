@@ -66,6 +66,7 @@ from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, Spec
 P0_BATCH_REVISION = "sers-p0-session-batch/v1"
 
 if TYPE_CHECKING:
+    from .batch_plan import RecordLedgerEntry
     from .potential_response_reporting import (
         CReference,
         CReferenceBundle,
