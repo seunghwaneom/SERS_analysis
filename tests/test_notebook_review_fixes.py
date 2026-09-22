@@ -82,6 +82,8 @@ def test_notebook_uses_canonical_pinned_lock_for_each_setup_path() -> None:
         "jupyterlab_widgets",
         "nbformat",
         "pybaselines",
+        # Direct requirement since f529d59: reviewed PDF page checks read with pypdf.
+        "pypdf",
     }
 
     assert set(lock_pins) == expected_direct_dependencies

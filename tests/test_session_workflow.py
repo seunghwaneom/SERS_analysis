@@ -46,9 +46,13 @@ def test_recovery_is_offered_before_widening_on_a_decision_row():
 
     from sers_panel.sections import models
 
+    # The row wires each button to a confirming handler (2f50a90); the handler
+    # names carry the order, and each handler must still reach its workflow call.
     source = inspect.getsource(models.ModelSection._decision_row)
-    assert source.index("refit_region") < source.index("widen_region")
+    assert source.index("self._on_refit(") < source.index("self._on_widen(")
     assert source.index("반복 피팅") < source.index("범위 확장")
+    assert "workflow.refit_region(" in inspect.getsource(models.ModelSection._on_refit)
+    assert "workflow.widen_region(" in inspect.getsource(models.ModelSection._on_widen)
 
 
 def test_the_refit_audit_is_downloadable_from_the_browser_surface():
