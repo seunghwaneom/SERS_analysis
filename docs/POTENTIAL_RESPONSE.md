@@ -292,9 +292,14 @@ distinct; detection probabilities or brackets are not confidence upper limits.
 source-free projection of an already accepted `PreparedPotentialFigure`.  It
 returns immutable UTF-8 CSV bytes plus a descriptor bound to the result,
 evidence, prepared-figure hashes, and the exact selection.  The descriptor and
-each row use the closed `sers-reviewed-potential-response-data/v1` schema;
-scope bindings are canonical sorted UTF-8 JSON and contain no external
-registry references.
+each row use the closed `sers-reviewed-potential-response-data/v2` schema
+(SPEC-UPDATE-001); scope bindings are canonical sorted UTF-8 JSON and contain
+no external registry references.  v2 adds `uncertainty_status` and
+`uncertainty_reason` after `upper`; every other v1 column keeps its name,
+position and meaning.  The package reader accepts the literal v1 and v2
+descriptors, requires the CSV header to equal `data.columns`, and rejects any
+other version.  Result and evidence references, the C `prepared_sha256`, and
+figure bytes are unchanged by v2.
 
 The supported subset is deliberately exact:
 
@@ -324,8 +329,59 @@ The supported subset is deliberately exact:
   observed apex value, full-axis area and observed FWHM. These remain recorded
   point estimates, not newly estimated observables or calibrated uncertainty.
 
-These rows have no selected uncertainty quantity.  Uncertainty columns are
-therefore null by contract; no CI, sigma, or confidence level is invented.
+Typed uncertainty (v2).  Every uncertainty label is a lookup in one frozen
+registry (`sers_core/_reviewed_uncertainty.py`,
+`sers-reviewed-uncertainty-registry/v1`); no value is computed at prepare or
+export time, no 1.96 or other critical value is applied, and a confidence level
+is copied only from a stored interval.
+
+* The family rows above have no stored uncertainty for their observable:
+  `uncertainty_kind="unavailable"`, `uncertainty_status="unavailable"`,
+  `uncertainty_reason="no_stored_uncertainty_for_observable"`, and every numeric
+  uncertainty column is null.  Their `status`/`reason` columns are unchanged
+  from v1.  This includes `native_fit_residual` curve rows, which reviewed A
+  labels `not_applicable` instead; the asymmetry is deliberate (C states that no
+  uncertainty is stored for the observable, A states that a curve point has no
+  uncertainty concept).
+* Stored SPOT summaries attach as `binding_kind="spot_summary"` rows when the
+  summary model equals the selected model, its identity stratum equals the
+  selected group's stratum under the producer rule (`metal`, `compound`,
+  `cohort`, `electrode_id`, `batch_id`; a missing field is `"unknown"`), and,
+  for a role-bound selection, its role matches.  Each summary emits three rows
+  in this order, in diagnostics order: `standard_deviation`
+  (`sample_sd_ddof1`), `standard_error` (`sample_sem_ddof1`), and
+  `confidence_interval` (`student_t_interval`), all with scope
+  `between_source_spot`.  `observable_value` is the stored mean,
+  `group_id`/`source_id`/`spot_id` are null (summaries span groups), and a
+  summary without a stored unit fails closed.
+* SD/SEM rows carry the stored value in `uncertainty_value` and never a
+  confidence level, endpoints, or scale factor.  A null SD/SEM is `unavailable`
+  with the stored `single_spot_status` (one used SPOT) or `no_used_spots`
+  (none used); a summary with no used SPOT still emits all three rows.
+* The interval row copies the stored level and endpoints.  An unavailable
+  interval has a null level and endpoints, reason
+  `unavailable_single_or_missing_spot_variance`, and records the stored
+  requested level as `scope_binding.requested_confidence_level`.
+* The interval is the stored, uncalibrated Student-t interval over source-SPOT
+  means.  `scope_binding` keeps `calibrated_coverage`, `approved_band_only`,
+  `replication_caveat`, `spot_independence="not_established_by_producer"`,
+  `n_used`, `n_expected`, `df`, the stratum and the anchor selection; the row is
+  a copy, not a new coverage claim.  REML and bootstrap values are never
+  exported (bootstrap stays `unregistered_metric_registry`).
+* A finite zero is written `0.0`; a missing value is an empty cell with
+  `uncertainty_kind="unavailable"` and a reason.
+
+Reviewed A CSVs use `sers-reviewed-a-data/v2`, which appends
+`uncertainty_method`, `uncertainty_kind`, `uncertainty_scope`,
+`confidence_level` and `scale_factor` to the v1 columns.  Center and height
+1 SE rows are `standard_error` / `conditional_fit_covariance_diagonal_se`;
+area and FWHM 1 SE rows are `standard_error` /
+`conditional_fit_covariance_jacobian_propagation`; both use scope
+`conditional_local` with null level and scale.  Rows without an SE are
+`unavailable` with the unchanged `unavailable_reason`, and native curve rows
+are `not_applicable`.  Because the typed fields belong to each prepared row,
+the A `prepared_sha256` changes for identical input; v1 receipts verify only
+against v1 prepared figures.
 `spot_id` is populated only by declared physical metadata.  A source-SPOT
 label, path, display label, or record ID never becomes a physical identity.
 Actual zero remains zero, while unavailable values remain empty with their
