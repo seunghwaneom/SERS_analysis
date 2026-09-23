@@ -3864,7 +3864,7 @@ def test_reviewed_data_companion_is_exactly_bound_and_deterministic() -> None:
     assert first.csv_sha256 == hashlib.sha256(first.csv_bytes).hexdigest()
     assert first.byte_length == len(first.csv_bytes)
     assert first.descriptor == {
-        "schema_version": "sers-reviewed-potential-response-data/v1",
+        "schema_version": "sers-reviewed-potential-response-data/v2",
         "columns": list(potential_response_reporting._REVIEWED_DATA_COLUMNS),
         "row_count": 2,
         "byte_length": len(first.csv_bytes),
@@ -3885,7 +3885,6 @@ def test_reviewed_data_companion_is_exactly_bound_and_deterministic() -> None:
         for row in rows
         for name in (
             "uncertainty_method",
-            "uncertainty_kind",
             "uncertainty_scope",
             "confidence_level",
             "scale_factor",
@@ -3893,6 +3892,12 @@ def test_reviewed_data_companion_is_exactly_bound_and_deterministic() -> None:
             "lower",
             "upper",
         )
+    )
+    # Family observables carry no stored uncertainty: typed, never blank.
+    assert all(
+        (row["uncertainty_kind"], row["uncertainty_status"], row["uncertainty_reason"])
+        == ("unavailable", "unavailable", "no_stored_uncertainty_for_observable")
+        for row in rows
     )
     for row in rows:
         scope = json.loads(row["scope_binding"])

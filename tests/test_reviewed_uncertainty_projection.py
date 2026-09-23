@@ -564,3 +564,49 @@ def test_registry_a_curve_points_are_not_applicable_only() -> None:
             registry.a_row_uncertainty(series, "not_applicable", 0.1, None)
     with pytest.raises(ValueError, match="no registered uncertainty"):
         registry.a_row_uncertainty("apex", "not_applicable", None, None)
+
+
+# ---------------------------------------------------------------------------
+# TASK-004 / TASK-005: C v2 family rows and SPOT-summary rows
+# ---------------------------------------------------------------------------
+
+def _csv_rows(csv_bytes: bytes) -> list[dict[str, str]]:
+    return list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+
+
+def test_c_v2_descriptor_and_family_rows_are_typed_unavailable() -> None:
+    import sers_core.potential_response_reporting as prr
+
+    assert (
+        prr._REVIEWED_DATA_SCHEMA_VERSION == "sers-reviewed-potential-response-data/v2"
+    )
+    assert prr._REVIEWED_DATA_COLUMNS == (
+        *C_V1_COLUMNS[: C_V1_COLUMNS.index("upper") + 1],
+        "uncertainty_status",
+        "uncertainty_reason",
+        *C_V1_COLUMNS[C_V1_COLUMNS.index("upper") + 1 :],
+    )
+    for case in sorted(C_CASES):
+        data = prepare_potential_response_figure_data(_c_placeholder_prepared(case))
+        assert data.descriptor["schema_version"] == prr._REVIEWED_DATA_SCHEMA_VERSION
+        assert data.descriptor["columns"] == list(prr._REVIEWED_DATA_COLUMNS)
+        rows = _csv_rows(data.csv_bytes)
+        assert rows and all(row["binding_kind"] != "spot_summary" for row in rows)
+        for row in rows:
+            # D-3: C native curve rows are unavailable (A curve rows are not_applicable).
+            assert row["uncertainty_kind"] == "unavailable"
+            assert row["uncertainty_status"] == "unavailable"
+            assert row["uncertainty_reason"] == "no_stored_uncertainty_for_observable"
+            assert all(
+                row[name] == ""
+                for name in (
+                    "uncertainty_method",
+                    "uncertainty_scope",
+                    "confidence_level",
+                    "scale_factor",
+                    "uncertainty_value",
+                    "lower",
+                    "upper",
+                )
+            )
+            assert row["group_id"] != ""

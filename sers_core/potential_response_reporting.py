@@ -31,6 +31,10 @@ import matplotlib
 import numpy as np
 
 from ._atomic_publication import _atomic_rename_noreplace
+from ._reviewed_uncertainty import (
+    TypedUncertainty,
+    typed_uncertainty,
+)
 from ._reviewed_package_io import (
     ReviewedPackageAsset,
     ReviewedPackageReferences,
@@ -104,7 +108,7 @@ _C_REFERENCE_LEVEL_EVIDENCE = "evidence"
 _C_HASH_DOMAIN_RESULT = b"sers-reviewed-result/c/v1\x00"
 _C_HASH_DOMAIN_EVIDENCE = b"sers-reviewed-evidence/v1\x00"
 
-_REVIEWED_DATA_SCHEMA_VERSION = "sers-reviewed-potential-response-data/v1"
+_REVIEWED_DATA_SCHEMA_VERSION = "sers-reviewed-potential-response-data/v2"
 _REVIEWED_DATA_SCOPE_VERSION = "sers-reviewed-potential-response-scope/v1"
 _REVIEWED_DATA_COLUMNS = (
     "source_id",
@@ -123,6 +127,8 @@ _REVIEWED_DATA_COLUMNS = (
     "uncertainty_value",
     "lower",
     "upper",
+    "uncertainty_status",
+    "uncertainty_reason",
     "observable_value",
     "axis_x_cm1",
     "voltage_V",
@@ -134,16 +140,6 @@ _REVIEWED_DATA_COLUMNS = (
     "binding_kind",
     "scope_binding",
 )
-_REVIEWED_DATA_UNCERTAINTY_NULLS = {
-    "uncertainty_method": None,
-    "uncertainty_kind": None,
-    "uncertainty_scope": None,
-    "confidence_level": None,
-    "scale_factor": None,
-    "uncertainty_value": None,
-    "lower": None,
-    "upper": None,
-}
 _REVIEWED_DATA_SHAPLEY_QUANTITIES = (
     "apex_cm1",
     "centroid_cm1",
@@ -2971,11 +2967,30 @@ def _reviewed_data_model_context(
     }
 
 
+def _reviewed_data_uncertainty_columns(
+    uncertainty: TypedUncertainty,
+) -> dict[str, object]:
+    # Every uncertainty column is a copy of one registry-typed value; the
+    # registry already enforces that SE/SD carry no level or endpoints.
+    return {
+        "uncertainty_method": uncertainty.method,
+        "uncertainty_kind": uncertainty.kind,
+        "uncertainty_scope": uncertainty.scope,
+        "confidence_level": uncertainty.confidence_level,
+        "scale_factor": uncertainty.scale_factor,
+        "uncertainty_value": uncertainty.value,
+        "lower": uncertainty.lower,
+        "upper": uncertainty.upper,
+        "uncertainty_status": uncertainty.status,
+        "uncertainty_reason": uncertainty.reason,
+    }
+
+
 def _reviewed_data_row(
     *,
     source_id: str | None,
     spot_id: str | None,
-    group_id: str,
+    group_id: str | None,
     model_id: str,
     observable: str,
     unit: str,
@@ -2991,7 +3006,15 @@ def _reviewed_data_row(
     feature: str | None = None,
     binding_kind: str,
     scope_binding: str,
+    uncertainty: TypedUncertainty | None = None,
 ) -> dict[str, object]:
+    # Only SPOT-summary rows span groups (producer identity strata), so only
+    # they may omit the group identity.
+    if group_id is None and binding_kind != "spot_summary":
+        raise AssertionError("Reviewed data family rows require a group_id.")
+    if uncertainty is None:
+        # Reviewed family observables have no stored uncertainty.
+        uncertainty = typed_uncertainty("c.family_observable")
     row = {
         "source_id": source_id,
         "spot_id": spot_id,
@@ -3001,7 +3024,7 @@ def _reviewed_data_row(
         "unit": unit,
         "status": status,
         "reason": reason,
-        **_REVIEWED_DATA_UNCERTAINTY_NULLS,
+        **_reviewed_data_uncertainty_columns(uncertainty),
         "observable_value": observable_value,
         "axis_x_cm1": axis_x_cm1,
         "voltage_V": voltage_v,
@@ -8614,6 +8637,49 @@ _C_PACKAGE_DATA_DESCRIPTORS: dict[str, tuple[frozenset[str], tuple[str, ...]]] =
             "uncertainty_value",
             "lower",
             "upper",
+            "observable_value",
+            "axis_x_cm1",
+            "voltage_V",
+            "role_id",
+            "candidate_id",
+            "ratio_numerator",
+            "ratio_denominator",
+            "feature",
+            "binding_kind",
+            "scope_binding",
+        ),
+    ),
+    "sers-reviewed-potential-response-data/v2": (
+        frozenset({
+            "schema_version",
+            "columns",
+            "row_count",
+            "byte_length",
+            "sha256",
+            "result_sha256",
+            "evidence_sha256",
+            "prepared_sha256",
+            "selection",
+        }),
+        (
+            "source_id",
+            "spot_id",
+            "group_id",
+            "model_id",
+            "observable",
+            "unit",
+            "status",
+            "reason",
+            "uncertainty_method",
+            "uncertainty_kind",
+            "uncertainty_scope",
+            "confidence_level",
+            "scale_factor",
+            "uncertainty_value",
+            "lower",
+            "upper",
+            "uncertainty_status",
+            "uncertainty_reason",
             "observable_value",
             "axis_x_cm1",
             "voltage_V",
