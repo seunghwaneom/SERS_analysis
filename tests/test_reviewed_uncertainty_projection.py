@@ -1138,3 +1138,140 @@ def test_a_row_invariants_are_enforced_at_construction() -> None:
             None,
             "forged-method",
         )
+
+
+# ---------------------------------------------------------------------------
+# TASK-008: fail-closed bootstrap (EC-3) and no computation at export (EC-7)
+# ---------------------------------------------------------------------------
+
+_REGISTERED_ROW_KINDS = {
+    "standard_error",
+    "standard_deviation",
+    "confidence_interval",
+    "unavailable",
+    "not_applicable",
+}
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"uncertainty": {"bootstrap": {"q025": 1.0, "q975": 2.0}}},
+        {"validation": {"status": "available", "bootstrap_ledger": {}}},
+    ],
+)
+def test_c_bootstrap_variants_stay_fail_closed(variant: dict[str, object]) -> None:
+    import sers_core.potential_response_reporting as prr
+
+    payload = _with_spot_summaries(
+        c_fixtures._prepared_reviewed_payload(), [_summary()]
+    )
+    payload.update(variant)
+    with pytest.raises(prr.PotentialResponseReportError, match="Unsupported reviewed"):
+        build_c_references(PotentialResponseResult(payload))
+
+
+def test_c_bootstrap_and_reml_never_become_reviewed_rows() -> None:
+    reml = {
+        "status": "available",
+        "method": "restricted_gaussian_likelihood_random_intercept",
+        "tau": 0.1,
+        "tau2": 0.01,
+        "mean": 2.2,
+        "variance": 0.04,
+        "n": 4,
+        "objective": 1.0,
+    }
+    data = _native_data(
+        [_summary(reml=reml, reml_mean=2.2, reml_variance=0.04, tau=0.1)]
+    )
+    projection = data.prepared.result_ref.to_dict()["projection"]
+    assert projection["uncertainty"]["bootstrap"] == {
+        "status": "unavailable",
+        "reason": "unregistered_metric_registry",
+    }
+    rows = _csv_rows(data.csv_bytes)
+    assert {row["uncertainty_kind"] for row in rows} <= _REGISTERED_ROW_KINDS
+    assert {row["uncertainty_method"] for row in rows} <= {
+        "",
+        "sample_sd_ddof1",
+        "sample_sem_ddof1",
+        "student_t_interval",
+    }
+    spot = [row for row in rows if row["binding_kind"] == "spot_summary"]
+    # The stored REML mean/variance is never exported as a reviewed estimate.
+    assert all(row["observable_value"] == "2.3" for row in spot)
+    assert all(row["uncertainty_value"] not in {"0.04", "0.2", "0.1"} for row in spot)
+
+
+def test_reviewed_exports_invoke_no_fitter_run_bootstrap_reml_or_critical_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sers_core.fitters as fitters
+    import sers_core.pipeline as pipeline
+    import sers_core.potential_response as potential_response
+    import sers_core.potential_response_observables as observables
+    import sers_core.potential_response_uncertainty as uncertainty
+    import sers_core.potential_response_workflow as workflow
+    import sers_core.stark_hierarchy as stark_hierarchy
+
+    # Stored inputs are built before the spies: they are the sealed results.
+    c_payload = _with_spot_summaries(
+        c_fixtures._prepared_reviewed_payload(), [_summary()]
+    )
+    a_result = _a_result()
+    calls: list[str] = []
+
+    def spy(name: str):
+        def fail(*_args: object, **_kwargs: object) -> object:
+            calls.append(name)
+            raise AssertionError(f"reviewed export must not call {name}")
+
+        return fail
+
+    class _NoCriticalValue:
+        def __getattr__(self, name: str) -> object:
+            calls.append(f"student_t.{name}")
+            raise AssertionError("reviewed export must not evaluate Student-t")
+
+    targets = [
+        (potential_response, "run_potential_response"),
+        (potential_response, "fit_group"),
+        (workflow, "run_reviewed_potential_response"),
+        (uncertainty, "moving_block_bootstrap"),
+        (uncertainty, "profile_fixed_interest"),
+        (uncertainty, "sensitivity_helper"),
+        (uncertainty, "injection_recovery"),
+        (observables, "summarize_spot_observations"),
+        (observables, "spot_summaries"),
+        (observables, "enrich_result"),
+        (observables, "derive_model_observables"),
+        (stark_hierarchy, "_reml"),
+        (fitters.StagedRegionFitter, "fit"),
+        (fitters.StagedRegionFitter, "fit_voltage_sets"),
+        (fitters.StagedRegionFitter, "fit_voltage_matrix"),
+        (fitters, "assess_region_models"),
+        (pipeline, "fit_publication_region"),
+        (pipeline, "run_analysis_on_records"),
+    ]
+    for owner, name in targets:
+        monkeypatch.setattr(owner, name, spy(name))
+    monkeypatch.setattr(observables, "student_t", _NoCriticalValue())
+
+    references = build_c_references(PotentialResponseResult(c_payload))
+    prepared = prepare_potential_response_figure(
+        references, _NATIVE_SELECTION, c_fixtures._figure_spec(85.0, 100.0)
+    )
+    c_data = prepare_potential_response_figure_data(prepared)
+    a_references = build_a_references(a_result)
+    for family in sorted(A_V1):
+        a_prepared = api.prepare_a_figure(
+            a_result,
+            a_references,
+            _a_selection(a_result, family),
+            FixedPageSpec(180, 180),
+        )
+        assert api.prepare_a_figure_data(a_prepared).byte_length > 0
+
+    assert calls == []
+    assert len(_spot_rows(c_data)) == 3
