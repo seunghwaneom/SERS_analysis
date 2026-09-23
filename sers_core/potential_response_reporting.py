@@ -32,6 +32,7 @@ import numpy as np
 
 from ._atomic_publication import _atomic_rename_noreplace
 from ._reviewed_uncertainty import (
+    REASON_NO_USED_SPOTS,
     TypedUncertainty,
     typed_uncertainty,
 )
@@ -3768,7 +3769,7 @@ def _reviewed_data_shapley_rows(
     return rows
 
 
-def _reviewed_data_rows(
+def _reviewed_data_family_rows(
     prepared: PreparedPotentialFigure,
 ) -> tuple[list[dict[str, object]], CReferenceBundle]:
     if not isinstance(prepared, PreparedPotentialFigure):
@@ -3975,6 +3976,243 @@ def _reviewed_data_rows(
         raise PotentialResponseReportError(
             "Reviewed CSV companion projection produced no rows."
         )
+    return rows, references
+
+
+_REVIEWED_DATA_SPOT_STRATUM_FIELDS = (
+    "metal",
+    "compound",
+    "cohort",
+    "electrode_id",
+    "batch_id",
+)
+
+
+def _reviewed_data_producer_stratum(
+    producer_payload: Mapping[str, Any],
+    group_id: str,
+) -> dict[str, str]:
+    # SPOT summaries carry no group_id: the producer keys them by this exact
+    # identity-stratum rule over its groups (missing field -> "unknown"; see
+    # potential_response_observables.spot_summaries).  The same rule is applied
+    # to the hash-bound producer payload so that only summaries of the selected
+    # group's stratum attach to the figure.
+    groups = producer_payload.get("groups")
+    matches = (
+        [
+            group
+            for group in groups
+            if isinstance(group, Mapping) and group.get("group_id") == group_id
+        ]
+        if isinstance(groups, list)
+        else []
+    )
+    if len(matches) != 1:
+        raise PotentialResponseReportError(
+            "Reviewed SPOT-summary binding does not resolve one producer group."
+        )
+    identity = matches[0].get("identity", {})
+    if not isinstance(identity, Mapping):
+        raise PotentialResponseReportError(
+            "Reviewed SPOT-summary producer group identity is malformed."
+        )
+    return {
+        name: str(identity.get(name, "unknown"))
+        for name in _REVIEWED_DATA_SPOT_STRATUM_FIELDS
+    }
+
+
+def _reviewed_data_spot_summary_uncertainties(
+    summary: Mapping[str, Any],
+    index: int,
+) -> tuple[TypedUncertainty, TypedUncertainty, TypedUncertainty]:
+    single_spot_status = summary.get("single_spot_status")
+    n_used = summary.get("n_used")
+
+    def missing_reason(name: str) -> str:
+        # The stored single-SPOT status explains a null SD/SEM for one used
+        # SPOT; with no used SPOT the producer records no status.
+        if single_spot_status is not None:
+            return str(single_spot_status)
+        if n_used == 0:
+            return REASON_NO_USED_SPOTS
+        raise PotentialResponseReportError(
+            f"Reviewed SPOT summary {index} has no stored {name} and no recorded reason."
+        )
+
+    t_ci = summary.get("t_ci")
+    if not isinstance(t_ci, Mapping):
+        raise PotentialResponseReportError(
+            f"Reviewed SPOT summary {index} has no stored interval projection."
+        )
+    available = t_ci.get("status") == "available"
+    sd = summary.get("sd_ddof1")
+    sem = summary.get("sem")
+    try:
+        return (
+            typed_uncertainty(
+                "c.spot_summary.sd_ddof1",
+                value=sd,
+                reason=None if sd is not None else missing_reason("sd_ddof1"),
+            ),
+            typed_uncertainty(
+                "c.spot_summary.sem",
+                value=sem,
+                reason=None if sem is not None else missing_reason("sem"),
+            ),
+            typed_uncertainty(
+                "c.spot_summary.t_ci",
+                lower=t_ci.get("lower"),
+                upper=t_ci.get("upper"),
+                # The level is copied only from a stored available interval.
+                confidence_level=t_ci.get("confidence_level") if available else None,
+                reason=None if available else str(t_ci.get("status")),
+            ),
+        )
+    except ValueError as error:
+        raise PotentialResponseReportError(
+            f"Reviewed SPOT summary {index} uncertainty is inconsistent: {error}"
+        ) from error
+
+
+def _reviewed_data_spot_summary_rows(
+    *,
+    selection: PotentialFigureSelection,
+    result_projection: Mapping[str, Any],
+    producer_payload: Mapping[str, Any],
+    references: CReferenceBundle,
+) -> list[dict[str, object]]:
+    """Project stored SPOT-summary SD, SEM and t-interval rows (D-1).
+
+    A summary attaches when its model matches the selection, its identity
+    stratum equals the selected group's producer stratum, and, for a
+    role-bound selection, its role matches.  Every value is a copy of the
+    sealed result projection; nothing is estimated here.
+    """
+
+    diagnostics = result_projection.get("diagnostics")
+    summaries = (
+        diagnostics.get("spot_summaries") if isinstance(diagnostics, Mapping) else None
+    )
+    if not isinstance(summaries, list):
+        raise PotentialResponseReportError(
+            "Reviewed result has no SPOT-summary projection."
+        )
+    if not summaries:
+        return []
+    stratum = _reviewed_data_producer_stratum(producer_payload, selection.group_id)
+    rows: list[dict[str, object]] = []
+    for index, summary in enumerate(summaries):
+        if not isinstance(summary, Mapping):
+            raise PotentialResponseReportError(
+                f"Reviewed SPOT summary {index} is malformed."
+            )
+        identity = summary.get("identity")
+        if (
+            summary.get("model_id") != selection.model_id
+            or not isinstance(identity, Mapping)
+            or any(identity.get(name) != value for name, value in stratum.items())
+            or (
+                selection.component_role is not None
+                and summary.get("role") != selection.component_role
+            )
+        ):
+            continue
+        quantity = summary.get("quantity")
+        unit = summary.get("units")
+        status = summary.get("status")
+        if not isinstance(quantity, str) or not quantity:
+            raise PotentialResponseReportError(
+                f"Reviewed SPOT summary {index} has no stored quantity."
+            )
+        if not isinstance(unit, str) or not unit:
+            raise PotentialResponseReportError(
+                f"Reviewed SPOT summary {index} has no stored unit."
+            )
+        if not isinstance(status, str):
+            raise PotentialResponseReportError(
+                f"Reviewed SPOT summary {index} has no stored status."
+            )
+        uncertainties = _reviewed_data_spot_summary_uncertainties(summary, index)
+        t_ci = summary["t_ci"]
+        interval_available = t_ci.get("status") == "available"
+        scope_binding = _reviewed_data_scope_json(
+            {
+                "schema_version": _REVIEWED_DATA_SCOPE_VERSION,
+                "binding_kind": "spot_summary",
+                "selection": selection.to_dict(),
+                "summary_index": index,
+                "stratum": dict(stratum),
+                "stratum_rule": "producer_identity_fields_missing_as_unknown",
+                "summary_scope": summary.get("scope"),
+                "scope_fields": summary.get("scope_fields"),
+                "n_used": summary.get("n_used"),
+                "n_expected": summary.get("n_expected"),
+                "n_expected_known": summary.get("n_expected_known"),
+                "n_unidentified_rows": summary.get("n_unidentified_rows"),
+                "denominator_status": summary.get("denominator_status"),
+                "equal_spot_weights": summary.get("equal_spot_weights"),
+                "single_spot_status": summary.get("single_spot_status"),
+                "approved_band_only": summary.get("approved_band_only"),
+                "calibrated_coverage": summary.get("calibrated_coverage"),
+                "replication_caveat": summary.get("replication_caveat"),
+                "spot_independence": "not_established_by_producer",
+                "quantity_scope": summary.get("quantity_scope"),
+                "reference_voltage": summary.get("reference_voltage"),
+                "reference_covariance_status": summary.get(
+                    "reference_covariance_status"
+                ),
+                "t_ci_status": t_ci.get("status"),
+                "df": t_ci.get("df"),
+                "requested_confidence_level": (
+                    None if interval_available else t_ci.get("confidence_level")
+                ),
+                "result_sha256": references.result_ref.sha256,
+                "evidence_sha256": references.evidence_ref.sha256,
+            },
+            "SPOT-summary scope binding",
+        )
+        for uncertainty in uncertainties:
+            rows.append(
+                _reviewed_data_row(
+                    source_id=None,
+                    spot_id=None,
+                    group_id=None,
+                    model_id=selection.model_id,
+                    observable=quantity,
+                    unit=unit,
+                    status=status,
+                    reason=None,
+                    observable_value=summary.get("mean"),
+                    voltage_v=summary.get("voltage"),
+                    role_id=summary.get("role"),
+                    binding_kind="spot_summary",
+                    scope_binding=scope_binding,
+                    uncertainty=uncertainty,
+                )
+            )
+    return rows
+
+
+def _reviewed_data_rows(
+    prepared: PreparedPotentialFigure,
+) -> tuple[list[dict[str, object]], CReferenceBundle]:
+    rows, references = _reviewed_data_family_rows(prepared)
+    result_projection = _c_plain(references.result_ref.projection)
+    evidence_projection = _c_plain(references.evidence_ref.projection)
+    producer_payload = evidence_projection.get("producer_payload")
+    if not isinstance(producer_payload, Mapping):
+        raise PotentialResponseReportError(
+            "Reviewed evidence does not contain a complete producer payload."
+        )
+    rows.extend(
+        _reviewed_data_spot_summary_rows(
+            selection=prepared.selection,
+            result_projection=result_projection,
+            producer_payload=producer_payload,
+            references=references,
+        )
+    )
     return rows, references
 
 

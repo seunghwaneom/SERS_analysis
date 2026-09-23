@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from hashlib import sha256
 from pathlib import Path
 
@@ -570,8 +571,120 @@ def test_registry_a_curve_points_are_not_applicable_only() -> None:
 # TASK-004 / TASK-005: C v2 family rows and SPOT-summary rows
 # ---------------------------------------------------------------------------
 
+_UNKNOWN_STRATUM = {
+    "metal": "unknown",
+    "compound": "unknown",
+    "cohort": "unknown",
+    "electrode_id": "unknown",
+    "batch_id": "unknown",
+}
+_REPLICATION_CAVEAT = (
+    "Descriptive source-SPOT summaries; physical independence must be "
+    "established by acquisition metadata."
+)
+_NATIVE_SELECTION = PotentialFigureSelection(
+    "native_fit_residual", "group-0", "R", "synthetic-1"
+)
+
+
+def _summary(**overrides: object) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "status": "available",
+        "scope": "within_source_spot_sweep_summary_then_equal_spot_weights",
+        "n_expected": 4,
+        "n_expected_known": 4,
+        "n_unidentified_rows": 0,
+        "unidentified_rows": [],
+        "denominator_status": "declared_identified_spots",
+        "n_used": 4,
+        "missing": [],
+        "missing_ids_reasons": [],
+        "equal_spot_weights": True,
+        "mean": 2.3,
+        "arithmetic_mean": 2.3,
+        "sd_ddof1": 0.8,
+        "sem": 0.4,
+        "single_spot_status": None,
+        "scope_fields": list(_UNKNOWN_STRATUM),
+        "calibrated_coverage": False,
+        "replication_caveat": _REPLICATION_CAVEAT,
+        "approved_band_only": False,
+        "reml": {
+            "status": "not_estimated_without_approved_band_random_effect_context",
+            "tau": None,
+            "mean": None,
+            "variance": None,
+        },
+        "reml_mean": None,
+        "reml_variance": None,
+        "tau": None,
+        "t_ci": {
+            "status": "available",
+            "confidence_level": 0.95,
+            "lower": 1.2,
+            "upper": 3.4,
+            "df": 3,
+        },
+        "identity": dict(_UNKNOWN_STRATUM),
+        "model_id": "R",
+        "quantity": "center_cm1",
+        "role": "CC_low",
+        "voltage": 0.0,
+        "reference_voltage": None,
+        "rows": [],
+        "units": "cm^-1",
+        "quantity_scope": "conditional_observed_profile_not_mechanism_or_detection",
+        "reference_covariance_status": None,
+    }
+    summary.update(overrides)
+    return summary
+
+
+def _with_spot_summaries(
+    payload: dict[str, object], summaries: list[dict[str, object]]
+) -> dict[str, object]:
+    payload["diagnostics"] = {
+        "scope": "conditional_observed_profile_descriptive_not_mechanism_identification",
+        "voltage_scope": {
+            "status": "unavailable_missing_known_au_and_ag",
+            "full_ranges": {},
+            "overlap_status": "unavailable_missing_known_au_and_ag",
+            "overlap_au_ag_range": None,
+            "actual_common_au_ag_voltages": [],
+            "actual_common_au_ag_range": None,
+            "unknown_records": [],
+            "endpoint_extrapolation": "not_estimated",
+        },
+        "ratio_comparison_policy": (
+            "only_comparable_conditions_and_positive_detected_areas; unknowns_unavailable"
+        ),
+        "groups": [],
+        "spot_summaries": summaries,
+        "reference_covariance_status": (
+            "not_propagated_point_estimate_only_unless_bootstrap"
+        ),
+        "causal_status": "not_estimated",
+    }
+    return payload
+
+
 def _csv_rows(csv_bytes: bytes) -> list[dict[str, str]]:
     return list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+
+
+def _native_data(summaries: list[dict[str, object]], selection=_NATIVE_SELECTION):
+    payload = _with_spot_summaries(c_fixtures._prepared_reviewed_payload(), summaries)
+    return prepare_potential_response_figure_data(
+        c_fixtures._prepared_data_fixture(payload, selection)
+    )
+
+
+def _spot_rows(data) -> list[dict[str, str]]:
+    return [
+        row
+        for row in _csv_rows(data.csv_bytes)
+        if row["binding_kind"] == "spot_summary"
+    ]
 
 
 def test_c_v2_descriptor_and_family_rows_are_typed_unavailable() -> None:
@@ -610,3 +723,278 @@ def test_c_v2_descriptor_and_family_rows_are_typed_unavailable() -> None:
                 )
             )
             assert row["group_id"] != ""
+
+
+def test_c_spot_summary_interval_row_copies_the_stored_interval() -> None:
+    data = _native_data([_summary()])
+    rows = _spot_rows(data)
+    assert [row["uncertainty_kind"] for row in rows] == [
+        "standard_deviation",
+        "standard_error",
+        "confidence_interval",
+    ]
+    sd, sem, ci = rows
+    assert (ci["uncertainty_method"], ci["uncertainty_scope"]) == (
+        "student_t_interval",
+        "between_source_spot",
+    )
+    assert (ci["confidence_level"], ci["lower"], ci["upper"]) == ("0.95", "1.2", "3.4")
+    assert (ci["uncertainty_value"], ci["scale_factor"]) == ("", "")
+    assert (ci["uncertainty_status"], ci["uncertainty_reason"]) == ("available", "")
+    assert (sd["uncertainty_method"], sd["uncertainty_value"]) == (
+        "sample_sd_ddof1",
+        "0.8",
+    )
+    assert (sem["uncertainty_method"], sem["uncertainty_value"]) == (
+        "sample_sem_ddof1",
+        "0.4",
+    )
+    for row in rows:
+        assert row["observable_value"] == "2.3"
+        assert (row["group_id"], row["source_id"], row["spot_id"]) == ("", "", "")
+        assert (row["model_id"], row["observable"], row["unit"]) == (
+            "R",
+            "center_cm1",
+            "cm^-1",
+        )
+        assert (row["role_id"], row["voltage_V"], row["status"], row["reason"]) == (
+            "CC_low",
+            "0.0",
+            "available",
+            "",
+        )
+    scope = json.loads(ci["scope_binding"])
+    assert scope["binding_kind"] == "spot_summary"
+    assert scope["selection"] == _NATIVE_SELECTION.to_dict()
+    assert scope["stratum"] == _UNKNOWN_STRATUM
+    assert (scope["df"], scope["n_used"], scope["n_expected"]) == (3, 4, 4)
+    assert scope["approved_band_only"] is False
+    assert scope["calibrated_coverage"] is False
+    assert scope["replication_caveat"] == _REPLICATION_CAVEAT
+    assert scope["spot_independence"] == "not_established_by_producer"
+    assert scope["requested_confidence_level"] is None
+    assert scope["result_sha256"] == data.result_sha256
+    assert scope["evidence_sha256"] == data.evidence_sha256
+    # EC-6: the stored level is copied as-is, never normalized to 0.95.
+    level_90 = _summary(
+        t_ci={
+            "status": "available",
+            "confidence_level": 0.9,
+            "lower": 1.5,
+            "upper": 3.1,
+            "df": 3,
+        }
+    )
+    assert _spot_rows(_native_data([level_90]))[2]["confidence_level"] == "0.9"
+
+
+def test_c_spot_summary_sd_only_keeps_kinds_separate_without_critical_values() -> None:
+    summary = _summary(
+        n_used=1,
+        sd_ddof1=0.8,
+        sem=None,
+        single_spot_status="unavailable_sd_sem",
+        t_ci={
+            "status": "unavailable_single_or_missing_spot_variance",
+            "confidence_level": 0.95,
+            "lower": None,
+            "upper": None,
+            "df": 0,
+        },
+    )
+    data = _native_data([summary])
+    sd, sem, ci = _spot_rows(data)
+    assert (sd["uncertainty_kind"], sd["uncertainty_value"]) == (
+        "standard_deviation",
+        "0.8",
+    )
+    assert (sd["confidence_level"], sd["lower"], sd["upper"]) == ("", "", "")
+    assert (sem["uncertainty_kind"], sem["uncertainty_reason"]) == (
+        "unavailable",
+        "unavailable_sd_sem",
+    )
+    assert (
+        ci["uncertainty_kind"],
+        ci["uncertainty_status"],
+        ci["uncertainty_reason"],
+    ) == (
+        "unavailable",
+        "unavailable",
+        "unavailable_single_or_missing_spot_variance",
+    )
+    assert (ci["confidence_level"], ci["lower"], ci["upper"]) == ("", "", "")
+    assert ci["uncertainty_method"] == "student_t_interval"
+    assert json.loads(ci["scope_binding"])["requested_confidence_level"] == 0.95
+    text = data.csv_bytes.decode("utf-8")
+    for forbidden in (0.8 * 1.96, 2.3 - 1.96 * 0.8, 2.3 + 1.96 * 0.8, 1.96):
+        assert repr(forbidden) not in text
+
+
+def test_c_spot_summary_true_zero_and_no_used_spots_are_distinct() -> None:
+    zero = _summary(
+        sd_ddof1=0.0,
+        sem=0.0,
+        t_ci={
+            "status": "available",
+            "confidence_level": 0.95,
+            "lower": 2.3,
+            "upper": 2.3,
+            "df": 3,
+        },
+    )
+    empty = _summary(
+        status="unavailable",
+        n_used=0,
+        mean=None,
+        arithmetic_mean=None,
+        sd_ddof1=None,
+        sem=None,
+        single_spot_status=None,
+        quantity="full_axis_area",
+        units="counts*cm^-1",
+        t_ci={
+            "status": "unavailable_single_or_missing_spot_variance",
+            "confidence_level": 0.95,
+            "lower": None,
+            "upper": None,
+            "df": 0,
+        },
+    )
+    rows = _spot_rows(_native_data([zero, empty]))
+    assert len(rows) == 6
+    sd, sem, ci = rows[:3]
+    assert (
+        sd["uncertainty_kind"],
+        sd["uncertainty_value"],
+        sd["uncertainty_status"],
+    ) == (
+        "standard_deviation",
+        "0.0",
+        "available",
+    )
+    assert (sem["uncertainty_kind"], sem["uncertainty_value"]) == (
+        "standard_error",
+        "0.0",
+    )
+    assert (ci["lower"], ci["upper"], ci["uncertainty_kind"]) == (
+        "2.3",
+        "2.3",
+        "confidence_interval",
+    )
+    # REQ-N-02: n_used == 0 still emits SD/SEM/CI rows, all unavailable.
+    for row in rows[3:]:
+        assert (row["status"], row["observable_value"], row["uncertainty_kind"]) == (
+            "unavailable",
+            "",
+            "unavailable",
+        )
+        assert row["uncertainty_value"] == ""
+    assert [row["uncertainty_reason"] for row in rows[3:]] == [
+        "no_used_spots",
+        "no_used_spots",
+        "unavailable_single_or_missing_spot_variance",
+    ]
+
+
+def test_c_spot_summaries_bind_by_model_producer_stratum_and_role() -> None:
+    other_stratum = _summary(identity={**_UNKNOWN_STRATUM, "metal": "Au"})
+    other_model = _summary(model_id="S")
+    other_role = _summary(role="CN", quantity="observed_fwhm_cm1")
+    summaries = [_summary(), other_stratum, other_model, other_role]
+    # A native selection has no role, so both roles of the stratum attach.
+    rows = _spot_rows(_native_data(summaries))
+    assert [json.loads(row["scope_binding"])["summary_index"] for row in rows] == [
+        0,
+        0,
+        0,
+        3,
+        3,
+        3,
+    ]
+    # Two strata: the producer rule applied to the selected group decides.
+    payload = _with_spot_summaries(c_fixtures._prepared_reviewed_payload(), summaries)
+    payload["groups"][0]["identity"] = {"metal": "Au"}
+    au_rows = _spot_rows(
+        prepare_potential_response_figure_data(
+            c_fixtures._prepared_data_fixture(payload, _NATIVE_SELECTION)
+        )
+    )
+    assert {json.loads(row["scope_binding"])["summary_index"] for row in au_rows} == {1}
+    assert json.loads(au_rows[0]["scope_binding"])["stratum"]["metal"] == "Au"
+    # The producer keys a present-but-null identity field as the text "None".
+    none_payload = _with_spot_summaries(
+        c_fixtures._prepared_reviewed_payload(),
+        [_summary(), _summary(identity={**_UNKNOWN_STRATUM, "metal": "None"})],
+    )
+    none_payload["groups"][0]["identity"] = {"metal": None}
+    none_rows = _spot_rows(
+        prepare_potential_response_figure_data(
+            c_fixtures._prepared_data_fixture(none_payload, _NATIVE_SELECTION)
+        )
+    )
+    assert {json.loads(row["scope_binding"])["summary_index"] for row in none_rows} == {
+        1
+    }
+    # A role-bound selection keeps only its role.
+    role_payload = _with_spot_summaries(
+        c_fixtures._voltage_trajectories_reviewed_payload(), summaries
+    )
+    role_rows = _spot_rows(
+        prepare_potential_response_figure_data(
+            c_fixtures._prepared_data_fixture(
+                role_payload, c_fixtures._voltage_trajectory_selection()
+            )
+        )
+    )
+    assert {json.loads(row["scope_binding"])["summary_index"] for row in role_rows} == {
+        0
+    }
+    assert {row["role_id"] for row in role_rows} == {"CC_low"}
+
+
+def test_c_spot_summary_rows_leave_family_rows_refs_and_prepared_identity_unchanged() -> (
+    None
+):
+    plain = _c_placeholder_prepared("native_fit_residual")
+    with_summaries = c_fixtures._prepared_data_fixture(
+        _with_spot_summaries(c_fixtures._prepared_reviewed_payload(), [_summary()]),
+        _NATIVE_SELECTION,
+    )
+    plain_data = prepare_potential_response_figure_data(plain)
+    data = prepare_potential_response_figure_data(with_summaries)
+
+    def family_rows(value) -> list[dict[str, object]]:
+        # Diagnostics are result science, so the bound result/evidence digests
+        # in each scope binding legitimately differ; everything else is equal.
+        rows = []
+        for row in _csv_rows(c_v1_view(value.csv_bytes)):
+            scope = json.loads(row["scope_binding"])
+            scope.pop("result_sha256")
+            scope.pop("evidence_sha256")
+            rows.append({**row, "scope_binding": scope})
+        return rows
+
+    assert family_rows(data) == family_rows(plain_data)
+    assert data.descriptor["row_count"] == plain_data.descriptor["row_count"] + 3
+    assert with_summaries.result_sha256 != plain.result_sha256
+    assert sha256(c_v1_view(plain_data.csv_bytes)).hexdigest() == (
+        C_V1["native_fit_residual"]["csv_sha256"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"units": None}, "no stored unit"),
+        ({"quantity": None}, "no stored quantity"),
+        ({"sd_ddof1": None}, "no stored sd_ddof1 and no recorded reason"),
+        ({"sem": -0.1}, "cannot be negative"),
+    ],
+)
+def test_c_spot_summary_rows_fail_closed_on_unmapped_or_inconsistent_summaries(
+    change: dict[str, object], match: str
+) -> None:
+    import sers_core.potential_response_reporting as prr
+
+    with pytest.raises(prr.PotentialResponseReportError, match=match):
+        _native_data([_summary(**change)])
