@@ -21,6 +21,7 @@ from sers_core.reporting import LegacyReportManifestView, load_report_manifest
 from sers_core.types import canonical_sha256
 from tests.test_potential_response_reporting import _reviewed_package_fixture
 from tests.test_reviewed_a_package_reader import build_a_package
+from tests.test_reviewed_uncertainty_projection import c_v1_view
 from tests.test_reviewed_package_io import (
     assert_inside,
     assert_rejected,
@@ -283,9 +284,69 @@ def test_writer_text_rule_for_reviewer_is_preserved(package, value):
 def test_unsupported_data_descriptor_version_is_rejected(package):
     rewrite_manifest(
         package,
-        lambda m: m["data"].update(schema_version="sers-reviewed-potential-response-data/v2"),
+        lambda m: m["data"].update(schema_version="sers-reviewed-potential-response-data/v3"),
     )
     _reject(package, "data descriptor schema_version")
+
+
+def test_writer_data_descriptor_is_the_current_reader_literal(published):
+    # The reader literal is frozen independently of the writer tuple; they must
+    # agree for the version the writer emits.
+    version = prr._REVIEWED_DATA_SCHEMA_VERSION
+    assert version == "sers-reviewed-potential-response-data/v2"
+    assert prr._C_PACKAGE_DATA_DESCRIPTORS[version][1] == prr._REVIEWED_DATA_COLUMNS
+    assert set(prr._C_PACKAGE_DATA_DESCRIPTORS) == {
+        "sers-reviewed-potential-response-data/v1",
+        "sers-reviewed-potential-response-data/v2",
+    }
+    view = prr.load_reviewed_potential_response_package(published[0].parent)
+    manifest = json.loads(published[0].read_bytes())
+    assert manifest["data"]["schema_version"] == version
+    assert manifest["data"]["columns"] == list(prr._REVIEWED_DATA_COLUMNS)
+    assert view.data_sha256 == published[2].csv_sha256
+
+
+def test_data_descriptor_columns_must_match_the_csv_header(package):
+    # A v1 descriptor paired with v2 bytes keeps every digest binding intact;
+    # only the header check can reject it.
+    version = "sers-reviewed-potential-response-data/v1"
+    rewrite_manifest(
+        package,
+        lambda m: m["data"].update(
+            schema_version=version,
+            columns=list(prr._C_PACKAGE_DATA_DESCRIPTORS[version][1]),
+        ),
+    )
+    _reject(package, "header differs from data.columns")
+
+
+def test_v1_data_package_remains_accepted(package):
+    # Rebuild the package as a v1 writer would have emitted it: v1 CSV bytes,
+    # v1 descriptor, and every digest that binds the CSV.
+    version = "sers-reviewed-potential-response-data/v1"
+    data_path = package / "plotted-data.csv"
+    v1_bytes = c_v1_view(data_path.read_bytes())
+    data_path.write_bytes(v1_bytes)
+    digest = hashlib.sha256(v1_bytes).hexdigest()
+
+    def mutate(manifest):
+        manifest["data"].update(
+            schema_version=version,
+            columns=list(prr._C_PACKAGE_DATA_DESCRIPTORS[version][1]),
+            sha256=digest,
+            byte_length=len(v1_bytes),
+        )
+        manifest["receipt"]["data_sha256"] = digest
+        for asset in manifest["assets"]:
+            if asset["path"] == "plotted-data.csv":
+                asset.update(sha256=digest, byte_length=len(v1_bytes))
+
+    rewrite_manifest(package, mutate)
+    view = prr.load_reviewed_potential_response_package(package)
+    assert view.data_sha256 == digest
+    assert v1_bytes.split(b"\r\n", 1)[0].decode("utf-8").split(",") == list(
+        prr._C_PACKAGE_DATA_DESCRIPTORS[version][1]
+    )
 
 
 def test_moved_package_reports_recorded_destination(published, tmp_path):

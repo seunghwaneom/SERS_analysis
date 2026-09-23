@@ -312,3 +312,25 @@ def verify_inventory(
             _raise(error, f"Reviewed package asset {name} byte length does not match the manifest.")
         if sha256(payload).hexdigest() != descriptor.sha256:
             _raise(error, f"Reviewed package asset {name} SHA-256 does not match the manifest.")
+
+
+def verify_csv_header(
+    root: Path,
+    name: str,
+    columns: Iterable[str],
+    digest: str,
+    *,
+    error: ErrorFactory,
+) -> None:
+    """Require the closed CSV header line to equal the descriptor ``columns``.
+
+    The reviewed writers emit UTF-8 ``csv.writer`` bytes whose header is the
+    plain comma-joined column tuple, so a descriptor version cannot be paired
+    with bytes written under a different column contract.
+    """
+    payload = read_package_file(root, name, error=error)
+    if sha256(payload).hexdigest() != digest:
+        _raise(error, f"Reviewed package asset {name} SHA-256 does not match the manifest.")
+    header, separator, _rest = payload.partition(b"\r\n")
+    if not separator or header != ",".join(columns).encode("utf-8"):
+        _raise(error, f"Reviewed package {name} header differs from data.columns.")

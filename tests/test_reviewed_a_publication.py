@@ -253,7 +253,7 @@ def test_single_column_trend_page_keeps_axis_labels_apart(figure_id):
         for series, value in ((upper, 2210.0 + 2 * voltage), (lower, 1500.0 + 900 * voltage)):
             rows.append(AFigureRow(
                 series, "region-1", f"record-{index}", "model/1", 0, voltage,
-                voltage, value, 0.3, "available", None, "ok", "track-0",
+                voltage, value, 0.3, "conditional_local_1se", None, "ok", "track-0",
             ))
     selection = AFigureSelection(
         figure_id, "region-1", "model/1",
@@ -285,7 +285,7 @@ def test_native_page_wraps_a_long_unbroken_file_name(width_mm):
     rows = [
         AFigureRow(series, "region-1", record, "model/1",
                    0 if series == "component" else None, 0.0,
-                   float(xx), float(yy), None, "n", None, "ok", None)
+                   float(xx), float(yy), None, "not_applicable", None, "ok", None)
         for series in ("observed", "model", "residual", "component")
         for xx, yy in zip(x, y)
     ]
