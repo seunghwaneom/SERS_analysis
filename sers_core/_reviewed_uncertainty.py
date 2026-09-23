@@ -40,6 +40,13 @@ _SCALAR_KINDS = frozenset({"standard_error", "standard_deviation"})
 REASON_NO_USED_SPOTS = "no_used_spots"
 # Reason for reviewed C family observables that carry no stored uncertainty.
 REASON_NO_STORED_UNCERTAINTY = "no_stored_uncertainty_for_observable"
+# SPOT-summary scope-binding tokens.  The producer never verifies that source
+# SPOTs are physically independent, so the reviewed row states it explicitly.
+SPOT_INDEPENDENCE_NOT_ESTABLISHED = "not_established_by_producer"
+# Stratum rule used to bind summaries: every present identity value is
+# stringified with ``str()`` (so a stored null becomes "None") and a missing
+# field becomes "unknown", exactly as potential_response_observables does.
+SPOT_STRATUM_RULE = "producer_str_identity_missing_as_unknown"
 
 
 @dataclass(frozen=True, slots=True)

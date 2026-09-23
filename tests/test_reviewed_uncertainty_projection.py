@@ -772,6 +772,7 @@ def test_c_spot_summary_interval_row_copies_the_stored_interval() -> None:
     assert scope["calibrated_coverage"] is False
     assert scope["replication_caveat"] == _REPLICATION_CAVEAT
     assert scope["spot_independence"] == "not_established_by_producer"
+    assert scope["stratum_rule"] == "producer_str_identity_missing_as_unknown"
     assert scope["requested_confidence_level"] is None
     assert scope["result_sha256"] == data.result_sha256
     assert scope["evidence_sha256"] == data.evidence_sha256
@@ -1275,3 +1276,113 @@ def test_reviewed_exports_invoke_no_fitter_run_bootstrap_reml_or_critical_value(
 
     assert calls == []
     assert len(_spot_rows(c_data)) == 3
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up: D-1 parity with the real producer and fail-closed binding
+# ---------------------------------------------------------------------------
+
+
+def _producer_parity_payload(selected_identity: dict[str, object]):
+    """Seal a payload whose SPOT summaries come from the real producer.
+
+    The producer sees the selected group plus two foreign groups whose
+    identities exercise an integer value and a missing field.
+    """
+    from sers_core.potential_response_observables import spot_summaries
+
+    payload = c_fixtures._prepared_reviewed_payload()
+    payload["groups"][0]["identity"] = dict(selected_identity)
+    foreign = [
+        {
+            "group_id": "foreign-int",
+            "identity": {"metal": "Au", "batch_id": 7},
+            "records": [{"voltage": 0.0}],
+            "models": {"R": {}},
+        },
+        {
+            "group_id": "foreign-missing",
+            "identity": {"compound": "CN"},
+            "records": [{"voltage": 0.0}],
+            "models": {"R": {}},
+        },
+    ]
+    produced = spot_summaries(
+        [payload["groups"][0], *foreign], model_ids=["R"], roles=["band_2176"]
+    )
+    return payload, list(produced), list(produced.values())
+
+
+def test_d1_binding_matches_the_real_producer_stratum_rule() -> None:
+    # A present null is the producer text "None"; a missing field is "unknown".
+    payload, keys, summaries = _producer_parity_payload(
+        {"metal": None, "compound": "CN"}
+    )
+    expected = [
+        index
+        for index, key in enumerate(keys)
+        if key.startswith("None|CN|unknown|unknown|unknown|R|")
+    ]
+    assert expected and len(expected) < len(keys)
+    assert any(key.startswith("Au|unknown|unknown|unknown|7|R|") for key in keys)
+    assert any(key.startswith("unknown|CN|unknown|unknown|unknown|R|") for key in keys)
+    data = prepare_potential_response_figure_data(
+        c_fixtures._prepared_data_fixture(
+            _with_spot_summaries(payload, summaries), _NATIVE_SELECTION
+        )
+    )
+    rows = _spot_rows(data)
+    indices = [json.loads(row["scope_binding"])["summary_index"] for row in rows]
+    assert indices == [index for index in expected for _kind in range(3)]
+    scope = json.loads(rows[0]["scope_binding"])
+    assert scope["stratum"] == {
+        "metal": "None",
+        "compound": "CN",
+        "cohort": "unknown",
+        "electrode_id": "unknown",
+        "batch_id": "unknown",
+    }
+    assert scope["stratum_rule"] == registry.SPOT_STRATUM_RULE
+    assert scope["stratum_rule"] == "producer_str_identity_missing_as_unknown"
+    assert scope["spot_independence"] == registry.SPOT_INDEPENDENCE_NOT_ESTABLISHED
+
+
+def test_d1_integer_identity_cannot_be_sealed_as_a_selected_group() -> None:
+    import sers_core.potential_response_reporting as prr
+
+    payload, _keys, summaries = _producer_parity_payload({"batch_id": 7})
+    with pytest.raises(prr.PotentialResponseReportError, match="text or null"):
+        build_c_references(
+            PotentialResponseResult(_with_spot_summaries(payload, summaries))
+        )
+
+
+def test_d1_fails_closed_when_the_selected_stratum_has_no_summary() -> None:
+    import sers_core.potential_response_reporting as prr
+
+    # The producer always emits the selected group's stratum; sealed summaries
+    # of the selected model that all belong to other strata cannot be bound.
+    payload, keys, summaries = _producer_parity_payload({"metal": None})
+    foreign_only = [
+        summary
+        for key, summary in zip(keys, summaries, strict=True)
+        if not key.startswith("None|unknown|")
+    ]
+    assert foreign_only and len(foreign_only) < len(summaries)
+    with pytest.raises(prr.PotentialResponseReportError, match="none match"):
+        prepare_potential_response_figure_data(
+            c_fixtures._prepared_data_fixture(
+                _with_spot_summaries(payload, foreign_only), _NATIVE_SELECTION
+            )
+        )
+
+
+def test_d1_fails_closed_when_a_selected_model_summary_lacks_stratum_fields() -> None:
+    import sers_core.potential_response_reporting as prr
+
+    partial = {key: value for key, value in _UNKNOWN_STRATUM.items() if key != "batch_id"}
+    # Other models are never bound, so their identity shape is not inspected.
+    rows = _spot_rows(_native_data([_summary(), _summary(model_id="S", identity=partial)]))
+    assert len(rows) == 3
+    with pytest.raises(prr.PotentialResponseReportError, match="identity stratum fields"):
+        _native_data([_summary(), _summary(identity=partial)])

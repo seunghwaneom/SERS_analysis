@@ -33,6 +33,8 @@ import numpy as np
 from ._atomic_publication import _atomic_rename_noreplace
 from ._reviewed_uncertainty import (
     REASON_NO_USED_SPOTS,
+    SPOT_INDEPENDENCE_NOT_ESTABLISHED,
+    SPOT_STRATUM_RULE,
     TypedUncertainty,
     typed_uncertainty,
 )
@@ -3013,7 +3015,9 @@ def _reviewed_data_row(
     # Only SPOT-summary rows span groups (producer identity strata), so only
     # they may omit the group identity.
     if group_id is None and binding_kind != "spot_summary":
-        raise AssertionError("Reviewed data family rows require a group_id.")
+        raise PotentialResponseReportError(
+            "Reviewed data family rows require a group_id."
+        )
     if uncertainty is None:
         # Reviewed family observables have no stored uncertainty.
         uncertainty = typed_uncertainty("c.family_observable")
@@ -4103,20 +4107,31 @@ def _reviewed_data_spot_summary_rows(
         return []
     stratum = _reviewed_data_producer_stratum(producer_payload, selection.group_id)
     rows: list[dict[str, object]] = []
+    model_seen = False
+    stratum_seen = False
     for index, summary in enumerate(summaries):
         if not isinstance(summary, Mapping):
             raise PotentialResponseReportError(
                 f"Reviewed SPOT summary {index} is malformed."
             )
+        if summary.get("model_id") != selection.model_id:
+            continue
+        model_seen = True
         identity = summary.get("identity")
-        if (
-            summary.get("model_id") != selection.model_id
-            or not isinstance(identity, Mapping)
-            or any(identity.get(name) != value for name, value in stratum.items())
-            or (
-                selection.component_role is not None
-                and summary.get("role") != selection.component_role
+        # The producer always records all five stratum fields; a summary of
+        # the selected model without them cannot be bound to any stratum.
+        if not isinstance(identity, Mapping) or any(
+            name not in identity for name in _REVIEWED_DATA_SPOT_STRATUM_FIELDS
+        ):
+            raise PotentialResponseReportError(
+                f"Reviewed SPOT summary {index} lacks its identity stratum fields."
             )
+        if any(identity.get(name) != value for name, value in stratum.items()):
+            continue
+        stratum_seen = True
+        if (
+            selection.component_role is not None
+            and summary.get("role") != selection.component_role
         ):
             continue
         quantity = summary.get("quantity")
@@ -4144,7 +4159,7 @@ def _reviewed_data_spot_summary_rows(
                 "selection": selection.to_dict(),
                 "summary_index": index,
                 "stratum": dict(stratum),
-                "stratum_rule": "producer_identity_fields_missing_as_unknown",
+                "stratum_rule": SPOT_STRATUM_RULE,
                 "summary_scope": summary.get("scope"),
                 "scope_fields": summary.get("scope_fields"),
                 "n_used": summary.get("n_used"),
@@ -4157,7 +4172,7 @@ def _reviewed_data_spot_summary_rows(
                 "approved_band_only": summary.get("approved_band_only"),
                 "calibrated_coverage": summary.get("calibrated_coverage"),
                 "replication_caveat": summary.get("replication_caveat"),
-                "spot_independence": "not_established_by_producer",
+                "spot_independence": SPOT_INDEPENDENCE_NOT_ESTABLISHED,
                 "quantity_scope": summary.get("quantity_scope"),
                 "reference_voltage": summary.get("reference_voltage"),
                 "reference_covariance_status": summary.get(
@@ -4192,6 +4207,14 @@ def _reviewed_data_spot_summary_rows(
                     uncertainty=uncertainty,
                 )
             )
+    if model_seen and not stratum_seen:
+        # The producer emits summaries for every stratum of every group and
+        # model, so the selected group's stratum is always present; a miss
+        # means the stratum rule and the sealed summaries disagree.
+        raise PotentialResponseReportError(
+            "Reviewed SPOT summaries exist for the selected model but none "
+            "match the selected group's identity stratum."
+        )
     return rows
 
 
