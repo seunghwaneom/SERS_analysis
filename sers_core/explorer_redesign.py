@@ -67,6 +67,8 @@ from .config import (
     AnalysisConfig,
     accept_recommended_decisions,
     acquisition_profile_sha256,
+    assert_region_selection_allowed,
+    RegionProposal,
     build_analysis_plan_draft,
     candidate_region_bounds,
     built_in_acquisition_profile,
@@ -528,8 +530,6 @@ class StagedExplorerController:
             for candidate_id in candidate_ids
         ] + [tuple(group) for group in merged_candidate_groups]
         flattened = [candidate_id for group in groups for candidate_id in group]
-        if len(flattened) != len(set(flattened)):
-            raise ValueError("A candidate can belong to only one selected region.")
         unknown = set(flattened) - set(candidates)
         if unknown:
             raise ValueError(
@@ -588,15 +588,42 @@ class StagedExplorerController:
                     rationale="Analyst-defined manual region.",
                 )
             )
-        if not regions:
+        return self.select_selected_regions(tuple(regions))
+
+    def select_selected_regions(
+        self,
+        proposed: tuple[SelectedRegion, ...],
+        *,
+        retained: tuple[SelectedRegion, ...] = (),
+        candidates: CandidateSet | None = None,
+        provenance: Mapping[str, object] | None = None,
+        proposal: RegionProposal | None = None,
+    ) -> "AnalysisPlanDraft":
+        """Publish one guarded replacement or additive selection via the public path."""
+        if self.draft.lifecycle not in {"discovered", "regions_selected"}:
+            raise ValueError("Preview candidates before selecting staged regions.")
+        candidate_set = candidates or self.draft.candidates
+        if candidate_set is None:
+            raise ValueError("Candidate evidence is required for staged region selection.")
+        if not proposed:
             raise ValueError("Select at least one candidate or manual region.")
+        for region in proposed:
+            if region.selection_origin == "manual" and (
+                not all(isfinite(value) for value in region.bounds_cm1)
+                or region.bounds_cm1[0] >= region.bounds_cm1[1]
+                or not _manual_region_in_candidate_domain(candidate_set, region.bounds_cm1)
+            ):
+                raise ValueError("Manual region bounds must be finite, ordered, and fully inside the discovered candidate domain.")
+        assert_region_selection_allowed(
+            retained, proposed, candidates=candidate_set.candidates, proposal=proposal,
+        )
         draft = build_analysis_plan_draft(
             lifecycle="regions_selected",
             acquisition_profile=self.draft.acquisition_profile,
-            candidates=self.draft.candidates,
+            candidates=candidate_set,
             suggested_regions=self.draft.suggested_regions,
-            selected_regions=tuple(regions),
-            preprocessing_provenance=self.draft.preprocessing_provenance,
+            selected_regions=(*retained, *proposed),
+            preprocessing_provenance=(provenance if provenance is not None else self.draft.preprocessing_provenance),
         )
         return self._publish(draft)
 

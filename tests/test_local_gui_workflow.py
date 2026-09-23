@@ -11,7 +11,12 @@ import tkinter as tk
 import pytest
 
 from sers_local_gui import app as app_module
-from sers_core.config import build_analysis_plan_draft, built_in_acquisition_profile
+from sers_core.config import (
+    RegionSelectionConflict,
+    build_analysis_plan_draft,
+    built_in_acquisition_profile,
+    candidate_region_bounds,
+)
 from sers_core.scenarios import analysis_plan_from_dict, analysis_plan_to_dict
 from sers_core.types import (
     AnalysisPlanDraft,
@@ -630,6 +635,32 @@ def test_manual_region_selection_replaces_immutable_draft() -> None:
     assert replacement.selected_regions[-1].bounds_cm1 == (2210.0, 2250.0)
 
 
+def test_tk_direct_region_selection_refuses_touching_regions() -> None:
+    root = tk.Tcl()
+    state = create_gui_state(root, "D:/data")  # type: ignore[arg-type]
+    original = _candidate_draft()
+    assert original.candidates is not None
+    state.workflow.draft = original
+    candidate = original.candidates.candidates[0]
+    _, high = candidate_region_bounds(
+        original.acquisition_profile,
+        (candidate,),
+        original.candidates.search_range_cm1,
+    )
+    state.workflow.selected_candidate_ids.add(candidate.candidate_id)
+    state.workflow.manual_bounds_var.set(f"{high}, {high + 10.0}")
+    controller = AnalysisController(SimpleNamespace(state=state))
+
+    with pytest.raises(RegionSelectionConflict) as raised:
+        controller.select_regions()
+
+    assert raised.value.reason_code == "overlap"
+    assert raised.value.region_ids[0] == "candidate-1"
+    assert len(raised.value.region_ids) == 2
+    assert state.workflow.draft is original
+    assert state.workflow.selected_candidate_ids == {"candidate-1"}
+
+
 def test_cancel_check_raises_without_publishing_partial_state() -> None:
     app = object.__new__(SersGuiApp)
     app.cancel_event = __import__("threading").Event()
@@ -770,13 +801,20 @@ def test_tk_advanced_overrides_replace_profile_and_invalidate_draft() -> None:
 
 
 def test_tk_candidate_selection_and_merge_do_not_implicitly_select_every_suggestion() -> None:
-    profile = built_in_acquisition_profile()
+    base_profile = built_in_acquisition_profile()
+    profile = replace(
+        base_profile,
+        region_search=replace(
+            base_profile.region_search,
+            suggested_region_width_cm1=10.0,
+        ),
+    )
     candidates = CandidateSet(
         search_range_cm1=profile.region_search.search_range_cm1,
         candidates=tuple(
             PeakCandidate(
                 candidate_id=f"candidate-{index}",
-                center_cm1=2220.0 + index * 10.0,
+                center_cm1=2210.0 + index * 20.0,
                 prominence=10.0,
                 width_cm1=4.0,
                 support_record_count=1,
@@ -809,6 +847,10 @@ def test_tk_candidate_selection_and_merge_do_not_implicitly_select_every_suggest
     assert tuple(region.candidate_ids for region in replacement.selected_regions) == (
         ("candidate-1",),
         ("candidate-2", "candidate-3"),
+    )
+    assert (
+        replacement.selected_regions[0].bounds_cm1[1]
+        < replacement.selected_regions[1].bounds_cm1[0]
     )
 
 
@@ -2521,20 +2563,27 @@ def test_tk_n_peak_group_preserves_existing_groups_and_confirms_one_joint_region
 ) -> None:
     draft = _candidate_draft()
     assert draft.candidates is not None
+    profile = replace(
+        draft.acquisition_profile,
+        region_search=replace(
+            draft.acquisition_profile.region_search,
+            suggested_region_width_cm1=4.0,
+        ),
+    )
     candidate_set = replace(
         draft.candidates,
         candidates=tuple(
             replace(
                 draft.candidates.candidates[0],
                 candidate_id=f"candidate-{index}",
-                center_cm1=2210.0 + index * 10.0,
+                center_cm1=2200.0 + index * 10.0,
             )
             for index in range(1, peak_count + 3)
         ),
     )
     discovered = build_analysis_plan_draft(
         lifecycle="discovered",
-        acquisition_profile=draft.acquisition_profile,
+        acquisition_profile=profile,
         candidates=candidate_set,
         preprocessing_provenance=draft.preprocessing_provenance,
     )
@@ -2582,6 +2631,7 @@ def test_tk_n_peak_group_preserves_existing_groups_and_confirms_one_joint_region
     assert [region.candidate_ids for region in selected.selected_regions] == [
         ("candidate-1", "candidate-2"), group,
     ]
+    assert selected.selected_regions[0].bounds_cm1[1] < selected.selected_regions[1].bounds_cm1[0]
     assert state.workflow.selected_candidate_ids == set()
     assert state.workflow.merged_candidate_groups == []
     assert state.workflow.resolved_plan is None

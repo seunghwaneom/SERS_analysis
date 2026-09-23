@@ -104,6 +104,27 @@ def test_session_padding_recovers_full_domain_neighbors_without_mutating_records
         workflow.select_padded_candidates((selected.candidate_id,))
 
 
+def test_padded_additions_keep_ids_and_append_audit_history(tmp_path):
+    workflow = SessionWorkflow()
+    workflow.configure(str(tmp_path), 700, 1600)
+    controller = workflow.controller
+    controller._discover_candidates = lambda _paths, _profile: candidate_set()
+    controller.preview((str(tmp_path),))
+
+    first = workflow.select_padded_candidates(("selected",), padding_cm1=50.0)
+    first_region = first.selected_regions[0]
+    assert first_region.candidate_ids == ("selected",)
+    workflow.add_candidate_regions(("neighbor",))
+    assert workflow.draft.selected_regions[0] is first_region
+    second = workflow.select_padded_candidates(("outside",), padding_cm1=0.0)
+    assert second.selected_regions[0] is first_region
+    assert second.selected_regions[1].candidate_ids == ("neighbor",)
+    assert second.selected_regions[2].candidate_ids == ("outside",)
+    audits = dict(second.preprocessing_provenance)["fit_window_review"]
+    assert len(audits) == 2
+    assert tuple(dict(item)["selected_candidate_ids"] for item in audits) == (("selected",), ("outside",))
+
+
 def test_session_endpoint_leveling_is_explicit_and_defaults_off(tmp_path):
     workflow = SessionWorkflow()
     workflow.configure(str(tmp_path), 2200, 2280)

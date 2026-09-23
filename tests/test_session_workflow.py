@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from sers_core.explorer_redesign import build_staged_decision_cards
+from sers_core.config import build_analysis_plan_draft, derive_acquisition_profile
 from sers_core.io import InputAdmissionError
 from sers_core.potential_response_types import PotentialResponseResult
 from sers_core.potential_response_reporting import PotentialFigureSelection
@@ -197,6 +198,106 @@ def test_grouped_candidate_choices_keep_provenance_and_reject_ineligible(tmp_pat
     assert workflow.draft.partial_decisions[0].origin == "analyst_override"
     workflow.decide(card.region_id, card.recommendation)
     assert workflow.draft.partial_decisions[0].origin == "analyst_accept"
+
+
+def _selection_workflow(tmp_path, *, narrow=False):
+    workflow = configured(tmp_path)
+    controller = workflow.controller
+    if narrow:
+        profile = controller.draft.acquisition_profile
+        profile = derive_acquisition_profile(
+            profile,
+            region_search=replace(profile.region_search, suggested_region_width_cm1=8.0),
+        )
+        controller._publish(build_analysis_plan_draft(
+            lifecycle="needs_discovery", acquisition_profile=profile,
+            preprocessing_provenance=controller.draft.preprocessing_provenance,
+        ))
+    controller._discover_candidates = lambda _paths, profile: _candidate_set(profile)
+    controller.preview((str(tmp_path),))
+    return workflow
+
+
+def test_add_candidate_regions_rejects_mixed_assigned_new_and_preserves_draft(tmp_path):
+    from sers_core.config import RegionSelectionConflict
+
+    workflow = _selection_workflow(tmp_path, narrow=True)
+    workflow.select_candidates(("candidate-a",))
+    before = workflow.draft
+    revision = workflow.revision
+    with pytest.raises(RegionSelectionConflict) as error:
+        workflow.add_candidate_regions(("candidate-a", "candidate-c"))
+    assert error.value.reason_code == "duplicate"
+    assert error.value.candidate_ids == ("candidate-a",)
+    assert error.value.region_ids == ("region-1",)
+    assert workflow.draft is before
+    assert workflow.draft.content_sha256 == before.content_sha256
+    assert workflow.revision == revision
+
+    added = workflow.add_candidate_regions(("candidate-c",))
+    assert added.selected_regions[0] is before.selected_regions[0]
+    assert added.selected_regions[1].candidate_ids == ("candidate-c",)
+
+
+def test_manual_region_adds_disjoint_and_rejects_endpoint_contact(tmp_path):
+    from sers_core.config import RegionSelectionConflict
+
+    workflow = _selection_workflow(tmp_path)
+    first = workflow.select_manual_region(2200.0, 2210.0).selected_regions[0]
+    workflow.select_manual_region(2240.0, 2250.0)
+    assert workflow.draft.selected_regions[0] is first
+    before = workflow.draft
+    with pytest.raises(RegionSelectionConflict) as error:
+        workflow.select_manual_region(2210.0, 2220.0)
+    assert error.value.reason_code == "overlap"
+    assert error.value.region_ids == (first.region_id,)
+    assert workflow.draft is before
+
+
+def test_transitive_merge_keeps_earliest_id_candidate_order_and_untouched_regions(tmp_path):
+    from sers_core.config import RegionProposal, RegionSelectionConflict
+
+    workflow = _selection_workflow(tmp_path, narrow=True)
+    workflow.select_candidates(("candidate-a",))
+    workflow.add_candidate_regions(("candidate-b", "candidate-c"))
+    before = workflow.draft
+    untouched = before.selected_regions[-1]
+    proposal = RegionProposal(kind="manual", bounds_cm1=(2224.0, 2226.0))
+    with pytest.raises(RegionSelectionConflict) as error:
+        workflow.select_manual_region(*proposal.bounds_cm1)
+    assert error.value.reason_code == "overlap"
+    assert workflow.draft is before
+    merged = workflow.merge_overlapping_region(proposal)
+    assert len(merged.selected_regions) == 2
+    assert merged.selected_regions[0].region_id == before.selected_regions[0].region_id
+    assert merged.selected_regions[0].bounds_cm1 == (2216.0, 2234.0)
+    assert merged.selected_regions[0].candidate_ids == ("candidate-a", "candidate-b")
+    assert merged.selected_regions[-1] is untouched
+    assert merged.selected_regions[0].selection_origin == "automatic"
+
+
+def test_manual_only_merge_keeps_manual_origin_and_recomputes_current_conflict(tmp_path):
+    from sers_core.config import RegionProposal, RegionSelectionConflict
+
+    workflow = _selection_workflow(tmp_path)
+    workflow.select_manual_region(2200.0, 2210.0)
+    workflow.select_manual_region(2230.0, 2240.0)
+    proposal = RegionProposal(kind="manual", bounds_cm1=(2210.0, 2230.0))
+    with pytest.raises(RegionSelectionConflict):
+        workflow.select_manual_region(*proposal.bounds_cm1)
+    merged = workflow.merge_overlapping_region(proposal)
+    assert len(merged.selected_regions) == 1
+    assert merged.selected_regions[0].region_id == "region-1"
+    assert merged.selected_regions[0].bounds_cm1 == (2200.0, 2240.0)
+    assert merged.selected_regions[0].candidate_ids == ()
+    assert merged.selected_regions[0].selection_origin == "manual"
+
+    workflow.select_manual_region(2250.0, 2260.0)
+    merged_again = workflow.merge_overlapping_region(
+        RegionProposal(kind="manual", bounds_cm1=(2240.0, 2250.0))
+    )
+    assert merged_again.selected_regions[0].bounds_cm1 == (2200.0, 2260.0)
+    assert merged_again.selected_regions[0].region_id == merged.selected_regions[0].region_id
 
 
 def test_native_admission_does_not_silently_drop_bad_files(tmp_path):

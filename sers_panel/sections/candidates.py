@@ -8,10 +8,13 @@ was fixed; this keeps the browser surface from repeating it.
 
 from __future__ import annotations
 
+from html import escape
 from typing import Any
 
 import pandas as pd
 import panel as pn
+
+from sers_core.config import region_candidate_membership
 
 from .. import theme
 from ..state import SelectionTracker, SessionState, SubmitForm
@@ -25,12 +28,16 @@ class CandidateSection:
         self.state = state
         self.tracker = SelectionTracker("candidate_id")
         self._rows: list[dict[str, Any]] = []
+        self._updating_table = False
         css = [theme.component_css()]
 
         self.table = pn.widgets.Tabulator(
             pd.DataFrame(columns=["candidate_id", "후보", "중심 (cm⁻¹)", "폭 (cm⁻¹)",
-                                  "검출 기록 수", "전체 기록 수", "경고"]),
-            selectable="checkbox",
+                                  "검출 기록 수", "전체 기록 수", "영역", "경고"]),
+            selectable="checkbox-single",
+            selectable_rows=lambda frame: [
+                index for index, row in frame.iterrows() if not row["영역"]
+            ],
             hidden_columns=["candidate_id"],
             show_index=False,
             page_size=10,
@@ -84,6 +91,12 @@ class CandidateSection:
             pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
         self.manual_discard_notice = state.register_discard_notice(
             pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
+        self.merge_overlap_button = pn.widgets.Button(
+            label="한 영역으로 묶기", disabled=True, stylesheets=css,
+            description="겹친 새 영역을 기존 영역과 합칩니다.")
+        self.merge_overlap_button.on_click(self._on_merge_overlap)
+        self.merge_discard_notice = state.register_discard_notice(
+            pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
 
         self.state.subscribe(self.render)
         self.render()
@@ -91,7 +104,12 @@ class CandidateSection:
     # -- selection identity --------------------------------------------
 
     def _on_selection(self, _event: Any) -> None:
-        self.tracker.remember(self._rows, list(self.table.selection or ()))
+        if self._updating_table:
+            return
+        self.tracker.remember(self._rows, [
+            index for index in self.table.selection or ()
+            if 0 <= index < len(self._rows) and not self._rows[index].get("영역")
+        ])
         self._sync_buttons()
 
     def selected_ids(self) -> tuple[str, ...]:
@@ -154,6 +172,21 @@ class CandidateSection:
             "수동 영역", background=False,
         )
 
+    def _on_merge_overlap(self, _event: Any) -> None:
+        conflict = self.state.overlap_conflict
+        if conflict is None:
+            return
+        proposal = conflict.proposal
+        if not self.state.confirm_discard(
+            ("merge-overlap", proposal), self.merge_discard_notice
+        ):
+            return
+        if self.state.overlap_conflict is conflict:
+            self.state.execute(
+                lambda: self.state.workflow.merge_overlapping_region(proposal),
+                "영역 병합", background=False,
+            )
+
     # -- rendering -----------------------------------------------------
 
     def _candidate_rows(self) -> list[dict[str, Any]]:
@@ -163,6 +196,14 @@ class CandidateSection:
         if draft is None:
             return []
         cards = build_staged_candidate_cards(draft)
+        membership = region_candidate_membership(
+            draft.selected_regions,
+            draft.candidates.candidates if draft.candidates is not None else (),
+        )
+        ordinals = {
+            region.region_id: index + 1
+            for index, region in enumerate(draft.selected_regions)
+        }
         return [
             {
                 "candidate_id": card.candidate_id,
@@ -171,6 +212,10 @@ class CandidateSection:
                 "폭 (cm⁻¹)": round(card.width_cm1, 3) if card.width_cm1 is not None else None,
                 "검출 기록 수": card.support_record_count,
                 "전체 기록 수": card.total_record_count,
+                "영역": ", ".join(
+                    f"영역 R{ordinals[region_id]}에 포함"
+                    for region_id in membership.get(card.candidate_id, ())
+                ),
                 "경고": ", ".join(card.flags),
             }
             for index, card in enumerate(cards)
@@ -179,23 +224,28 @@ class CandidateSection:
     def render(self) -> None:
         rows = self._candidate_rows()
         if rows != self._rows:
-            self._rows = rows
-            self.table.value = pd.DataFrame(rows) if rows else pd.DataFrame(
-                columns=["candidate_id", "후보", "중심 (cm⁻¹)", "폭 (cm⁻¹)",
-                         "검출 기록 수", "전체 기록 수", "경고"])
-            # Re-derive positions from the remembered ids, so a rebuild never
-            # moves the selection onto a different candidate.
-            self.table.selection = self.tracker.indices_for(rows)
+            self.tracker.discard([row["candidate_id"] for row in rows if row["영역"]])
+            self._updating_table = True
+            try:
+                self._rows = rows
+                self.table.value = pd.DataFrame(rows) if rows else pd.DataFrame(
+                    columns=["candidate_id", "후보", "중심 (cm⁻¹)", "폭 (cm⁻¹)",
+                             "검출 기록 수", "전체 기록 수", "영역", "경고"])
+                # Re-derive positions only after dropping newly assigned IDs.
+                self.table.selection = self.tracker.indices_for(rows)
+            finally:
+                self._updating_table = False
 
         draft = self.state.workflow.draft
         regions = draft.selected_regions if draft is not None else ()
         if regions:
             body = "".join(
-                f"<tr><td>{region.region_id}</td>"
+                f'<tr><td>R{index} <span class="sers-muted-note">'
+                f'({escape(region.region_id)})</span></td>'
                 f"<td>{region.bounds_cm1[0]:g}</td>"
                 f"<td>{region.bounds_cm1[1]:g}</td>"
                 f"<td>{len(region.candidate_ids)}</td></tr>"
-                for region in regions
+                for index, region in enumerate(regions, 1)
             )
             self.regions.object = (
                 '<table class="sers-evidence"><caption>현재 피팅 영역</caption>'
@@ -218,6 +268,7 @@ class CandidateSection:
         self.manual_button.disabled = (
             self.manual_form.value is None or workflow.busy or workflow.draft is None
         )
+        self.merge_overlap_button.disabled = workflow.busy or self.state.overlap_conflict is None
 
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
@@ -230,9 +281,12 @@ class CandidateSection:
             self.region_discard_notice,
             pn.pane.HTML(
                 '<p class="sers-muted-note">영역 지정은 지금 체크한 후보로 영역을 새로 만듭니다(기존 '
-                '영역 대체). 이미 만든 영역을 유지하려면 "기존 피팅 영역에 추가"를 누르세요.</p>',
+                '영역 대체). "기존 피팅 영역에 추가", 넓은 영역, 수동 영역은 기존 영역에 '
+                '추가되며 겹치면 거절됩니다.</p>',
                 stylesheets=css),
             self.regions,
+            self.merge_overlap_button,
+            self.merge_discard_notice,
             self.padding_input,
             self.padded_button,
             self.padded_discard_notice,

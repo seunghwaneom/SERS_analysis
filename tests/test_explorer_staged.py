@@ -327,7 +327,9 @@ def test_candidate_cards_keep_exact_width_and_baseline_sensitivity_evidence_and_
 
 
 def test_region_selection_supports_candidate_selection_merging_and_manual_bounds() -> None:
-    controller = _controller()
+    profile = _profile()
+    profile = replace(profile, region_search=replace(profile.region_search, suggested_region_width_cm1=8.0))
+    controller = _controller(profile=profile)
     controller.preview(("sample-record",))
 
     previous = controller.draft
@@ -356,6 +358,51 @@ def test_region_selection_supports_candidate_selection_merging_and_manual_bounds
         "manual",
     ]
     assert selected.selected_regions[-1].bounds_cm1 == (2250.0, 2260.0)
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected_regions"),
+    [
+        ({"candidate_ids": ("candidate-a", "candidate-b")}, ("region-1", "region-2")),
+        ({"candidate_ids": ("candidate-a",), "manual_bounds": ((2230.0, 2250.0),)},
+         ("region-1", "region-2")),
+        ({"manual_bounds": ((2200.0, 2220.0), (2220.0, 2240.0))},
+         ("region-1", "region-2")),
+    ],
+)
+def test_overlapping_replacement_regions_refuse_without_publication(selection, expected_regions) -> None:
+    from sers_core.config import RegionSelectionConflict
+
+    controller = _controller()
+    controller.preview(("sample-record",))
+    before = controller.draft
+    with pytest.raises(RegionSelectionConflict) as error:
+        controller.select_regions(**selection)
+    assert error.value.reason_code == "overlap"
+    assert error.value.region_ids == expected_regions
+    assert controller.draft is before
+    assert controller.draft.content_sha256 == before.content_sha256
+
+
+def test_explicit_duplicate_precedes_overlap_and_manual_center_is_member() -> None:
+    from sers_core.config import (
+        RegionProposal, RegionSelectionConflict, assert_region_selection_allowed,
+        region_candidate_membership,
+    )
+
+    candidates = _candidate_set(_profile()).candidates
+    manual = SelectedRegion("manual", (2220.0, 2230.0), (), "manual", "test")
+    assert region_candidate_membership((manual,), candidates)["candidate-a"] == ("manual",)
+    assert region_candidate_membership((manual,), candidates)["candidate-b"] == ("manual",)
+    proposed = SelectedRegion("new", (2225.0, 2245.0), ("candidate-b",), "automatic", "test")
+    proposal = RegionProposal(kind="candidates", candidate_ids=("candidate-b",))
+    with pytest.raises(RegionSelectionConflict) as error:
+        assert_region_selection_allowed((manual,), (proposed,), candidates=candidates, proposal=proposal)
+    assert error.value.reason_code == "duplicate"
+    assert error.value.candidate_ids == ("candidate-b",)
+    assert error.value.region_ids == ("manual",)
+    assert error.value.proposal == proposal
+
 
 def test_full_candidate_domain_controls_automatic_region_bounds() -> None:
     profile = _profile()
@@ -1756,6 +1803,11 @@ def test_public_explorer_model_checks_reset_per_region_and_save_without_reason(
 
     from sers_core import explorer_redesign
 
+    profile = _profile()
+    monkeypatch.setattr(
+        explorer_redesign, "built_in_acquisition_profile",
+        lambda *_: replace(profile, region_search=replace(profile.region_search, suggested_region_width_cm1=8.0)),
+    )
     final_plans: list[object] = []
     first_choice = ModelChoice("pseudo_voigt", 1)
     second_choice = ModelChoice("asymmetric_pseudo_voigt", 1)
@@ -2160,6 +2212,11 @@ def test_public_explorer_resets_model_checkboxes_to_the_current_region(
 
     from sers_core import explorer_redesign, pipeline
 
+    profile = _profile()
+    monkeypatch.setattr(
+        explorer_redesign, "built_in_acquisition_profile",
+        lambda *_: replace(profile, region_search=replace(profile.region_search, suggested_region_width_cm1=8.0)),
+    )
     first_alternative: ModelChoice | None = None
     second_region_choice: ModelChoice | None = None
 

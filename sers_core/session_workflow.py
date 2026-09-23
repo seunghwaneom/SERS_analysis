@@ -26,7 +26,11 @@ import numpy as np
 from .batch_plan import BatchExclusion, BatchPlanSource, FrozenBatchPlan, freeze_batch_plan
 from .config import (
     AnalysisConfig,
+    RegionProposal,
+    RegionSelectionConflict,
+    assert_region_selection_allowed,
     build_analysis_plan_draft,
+    candidate_region_bounds,
     built_in_acquisition_profile,
     derive_acquisition_profile,
     resolve_analysis_plan,
@@ -60,7 +64,7 @@ from .potential_response_workflow import (
 )
 from .run_spec import NIRRunInputs, NIRRunSpec, build_run_spec
 from .spot_summary import summary_cohort_id
-from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SpectralRecord, canonical_sha256, freeze_json_mapping
+from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SelectedRegion, SpectralRecord, canonical_sha256, freeze_json_mapping
 
 
 P0_BATCH_REVISION = "sers-p0-session-batch/v1"
@@ -3499,71 +3503,153 @@ class SessionWorkflow:
         self._changed("Regions selected; assess the eligible models next.")
         return self.draft
 
-    def add_candidate_regions(self, ids: tuple[str, ...], merge: bool = False):
-        """Add regions for new candidates while keeping the regions already selected.
+    def _retained_regions(self) -> tuple[SelectedRegion, ...]:
+        return self.draft.selected_regions if self.draft.lifecycle == "regions_selected" else ()
 
-        The kept candidate and manual regions are re-derived through the same
-        ``select_regions`` validation; a region of any other origin (for example
-        a padded fit window) cannot be re-derived and blocks the addition.
-        """
-        controller = self._require_controller()
+    @staticmethod
+    def _next_region_id(regions: tuple[SelectedRegion, ...], offset: int = 0) -> str:
+        used = {region.region_id for region in regions}
+        number = 1
+        while f"region-{number}" in used:
+            number += 1
+        number += offset
+        while f"region-{number}" in used:
+            number += 1
+        return f"region-{number}"
+
+    def _materialize_region_proposal(
+        self, proposal: RegionProposal, retained: tuple[SelectedRegion, ...],
+    ) -> tuple[tuple[SelectedRegion, ...], CandidateSet, dict[str, object] | None]:
         draft = self.draft
-        existing = draft.selected_regions if draft.lifecycle == "regions_selected" else ()
-        singles: list[str] = []
-        groups: list[tuple[str, ...]] = []
-        manual: list[tuple[float, float]] = []
-        for region in existing:
-            if region.selection_origin == "manual":
-                manual.append(tuple(region.bounds_cm1))
-            elif region.selection_origin == "automatic" and len(region.candidate_ids) == 1:
-                singles.append(region.candidate_ids[0])
-            elif region.selection_origin == "automatic" and region.candidate_ids:
-                groups.append(tuple(region.candidate_ids))
-            else:
-                raise ValueError(
-                    f"{region.region_id}은 후보에서 다시 만들 수 없는 영역입니다. "
-                    "새로 지정하세요."
-                )
-        assigned = set(singles) | {candidate for group in groups for candidate in group}
-        new = tuple(candidate for candidate in ids if candidate not in assigned)
-        if not new:
-            raise ValueError("선택한 후보는 이미 피팅 영역에 들어 있습니다.")
-        if merge:
-            groups.append(new)
-        else:
-            singles.extend(new)
-        controller.select_regions(candidate_ids=tuple(singles),
-                                  merged_candidate_groups=tuple(groups),
-                                  manual_bounds=tuple(manual))
+        candidates = (self._state.full_candidates or draft.candidates) if proposal.kind == "padded" else draft.candidates
+        if candidates is None:
+            raise ValueError("Discover candidates before selecting fitting regions.")
+        provenance = None
+        if proposal.kind == "padded":
+            region, audit = padded_peak_region(
+                candidates, proposal.candidate_ids, padding_cm1=(
+                    proposal.padding_cm1 if proposal.padding_cm1 is not None else 200.0
+                ),
+            )
+            existing = dict(draft.preprocessing_provenance).get("fit_window_review")
+            history = [] if existing is None else (
+                [existing] if isinstance(existing, Mapping) else list(existing)
+            )
+            provenance = dict(draft.preprocessing_provenance)
+            provenance["fit_window_review"] = [*history, audit]
+            return (replace(region, region_id=self._next_region_id(retained)),), candidates, provenance
+        if proposal.kind == "manual":
+            if proposal.bounds_cm1 is None:
+                raise ValueError("Manual region bounds are required.")
+            try:
+                low, high = (float(value) for value in proposal.bounds_cm1)
+            except (TypeError, ValueError) as error:
+                raise ValueError("Manual region bounds must be two finite numbers.") from error
+            return (SelectedRegion(
+                self._next_region_id(retained), (low, high), (), "manual",
+                "Analyst-defined manual region.",
+            ),), candidates, provenance
+        if proposal.kind != "candidates":
+            raise ValueError("Unknown region proposal kind.")
+        catalogue = {item.candidate_id: item for item in candidates.candidates}
+        ids = proposal.candidate_ids
+        if not ids or set(ids) - catalogue.keys():
+            raise ValueError("Select known candidate IDs before adding a region.")
+        groups = (ids,) if proposal.merge else tuple((candidate_id,) for candidate_id in ids)
+        regions = tuple(
+            SelectedRegion(
+                self._next_region_id(retained, index),
+                candidate_region_bounds(
+                    draft.acquisition_profile,
+                    tuple(catalogue[key] for key in group), candidates.search_range_cm1,
+                ),
+                group, "automatic", "Analyst selected candidate region.",
+            )
+            for index, group in enumerate(groups)
+        )
+        return regions, candidates, provenance
+
+    def _add_proposal(self, proposal: RegionProposal):
+        controller = self._require_controller()
+        retained = self._retained_regions()
+        proposed, candidates, provenance = self._materialize_region_proposal(proposal, retained)
+        controller.select_selected_regions(
+            proposed, retained=retained, candidates=candidates,
+            provenance=provenance, proposal=proposal,
+        )
         self._invalidate_result()
         self._invalidate_cpa_batch()
-        self._changed("Regions added; assess the eligible models next.")
+        self._changed("Regions selected; assess the eligible models next.")
         return self.draft
+
+    def add_candidate_regions(self, ids: tuple[str, ...], merge: bool = False):
+        return self._add_proposal(RegionProposal("candidates", tuple(ids), merge=merge))
 
     def select_manual_region(self, low: float, high: float):
-        self._require_controller().select_regions(manual_bounds=((low, high),))
-        self._invalidate_result()
-        self._invalidate_cpa_batch()
-        self._changed("Manual region selected; assess the eligible models next.")
-        return self.draft
+        return self._add_proposal(RegionProposal("manual", bounds_cm1=(low, high)))
 
     def select_padded_candidates(self, ids: tuple[str, ...], padding_cm1: float = 200.0):
-        """Prepare a broad native region without averaging or scaling fit inputs."""
-        controller = self._require_controller()
-        candidates = self._state.full_candidates or self.draft.candidates
-        if candidates is None:
-            raise ValueError("Discover candidates before requesting a padded fit window.")
-        region, audit = padded_peak_region(candidates, ids, padding_cm1=padding_cm1)
-        provenance = dict(self.draft.preprocessing_provenance)
-        provenance["fit_window_review"] = audit
-        controller._publish(build_analysis_plan_draft(
-            lifecycle="regions_selected", acquisition_profile=self.draft.acquisition_profile,
-            candidates=candidates, selected_regions=(region,),
-            preprocessing_provenance=provenance,
+        """Prepare an additive broad native region and retain its review history."""
+        return self._add_proposal(RegionProposal(
+            "padded", tuple(ids), padding_cm1=padding_cm1,
         ))
+
+    def merge_overlapping_region(self, proposal: RegionProposal):
+        """Merge the current proposal's entire closed-interval connected component."""
+        controller = self._require_controller()
+        retained = self._retained_regions()
+        proposed, candidates, provenance = self._materialize_region_proposal(proposal, retained)
+        try:
+            assert_region_selection_allowed(
+                retained, proposed, candidates=candidates.candidates, proposal=proposal,
+            )
+        except RegionSelectionConflict as conflict:
+            if conflict.reason_code != "overlap":
+                raise
+        else:
+            raise ValueError("The current region proposal has no overlap to merge.")
+        nodes = (*retained, *proposed)
+        components: list[set[int]] = []
+        pending = set(range(len(nodes)))
+        while pending:
+            component = {min(pending)}
+            pending -= component
+            while True:
+                neighbors = {
+                    index for index in pending
+                    if any(
+                        nodes[index].bounds_cm1[0] <= nodes[member].bounds_cm1[1]
+                        and nodes[member].bounds_cm1[0] <= nodes[index].bounds_cm1[1]
+                        for member in component
+                    )
+                }
+                if not neighbors:
+                    break
+                component.update(neighbors)
+                pending.difference_update(neighbors)
+            components.append(component)
+        ordered: list[tuple[int, SelectedRegion]] = []
+        for component in components:
+            members = tuple(nodes[index] for index in sorted(component))
+            if len(component) == 1:
+                region = members[0]
+            else:
+                explicit = {candidate_id for item in members for candidate_id in item.candidate_ids}
+                ids = tuple(item.candidate_id for item in candidates.candidates if item.candidate_id in explicit)
+                earliest = next((nodes[index] for index in sorted(component) if index < len(retained)), members[0])
+                region = SelectedRegion(
+                    earliest.region_id,
+                    (min(item.bounds_cm1[0] for item in members),
+                     max(item.bounds_cm1[1] for item in members)),
+                    ids, "automatic" if ids else "manual", "Analyst merged overlapping regions.",
+                )
+            ordered.append((min(component), region))
+        result = tuple(region for _, region in sorted(ordered))
+        assert_region_selection_allowed((), result, candidates=candidates.candidates, proposal=proposal)
+        controller.select_selected_regions(result, candidates=candidates, provenance=provenance)
         self._invalidate_result()
         self._invalidate_cpa_batch()
-        self._changed(f"Padded region {region.bounds_cm1}; assess models next.")
+        self._changed("Overlapping regions merged; assess models next.")
         return self.draft
 
     def assess(self):

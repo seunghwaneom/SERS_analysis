@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from math import isfinite
 from numbers import Real
-from typing import Any, Literal, Mapping, Tuple
+from typing import Any, Iterable, Literal, Mapping, Sequence, Tuple
 
 import numpy as np
 from scipy.special import gammaincc
@@ -43,6 +43,98 @@ _ASSESSMENT_ORDER = (
     ("pseudo_voigt", 2),
     ("asymmetric_pseudo_voigt", 2),
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RegionProposal:
+    kind: Literal["candidates", "manual", "padded"]
+    candidate_ids: tuple[str, ...] = ()
+    merge: bool = False
+    bounds_cm1: tuple[float, float] | None = None
+    padding_cm1: float | None = None
+
+
+class RegionSelectionConflict(ValueError):
+    def __init__(
+        self,
+        reason_code: Literal["duplicate", "overlap"],
+        *,
+        proposal: RegionProposal | None = None,
+        candidate_ids: tuple[str, ...] = (),
+        region_ids: tuple[str, ...] = (),
+    ) -> None:
+        self.reason_code = reason_code
+        self.proposal = proposal
+        self.candidate_ids = candidate_ids
+        self.region_ids = region_ids
+        message = (
+            "선택한 후보는 이미 피팅 영역에 들어 있습니다."
+            if reason_code == "duplicate"
+            else "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 한 영역으로 묶기를 선택하세요."
+        )
+        super().__init__(message)
+
+
+def region_candidate_membership(
+    regions: Sequence[SelectedRegion], candidates: Iterable[PeakCandidate],
+) -> dict[str, tuple[str, ...]]:
+    """Map discovered candidates to selected regions by explicit ID or closed center."""
+    by_id = {candidate.candidate_id: candidate for candidate in candidates}
+    for region in regions:
+        for candidate_id in region.candidate_ids:
+            by_id.setdefault(candidate_id, None)
+    return {
+        candidate_id: tuple(
+            region.region_id for region in regions
+            if candidate_id in region.candidate_ids
+            or (candidate is not None
+                and region.bounds_cm1[0] <= candidate.center_cm1 <= region.bounds_cm1[1])
+        )
+        for candidate_id, candidate in by_id.items()
+    }
+
+
+def _regions_touch(left: SelectedRegion, right: SelectedRegion) -> bool:
+    return (left.bounds_cm1[0] <= right.bounds_cm1[1]
+            and right.bounds_cm1[0] <= left.bounds_cm1[1])
+
+
+def assert_region_selection_allowed(
+    retained: Sequence[SelectedRegion], proposed: Sequence[SelectedRegion], *,
+    candidates: Iterable[PeakCandidate] = (),
+    proposal: RegionProposal | None = None,
+) -> None:
+    """Reject new duplicate candidate membership before closed-interval conflicts."""
+    membership = region_candidate_membership(retained, candidates)
+    seen: dict[str, str] = {}
+    duplicate_ids: list[str] = []
+    duplicate_regions: list[str] = []
+    for region in proposed:
+        for candidate_id in region.candidate_ids:
+            owners = (*membership.get(candidate_id, ()),)
+            if candidate_id in seen:
+                owners += (seen[candidate_id],)
+            if owners:
+                if candidate_id not in duplicate_ids:
+                    duplicate_ids.append(candidate_id)
+                for owner in (*owners, *((region.region_id,) if candidate_id in seen else ())):
+                    if owner not in duplicate_regions:
+                        duplicate_regions.append(owner)
+            else:
+                seen[candidate_id] = region.region_id
+    if duplicate_ids:
+        raise RegionSelectionConflict(
+            "duplicate", proposal=proposal, candidate_ids=tuple(duplicate_ids),
+            region_ids=tuple(duplicate_regions),
+        )
+    for index, region in enumerate(proposed):
+        for other in (*retained, *proposed[:index]):
+            if _regions_touch(region, other):
+                raise RegionSelectionConflict(
+                    "overlap", proposal=proposal,
+                    region_ids=((other.region_id,) if other in retained
+                                else (other.region_id, region.region_id)),
+                )
 
 
 def _thaw_frozen_json(value: object) -> object:

@@ -31,6 +31,7 @@ from sers_core.spot_combination import (
 from sers_core.config import (
     AnalysisConfig,
     accept_recommended_decisions,
+    assert_region_selection_allowed,
     acquisition_profile_sha256,
     build_analysis_plan_draft,
     build_decision_reason,
@@ -1708,6 +1709,11 @@ class AnalysisController:
             )
         if not selected:
             raise ValueError("Select at least one discovered or manual region.")
+        assert_region_selection_allowed(
+            retained=(),
+            proposed=selected,
+            candidates=draft.candidates.candidates,
+        )
         replacement = build_analysis_plan_draft(
             lifecycle="regions_selected",
             acquisition_profile=draft.acquisition_profile,

@@ -12,6 +12,7 @@ from __future__ import annotations
 import atexit
 from typing import Any, Callable, Mapping, Sequence
 
+from sers_core.config import RegionSelectionConflict
 from sers_core.session_workflow import SessionWorkflow
 
 #: DESIGN.md section 6 requires redraws only after main-thread state
@@ -28,6 +29,9 @@ class SessionState:
         self._subscribers: list[Callable[[], None]] = []
         self._periodic: Any = None
         self._last_revision = -1
+        self._last_draft = self.workflow.draft
+        self.last_conflict: RegionSelectionConflict | None = None
+        self._conflict_draft: Any = None
         #: A refusal from the last action, shown until the next one succeeds.
         self.notice: str = ""
         #: The analyst action label paired with the displayed refusal.
@@ -52,6 +56,11 @@ class SessionState:
         browser or a server.
         """
         changed = bool(self.workflow.poll())
+        draft = self.workflow.draft
+        if draft is not self._last_draft:
+            self.last_conflict = None
+            self._conflict_draft = None
+            self._last_draft = draft
         if self._discard_armed is not None and self.unsaved_result_warning() is None:
             self.clear_discard()
         if not (changed or force or self.workflow.revision != self._last_revision):
@@ -60,6 +69,19 @@ class SessionState:
         for callback in self._subscribers:
             callback()
         return changed
+
+    @property
+    def overlap_conflict(self) -> RegionSelectionConflict | None:
+        """Only a still-current overlap proposal can be submitted for merging."""
+        conflict = self.last_conflict
+        if (
+            conflict is not None
+            and conflict.reason_code == "overlap"
+            and conflict.proposal is not None
+            and self.workflow.draft is self._conflict_draft
+        ):
+            return conflict
+        return None
 
     # -- discarding an unsaved A result --------------------------------
 
@@ -145,9 +167,13 @@ class SessionState:
                 action()
             self.notice = ""
             self.notice_label = ""
+            self.last_conflict = None
+            self._conflict_draft = None
         except (ValueError, RuntimeError, OSError) as error:
             self.notice = str(error)
             self.notice_label = label
+            self.last_conflict = error if isinstance(error, RegionSelectionConflict) else None
+            self._conflict_draft = self.workflow.draft if self.last_conflict is not None else None
         self.refresh(force=True)
 
     # -- lifecycle -----------------------------------------------------
@@ -300,6 +326,10 @@ class SelectionTracker:
             str(row[self.id_column]) for row in rows
             if str(row[self.id_column]) in wanted
         )
+
+    def discard(self, ids: Sequence[str]) -> None:
+        blocked = set(ids)
+        self._ids = tuple(candidate_id for candidate_id in self._ids if candidate_id not in blocked)
 
     def clear(self) -> None:
         self._ids = ()

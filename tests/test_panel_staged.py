@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from sers_core.config import RegionProposal
 from sers_core.session_workflow import SessionWorkflow
 from sers_panel.app import build_app
 from sers_panel.sections.candidates import CandidateSection
@@ -182,7 +183,84 @@ def _check_only(section, index):
     section.table.selection = [index]
 
 
-def test_adding_a_candidate_keeps_the_regions_already_selected(session):
+def test_assigned_rows_are_visible_but_not_selectable(session):
+    section = _discovered_two_peak_section(session)
+    first = section._rows[0]["candidate_id"]
+    assert section.table.selectable == "checkbox-single"
+    _check_only(section, 0)
+    section._on_add(None)
+
+    assert section._rows[0]["candidate_id"] == first
+    assert "R1" in section._rows[0]["영역"]
+    assert "R1" in section.regions.object
+    assert 0 not in section.table.selectable_rows(section.table.value)
+    assert 1 in section.table.selectable_rows(section.table.value)
+    assert section.selected_ids() == ()
+    assert section.table.selection == []
+
+
+def test_center_in_manual_region_is_assigned_without_explicit_id(session):
+    section = _discovered_two_peak_section(session)
+    center = section._rows[0]["중심 (cm⁻¹)"]
+    session.execute(
+        lambda: session.workflow.select_manual_region(center - 1, center + 1),
+        "수동 영역", background=False,
+    )
+    assert session.workflow.draft.selected_regions[0].candidate_ids == ()
+    assert "R1" in section._rows[0]["영역"]
+    assert 0 not in section.table.selectable_rows(section.table.value)
+
+
+def test_overlap_refusal_offers_merge_of_retained_proposal(session):
+    section = _discovered_two_peak_section(session)
+    first, second = (row["candidate_id"] for row in section._rows[:2])
+    _check_only(section, 0)
+    section._on_add(None)
+    _check_only(section, 1)
+    section._on_add(None)
+    before = session.workflow.draft
+    assert session.last_conflict.reason_code == "overlap"
+    assert session.last_conflict.proposal == RegionProposal("candidates", (second,))
+    assert session.workflow.draft is before
+    assert section.merge_overlap_button.disabled is False
+    section.merge_overlap_button.clicks += 1
+    assert session.last_conflict is None
+    assert section.merge_overlap_button.disabled is True
+    assert len(session.workflow.draft.selected_regions) == 1
+    assert session.workflow.draft.selected_regions[0].candidate_ids == (first, second)
+
+
+def test_duplicate_refusal_does_not_offer_merge(session):
+    section = _discovered_two_peak_section(session)
+    first = section._rows[0]["candidate_id"]
+    _check_only(section, 0)
+    section._on_add(None)
+    session.execute(
+        lambda: session.workflow.add_candidate_regions((first,)),
+        "영역 추가", background=False,
+    )
+    assert session.last_conflict.reason_code == "duplicate"
+    assert section.merge_overlap_button.disabled is True
+    assert len(session.workflow.draft.selected_regions) == 1
+
+
+def test_published_draft_change_retires_overlap_intent(session):
+    section = _discovered_two_peak_section(session)
+    _check_only(section, 0)
+    section._on_add(None)
+    first = session.workflow.draft.selected_regions[0]
+    session.execute(
+        lambda: session.workflow.select_manual_region(*first.bounds_cm1),
+        "수동 영역", background=False,
+    )
+    assert section.merge_overlap_button.disabled is False
+    session.workflow.select_candidates((section._rows[1]["candidate_id"],))
+    session.refresh()
+    assert session.last_conflict is None
+    assert section.merge_overlap_button.disabled is True
+
+
+def test_overlapping_addition_retains_region_and_replacement_still_works(session):
     section = _discovered_two_peak_section(session)
     first, second = section._rows[0]["candidate_id"], section._rows[1]["candidate_id"]
 
@@ -191,19 +269,18 @@ def test_adding_a_candidate_keeps_the_regions_already_selected(session):
     _check_only(section, 1)
     section._on_add(None)
 
-    regions = session.workflow.draft.selected_regions
-    assert session.notice == ""
-    assert [region.candidate_ids for region in regions] == [(first,), (second,)]
-
-    # Adding a candidate that already has a region changes nothing silently.
-    section._on_add(None)
-    assert session.notice
-    assert len(session.workflow.draft.selected_regions) == 2
-
-    # The replacing action still starts over from the current selection.
-    section._on_select(None)
+    assert session.last_conflict.reason_code == "overlap"
     assert [region.candidate_ids for region in session.workflow.draft.selected_regions] == [
-        (second,)]
+        (first,)
+    ]
+    assert section.selected_ids() == (second,)
+
+    # Replacing ignores the retained region; it can use the unassigned second peak.
+    section._on_select(None)
+    assert session.notice == ""
+    assert [region.candidate_ids for region in session.workflow.draft.selected_regions] == [
+        (second,)
+    ]
 
 
 def test_manual_region_is_gated_until_prepared_and_a_draft_exists(session):
