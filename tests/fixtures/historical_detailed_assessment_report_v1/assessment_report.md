@@ -11,7 +11,7 @@ This is an assessment-only report. No model was eligible and no final fit was ru
 ## Analysis identity
 
 ```json
-{"acquisition_profile_id":"nir-cn-v1","acquisition_profile_schema_version":1,"draft_content_sha256":"fe04a7942db8fa014e21bb1626c3066a95cff5e2ef8278464cc3e0195c6ad7eb"}
+{"acquisition_profile_id":"nir-cn-v1","acquisition_profile_schema_version":1,"draft_content_sha256":"e110e35c581af43563536791a6ba55b36547299f25e87613823a7876935d4c3d"}
 ```
 
 ## Acquisition and preprocessing

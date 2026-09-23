@@ -5,7 +5,7 @@
 ## Analysis identity
 
 ```json
-{"acquisition_profile_id":"nir-cn-v1","acquisition_profile_schema_version":1,"plan_content_sha256":"12955f4dce524645343a4e8bb4bc52419e50080bda72366bee9a554869fd3e4e","record_count":1,"region_count":1}
+{"acquisition_profile_id":"nir-cn-v1","acquisition_profile_schema_version":1,"plan_content_sha256":"2c8fb5052ef277e5fcc5f82013c0fc785366171dcb5c782b19ad845f032b8c2f","record_count":1,"region_count":1}
 ```
 
 ## Acquisition and preprocessing
