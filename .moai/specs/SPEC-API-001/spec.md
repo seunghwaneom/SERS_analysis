@@ -1,8 +1,8 @@
 ---
 id: SPEC-API-001
 title: "Closed reader and validator for reviewed A and C publication packages"
-version: 0.1.1
-status: draft
+version: 1.0.0
+status: implemented
 created: 2026-09-23
 updated: 2026-09-23
 author: 승환
@@ -21,6 +21,7 @@ non_goals_ref: SPEC-CPA-004 (future, CPA package)
 |---|---|---|---|
 | 0.1.0 | 2026-09-23 | 승환 | 최초 draft. HEAD `2f50a90` 기준 소스 확인 후 작성. 제품 코드 변경·시험 실행 없음. |
 | 0.1.1 | 2026-09-23 | 승환 | Run 시작 시 run-plan.md의 교정 7건 적용(C1-C7). 인용 줄 번호는 모두 `2f50a90` 소스로 재확인했으며 틀린 인용은 없었다. 구현 중 확인 사항: A `spec.renderer_revision`은 `1d78085`에서 `sers-reviewed-a/v1`→`/v2`로 바뀌었으므로 reader는 writer가 실제로 기록한 두 값 `{sers-reviewed-a/v1, sers-reviewed-a/v2}`만 허용하고(그 밖의 값은 거부), `matplotlib_version`은 고정하지 않고 기록값으로만 보고한다. |
+| 1.0.0 | 2026-09-23 | 승환 | 구현 완료(status: implemented), branch `feature/SPEC-AC-gaps`. Commits: `5f36ec5`(범위 내 무관한 `session_workflow` `RecordLedgerEntry` import 수정), `4b2465c`(`sers_core/_reviewed_package_io.py` 신설, `load_reviewed_a_package`·`load_reviewed_potential_response_package` 추가, 시험 3개 파일), `fb23ceb`(pypdf·refit/widen 관련 오래된 시험 기대값 2건 갱신), `d44d262`(review 후 hardening: `1e400` 등 범위 초과 숫자 거부, A renderer allowlist v1/v2). writer와 기존 legacy reader 및 `tests/test_reporting.py`(최종 변경 `f529d59`)는 변경하지 않았다. 구현과의 차이 교정: REQ-D-1(범위 초과 숫자), REQ-R-2(`CReferenceBundle`), REQ-C-6 신설(renderer allowlist), SP-1(`ReviewedPackageAsset.path`, 실제 type 이름), SP-3(실제 검증 순서). |
 
 # SPEC-API-001: Reviewed A/C publication package의 closed reader 및 validator
 
@@ -98,7 +99,7 @@ E/D/C/R/I의 5개 group이 기능 단위이며, plan.md의 5개 파일에 대응
 
 ### 4.2 Group D — Strict decoding
 
-- **REQ-D-1 (Ubiquitous)**: 시스템은 **항상** `manifest.json`을 UTF-8 JSON object로 decode하며 중복 key와 `NaN`/`Infinity`/`-Infinity`를 거부해야 한다(`reporting.py:1606-1620`의 `object_pairs_hook`/`parse_constant` 패턴과 동등).
+- **REQ-D-1 (Ubiquitous)**: 시스템은 **항상** `manifest.json`을 UTF-8 JSON object로 decode하며 중복 key와 `NaN`/`Infinity`/`-Infinity`를 거부해야 한다(`reporting.py:1606-1620`의 `object_pairs_hook`/`parse_constant` 패턴과 동등). `json.loads`는 `1e400`처럼 범위를 넘는 숫자 literal을 `parse_constant` 호출 없이 `inf`로 바꾸므로, `parse_float` hook으로 non-finite float도 거부한다(`_reviewed_package_io.py` `_reject_non_finite_float`).
 - **REQ-D-2 (Ubiquitous)**: 시스템은 **항상** decode된 manifest를 `types.canonical_json_bytes`로 재직렬화한 bytes가 디스크 bytes와 정확히 같은지 확인해야 한다. 다르면 거부한다(비정규 공백·key 순서·escape 변조 탐지).
 - **REQ-D-3 (Unwanted)**: 숫자 field(`byte_length`, `row_count`, `dpi`, `pixel_size` 원소 등)에 `bool`이 오면 시스템은 이를 숫자로 **수용하지 않아야 한다**(`type(v) is int` 또는 동등 검사; `isinstance(True, int)`가 참임에 유의). float field는 유한값만 허용한다.
 - **REQ-D-4 (Unwanted)**: hash field(`sha256`, `*_sha256`)가 소문자 64자리 hex가 아니면 시스템은 이를 **수용하지 않아야 한다**.
@@ -115,11 +116,12 @@ E/D/C/R/I의 5개 group이 기능 단위이며, plan.md의 5개 파일에 대응
 - **REQ-C-3 (Ubiquitous)**: 시스템은 **항상** receipt의 10개 closed field와 `schema_version == "sers-reviewed-figure-approval/v1"`, `reviewer`/`reviewed_at` 규칙을 각 domain writer와 같은 기준으로 재검사해야 한다. 규칙은 domain마다 다르다 (C4): A는 임의의 문자열 또는 null을 허용하고(`reviewed_a_publication.py:742-745`), C는 null 또는 공백만이 아닌 문자열만 허용한다(`potential_response_reporting.py:4071-4074`).
 - **REQ-C-4 (State-driven)**: **IF** package가 기록 당시와 다른 위치에서 읽히면 **THEN** 시스템은 `receipt.destination`을 **기록된 값으로만 보고**하고 현재 경로와 비교하여 거부하지 않아야 한다(portable historical reader; W0 §7 표 4행. current reuse authority를 부여하지 않음).
 - **REQ-C-5 (Ubiquitous)**: **A**: `prepared_sha256`은 rows 전체로부터 계산되지만 manifest에는 rows가 없으므로, 시스템은 **항상** 이를 writer-time seal로 취급하고 cross-field 일치만 검증해야 한다. 반환 객체·문서는 "재계산하지 않음"을 명시해야 한다(`prepared_sha256_recomputed=False`). **C**: seal이 manifest의 `prepared` metadata만 덮으므로 시스템은 **항상** `canonical_sha256(prepared minus prepared_sha256)`을 재계산해 일치를 요구하고 `prepared_sha256_recomputed=True`를 보고해야 한다 (C3).
+- **REQ-C-6 (Unwanted)**: A `spec.renderer_revision`(및 동일해야 하는 `prepared.spec.renderer_revision`)이 v1 package writer가 실제로 기록한 값 `{"sers-reviewed-a/v1", "sers-reviewed-a/v2"}`(`reviewed_a_publication.py` `_A_PACKAGE_RENDERER_REVISIONS`) 밖이거나 문자열이 아니면 시스템은 이를 **수용하지 않아야 한다**("renderer_revision is not a known revision"). 두 domain 모두 `matplotlib_version`은 고정하지 않고 비어 있지 않은 기록값으로만 보고한다.
 
 ### 4.4 Group R — Reference 재검증
 
 - **REQ-R-1 (Event-driven)**: **WHEN** A package를 읽으면 **THEN** 시스템은 `references.result`/`references.evidence`를 `validate_a_result_reference`/`validate_a_evidence_reference`로 검증하여 embedded projection으로부터 digest를 재계산해야 한다. result-evidence link는 `validate_a_evidence_reference`가 아니라 `AReferenceBundle(result, evidence)` 생성으로 강제한다(`reporting.py:285-302`) (C5).
-- **REQ-R-2 (Event-driven)**: **WHEN** C package를 읽으면 **THEN** 시스템은 `validate_c_result_reference`와 `validate_c_evidence_reference(..., result_ref=...)`로 검증하고 result/evidence link 일치를 확인해야 한다.
+- **REQ-R-2 (Event-driven)**: **WHEN** C package를 읽으면 **THEN** 시스템은 `validate_c_result_reference`와 `validate_c_evidence_reference(..., result_ref=...)`로 검증하고 result/evidence link 일치를 확인해야 한다. 구현은 추가로 `CReferenceBundle(result, evidence)`를 생성하여 evidence producer payload가 embedded result로 정확히 projection되는지 확인한다.
 - **REQ-R-3 (Unwanted)**: 시스템은 reference 검증을 위해 원본 raw spectrum, 외부 audit 파일, 코드 provenance 파일 등 package 밖의 어떤 파일도 **열지 않아야 한다**.
 
 ### 4.5 Group I — Inventory와 filesystem 안전성
@@ -138,9 +140,10 @@ E/D/C/R/I의 5개 group이 기능 단위이며, plan.md의 5개 파일에 대응
 
 ## 5. Specifications
 
-- **SP-1 반환 계약**: A `ReviewedAPackageView`, C `ReviewedPotentialPackageView`(둘 다 frozen) — `domain`, `schema_version`, `manifest_sha256`, `references`(`.result`/`.evidence`: 검증된 `AReference`/`CReference`), `selection`, `matplotlib_version`(기록값), `receipt`(read-only mapping), `assets`(path→`ReviewedPackageAsset{sha256, byte_length}`), `recorded_destination`, `prepared_sha256`, `data_sha256`, `row_count`, `prepared_sha256_recomputed`(A `False`, C `True`, REQ-C-5). asset bytes 자체는 반환하지 않는다.
-- **SP-2 오류 type**: A는 `ValueError` 계열, C는 `PotentialResponseReportError`로 각 writer 관례를 따른다. 공통 helper는 호출자가 넘긴 error factory를 사용한다(plan.md 위험 R-3).
-- **SP-3 검증 순서**: filesystem 구조(I-3) → strict decode(D) → schema dispatch(E) → closed structure(C-1) → canonical bytes(D-2) → references(R) → cross-field(C-2..C-5) → inventory bytes(I-1, I-2, I-4, I-5). 어느 단계든 첫 실패에서 중단하며 부분 view를 반환하지 않는다.
+- **SP-0 Entry point (구현)**: A `sers_core.reviewed_a_publication.load_reviewed_a_package(path)`, C `sers_core.potential_response_reporting.load_reviewed_potential_response_package(path)`. `path`는 package root 디렉터리이며 writer가 반환한 `manifest.json` 경로를 넘기면 거부된다. 공통 primitive는 `sers_core/_reviewed_package_io.py`(private module)에 있다.
+- **SP-1 반환 계약**: A `ReviewedAPackageView`, C `ReviewedPotentialPackageView`(둘 다 `frozen=True, slots=True` dataclass) — `schema_version`, `domain`, `manifest_sha256`(디스크 manifest bytes의 SHA-256), `references`(`ReviewedPackageReferences[AReference]` / `ReviewedPackageReferences[CReference]`; `.result`/`.evidence`는 재검증된 reference), `selection`(A `AFigureSelection`, C `PotentialFigureSelection`), `matplotlib_version`(기록값), `receipt`(read-only `MappingProxyType`), `assets`(path→`ReviewedPackageAsset{path, sha256, byte_length}`, read-only mapping), `recorded_destination`, `prepared_sha256`, `data_sha256`, `row_count`, `prepared_sha256_recomputed`(A `False`, C `True`, REQ-C-5). asset bytes 자체는 반환하지 않는다.
+- **SP-2 오류 type**: A는 `ValueError`, C는 `PotentialResponseReportError`로 각 writer 관례를 따른다. 공통 helper는 호출자가 넘긴 `error` factory를 사용한다(plan.md 위험 R-3).
+- **SP-3 검증 순서 (구현)**: package root와 `manifest.json`의 filesystem 검사(I-3; symlink와 Windows reparse point 거부, 읽는 동안 변경 탐지) → strict decode(D-1) → schema/domain dispatch(E) → closed structure와 scalar 검사(C-1, C-3, C-6, D-3, D-4; asset 이름 안전성 I-2도 이 단계에서 asset을 열기 전에 검사) → canonical bytes(D-2) → references(R) → cross-field(C-2, C-5, I-5 format 집합) → inventory(I-1 entry 집합, I-3/I-4 asset별 검사와 bytes 길이·SHA-256). 어느 단계든 첫 실패에서 중단하며 부분 view를 반환하지 않는다.
 
 ## 6. Open Questions (사용자 결정 필요 — 이 SPEC은 결정하지 않음)
 
@@ -174,7 +177,7 @@ REQ-C-4는 portable reader 원칙에 따라 `receipt.destination`을 기록값�
 |---|---|---|
 | REQ-E-* | checklist §10 (W4c "unknown version 거부"), §3 (W0-L), addendum §3 | AC-1, AC-2, AC-6, AC-7, AC-11, AC-12 |
 | REQ-D-* | W0 §9.2 ("Unknown wrapper versions/keys ... reject") | AC-8, AC-9, AC-10 |
-| REQ-C-* | W0 §9.2, §7 표 4행 | AC-1, AC-2, AC-13, AC-14 |
+| REQ-C-* | W0 §9.2, §7 표 4행 | AC-1, AC-2, AC-13, AC-14 (REQ-C-6: acceptance.md §5 추가 검증) |
 | REQ-R-* | W0 §7 (byte authority), §9.6 G-P | AC-1, AC-2, AC-15 |
 | REQ-I-* | checklist §9 W4b, W0 §9.2 ("unsafe paths, unlisted/mismatched assets") | AC-3, AC-4, AC-5, AC-16, AC-17 |
 | REQ-X-* | checklist §9 W4b (scientific seam 0회), W0 §7 | AC-15, AC-18 |
