@@ -301,6 +301,10 @@ descriptors, requires the CSV header to equal `data.columns`, and rejects any
 other version.  Result and evidence references, the C `prepared_sha256`, and
 figure bytes are unchanged by v2.
 
+C approval receipts issued before the v2 upgrade bind the v1 CSV `data_sha256`.  Re-preparing the same selection keeps `prepared_sha256`, `result_sha256` and `evidence_sha256`, but the CSV bytes and therefore `data_sha256` change, so the writer rejects the old receipt as stale; a receipt must be re-issued against the v2 data before publishing.  Already published v1 packages remain readable as v1.
+
+`scope_binding` keeps schema `sers-reviewed-potential-response-scope/v1` for every row, but its key set is determined by `binding_kind` (`selected_single_source`, `selected_ordered_sources`, `target_reference_contrast`, `spot_summary`); consumers must dispatch on `binding_kind` rather than expect one fixed key set.  The scope version is not bumped for the added `spot_summary` shape.
+
 The supported subset is deliberately exact:
 
 * `area_widths` component selections emit the stored `full_axis_area` and
@@ -346,8 +350,12 @@ is copied only from a stored interval.
 * Stored SPOT summaries attach as `binding_kind="spot_summary"` rows when the
   summary model equals the selected model, its identity stratum equals the
   selected group's stratum under the producer rule (`metal`, `compound`,
-  `cohort`, `electrode_id`, `batch_id`; a missing field is `"unknown"`), and,
-  for a role-bound selection, its role matches.  Each summary emits three rows
+  `cohort`, `electrode_id`, `batch_id`; each present value stringified with
+  `str()`, a missing field is `"unknown"`), and, for a role-bound selection,
+  its role matches.  The CSV fails closed when a summary of the selected model
+  lacks any of the five stratum fields, or when summaries exist for the
+  selected model but none belongs to the selected stratum (the producer always
+  emits that stratum).  Each summary emits three rows
   in this order, in diagnostics order: `standard_deviation`
   (`sample_sd_ddof1`), `standard_error` (`sample_sem_ddof1`), and
   `confidence_interval` (`student_t_interval`), all with scope
@@ -367,7 +375,7 @@ is copied only from a stored interval.
   `replication_caveat`, `spot_independence="not_established_by_producer"`,
   `n_used`, `n_expected`, `df`, the stratum and the anchor selection; the row is
   a copy, not a new coverage claim.  REML and bootstrap values are never
-  exported (bootstrap stays `unregistered_metric_registry`).
+  exported (bootstrap stays `unregistered_metric_registry`).  Two SPOT-summary scope tokens are registry constants in `sers_core/_reviewed_uncertainty.py`: `spot_independence="not_established_by_producer"` (the producer never verifies physical independence of source SPOTs) and `stratum_rule="producer_str_identity_missing_as_unknown"` (every present identity value is stringified with `str()`, so a stored null is `"None"`; a missing field is `"unknown"`).
 * A finite zero is written `0.0`; a missing value is an empty cell with
   `uncertainty_kind="unavailable"` and a reason.
 

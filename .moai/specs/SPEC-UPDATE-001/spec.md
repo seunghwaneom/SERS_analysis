@@ -2,7 +2,7 @@
 id: SPEC-UPDATE-001
 title: "Typed uncertainty projection in reviewed A and C outputs"
 version: 0.2.0
-status: approved
+status: implemented
 created: 2026-09-23
 updated: 2026-09-23
 author: 승환
@@ -25,6 +25,7 @@ run_plan: .moai/specs/SPEC-UPDATE-001/run-plan.md
 |---|---|---|---|
 | 0.1.0 | 2026-09-23 | 승환 | 최초 draft. HEAD 2f50a90 기준 코드 참조 검증 후 작성. C v2에 `uncertainty_status`/`uncertainty_reason` 열 추가 결정, A prepared_sha256 변경 명시. |
 | 0.2.0 | 2026-09-23 | 승환 | Run-start revision against 9b7427b (includes SPEC-API-001 readers). Line references re-based (run-plan.md "SPEC corrections"). Factual corrections 1-8 applied (§1, REQ-V-04, §4.1). OD-1 resolved (spot_summary rows in the same v2 CSV). OD-2 resolved with approved tokens: `student_t_interval`, `sample_sd_ddof1`, `sample_sem_ddof1`, scope `between_source_spot`; A `conditional_fit_covariance_diagonal_se` (center/height), `conditional_fit_covariance_jacobian_propagation` (area/FWHM), scope `conditional_local`; C family reason `no_stored_uncertainty_for_observable`; C SD/SEM with `n_used == 0` reason `no_used_spots`. User decisions D-1..D-5 recorded in §4.4. |
+| 0.3.0 | 2026-09-23 | 승환 | Implemented on feature/SPEC-UPDATE-001: 35396a1 (SPEC 0.2.0), 97f16fb (v1 characterization), 7b7346d (registry), 86c0aca (C data v2 + readers), da2a03e (SPOT-summary rows), e5c296f (A typing + A data v2), 321414d (EC-3/EC-7 tests), 523857d (CSV header check, TASK-010), 6b1948a (docs), 401eaa0 (review follow-up: D-1 producer parity tests, fail-closed stratum binding, registry scope tokens), and this commit (receipt re-issue and scope-binding notes, status implemented). Code review (opus): APPROVE. |
 
 ## 1. Environment (환경)
 
@@ -131,6 +132,9 @@ method/scope 토큰은 OD-2(0.2.0, D-2)로 확정되었다. 매핑은 `sers_core
 - **D-3** C `native_fit_residual` curve rows keep the SPEC rule (`uncertainty_kind="unavailable"`, reason `no_stored_uncertainty_for_observable`), whereas A native curve rows are `not_applicable` (REQ-A-03). This A/C asymmetry is deliberate and documented: the C family contract is "no stored uncertainty for this observable", the A contract classifies curve points as having no uncertainty concept.
 - **D-4** `AFigureRow` gains `init=False` computed fields `uncertainty_method`, `uncertainty_kind`, `uncertainty_scope`, `confidence_level`, `scale_factor`, derived in `__post_init__` from (`series`, `uncertainty_status`, `standard_error`, `unavailable_reason`) through the registry; invariants are enforced at row construction (unregistered status or inconsistent SE/reason raises). A `prepared_sha256` changes for identical input; v1 receipts verify only against v1 prepared figures.
 - **D-5 (S-1/S-2)** The stored, uncalibrated Student-t interval is exported as a `confidence_interval` row, a copy of the stored value and not a new claim; `scope_binding` carries the caveats (`calibrated_coverage=false`, `approved_band_only=false`, SPOT independence not established by the producer, `replication_caveat`). When the CI is unavailable the row `confidence_level` is null and the stored requested level is recorded as `scope_binding.requested_confidence_level`.
+- **D-1 follow-up (review)**: a summary of the selected model lacking any of the five stratum fields, or summaries existing for the selected model with none in the selected stratum, fail closed (the producer always emits the selected group's stratum). Scope tokens are registry constants: `stratum_rule="producer_str_identity_missing_as_unknown"` (every present value `str()`-ed, so null is `"None"`; missing is `"unknown"`) and `spot_independence="not_established_by_producer"`. An integer identity in a sealed group is already rejected by the C identity projection.
+- **Receipts (REQ-V-03)**: C approval receipts issued before the upgrade bind the v1 `data_sha256`; `prepared_sha256` is unchanged but the CSV bytes change, so such receipts are stale for v2 data and must be re-issued. Published v1 packages remain readable.
+- **Scope binding**: `scope_binding` keeps `sers-reviewed-potential-response-scope/v1`; its key set depends on `binding_kind` (`selected_single_source`, `selected_ordered_sources`, `target_reference_contrast`, `spot_summary`). The scope version is not bumped.
 - **Invariants (S-3)**: SD/SEM/CI are separate rows; no 1.96 or other critical value at prepare/export; level only from `t_ci.confidence_level`; `scale_factor` null; A remains "1 SE" as rendered; bootstrap/REML remain fail-closed; finite zero is written `0.0`, null is empty + `unavailable` + reason.
 
 ## 5. Traceability
