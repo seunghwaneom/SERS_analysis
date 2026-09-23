@@ -998,3 +998,143 @@ def test_c_spot_summary_rows_fail_closed_on_unmapped_or_inconsistent_summaries(
 
     with pytest.raises(prr.PotentialResponseReportError, match=match):
         _native_data([_summary(**change)])
+
+
+# ---------------------------------------------------------------------------
+# TASK-007: A row typing and data v2
+# ---------------------------------------------------------------------------
+
+# D-4: the typed row fields enter the prepared descriptor, so the placeholder
+# prepared digests change for identical input (v1 values are in A_V1).
+A_V2_PREPARED_SHA256 = {
+    "native_fit_residual": "b5799568bf905645659807e44f6efd5fc1c111052cd8af90d095a2f9ce9d2356",
+    "potential_position_intensity": "cd28d997a163e59fcafb71e08d287a51265e4e3957134440ad89e5ac7456c608",
+    "area_fwhm": "5e19412de8072b6a4ea705d64a5107012733f686ef693b9929bcf843a0a33171",
+}
+A_TYPED_COLUMNS = (
+    "uncertainty_method",
+    "uncertainty_kind",
+    "uncertainty_scope",
+    "confidence_level",
+    "scale_factor",
+)
+
+
+@pytest.mark.parametrize("family", sorted(A_V1))
+def test_a_v2_prepared_identity_changes_only_through_typed_row_fields(
+    family: str,
+) -> None:
+    prepared = _a_placeholder_prepared(family)
+    data = api.prepare_a_figure_data(prepared)
+    assert prepared.prepared_sha256 == A_V2_PREPARED_SHA256[family]
+    assert prepared.prepared_sha256 != A_V1[family]["prepared_sha256"]
+    assert a_v1_prepared_sha256(prepared) == A_V1[family]["prepared_sha256"]
+    assert api._ROW_COLUMNS == (*A_V1_COLUMNS, *A_TYPED_COLUMNS)
+    assert data.to_dict()["schema_version"] == "sers-reviewed-a-data/v2"
+    assert data.to_dict()["columns"] == list(api._ROW_COLUMNS)
+    rows = _csv_rows(data.csv_bytes)
+    assert tuple(rows[0]) == api._ROW_COLUMNS
+    for row in rows:
+        # EC-2: every A row keeps "1 SE" semantics; no level or scale is recorded.
+        assert (row["confidence_level"], row["scale_factor"]) == ("", "")
+
+
+def test_a_rows_are_typed_from_the_registry() -> None:
+    position = _a_placeholder_prepared("potential_position_intensity")
+    center = [row for row in position.rows if row.series == "center_cm1"]
+    height = [row for row in position.rows if row.series == "height"]
+    assert center and height
+    for row in center:
+        assert row.uncertainty_status == "conditional_local_1se"
+        assert row.standard_error is not None
+        assert (
+            row.uncertainty_kind,
+            row.uncertainty_method,
+            row.uncertainty_scope,
+            row.confidence_level,
+            row.scale_factor,
+        ) == (
+            "standard_error",
+            "conditional_fit_covariance_diagonal_se",
+            "conditional_local",
+            None,
+            None,
+        )
+    for row in height:
+        assert (row.uncertainty_kind, row.unavailable_reason, row.standard_error) == (
+            "unavailable",
+            "parameter_standard_error_unavailable",
+            None,
+        )
+        assert row.uncertainty_method == "conditional_fit_covariance_diagonal_se"
+    shape = _a_placeholder_prepared("area_fwhm")
+    for row in shape.rows:
+        assert (row.uncertainty_kind, row.uncertainty_method) == (
+            "unavailable",
+            "conditional_fit_covariance_jacobian_propagation",
+        )
+        assert row.unavailable_reason == "mismatched_parameter_order"
+    native = _a_placeholder_prepared("native_fit_residual")
+    assert {
+        (row.uncertainty_kind, row.uncertainty_method, row.uncertainty_scope)
+        for row in native.rows
+    } == {("not_applicable", None, None)}
+    csv_rows = _csv_rows(api.prepare_a_figure_data(position).csv_bytes)
+    center_csv = next(row for row in csv_rows if row["series"] == "center_cm1")
+    assert center_csv["uncertainty_kind"] == "standard_error"
+    assert center_csv["uncertainty_scope"] == "conditional_local"
+    assert center_csv["standard_error"] == repr(center[0].standard_error)
+
+
+def test_a_row_invariants_are_enforced_at_construction() -> None:
+    def row(series, standard_error, status, reason):
+        return api.AFigureRow(
+            series,
+            "region-1",
+            "record-0",
+            "model/1",
+            0,
+            0.0,
+            0.0,
+            1.0,
+            standard_error,
+            status,
+            reason,
+            "ok",
+            None,
+        )
+
+    propagated = row("area", 0.0, "conditional_local_1se", None)
+    assert (propagated.uncertainty_kind, propagated.uncertainty_method) == (
+        "standard_error",
+        "conditional_fit_covariance_jacobian_propagation",
+    )
+    assert propagated.standard_error == 0.0
+    for args in (
+        ("center_cm1", 0.3, "available", None),
+        ("center_cm1", None, "conditional_local_1se", None),
+        ("center_cm1", 0.3, "unavailable", "reason"),
+        ("height", None, "unavailable", None),
+        ("observed", 0.3, "not_applicable", None),
+        ("observed", None, "conditional_local_1se", None),
+        ("unregistered_series", None, "not_applicable", None),
+    ):
+        with pytest.raises(ValueError):
+            row(*args)
+    with pytest.raises(TypeError):
+        api.AFigureRow(
+            "observed",
+            "region-1",
+            "record-0",
+            "model/1",
+            None,
+            0.0,
+            0.0,
+            1.0,
+            None,
+            "not_applicable",
+            None,
+            "ok",
+            None,
+            "forged-method",
+        )

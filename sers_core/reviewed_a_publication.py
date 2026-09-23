@@ -23,6 +23,7 @@ from matplotlib import __version__ as matplotlib_version
 import numpy as np
 
 from ._atomic_publication import _atomic_rename_noreplace
+from ._reviewed_uncertainty import a_row_uncertainty
 from ._reviewed_package_io import (
     MANIFEST_NAME,
     ReviewedPackageAsset,
@@ -87,7 +88,13 @@ _ROW_COLUMNS = (
     "unavailable_reason",
     "status",
     "track_id",
+    "uncertainty_method",
+    "uncertainty_kind",
+    "uncertainty_scope",
+    "confidence_level",
+    "scale_factor",
 )
+_A_DATA_SCHEMA_VERSION = "sers-reviewed-a-data/v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,12 +164,30 @@ class AFigureRow:
     unavailable_reason: str | None
     status: str
     track_id: str | None
+    # Registry-typed labels of the stored 1 SE (SPEC-UPDATE-001, D-4).  They are
+    # derived, never passed, so a row cannot disagree with its legacy status.
+    uncertainty_method: str | None = field(init=False)
+    uncertainty_kind: str = field(init=False)
+    uncertainty_scope: str | None = field(init=False)
+    confidence_level: float | None = field(init=False)
+    scale_factor: float | None = field(init=False)
 
     def __post_init__(self) -> None:
         for name in ("x", "y", "potential_v", "standard_error"):
             value = getattr(self, name)
             if value is not None and not math.isfinite(value):
                 raise ValueError(f"Reviewed A row {name} must be finite.")
+        typed = a_row_uncertainty(
+            self.series,
+            self.uncertainty_status,
+            self.standard_error,
+            self.unavailable_reason,
+        )
+        object.__setattr__(self, "uncertainty_method", typed.method)
+        object.__setattr__(self, "uncertainty_kind", typed.kind)
+        object.__setattr__(self, "uncertainty_scope", typed.scope)
+        object.__setattr__(self, "confidence_level", typed.confidence_level)
+        object.__setattr__(self, "scale_factor", typed.scale_factor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -724,7 +749,7 @@ class PreparedAFigureData:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "schema_version": "sers-reviewed-a-data/v1",
+            "schema_version": _A_DATA_SCHEMA_VERSION,
             "columns": list(_ROW_COLUMNS),
             "row_count": len(self.prepared.rows),
             "byte_length": self.byte_length,
@@ -953,6 +978,38 @@ _A_PACKAGE_DATA_DESCRIPTORS: dict[str, tuple[frozenset[str], tuple[str, ...]]] =
             "unavailable_reason",
             "status",
             "track_id",
+        ),
+    ),
+    "sers-reviewed-a-data/v2": (
+        frozenset({
+            "schema_version",
+            "columns",
+            "row_count",
+            "byte_length",
+            "sha256",
+            "result_sha256",
+            "evidence_sha256",
+            "prepared_sha256",
+        }),
+        (
+            "series",
+            "region_id",
+            "record_id",
+            "model_id",
+            "component_index",
+            "potential_v",
+            "x",
+            "y",
+            "standard_error",
+            "uncertainty_status",
+            "unavailable_reason",
+            "status",
+            "track_id",
+            "uncertainty_method",
+            "uncertainty_kind",
+            "uncertainty_scope",
+            "confidence_level",
+            "scale_factor",
         ),
     ),
 }

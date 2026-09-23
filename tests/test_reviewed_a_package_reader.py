@@ -1,6 +1,7 @@
 """Closed source-free reader for published reviewed A packages (SPEC-API-001)."""
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -17,6 +18,7 @@ from sers_core.publication_export import FixedPageSpec
 from sers_core.reporting import build_a_references
 from tests.test_reporting import _a_reference_result
 from tests.test_reviewed_a_publication import _receipt, _selection
+from tests.test_reviewed_uncertainty_projection import a_v1_view
 from tests.test_reviewed_package_io import (
     assert_inside,
     assert_rejected,
@@ -241,8 +243,52 @@ def test_spec_must_agree_with_its_fixed_page_geometry(package):
 
 
 def test_unsupported_data_descriptor_version_is_rejected(package):
-    rewrite_manifest(package, lambda m: m["data"].update(schema_version="sers-reviewed-a-data/v2"))
+    rewrite_manifest(package, lambda m: m["data"].update(schema_version="sers-reviewed-a-data/v3"))
     _reject(package, "data descriptor schema_version")
+
+
+def test_writer_data_descriptor_is_the_current_reader_literal(published):
+    # The reader literal is frozen independently of the writer tuple; they must
+    # agree for the version the writer emits.
+    version = api._A_DATA_SCHEMA_VERSION
+    assert version == "sers-reviewed-a-data/v2"
+    assert api._A_PACKAGE_DATA_DESCRIPTORS[version][1] == api._ROW_COLUMNS
+    assert set(api._A_PACKAGE_DATA_DESCRIPTORS) == {
+        "sers-reviewed-a-data/v1",
+        "sers-reviewed-a-data/v2",
+    }
+    manifest = json.loads(published[0].read_bytes())
+    assert manifest["data"]["schema_version"] == version
+    assert manifest["data"]["columns"] == list(api._ROW_COLUMNS)
+    assert api.load_reviewed_a_package(published[0].parent).data_sha256 == published[2].csv_sha256
+
+
+def test_v1_data_package_remains_accepted(package):
+    # Rebuild the package as a v1 writer would have emitted it: v1 CSV bytes,
+    # v1 descriptor, and every digest that binds the CSV.
+    version = "sers-reviewed-a-data/v1"
+    data_path = package / "plotted-data.csv"
+    v1_bytes = a_v1_view(data_path.read_bytes())
+    data_path.write_bytes(v1_bytes)
+    digest = hashlib.sha256(v1_bytes).hexdigest()
+
+    def mutate(manifest):
+        manifest["data"].update(
+            schema_version=version,
+            columns=list(api._A_PACKAGE_DATA_DESCRIPTORS[version][1]),
+            sha256=digest,
+            byte_length=len(v1_bytes),
+        )
+        manifest["receipt"]["data_sha256"] = digest
+        for asset in manifest["assets"]:
+            if asset["path"] == "plotted-data.csv":
+                asset.update(sha256=digest, byte_length=len(v1_bytes))
+
+    rewrite_manifest(package, mutate)
+    view = api.load_reviewed_a_package(package)
+    assert view.data_sha256 == digest
+    header = v1_bytes.decode("utf-8").splitlines()[0]
+    assert header.split(",") == list(api._A_PACKAGE_DATA_DESCRIPTORS[version][1])
 
 
 def test_writer_text_rule_for_reviewer_is_preserved(package):
