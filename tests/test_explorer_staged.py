@@ -1075,15 +1075,10 @@ def test_explorer_default_draft_provenance_reaches_real_pipeline() -> None:
         for index, record_id in enumerate(("record-a", "record-b"))
     ]
 
-    with (
-        patch(
-            "sers_core.pipeline._prepare_staged_working_records",
-            return_value=records,
-        ),
-        patch(
-            "sers_core.pipeline.discover_peak_candidates",
-            return_value=_candidate_set(profile),
-        ),
+    with patch(
+        "sers_core.pipeline.discover_peak_candidates_from_background",
+        autospec=True,
+        return_value=_candidate_set(profile),
     ):
         result = run_analysis_on_records(records, config, controller.draft)
 

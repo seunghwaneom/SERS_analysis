@@ -1222,13 +1222,17 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             preprocessing_provenance={"source": "migration"},
         )
 
-        with patch("sers_core.pipeline.discover_peak_candidates") as discovery:
+        with (
+            patch("sers_core.pipeline.prepare_discovery_background") as background,
+            patch("sers_core.pipeline.discover_peak_candidates_from_background") as discovery,
+        ):
             result = run_staged(
                 _staged_records(),
                 _staged_config(review_profile),
                 review,
             )
 
+        background.assert_not_called()
         discovery.assert_not_called()
         self.assertIs(result.draft, review)
         self.assertIsNone(result.plan)
@@ -1707,9 +1711,13 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
                     records=records,
                 )
 
-                with patch("sers_core.pipeline.discover_peak_candidates") as discovery:
+                with (
+                    patch("sers_core.pipeline.prepare_discovery_background") as background,
+                    patch("sers_core.pipeline.discover_peak_candidates_from_background") as discovery,
+                ):
                     result = run_staged(records, _staged_config(profile), plan)
 
+                background.assert_not_called()
                 discovery.assert_not_called()
                 self.assertIsNone(result.draft)
                 self.assertIs(result.plan, plan)
@@ -1875,9 +1883,13 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             _resolved_plan(profile, candidates, (region,), (1,), records=records),
             content_sha256="0" * 64,
         )
-        with patch("sers_core.pipeline.discover_peak_candidates") as discovery:
+        with (
+            patch("sers_core.pipeline.prepare_discovery_background") as background,
+            patch("sers_core.pipeline.discover_peak_candidates_from_background") as discovery,
+        ):
             with self.assertRaisesRegex(ValueError, "sha256"):
                 run_staged(records, _staged_config(profile), tampered)
+        background.assert_not_called()
         discovery.assert_not_called()
 
     def test_staged_final_fit_reuses_the_unsmoothed_assessment_arrays(self) -> None:
@@ -2048,7 +2060,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
         events: list[str] = []
         original_despike = pipeline.prepare_despiked_records
         original_normalize = pipeline.prepare_full_range_record
-        original_discover = pipeline.discover_peak_candidates
+        original_discover = pipeline.discover_peak_candidates_from_background
 
         def capture_despike(*args, **kwargs):
             events.append("despike")
@@ -2058,9 +2070,13 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             events.append("normalization")
             return original_normalize(*args, **kwargs)
 
-        def capture_discovery(*args, **kwargs):
+        def capture_discovery(background, profile, *, cancel_check=None):
             events.append("discovery")
-            return original_discover(*args, **kwargs)
+            self.assertEqual(len(background.working_records), len(records))
+            for working, raw in zip(background.working_records, records, strict=True):
+                self.assertIsNot(working, raw)
+                np.testing.assert_array_equal(working.wavenumbers, raw.wavenumbers)
+            return original_discover(background, profile, cancel_check=cancel_check)
 
         with (
             patch(
@@ -2072,7 +2088,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
                 side_effect=capture_normalize,
             ),
             patch(
-                "sers_core.pipeline.discover_peak_candidates",
+                "sers_core.pipeline.discover_peak_candidates_from_background",
                 side_effect=capture_discovery,
             ),
         ):
@@ -2135,14 +2151,14 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             with self.assertRaises(CancelledError):
                 run_staged(records, _staged_config(profile))
 
-        original_discover = pipeline.discover_peak_candidates
+        original_discover = pipeline.discover_peak_candidates_from_background
 
-        def cancel_after_discovery(*args, **kwargs):
-            original_discover(*args, **kwargs)
+        def cancel_after_discovery(background, profile, *, cancel_check=None):
+            original_discover(background, profile, cancel_check=cancel_check)
             raise CancelledError()
 
         with self.subTest(boundary="discovery"), patch(
-            "sers_core.pipeline.discover_peak_candidates",
+            "sers_core.pipeline.discover_peak_candidates_from_background",
             side_effect=cancel_after_discovery,
         ):
             with self.assertRaises(CancelledError):
@@ -2229,15 +2245,10 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
                     record_ids=tuple(record.filepath for record in records),
                 )
 
-                with (
-                    patch(
-                        "sers_core.pipeline._prepare_staged_working_records",
-                        return_value=records,
-                    ),
-                    patch(
-                        "sers_core.pipeline.discover_peak_candidates",
-                        return_value=candidates,
-                    ),
+                with patch(
+                    "sers_core.pipeline.discover_peak_candidates_from_background",
+                    autospec=True,
+                    return_value=candidates,
                 ):
                     result = pipeline.run_analysis_on_records(records, config, draft)
 
@@ -2316,11 +2327,8 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
 
         with (
             patch(
-                "sers_core.pipeline._prepare_staged_working_records",
-                return_value=records,
-            ),
-            patch(
-                "sers_core.pipeline.discover_peak_candidates",
+                "sers_core.pipeline.discover_peak_candidates_from_background",
+                autospec=True,
                 return_value=candidates,
             ),
             patch(
@@ -2412,11 +2420,8 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
 
         with (
             patch(
-                "sers_core.pipeline._prepare_staged_working_records",
-                return_value=records,
-            ),
-            patch(
-                "sers_core.pipeline.discover_peak_candidates",
+                "sers_core.pipeline.discover_peak_candidates_from_background",
+                autospec=True,
                 return_value=candidates,
             ),
             patch(

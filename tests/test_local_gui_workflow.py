@@ -785,15 +785,10 @@ def test_default_tk_draft_provenance_reaches_real_pipeline() -> None:
         record_digests=record_content_digests([record]),
     )
 
-    with (
-        patch(
-            "sers_core.pipeline._prepare_staged_working_records",
-            return_value=[record],
-        ),
-        patch(
-            "sers_core.pipeline.discover_peak_candidates",
-            return_value=candidates,
-        ),
+    with patch(
+        "sers_core.pipeline.discover_peak_candidates_from_background",
+        autospec=True,
+        return_value=candidates,
     ):
         result = run_analysis_on_records([record], config, state.workflow.draft)
 
