@@ -434,6 +434,131 @@ def test_warning_headlines_keep_every_warning_and_fold_only_verbose_tails():
     assert workspace_ux.warning_digest(())["count"] == 0
 
 
+@pytest.mark.parametrize(
+    ("kind", "value", "expected"),
+    [
+        ("cm1", 2221.3456, "2,221.35 cm⁻¹"),
+        ("cm1_per_v", -0.1234, "-0.123 cm⁻¹/V"),
+        ("voltage", -0.45, "-0.450 V"),
+        ("counts", 12345.6, "12,346 counts"),
+        ("area", 12345.67, "12,345.7 counts·cm⁻¹"),
+        ("chi2", 0.012345, "0.0123"),
+        ("ic", -123.456, "-123.5"),
+        ("delta_ic", 1.23456, "1.23"),
+        ("percent", 0.8, "80.0%"),
+    ],
+)
+def test_korean_number_formatter_uses_display_units_and_rounding(kind, value, expected):
+    assert workspace_ux.format_number_ko(value, kind) == expected
+
+
+def test_korean_number_formatter_never_turns_missing_values_into_zero():
+    assert workspace_ux.format_number_ko(None, "cm1") == "계산 불가"
+    assert workspace_ux.format_number_ko(float("nan"), "counts") == "계산 불가"
+    assert workspace_ux.format_number_ko(float("inf"), "uncertainty") == "불확도 없음"
+
+
+@pytest.mark.parametrize(
+    ("domain", "code", "token"),
+    [
+        ("shell", "BUSY", "계산"),
+        ("admission", "admitted", "불러"),
+        ("recommendation", "recommended", "AICc"),
+        ("recommendation", "review_required_no_finite_aicc", "검토"),
+        ("recommendation", "fit_failed", "영역"),
+        ("recommendation", "ambiguous", "검토"),
+        ("recommendation", "no_eligible_model", "영역"),
+        ("batch", "completed_review_required", "검토"),
+        ("fit", "fit_success", "피팅"),
+        ("c_model", "not_attempted", "시도"),
+    ],
+)
+def test_korean_status_formatter_covers_the_published_domains(domain, code, token):
+    assert token in workspace_ux.format_status_ko(domain, code)
+    unknown = workspace_ux.format_status_ko(domain, "raw-unknown-status")
+    assert "raw-unknown-status" in unknown
+
+
+def test_korean_warning_formatter_parses_discovery_codes_without_losing_raw_data():
+    names = {"record-1": r"D:\\data\\SPOT A1\\sample.asc"}
+    raw = "baseline:arpls:record-1:nonconverged:iteration_limit"
+    rendered = workspace_ux.format_warning_ko(raw, record_name_by_id=names)
+    assert "sample.asc" in rendered.headline_ko
+    assert rendered.raw == raw
+    assert rendered.severity == "warning"
+
+    execution = workspace_ux.format_warning_ko(
+        'baseline_execution:v1:{"convergence":false,"method":"arpls",'
+        '"record_id":"record-1","reason":"nonconverged:iteration_limit",'
+        '"role":"primary","state":"completed","termination":"iteration_limit"}',
+        record_name_by_id=names,
+    )
+    assert "sample.asc" in execution.headline_ko
+
+    ranges = workspace_ux.format_warning_ko(
+        "full_shared_spectral_range:lower=2200:upper=2280"
+    )
+    assert "2,200.00" in ranges.detail_ko
+    assert "2,280.00" in ranges.detail_ko
+
+    limited = workspace_ux.format_warning_ko(
+        "candidate_limit_applied:eligible=12:retained=5"
+    )
+    assert "12" in limited.detail_ko and "5" in limited.detail_ko
+
+    filtered = workspace_ux.format_warning_ko(
+        "candidate_filter_applied:lower=2200:upper=2280:retained=2:discovered=5"
+    )
+    assert "2" in filtered.detail_ko
+
+    for warning in (
+        "record:record-1:insufficient_search_points",
+        "relative_prominence_filter_applied:scale=within_record:minimum_fraction=0.2",
+        "challenge:snip:count_mismatch:primary=2:challenger=3:matched=1",
+        "candidate_filter_empty:review_filter_or_select_manual_region",
+        "no_candidates_found:manual_or_fallback_region_review_required",
+    ):
+        item = workspace_ux.format_warning_ko(warning, record_name_by_id=names)
+        assert item.raw == warning
+        assert item.headline_ko
+
+    unknown = workspace_ux.format_warning_ko("raw-warning-code")
+    assert unknown.raw == "raw-warning-code"
+
+
+def test_korean_candidate_and_rejection_formatters_keep_unknown_codes_visible():
+    flags = (
+        "edge", "plateau", "suspected_overlap", "possible_saturation",
+        "baseline_sensitive", "width_unavailable", "irregular_grid",
+    )
+    assert all(workspace_ux.format_candidate_flag_ko(flag) for flag in flags)
+    assert "raw-flag" in workspace_ux.format_candidate_flag_ko("raw-flag")
+
+    known = workspace_ux.format_rejection_ko("width_out_of_bounds")
+    assert known.raw == "width_out_of_bounds"
+    assert known.headline_ko
+    unknown = workspace_ux.format_rejection_ko("raw-rejection-code")
+    assert unknown.raw == "raw-rejection-code"
+    assert "raw-rejection-code" in unknown.headline_ko
+
+
+def test_korean_path_and_review_binding_formatters_keep_details_separate():
+    path = r"D:\\analysis\\root\\experiment\\SPOT A1"
+    breadcrumb = workspace_ux.format_path_breadcrumb_ko(path, r"D:\\analysis\\root")
+    assert breadcrumb == "experiment > SPOT A1"
+    assert "D:" not in breadcrumb
+
+    notice = workspace_ux.format_path_notice_ko(path)
+    assert "SPOT A1" in notice
+    assert "D:" not in notice
+
+    hashes = {"result_sha256": "a" * 64, "evidence_sha256": "b" * 64}
+    binding = workspace_ux.format_review_binding_ko({**hashes, "domain": "A"})
+    assert binding["details"] == hashes
+    assert binding["hashes"] == hashes
+    assert "결과" in binding["conclusion_ko"]
+
+
 def test_same_source_compares_resolved_paths_not_raw_text(tmp_path):
     import os
 

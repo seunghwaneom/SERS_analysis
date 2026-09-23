@@ -484,6 +484,39 @@ def build_spot_mean_figure(summary: SpotSummary) -> Figure:
         return figure
 
 
+def _summary_ko_number(value: float, places: int) -> str:
+    numeric = float(value)
+    if not np.isfinite(numeric):
+        return "계산 불가"
+    rounded = round(numeric, places)
+    return f"{0.0 if rounded == 0 else rounded:.{places}f}"
+
+
+def _summary_ko_csv(summary: SpotSummary) -> bytes:
+    """Return the display-only Korean table without changing machine artifacts."""
+    intensity_units = str(summary.provenance["intensity_units"])
+    text = StringIO(newline="")
+    writer = csv.writer(text, lineterminator="\n")
+    writer.writerow([
+        "조건", "전위 (V)", "라만 이동 (cm⁻¹)", f"평균 세기 ({intensity_units})",
+        f"SPOT 간 SD ({intensity_units})", "SPOT 수 (개)",
+    ])
+    for curve in summary.curves:
+        condition = "인가 전위" if curve.condition[1] else "개방 회로"
+        writer.writerows(
+            (
+                condition,
+                _summary_ko_number(curve.condition[2], 3),
+                _summary_ko_number(x_value, 2),
+                _summary_ko_number(mean, 3),
+                "계산 불가" if curve.sd is None else _summary_ko_number(curve.sd[index], 3),
+                len(curve.spot_ids),
+            )
+            for index, (x_value, mean) in enumerate(zip(curve.x, curve.mean, strict=True))
+        )
+    return text.getvalue().encode("utf-8-sig")
+
+
 def _spot_summary_files(summary: SpotSummary) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     with publication_rc_context(PublicationStyle(column="double")):
@@ -515,6 +548,7 @@ def _spot_summary_files(summary: SpotSummary) -> dict[str, bytes]:
             for index, (x_value, mean) in enumerate(zip(curve.x, curve.mean, strict=True))
         )
     files["spot_mean.csv"] = text.getvalue().encode("utf-8")
+    files["summary_ko.csv"] = _summary_ko_csv(summary)
     files["provenance.json"] = json.dumps(
         summary.provenance,
         indent=2,

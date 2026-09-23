@@ -4,7 +4,9 @@ Also holds the cross-domain and legacy-reader preservation checks.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import inspect
 import json
 import os
@@ -77,7 +79,7 @@ def test_fresh_c_package_round_trips_from_its_root_without_changing_bytes(publis
 
     assert snapshot(root) == before
     assert "domain" not in manifest
-    assert view.schema_version == "sers-reviewed-potential-response-package/v1"
+    assert view.schema_version == "sers-reviewed-potential-response-package/v2"
     assert view.domain == "C"
     assert view.references.result.sha256 == prepared.result_sha256
     assert view.references.evidence.sha256 == prepared.evidence_sha256
@@ -93,12 +95,17 @@ def test_fresh_c_package_round_trips_from_its_root_without_changing_bytes(publis
     assert view.matplotlib_version == prepared.spec.matplotlib_version
     expected = {f"figure.{asset.format}": (asset.sha256, asset.byte_length) for asset in prepared.assets}
     expected["plotted-data.csv"] = (data.csv_sha256, data.byte_length)
+    summary = (root / "summary_ko.csv").read_bytes()
+    assert summary.startswith(b"\xef\xbb\xbf")
+    rows = list(csv.DictReader(io.StringIO(summary.decode("utf-8-sig"))))
+    assert len(rows) >= data.descriptor["row_count"]
+    expected["summary_ko.csv"] = (hashlib.sha256(summary).hexdigest(), len(summary))
     assert {name: (item.sha256, item.byte_length) for name, item in view.assets.items()} == expected
     with pytest.raises(TypeError):
         view.receipt["reviewer"] = "someone else"
 
 
-@pytest.mark.parametrize("name", ["figure.png", "figure.pdf", "plotted-data.csv"])
+@pytest.mark.parametrize("name", ["figure.png", "figure.pdf", "plotted-data.csv", "summary_ko.csv"])
 def test_asset_byte_flip_is_rejected_by_name(package, name):
     payload = bytearray((package / name).read_bytes())
     payload[len(payload) // 2] ^= 0x01
@@ -115,21 +122,75 @@ def test_unlisted_files_and_directories_are_rejected(package, extra):
     _reject(package, "unlisted entries")
 
 
-def test_missing_asset_is_rejected(package):
-    (package / "plotted-data.csv").unlink()
+@pytest.mark.parametrize("name", ["plotted-data.csv", "summary_ko.csv"])
+def test_missing_asset_is_rejected(package, name):
+    (package / name).unlink()
     _reject(package, "missing listed assets")
+
+
+def test_v2_summary_requires_bom_even_when_rehashed(package):
+    path = package / "summary_ko.csv"
+    content = path.read_bytes()
+    assert content.startswith(b"\xef\xbb\xbf")
+    no_bom = content[3:]
+    path.write_bytes(no_bom)
+
+    def rehash(manifest):
+        asset = next(item for item in manifest["assets"] if item["path"] == path.name)
+        asset.update(sha256=hashlib.sha256(no_bom).hexdigest(), byte_length=len(no_bom))
+
+    rewrite_manifest(package, rehash)
+    _reject(package, "summary_ko.csv.*BOM")
+
+
+def test_v2_manifest_without_summary_is_rejected_even_if_inventory_matches(package):
+    (package / "summary_ko.csv").unlink()
+    rewrite_manifest(
+        package,
+        lambda manifest: manifest.update(
+            assets=[asset for asset in manifest["assets"] if asset["path"] != "summary_ko.csv"]
+        ),
+    )
+    _reject(package, "assets do not list exactly")
+
+
+def test_v1_package_with_original_machine_bytes_remains_readable(package):
+    machine = {name: (package / name).read_bytes() for name in (
+        "plotted-data.csv", "figure.pdf", "figure.png",
+    )}
+    (package / "summary_ko.csv").unlink()
+
+    def legacy(manifest):
+        manifest["schema_version"] = "sers-reviewed-potential-response-package/v1"
+        manifest["assets"] = [
+            asset for asset in manifest["assets"] if asset["path"] != "summary_ko.csv"
+        ]
+
+    rewrite_manifest(package, legacy)
+    view = prr.load_reviewed_potential_response_package(package)
+    assert view.schema_version == "sers-reviewed-potential-response-package/v1"
+    assert set(view.assets) == set(machine)
+    assert {name: (package / name).read_bytes() for name in machine} == machine
+
+
+def test_v1_package_does_not_accept_a_relisted_summary(package):
+    rewrite_manifest(package, lambda manifest: manifest.update(
+        schema_version="sers-reviewed-potential-response-package/v1",
+    ))
+    _reject(package, "not a supported asset name|assets do not list exactly")
 
 
 _DELETE = object()
 
 
 @pytest.mark.parametrize("value", [
-    "sers-reviewed-potential-response-package/v2",
+    "sers-reviewed-potential-response-package/v3",
     _DELETE,
     None,
     1,
     " sers-reviewed-potential-response-package/v1",
     "sers-reviewed-potential-response-package/v1 ",
+    "sers-reviewed-potential-response-package/v2 ",
     "sers-reviewed-a-package/v1",
 ])
 def test_unknown_package_versions_are_rejected_without_fallback(package, monkeypatch, value):

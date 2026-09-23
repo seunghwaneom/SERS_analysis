@@ -4381,7 +4381,21 @@ def test_reviewed_package_writer_publishes_exact_prepared_pdf_png_csv_and_hash_b
     manifest_path = writer(prepared, data, receipt, destination)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == "sers-reviewed-potential-response-package/v1"
+    assert manifest["schema_version"] == "sers-reviewed-potential-response-package/v2"
+    summary = (destination / "summary_ko.csv").read_bytes()
+    assert summary.startswith(b"\xef\xbb\xbf")
+    summary_rows = list(csv.DictReader(io.StringIO(summary.decode("utf-8-sig"))))
+    assert summary_rows
+    assert "전위 (V)" in summary_rows[0]
+    assert "파수 (cm^-1)" in summary_rows[0]
+    assert "불확도 없음" in summary.decode("utf-8-sig")
+    observed = next(row for row in summary_rows if row["관측 항목"] == "관측 강도")
+    assert observed["전위 (V)"] == "1.000"
+    assert observed["파수 (cm^-1)"] == "1700.00"
+    assert observed["불확도 (표시 단위)"] == "불확도 없음"
+    assert {asset["path"] for asset in manifest["assets"]} == {
+        "figure.pdf", "figure.png", "plotted-data.csv", "summary_ko.csv",
+    }
     assert manifest["receipt"] == receipt
     assert manifest["prepared"] == prepared.to_dict()
     assert manifest["data"] == data.descriptor

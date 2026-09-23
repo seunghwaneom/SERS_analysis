@@ -96,6 +96,23 @@ _ROW_COLUMNS = (
     "scale_factor",
 )
 _A_DATA_SCHEMA_VERSION = "sers-reviewed-a-data/v2"
+_A_PACKAGE_SCHEMA_V1 = "sers-reviewed-a-package/v1"
+_A_PACKAGE_SCHEMA = "sers-reviewed-a-package/v2"
+_A_SUMMARY_NAME = "summary_ko.csv"
+_A_SUMMARY_COLUMNS = (
+    "전위 (V)", "계열", "값 (계열 단위)", "표준오차 (계열 단위)",
+    "상태", "기록", "영역", "성분", "가로축 (cm⁻¹ 또는 V)",
+)
+_A_SUMMARY_SERIES = {
+    "observed": ("관측 (counts)", 0),
+    "model": ("모델 (counts)", 0),
+    "residual": ("잔차 (counts)", 0),
+    "component": ("성분 신호 (counts)", 0),
+    "center_cm1": ("중심 (cm⁻¹)", 2),
+    "height": ("높이 (counts)", 0),
+    "area": ("면적 (counts·cm⁻¹)", 1),
+    "fwhm_cm1": ("반치폭 (cm⁻¹)", 2),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -809,6 +826,28 @@ def _validated_receipt(
     )}
 
 
+def _summary_ko_bytes(rows: Sequence[AFigureRow]) -> bytes:
+    """Project sealed plotted rows as display values, without changing machine data."""
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(_A_SUMMARY_COLUMNS)
+    for row in rows:
+        series, precision = _A_SUMMARY_SERIES[row.series]
+        writer.writerow((
+            "" if row.potential_v is None else f"{row.potential_v:.3f}",
+            series,
+            f"{row.y:.{precision}f}",
+            "불확도 없음" if row.standard_error is None else f"{row.standard_error:.{precision}f}",
+            "피팅 완료" if row.status == "fit_success" else row.status,
+            row.record_id,
+            row.region_id,
+            "" if row.component_index is None else str(row.component_index + 1),
+            f"{row.x:.3f}" if row.series in {"center_cm1", "height", "area", "fwhm_cm1"}
+            else f"{row.x:.2f}",
+        ))
+    return stream.getvalue().encode("utf-8-sig")
+
+
 def _asset_descriptor(path: str, payload: bytes) -> dict[str, object]:
     return {
         "path": path,
@@ -849,8 +888,9 @@ def save_reviewed_a_package(
         for asset in prepared.assets
     }
     assets["plotted-data.csv"] = data.csv_bytes
+    assets[_A_SUMMARY_NAME] = _summary_ko_bytes(prepared.rows)
     manifest = {
-        "schema_version": "sers-reviewed-a-package/v1",
+        "schema_version": _A_PACKAGE_SCHEMA,
         "domain": "A",
         "references": {
             "result": prepared.result_ref.to_dict(),
@@ -902,7 +942,6 @@ def save_reviewed_a_package(
     return output / "manifest.json"
 
 
-_A_PACKAGE_SCHEMA = "sers-reviewed-a-package/v1"
 _A_PACKAGE_KEYS = frozenset({
     "schema_version",
     "domain",
@@ -948,9 +987,10 @@ _A_PACKAGE_DATA_NAME = "plotted-data.csv"
 # Every renderer revision a v1 package writer has emitted (f529d59, 1d78085).
 _A_PACKAGE_RENDERER_REVISIONS = frozenset({"sers-reviewed-a/v1", "sers-reviewed-a/v2"})
 _A_PACKAGE_FORMATS = frozenset({"pdf", "png", "svg"})
-_A_PACKAGE_ASSET_NAMES = frozenset(
+_A_PACKAGE_V1_ASSET_NAMES = frozenset(
     {f"figure.{name}" for name in _A_PACKAGE_FORMATS} | {_A_PACKAGE_DATA_NAME}
 )
+_A_PACKAGE_V2_ASSET_NAMES = _A_PACKAGE_V1_ASSET_NAMES | {_A_SUMMARY_NAME}
 # Data-descriptor versions accepted inside a v1 package: {version: (keys, columns)}.
 # The columns are literal so a later writer column change cannot redefine v1.
 _A_PACKAGE_DATA_DESCRIPTORS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
@@ -1198,7 +1238,7 @@ def load_reviewed_a_package(path: str | Path) -> ReviewedAPackageView:
     raw = read_package_file(root, MANIFEST_NAME, error=ValueError)
     manifest = decode_manifest(raw, error=ValueError)
     schema = manifest.get("schema_version")
-    if type(schema) is not str or schema != _A_PACKAGE_SCHEMA:
+    if type(schema) is not str or schema not in {_A_PACKAGE_SCHEMA_V1, _A_PACKAGE_SCHEMA}:
         raise ValueError(f"Unsupported reviewed A package schema_version: {schema!r}.")
     if manifest.get("domain") != "A":
         raise ValueError(f"Reviewed A package domain must be 'A': {manifest.get('domain')!r}.")
@@ -1221,7 +1261,7 @@ def load_reviewed_a_package(path: str | Path) -> ReviewedAPackageView:
     assets = asset_descriptors(
         manifest["assets"],
         _A_PACKAGE_ASSET_KEYS,
-        _A_PACKAGE_ASSET_NAMES,
+        _A_PACKAGE_V2_ASSET_NAMES if schema == _A_PACKAGE_SCHEMA else _A_PACKAGE_V1_ASSET_NAMES,
         "assets",
         error=ValueError,
     )
@@ -1256,6 +1296,8 @@ def load_reviewed_a_package(path: str | Path) -> ReviewedAPackageView:
     if len(figures) != len(page.formats) or set(figures) != set(page.formats):
         raise ValueError("Reviewed package prepared.assets formats differ from spec.formats.")
     expected_names = {f"figure.{name}" for name in figures} | {_A_PACKAGE_DATA_NAME}
+    if schema == _A_PACKAGE_SCHEMA:
+        expected_names.add(_A_SUMMARY_NAME)
     if set(assets) != expected_names:
         raise ValueError(
             "Reviewed package assets do not list exactly the prepared figures and "
@@ -1269,6 +1311,11 @@ def load_reviewed_a_package(path: str | Path) -> ReviewedAPackageView:
     if (listed.sha256, listed.byte_length) != (data["sha256"], data["byte_length"]):
         raise ValueError(f"Reviewed package {_A_PACKAGE_DATA_NAME} differs from data.")
     verify_inventory(root, assets, error=ValueError)
+    if schema == _A_PACKAGE_SCHEMA:
+        summary = read_package_file(root, _A_SUMMARY_NAME, error=ValueError)
+        expected_header = ("\ufeff" + ",".join(_A_SUMMARY_COLUMNS) + "\r\n").encode("utf-8")
+        if not summary.startswith(expected_header):
+            raise ValueError("Reviewed package summary_ko.csv BOM or header differs from v2.")
     verify_csv_header(
         root, _A_PACKAGE_DATA_NAME, data["columns"], data["sha256"], error=ValueError,
     )

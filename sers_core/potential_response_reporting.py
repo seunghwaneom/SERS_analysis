@@ -17,6 +17,7 @@ import errno
 import hashlib
 import html
 import importlib
+import io
 import json
 import math
 import os
@@ -4336,6 +4337,68 @@ def prepare_potential_response_figure_data(
     return PreparedPotentialFigureData(prepared)
 
 
+_C_SUMMARY_COLUMNS = (
+    "원본 ID", "SPOT ID", "그룹 ID", "모델 ID", "관측 항목", "세부 항목",
+    "역할 ID", "전위 (V)", "파수 (cm^-1)", "값 (표시 단위)",
+    "단위", "불확도 (표시 단위)", "하한 (표시 단위)", "상한 (표시 단위)",
+)
+_C_SUMMARY_OBSERVABLES = {
+    "observed_intensity": "관측 강도",
+    "fitted_intensity": "피팅 강도",
+    "background_intensity": "배경 강도",
+    "residual": "잔차",
+    "whitened_residual": "표준화 잔차",
+    "component_intensity": "성분 강도",
+    "full_axis_area": "전체 면적",
+    "observed_fwhm_cm1": "관측 반치폭",
+    "fitted_center_cm1": "피팅 중심",
+    "free_center_cm1": "자유 중심",
+    "imposed_linear_center_cm1": "선형 예측 중심",
+    "imposed_quadratic_center_cm1": "이차 예측 중심",
+    "registration_shift_cm1": "정렬 이동",
+    "apex_cm1": "꼭짓점 위치",
+    "centroid_cm1": "무게중심 위치",
+    "value": "관측값",
+    "log_ratio": "로그 비율",
+}
+
+
+def _c_summary_number(value: str, unit: str) -> str:
+    if not value:
+        return "값 없음"
+    number = float(value)
+    if unit == "cm^-1":
+        return f"{number:.2f}"
+    if unit == "V":
+        return f"{number:.3f}"
+    if unit in ("counts*cm^-1", "counts cm^-1"):
+        return f"{number:.1f}"
+    return f"{number:.3g}"
+
+
+def _c_summary_csv_bytes(data: PreparedPotentialFigureData) -> bytes:
+    """Render the already sealed machine rows without changing their bytes or uncertainty."""
+    source = csv.DictReader(io.StringIO(data.csv_bytes.decode("utf-8"), newline=""))
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(_C_SUMMARY_COLUMNS)
+    for row in source:
+        unit = row["unit"]
+        uncertainty = row["uncertainty_value"]
+        writer.writerow(tuple(_csv_value(item) for item in (
+            row["source_id"], row["spot_id"], row["group_id"], row["model_id"],
+            _C_SUMMARY_OBSERVABLES.get(row["observable"], row["observable"].replace("_", " ")),
+            row["feature"].replace("_", " "), row["role_id"],
+            _c_summary_number(row["voltage_V"], "V"),
+            _c_summary_number(row["axis_x_cm1"], "cm^-1"),
+            _c_summary_number(row["observable_value"], unit), unit,
+            _c_summary_number(uncertainty, unit) if uncertainty else "불확도 없음",
+            _c_summary_number(row["lower"], unit) if row["lower"] else "불확도 없음",
+            _c_summary_number(row["upper"], unit) if row["upper"] else "불확도 없음",
+        )))
+    return output.getvalue().encode("utf-8-sig")
+
+
 def save_reviewed_potential_response_package(
     prepared: PreparedPotentialFigure,
     data: PreparedPotentialFigureData,
@@ -4395,6 +4458,7 @@ def save_reviewed_potential_response_package(
         raise PotentialResponseReportError("Reviewed receipt destination is stale.")
     files = {f"figure.{asset.format}": asset.data for asset in prepared.assets}
     files["plotted-data.csv"] = data.csv_bytes
+    files["summary_ko.csv"] = _c_summary_csv_bytes(data)
     assets = [
         {
             "path": name,
@@ -4404,7 +4468,7 @@ def save_reviewed_potential_response_package(
         for name, content in sorted(files.items())
     ]
     manifest = {
-        "schema_version": "sers-reviewed-potential-response-package/v1",
+        "schema_version": "sers-reviewed-potential-response-package/v2",
         "references": {
             "result": prepared.result_ref.to_dict(),
             "evidence": prepared.evidence_ref.to_dict(),
@@ -8801,7 +8865,8 @@ def build_c_references(result: "PotentialResponseResult") -> CReferenceBundle:
     return CReferenceBundle(result_ref, evidence_ref)
 
 
-_C_PACKAGE_SCHEMA = "sers-reviewed-potential-response-package/v1"
+_C_PACKAGE_SCHEMA_V1 = "sers-reviewed-potential-response-package/v1"
+_C_PACKAGE_SCHEMA_V2 = "sers-reviewed-potential-response-package/v2"
 _C_PACKAGE_KEYS = frozenset({
     "schema_version",
     "references",
@@ -8864,9 +8929,11 @@ _C_PACKAGE_RECEIPT_KEYS = frozenset({
 })
 _C_PACKAGE_DATA_NAME = "plotted-data.csv"
 _C_PACKAGE_FORMATS = frozenset({"pdf", "png", "svg"})
-_C_PACKAGE_ASSET_NAMES = frozenset(
+_C_PACKAGE_SUMMARY_NAME = "summary_ko.csv"
+_C_PACKAGE_ASSET_NAMES_V1 = frozenset(
     {f"figure.{name}" for name in _C_PACKAGE_FORMATS} | {_C_PACKAGE_DATA_NAME}
 )
+_C_PACKAGE_ASSET_NAMES_V2 = _C_PACKAGE_ASSET_NAMES_V1 | {_C_PACKAGE_SUMMARY_NAME}
 # Data-descriptor versions accepted inside a v1 package: {version: (keys, columns)}.
 # The columns are literal so a later writer column change cannot redefine v1.
 _C_PACKAGE_DATA_DESCRIPTORS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
@@ -9173,7 +9240,7 @@ def load_reviewed_potential_response_package(
     raw = read_package_file(root, MANIFEST_FILENAME, error=error)
     manifest = decode_manifest(raw, error=error)
     schema = manifest.get("schema_version")
-    if type(schema) is not str or schema != _C_PACKAGE_SCHEMA:
+    if type(schema) is not str or schema not in (_C_PACKAGE_SCHEMA_V1, _C_PACKAGE_SCHEMA_V2):
         raise error(f"Unsupported reviewed C package schema_version: {schema!r}.")
     # C packages carry their domain only inside the receipt.
     receipt_value = manifest.get("receipt")
@@ -9194,7 +9261,7 @@ def load_reviewed_potential_response_package(
     assets = asset_descriptors(
         manifest["assets"],
         _C_PACKAGE_ASSET_KEYS,
-        _C_PACKAGE_ASSET_NAMES,
+        _C_PACKAGE_ASSET_NAMES_V1 if schema == _C_PACKAGE_SCHEMA_V1 else _C_PACKAGE_ASSET_NAMES_V2,
         "assets",
         error=error,
     )
@@ -9231,6 +9298,8 @@ def load_reviewed_potential_response_package(
     if len(figures) != len(formats) or set(figures) != set(formats):
         raise error("Reviewed package prepared.assets formats differ from prepared.spec.page.formats.")
     expected_names = {f"figure.{name}" for name in figures} | {_C_PACKAGE_DATA_NAME}
+    if schema == _C_PACKAGE_SCHEMA_V2:
+        expected_names.add(_C_PACKAGE_SUMMARY_NAME)
     if set(assets) != expected_names:
         raise error(
             "Reviewed package assets do not list exactly the prepared figures and "
@@ -9244,6 +9313,11 @@ def load_reviewed_potential_response_package(
     if (listed.sha256, listed.byte_length) != (data["sha256"], data["byte_length"]):
         raise error(f"Reviewed package {_C_PACKAGE_DATA_NAME} differs from data.")
     verify_inventory(root, assets, error=error)
+    if schema == _C_PACKAGE_SCHEMA_V2:
+        summary = read_package_file(root, _C_PACKAGE_SUMMARY_NAME, error=error)
+        expected_header = b"\xef\xbb\xbf" + ",".join(_C_SUMMARY_COLUMNS).encode("utf-8") + b"\r\n"
+        if not summary.startswith(expected_header):
+            raise error("Reviewed package summary_ko.csv requires the UTF-8 BOM and header.")
     verify_csv_header(
         root, _C_PACKAGE_DATA_NAME, data["columns"], data["sha256"], error=error,
     )

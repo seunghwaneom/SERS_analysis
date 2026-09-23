@@ -1,3 +1,4 @@
+import csv
 from importlib import import_module
 from importlib.util import find_spec
 from hashlib import sha256
@@ -202,7 +203,21 @@ def test_a_reviewed_package_saves_exact_bytes_and_refuses_stale_or_colliding_out
     monkeypatch.setattr(api, "_render_figure", lambda *_args: pytest.fail("Save must not render"))
     manifest_path = api.save_reviewed_a_package(prepared, data, receipt, destination)
     manifest = json.loads(manifest_path.read_bytes())
+    assert manifest["schema_version"] == "sers-reviewed-a-package/v2"
     assert manifest["receipt"] == receipt
+    assert manifest["data"] == data.to_dict()
+    assert manifest["receipt"]["data_sha256"] == data.csv_sha256
+    assert {item["path"] for item in manifest["assets"]} == {
+        "figure.pdf", "figure.png", "plotted-data.csv", "summary_ko.csv",
+    }
+    summary_bytes = (destination / "summary_ko.csv").read_bytes()
+    assert summary_bytes.startswith(b"\xef\xbb\xbf")
+    rows = list(csv.DictReader(summary_bytes.decode("utf-8-sig").splitlines()))
+    assert {"전위 (V)", "계열", "값 (계열 단위)", "표준오차 (계열 단위)",
+            "상태", "기록", "영역", "성분"} <= set(rows[0])
+    assert len(rows) == len(prepared.rows)
+    assert rows[0]["표준오차 (계열 단위)"] == "불확도 없음"
+    assert rows[0]["가로축 (cm⁻¹ 또는 V)"] == f"{prepared.rows[0].x:.2f}"
     assert manifest["references"]["result"] == prepared.result_ref.to_dict()
     assert manifest["references"]["evidence"] == prepared.evidence_ref.to_dict()
     for asset in manifest["assets"]:
@@ -235,6 +250,68 @@ def test_a_reviewed_package_saves_exact_bytes_and_refuses_stale_or_colliding_out
         )
     assert (collision / "prior").read_bytes() == b"prior"
     assert not [path for path in tmp_path.iterdir() if path.name.startswith(".reviewed-a")]
+
+
+@pytest.mark.parametrize("family, series, expected", [
+    ("potential_position_intensity", "중심 (cm⁻¹)", "2228.00"),
+    ("area_fwhm", "면적 (counts·cm⁻¹)", None),
+])
+def test_human_summary_projects_sealed_trend_rows_without_refitting(
+    tmp_path, monkeypatch, family, series, expected,
+):
+    api = _api()
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    prepared = api.prepare_a_figure(
+        result, build_a_references(result), _selection(api, result, family),
+        FixedPageSpec(180, 180),
+    )
+    data = api.prepare_a_figure_data(prepared)
+    monkeypatch.setattr(api, "publication_quantities", lambda *_: pytest.fail("save refit"))
+    destination = tmp_path / "reviewed"
+    api.save_reviewed_a_package(prepared, data, _receipt(prepared, data, destination), destination)
+    with (destination / "summary_ko.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    selected = next(row for row in rows if row["계열"] == series)
+    assert selected["전위 (V)"] == f"{prepared.rows[0].potential_v:.3f}"
+    sealed = next(row for row in prepared.rows if row.series == (
+        "center_cm1" if expected is not None else "area"
+    ))
+    precision = 2 if expected is not None else 1
+    if expected is None:
+        assert sealed.standard_error is None
+    assert selected["표준오차 (계열 단위)"] == (
+        "불확도 없음" if sealed.standard_error is None
+        else f"{sealed.standard_error:.{precision}f}"
+    )
+    assert selected["값 (계열 단위)"] == (expected or f"{sealed.y:.1f}")
+    assert (destination / "plotted-data.csv").read_bytes() == data.csv_bytes
+
+
+def test_summary_rounding_and_missing_uncertainty_use_display_only_values():
+    api = _api()
+    source = "D:/input/spot-a/record.asc"
+    rows = (
+        api.AFigureRow("center_cm1", "r1", source, "pseudo_voigt/1", 0,
+                       -0.45678, -0.45678, 2212.34567, 0.12345,
+                       "conditional_local_1se", None, "fit_success", "track"),
+        api.AFigureRow("height", "r1", source, "pseudo_voigt/1", 0,
+                       -0.45678, -0.45678, 150.8, None,
+                       "unavailable", "no_covariance", "fit_success", "track"),
+        api.AFigureRow("area", "r1", source, "pseudo_voigt/1", 0,
+                       -0.45678, -0.45678, 800.678, None,
+                       "unavailable", "no_covariance", "fit_success", "track"),
+    )
+    payload = api._summary_ko_bytes(rows)
+    assert payload.startswith(b"\xef\xbb\xbf")
+    records = list(csv.DictReader(payload.decode("utf-8-sig").splitlines()))
+    assert [record["전위 (V)"] for record in records] == ["-0.457"] * 3
+    assert [record["값 (계열 단위)"] for record in records] == [
+        "2212.35", "151", "800.7",
+    ]
+    assert [record["표준오차 (계열 단위)"] for record in records] == [
+        "0.12", "불확도 없음", "불확도 없음",
+    ]
+    assert [row.y for row in rows] == [2212.34567, 150.8, 800.678]
 
 
 @pytest.mark.parametrize("figure_id", ["potential_position_intensity", "area_fwhm"])

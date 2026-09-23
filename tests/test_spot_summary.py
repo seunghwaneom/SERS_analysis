@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from io import BytesIO
+from io import BytesIO, StringIO
 import csv
 import json
 from pathlib import Path
@@ -280,7 +280,10 @@ def test_exports_are_complete_exact_and_never_overwrite(tmp_path: Path) -> None:
 
     summary = summarize_spots(_balanced_records())
     destination = export_spot_summary(summary, tmp_path / "summary")
-    expected = {"spot_mean.png", "spot_mean.pdf", "spot_mean.svg", "spot_mean.csv", "provenance.json"}
+    expected = {
+        "spot_mean.png", "spot_mean.pdf", "spot_mean.svg", "spot_mean.csv", "summary_ko.csv",
+        "provenance.json",
+    }
     assert {path.name for path in destination.iterdir()} == expected
     assert (destination / "spot_mean.png").read_bytes().startswith(b"\x89PNG")
     assert (destination / "spot_mean.pdf").read_bytes().startswith(b"%PDF")
@@ -290,12 +293,31 @@ def test_exports_are_complete_exact_and_never_overwrite(tmp_path: Path) -> None:
     expected_rows = sum(len(curve.x) for curve in summary.curves)
     assert len(rows) == expected_rows
     assert float(rows[0]["mean"]) == summary.curves[0].mean[0]
+    summary_ko = (destination / "summary_ko.csv").read_bytes()
+    assert summary_ko.startswith(b"\xef\xbb\xbf")
+    summary_ko_rows = list(csv.DictReader(StringIO(summary_ko.decode("utf-8-sig"))))
+    assert len(summary_ko_rows) == expected_rows
+    assert summary_ko_rows[0] == {
+        "조건": "인가 전위",
+        "전위 (V)": "0.000",
+        "라만 이동 (cm⁻¹)": "0.00",
+        "평균 세기 (counts)": "6.000",
+        "SPOT 간 SD (counts)": "5.657",
+        "SPOT 수 (개)": "2",
+    }
+    single_spot_summary = summarize_spots(
+        _balanced_records(), [summary.provenance["selected_spot_ids"][0]],
+    )
+    with zipfile.ZipFile(BytesIO(spot_summary_zip(single_spot_summary))) as archive:
+        single_rows = list(csv.DictReader(StringIO(archive.read("summary_ko.csv").decode("utf-8-sig"))))
+    assert {row["SPOT 간 SD (counts)"] for row in single_rows} == {"계산 불가"}
     provenance = json.loads((destination / "provenance.json").read_text(encoding="utf-8"))
     assert provenance["summary_sha256"] == summary.provenance["summary_sha256"]
     with pytest.raises(FileExistsError):
         export_spot_summary(summary, destination)
     with zipfile.ZipFile(BytesIO(spot_summary_zip(summary))) as archive:
         assert set(archive.namelist()) == expected
+        assert archive.read("summary_ko.csv") == summary_ko
 
 
 def test_preview_api_returns_png() -> None:

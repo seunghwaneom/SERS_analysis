@@ -56,6 +56,20 @@ def package(tmp_path, published):
     return root
 
 
+@pytest.fixture
+def historical_v1(package):
+    # Reconstruct the exact pre-v2 writer inventory/manifest without touching
+    # any machine asset, descriptor, receipt or prepared figure bytes.
+    (package / "summary_ko.csv").unlink()
+    def restore_v1(manifest):
+        manifest["schema_version"] = "sers-reviewed-a-package/v1"
+        manifest["assets"] = [
+            asset for asset in manifest["assets"] if asset["path"] != "summary_ko.csv"
+        ]
+    rewrite_manifest(package, restore_v1)
+    return package
+
+
 def _reject(root: Path, match: str) -> None:
     assert_rejected(api.load_reviewed_a_package, root, ValueError, match)
 
@@ -68,7 +82,7 @@ def test_fresh_a_package_round_trips_from_its_root_without_changing_bytes(publis
     view = api.load_reviewed_a_package(root)
 
     assert snapshot(root) == before
-    assert view.schema_version == "sers-reviewed-a-package/v1"
+    assert view.schema_version == "sers-reviewed-a-package/v2"
     assert view.domain == "A"
     assert view.references.result.sha256 == prepared.result_ref.sha256
     assert view.references.evidence.sha256 == prepared.evidence_ref.sha256
@@ -82,6 +96,9 @@ def test_fresh_a_package_round_trips_from_its_root_without_changing_bytes(publis
     assert view.matplotlib_version == json.loads(manifest_path.read_bytes())["spec"]["matplotlib_version"]
     expected = {f"figure.{asset.format}": (asset.sha256, asset.byte_length) for asset in prepared.assets}
     expected["plotted-data.csv"] = (data.csv_sha256, data.byte_length)
+    summary = (root / "summary_ko.csv").read_bytes()
+    assert summary.startswith(b"\xef\xbb\xbf")
+    expected["summary_ko.csv"] = (hashlib.sha256(summary).hexdigest(), len(summary))
     assert {name: (item.sha256, item.byte_length) for name, item in view.assets.items()} == expected
     with pytest.raises(TypeError):
         view.receipt["reviewer"] = "someone else"
@@ -94,7 +111,7 @@ def test_manifest_path_is_not_a_package_root(published):
         api.load_reviewed_a_package(published[0])
 
 
-@pytest.mark.parametrize("name", ["figure.png", "figure.pdf", "plotted-data.csv"])
+@pytest.mark.parametrize("name", ["figure.png", "figure.pdf", "plotted-data.csv", "summary_ko.csv"])
 def test_asset_byte_flip_is_rejected_by_name(package, name):
     payload = bytearray((package / name).read_bytes())
     payload[len(payload) // 2] ^= 0x01
@@ -111,9 +128,52 @@ def test_unlisted_files_and_directories_are_rejected(package, extra):
     _reject(package, "unlisted entries")
 
 
-def test_missing_asset_is_rejected(package):
-    (package / "plotted-data.csv").unlink()
+@pytest.mark.parametrize("name", ["plotted-data.csv", "summary_ko.csv"])
+def test_missing_asset_is_rejected(package, name):
+    (package / name).unlink()
     _reject(package, "missing listed assets")
+
+
+def test_v2_summary_requires_bom_even_with_rebound_asset_hash(package):
+    payload = (package / "summary_ko.csv").read_bytes()[3:]
+    (package / "summary_ko.csv").write_bytes(payload)
+    def rebind(manifest):
+        summary = next(asset for asset in manifest["assets"] if asset["path"] == "summary_ko.csv")
+        summary.update(sha256=hashlib.sha256(payload).hexdigest(), byte_length=len(payload))
+    rewrite_manifest(package, rebind)
+    _reject(package, "summary_ko.csv BOM or header")
+
+
+def test_v2_manifest_cannot_omit_summary_even_when_file_is_removed(package):
+    (package / "summary_ko.csv").unlink()
+    rewrite_manifest(package, lambda m: m["assets"].pop(
+        next(i for i, asset in enumerate(m["assets"]) if asset["path"] == "summary_ko.csv")
+    ))
+    _reject(package, "do not list exactly")
+
+
+def test_v1_historical_inventory_and_machine_csv_are_unchanged(historical_v1, published):
+    view = api.load_reviewed_a_package(historical_v1)
+    assert view.schema_version == "sers-reviewed-a-package/v1"
+    assert set(view.assets) == {"figure.pdf", "figure.png", "plotted-data.csv"}
+    assert (historical_v1 / "plotted-data.csv").read_bytes() == (
+        published[0].parent / "plotted-data.csv"
+    ).read_bytes() == published[2].csv_bytes
+    for name in ("figure.pdf", "figure.png"):
+        assert (historical_v1 / name).read_bytes() == (published[0].parent / name).read_bytes()
+    v1_manifest = json.loads((historical_v1 / "manifest.json").read_bytes())
+    v2_manifest = json.loads(published[0].read_bytes())
+    assert v1_manifest["data"] == v2_manifest["data"]
+    assert v1_manifest["receipt"] == v2_manifest["receipt"]
+
+
+def test_v1_manifest_cannot_list_summary(historical_v1):
+    (historical_v1 / "summary_ko.csv").write_bytes(b"\xef\xbb\xbf")
+    rewrite_manifest(historical_v1, lambda m: m["assets"].append({
+        "path": "summary_ko.csv", "byte_length": 3,
+        "sha256": hashlib.sha256(b"\xef\xbb\xbf").hexdigest(),
+    }))
+    _reject(historical_v1, "not a supported asset name")
 
 
 def _set_schema(value):
@@ -129,12 +189,13 @@ _DELETE = object()
 
 
 @pytest.mark.parametrize("value", [
-    "sers-reviewed-a-package/v2",
+    "sers-reviewed-a-package/v3",
     _DELETE,
     None,
     1,
     " sers-reviewed-a-package/v1",
     "sers-reviewed-a-package/v1 ",
+    "sers-reviewed-a-package/v2 ",
     "SERS-REVIEWED-A-PACKAGE/V1",
     "sers-reviewed-potential-response-package/v1",
 ])
@@ -415,10 +476,10 @@ def _set_renderer_revision(value):
     return mutate
 
 
-def test_historical_v1_renderer_revision_is_accepted(package):
+def test_historical_v1_renderer_revision_is_accepted(historical_v1):
     # 1d78085 bumped the A renderer from v1 to v2 inside the same package schema.
-    rewrite_manifest(package, _set_renderer_revision("sers-reviewed-a/v1"))
-    assert api.load_reviewed_a_package(package).domain == "A"
+    rewrite_manifest(historical_v1, _set_renderer_revision("sers-reviewed-a/v1"))
+    assert api.load_reviewed_a_package(historical_v1).domain == "A"
 
 
 @pytest.mark.parametrize("value", ["sers-reviewed-a/v3", "", None, 2])

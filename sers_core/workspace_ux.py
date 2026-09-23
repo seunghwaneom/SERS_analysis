@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -21,6 +22,7 @@ from .potential_response_form import (
     parse_potential_response_form,
     potential_response_form_from_settings,
 )
+from .rejection_catalog import describe_rejection
 from .spot_summary import summary_cohort_id
 
 # ---------------------------------------------------------------------------
@@ -467,6 +469,494 @@ def warning_digest(warnings: Sequence[str], *, limit: int = 120) -> dict[str, An
         "headlines": tuple(headlines),
         "abbreviated": abbreviated,
         "count": len(headlines),
+    }
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WarningRender:
+    """Korean presentation of a raw warning retained for a details fold."""
+
+    headline_ko: str
+    detail_ko: str
+    severity: str
+    raw: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RejectionRender:
+    """Korean presentation of a registered assessment rejection code."""
+
+    headline_ko: str
+    detail_ko: str
+    severity: str
+    raw: str
+
+
+_NUMBER_KINDS = frozenset({
+    "area", "chi2", "cm1", "cm1_per_v", "counts", "delta_ic", "ic",
+    "percent", "uncertainty", "voltage",
+})
+
+
+def _finite_number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def format_number_ko(value: Any, kind: str) -> str:
+    """Format a finite stored number with the Korean display policy.
+
+    ``percent`` receives a fraction (for example, ``0.8``) and presents it as
+    ``80.0%``.  ``uncertainty`` has no unit of its own because it is used beside
+    measurements with different units; an unavailable value is never rendered
+    as a zero uncertainty.
+    """
+    display_kind = str(kind)
+    if display_kind not in _NUMBER_KINDS:
+        raise ValueError(f"Unsupported Korean number format kind: {display_kind!r}")
+    numeric = _finite_number(value)
+    if numeric is None:
+        return "불확도 없음" if display_kind == "uncertainty" else "계산 불가"
+    if display_kind == "cm1":
+        return f"{numeric:,.2f} cm⁻¹"
+    if display_kind == "cm1_per_v":
+        return f"{numeric:,.3f} cm⁻¹/V"
+    if display_kind == "voltage":
+        return f"{numeric:,.3f} V"
+    if display_kind == "counts":
+        return f"{numeric:,.0f} counts"
+    if display_kind == "area":
+        return f"{numeric:,.1f} counts·cm⁻¹"
+    if display_kind == "chi2":
+        return f"{numeric:.3g}"
+    if display_kind == "ic":
+        return f"{numeric:.1f}"
+    if display_kind == "delta_ic":
+        return f"{numeric:.2f}"
+    if display_kind == "percent":
+        return f"{numeric * 100.0:.1f}%"
+    return f"{numeric:.3g}"
+
+
+_STATUS_LABELS: dict[str, dict[str, str]] = {
+    "shell": {
+        "busy": "계산 중",
+        "ready": "준비됨",
+        "failed": "오류",
+    },
+    "admission": {
+        "admitted": "불러옴",
+        "excluded": "제외됨",
+        "unavailable": "정보 없음",
+    },
+    "recommendation": {
+        "recommended": "AICc 기준 권장",
+        "review_required_no_finite_aicc": "유한한 AICc가 없어 검토 필요",
+        "fit_failed": "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+        "ambiguous": "모델 차이가 작아 검토 필요",
+        "no_eligible_model": "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+        "fit_success": "피팅 완료",
+        "fitted": "피팅 완료",
+    },
+    "batch": {
+        "not_run": "시작 전",
+        "running": "실행 중",
+        "completed_eligible": "완료",
+        "completed_review_required": "검토 필요",
+        "failed": "실패",
+        "cancelled": "취소됨",
+    },
+    "fit": {
+        "fit_success": "피팅 완료",
+        "fit_failed": "피팅 실패",
+    },
+    "c_model": {
+        "complete": "완료",
+        "partial": "일부 결과만 완료",
+        "fit_failed": "피팅 실패",
+        "fit_success": "피팅 완료",
+        "converged": "수렴",
+        "qualified": "경고가 있는 결과",
+        "failed": "피팅 실패",
+        "not_attempted": "시도하지 않음",
+        "not_converged": "수렴하지 않음",
+        "not_estimated": "추정하지 않음",
+        "not_requested": "검증을 요청하지 않음",
+        "available": "사용 가능",
+        "unavailable": "계산 불가",
+        "observed_profile_uncalibrated": "보정되지 않은 관측 프로파일",
+        "no_finite_solution": "유한한 피팅 해를 찾지 못했습니다.",
+        "noise_failure": "잡음 추정 중 오류가 났습니다.",
+        "failed_starts": "일부 시작점이 실패했습니다.",
+        "failed_final_noise_starts": "최종 잡음 상태의 일부 시작점이 실패했습니다.",
+        "optimizer_not_converged": "최적화가 수렴하지 않았습니다.",
+        "noise_not_converged": "잡음 추정이 수렴하지 않았습니다.",
+        "multistart_basin_unverified": "다중 시작 일치성을 확인하지 못했습니다.",
+        "noise_rho_boundary": "잡음 상관계수가 경계에 가깝습니다.",
+        "component_correspondence_unstable": "성분 대응이 시작점에 따라 달라집니다.",
+        "covariance_unavailable": "불확도 없음",
+        "active_observed_constraint": "관측 제약이 활성화되었습니다.",
+        "model_exception": "모델 실행 중 오류가 발생했습니다.",
+        "group_admission_failed": "그룹 자료 조건을 충족하지 못했습니다.",
+        "not recorded": "기록되지 않음",
+        "none recorded": "기록된 항목 없음",
+    },
+}
+
+_STATUS_DOMAIN_ALIASES = {
+    "assessment": "recommendation",
+    "c": "c_model",
+    "cmodel": "c_model",
+    "model": "recommendation",
+    "potential": "c_model",
+    "potential_model": "c_model",
+    "result": "fit",
+}
+
+
+def format_status_ko(domain: str, code: str) -> str:
+    """Render a published status code, retaining unknown values visibly."""
+    raw_code = str(code)
+    normalized_domain = str(domain).strip().casefold()
+    canonical_domain = _STATUS_DOMAIN_ALIASES.get(
+        normalized_domain, normalized_domain
+    )
+    normalized_code = raw_code.strip().casefold()
+    label = _STATUS_LABELS.get(canonical_domain, {}).get(normalized_code)
+    if label is not None:
+        return label
+    if canonical_domain == "c_model" and normalized_code.startswith("active_bound:"):
+        parameter = raw_code.split(":", 1)[1].strip()
+        return f"매개변수 {parameter}이 경계에 있습니다."
+    return f"알 수 없는 상태 ({raw_code})"
+
+
+_CANDIDATE_FLAG_LABELS = {
+    "edge": "측정 구간 경계에 닿아 중심이나 폭이 불안정할 수 있습니다.",
+    "plateau": "피크 정상부가 평평합니다.",
+    "suspected_overlap": "가까운 피크와 겹쳤을 가능성이 있습니다.",
+    "possible_saturation": "검출기 포화가 의심됩니다.",
+    "baseline_sensitive": "배경 보정 방법에 따라 후보 위치 또는 폭이 달라집니다.",
+    "width_unavailable": "FWHM을 계산하지 못했습니다.",
+    "irregular_grid": "파수 간격이 일정하지 않아 폭 추정에 주의가 필요합니다.",
+}
+
+
+def format_candidate_flag_ko(flag: str) -> str:
+    """Render one central candidate-discovery flag without dropping unknowns."""
+    raw_flag = str(flag)
+    label = _CANDIDATE_FLAG_LABELS.get(raw_flag)
+    if label is not None:
+        return label
+    return f"알 수 없는 후보 경고 ({raw_flag})"
+
+
+def _short_path_name(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    parts = tuple(part for part in text.split("/") if part and part != ".")
+    return parts[-1] if parts else "기록"
+
+
+def _record_name(record_id: str, record_name_by_id: Mapping[str, Any] | None) -> str:
+    value: Any = record_id
+    if record_name_by_id is not None:
+        value = record_name_by_id.get(record_id, record_id)
+    if isinstance(value, Mapping):
+        value = value.get("filepath", value.get("path", record_id))
+    elif hasattr(value, "filepath"):
+        value = getattr(value, "filepath")
+    return _short_path_name(value)
+
+
+def _warning_fields(raw: str, prefix: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for item in raw[len(prefix):].split(":"):
+        key, separator, value = item.partition("=")
+        if separator:
+            fields[key] = value
+    return fields
+
+
+def _baseline_method_ko(method: str) -> str:
+    return {
+        "arpls": "arPLS",
+        "endpoint": "끝점",
+        "iarpls": "IARPLS",
+        "rolling_ball": "롤링 볼",
+        "snip": "SNIP",
+    }.get(method.casefold(), method)
+
+
+def _render_baseline_execution_warning(
+    raw: str, record_name_by_id: Mapping[str, Any] | None,
+) -> WarningRender | None:
+    prefix = "baseline_execution:v1:"
+    if not raw.startswith(prefix):
+        return None
+    try:
+        payload = json.loads(raw[len(prefix):])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    record_id = str(payload.get("record_id") or "")
+    record_name = _record_name(record_id, record_name_by_id)
+    method = _baseline_method_ko(str(payload.get("method") or "배경"))
+    convergence = payload.get("convergence")
+    state = str(payload.get("state") or "")
+    reason = payload.get("reason")
+    headline = f"{record_name}의 배경 보정 실행 기록"
+    if state == "not_run":
+        return WarningRender(
+            headline,
+            f"{method} 배경 보정을 실행하지 못했습니다. 후보 탐색 범위를 확인하세요.",
+            "warning",
+            raw,
+        )
+    if convergence is False:
+        suffix = f" (종료: {payload.get('termination')})" if payload.get("termination") else ""
+        return WarningRender(
+            headline,
+            f"{method} 배경 보정이 수렴하지 않았습니다{suffix}.",
+            "warning",
+            raw,
+        )
+    if reason:
+        return WarningRender(
+            headline,
+            f"{method} 배경 보정 실행 상태를 확인하세요.",
+            "warning",
+            raw,
+        )
+    return WarningRender(
+        headline,
+        f"{method} 배경 보정 실행이 기록되었습니다.",
+        "info",
+        raw,
+    )
+
+
+def format_warning_ko(
+    raw_warning: str,
+    *,
+    record_name_by_id: Mapping[str, Any] | None = None,
+) -> WarningRender:
+    """Translate candidate-discovery warning shapes while retaining ``raw``."""
+    raw = str(raw_warning)
+    execution = _render_baseline_execution_warning(raw, record_name_by_id)
+    if execution is not None:
+        return execution
+
+    baseline_prefix = "baseline:"
+    if raw.startswith(baseline_prefix) and ":nonconverged:" in raw:
+        before, termination = raw.rsplit(":nonconverged:", 1)
+        baseline_parts = before.split(":", 2)
+        if len(baseline_parts) == 3 and baseline_parts[1] and baseline_parts[2]:
+            _, method, record_id = baseline_parts
+            record_name = _record_name(record_id, record_name_by_id)
+            return WarningRender(
+                f"{record_name}: {_baseline_method_ko(method)} 배경 보정 경고",
+                f"배경 보정이 수렴하지 않았습니다 (종료: {termination}).",
+                "warning",
+                raw,
+            )
+
+    record_prefix = "record:"
+    if raw.startswith(record_prefix):
+        record_id, separator, reason = raw[len(record_prefix):].rpartition(":")
+        if separator and record_id and reason:
+            detail = {
+                "invalid_instrument_ceiling": (
+                    "기기 포화 한계 값이 유효하지 않아 포화 판정에 사용하지 않았습니다."
+                ),
+                "insufficient_context_points": (
+                    "배경 보정 주변 구간의 관측점이 부족해 후보 탐색에서 제외했습니다."
+                ),
+                "insufficient_search_points": (
+                    "탐색 구간의 관측점이 부족해 후보 탐색에서 제외했습니다."
+                ),
+                "quarantined_insufficient_shared_coverage": (
+                    "다른 파일과 공통 관측 범위가 부족해 후보 탐색에서 제외했습니다."
+                ),
+            }.get(reason, "후보 탐색에 사용할 수 없는 기록 상태가 있습니다.")
+            return WarningRender(
+                f"{_record_name(record_id, record_name_by_id)}: 후보 탐색 경고",
+                detail,
+                "warning",
+                raw,
+            )
+
+    range_prefix = "full_shared_spectral_range:"
+    if raw.startswith(range_prefix):
+        fields = _warning_fields(raw, range_prefix)
+        lower = _finite_number(fields.get("lower"))
+        upper = _finite_number(fields.get("upper"))
+        if lower is not None and upper is not None:
+            return WarningRender(
+                "후보 탐색 공통 관측 범위",
+                (
+                    "후보 탐색에 사용한 공통 관측 범위는 "
+                    f"{lower:,.2f}–{upper:,.2f} cm⁻¹입니다."
+                ),
+                "info",
+                raw,
+            )
+
+    relative_prefix = "relative_prominence_filter_applied:"
+    if raw.startswith(relative_prefix):
+        return WarningRender(
+            "상대 두드러짐 후보 필터 적용",
+            "상대 두드러짐 기준보다 낮은 후보를 제외했습니다. 기준은 상세에서 확인하세요.",
+            "info",
+            raw,
+        )
+
+    limit_prefix = "candidate_limit_applied:"
+    if raw.startswith(limit_prefix):
+        fields = _warning_fields(raw, limit_prefix)
+        eligible = fields.get("eligible")
+        retained = fields.get("retained")
+        if eligible is not None and retained is not None:
+            detail = f"후보 {eligible}개 중 우선순위가 높은 {retained}개만 표시했습니다."
+        else:
+            detail = "후보 표시 수를 제한했습니다. 자세한 기준은 상세에서 확인하세요."
+        return WarningRender("후보 표시 수 제한", detail, "warning", raw)
+
+    challenge_prefix = "challenge:"
+    if raw.startswith(challenge_prefix):
+        parts = raw.split(":", 3)
+        method = _baseline_method_ko(parts[1]) if len(parts) > 1 else "대체"
+        rest = parts[2:] if len(parts) > 2 else ()
+        if rest and rest[0] == "count_mismatch":
+            detail = "대체 배경 방법에서 후보 수가 달라 배경 민감도 경고를 표시했습니다."
+        elif any("center_drift=" in item for item in rest):
+            detail = "대체 배경 방법에서 후보 중심이 기준보다 크게 달라졌습니다."
+        elif any("width_unavailable=" in item for item in rest):
+            detail = "대체 배경 방법에서 후보 폭을 계산하지 못했습니다."
+        elif any("width_relative_drift=" in item for item in rest):
+            detail = "대체 배경 방법에서 후보 폭이 기준보다 크게 달라졌습니다."
+        else:
+            detail = "대체 배경 방법과의 후보 차이를 확인하세요."
+        return WarningRender(
+            f"{method} 대체 배경 방법 경고", detail, "warning", raw
+        )
+
+    filter_prefix = "candidate_filter_applied:"
+    if raw.startswith(filter_prefix):
+        retained = _warning_fields(raw, filter_prefix).get("retained")
+        detail = "지정한 후보 필터를 적용했습니다."
+        if retained is not None:
+            detail = f"지정한 후보 필터를 적용했습니다. 남은 후보 수는 {retained}개입니다."
+        return WarningRender("후보 필터 적용", detail, "info", raw)
+
+    if raw == "candidate_filter_empty:review_filter_or_select_manual_region":
+        return WarningRender(
+            "후보 필터 결과 없음",
+            "필터 안에 후보가 없습니다. 필터를 검토하거나 수동 영역을 지정하세요.",
+            "warning",
+            raw,
+        )
+
+    if raw == "no_candidates_found:manual_or_fallback_region_review_required":
+        return WarningRender(
+            "자동 후보 없음",
+            "자동 후보를 찾지 못했습니다. 스펙트럼을 확인한 뒤 수동 영역을 지정하세요.",
+            "warning",
+            raw,
+        )
+
+    return WarningRender(
+        "후보 탐색 경고",
+        "원본 경고 코드는 상세에서 확인하세요.",
+        "warning",
+        raw,
+    )
+
+
+def format_rejection_ko(code: str) -> RejectionRender:
+    """Render registered rejection vocabulary and expose unknown raw codes."""
+    raw = str(code)
+    info = describe_rejection(raw)
+    if info.category == "unknown":
+        return RejectionRender(
+            f"미분류 피팅 경고 ({raw})",
+            "등록되지 않은 피팅 경고입니다. 원본 코드는 상세에서 확인하세요.",
+            "warning",
+            raw,
+        )
+    return RejectionRender(
+        info.label_ko,
+        f"{info.explanation_ko} {info.suggested_action_ko}",
+        "warning",
+        raw,
+    )
+
+
+def _display_path_parts(value: Any) -> tuple[str, ...]:
+    parts: list[str] = []
+    for part in str(value or "").strip().replace("\\", "/").split("/"):
+        if not part or part == ".":
+            continue
+        if part == ".." and parts and parts[-1] != "..":
+            parts.pop()
+        else:
+            parts.append(part)
+    return tuple(parts)
+
+
+def format_path_breadcrumb_ko(path: Any, root: Any) -> str:
+    """Return a short path breadcrumb without exposing an absolute server path."""
+    path_parts = _display_path_parts(path)
+    if not path_parts:
+        return "경로 없음"
+    root_parts = _display_path_parts(root)
+    root_matches = (
+        bool(root_parts)
+        and len(path_parts) >= len(root_parts)
+        and tuple(part.casefold() for part in path_parts[:len(root_parts)])
+        == tuple(part.casefold() for part in root_parts)
+    )
+    if root_matches:
+        visible = path_parts[len(root_parts):] or (root_parts[-1],)
+        return " > ".join(visible)
+    visible = path_parts[-2:]
+    prefix = "… > " if len(path_parts) > len(visible) else ""
+    return prefix + " > ".join(visible)
+
+
+def format_path_notice_ko(path: Any) -> str:
+    """Render a save-path notice with only its final folder or file name."""
+    parts = _display_path_parts(path)
+    if not parts:
+        return "저장 위치 없음"
+    return f"저장됨: {parts[-1]}"
+
+
+def format_review_binding_ko(binding_mapping: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Separate display conclusion from hash values reserved for ``상세``."""
+    binding = binding_mapping if isinstance(binding_mapping, Mapping) else {}
+    hashes = {
+        str(key): value
+        for key, value in binding.items()
+        if str(key).casefold().endswith("sha256")
+    }
+    has_result_and_evidence = bool(
+        hashes.get("result_sha256") and hashes.get("evidence_sha256")
+    )
+    conclusion = (
+        "현재 결과와 근거가 검토 대상과 일치합니다."
+        if has_result_and_evidence
+        else "검토 연결 정보를 확인하세요."
+    )
+    return {
+        "conclusion_ko": conclusion,
+        "details": dict(hashes),
+        "hashes": dict(hashes),
     }
 
 
@@ -1059,6 +1549,7 @@ def validate_blocked_reason(*, busy: bool, result: Any, replicates: Any,
 __all__ = [
     "ADVANCED_ROLE_FIELDS", "BACKGROUND_MODES", "BASIC_ROLE_FIELDS",
     "BLANK_ROLE_VALUES", "CC_ROLES", "CENTER_MODES", "METADATA_OVERRIDE_FIELDS",
+    "RejectionRender", "WarningRender",
     "MODEL_CATALOG", "NOISE_MODELS", "OPTIONAL_ROLES", "ORIGINS", "ROLE_CATALOG",
     "ROLE_CONTROL_FIELDS", "SOURCE_MODES", "UX_FONTS", "UX_SPACE", "UX_TOKENS",
     "WIDGET_OWNED_SETTINGS", "WIDTH_MODES",
@@ -1067,8 +1558,11 @@ __all__ = [
     "assemble_band_rows", "band_row_payload", "band_rows_to_form",
     "candidate_choice_labels", "candidate_rows", "cohort_choices",
     "browsed_path", "common_coverage", "design_tokens_css",
-    "discover_blocked_reason", "export_blocked_reason", "guided_band_row",
-    "intake_blocked_reason", "json_payload", "metadata_override_payload",
+    "discover_blocked_reason", "export_blocked_reason", "format_candidate_flag_ko",
+    "format_number_ko", "format_path_breadcrumb_ko", "format_path_notice_ko",
+    "format_rejection_ko", "format_review_binding_ko", "format_status_ko",
+    "format_warning_ko", "guided_band_row", "intake_blocked_reason", "json_payload",
+    "metadata_override_payload",
     "metal_groups", "model_choice_labels", "parse_extra_band_rows",
     "parse_settings_import", "potential_input_key", "potential_model_rows",
     "review_blocked_reason", "role_form_values", "run_blocked_reason",
