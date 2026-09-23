@@ -1908,7 +1908,12 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
             except queue.Empty:
                 if active_operation():
                     schedule_poll_operations()
-                return
+                    return
+                if operation_events.empty():
+                    return
+                # The worker queued its last event and exited after the
+                # get_nowait() above; process it instead of dropping it.
+                continue
             if generation != operation_generation:
                 if not active_operation():
                     operation_thread = None
