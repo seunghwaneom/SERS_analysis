@@ -11,9 +11,11 @@ from __future__ import annotations
 import csv
 import io
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
+from sers_core import _reviewed_uncertainty as registry
 from sers_core import reviewed_a_publication as api
 from sers_core.potential_response_reporting import (
     PotentialFigureSelection,
@@ -355,3 +357,210 @@ def test_characterize_a_figure_png_bytes_are_unchanged(family: str) -> None:
     )
     assert prepared.result_ref.sha256 == A_RESULT_SHA256
     assert sha256(prepared.asset("png")).hexdigest() == A_V1[family]["png_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# TASK-003: closed uncertainty registry
+# ---------------------------------------------------------------------------
+
+
+def test_registry_is_frozen_versioned_and_uses_approved_tokens() -> None:
+    sources = registry.REVIEWED_UNCERTAINTY_SOURCES
+    assert registry.REVIEWED_UNCERTAINTY_REGISTRY_VERSION == (
+        "sers-reviewed-uncertainty-registry/v1"
+    )
+    with pytest.raises(TypeError):
+        sources["new"] = sources["c.spot_summary.sem"]  # type: ignore[index]
+    assert {
+        name: (item.kind, item.method, item.scope) for name, item in sources.items()
+    } == {
+        "c.spot_summary.sd_ddof1": (
+            "standard_deviation",
+            "sample_sd_ddof1",
+            "between_source_spot",
+        ),
+        "c.spot_summary.sem": (
+            "standard_error",
+            "sample_sem_ddof1",
+            "between_source_spot",
+        ),
+        "c.spot_summary.t_ci": (
+            "confidence_interval",
+            "student_t_interval",
+            "between_source_spot",
+        ),
+        "c.family_observable": ("unavailable", None, None),
+        "a.fit_parameter_se": (
+            "standard_error",
+            "conditional_fit_covariance_diagonal_se",
+            "conditional_local",
+        ),
+        "a.propagated_quantity_se": (
+            "standard_error",
+            "conditional_fit_covariance_jacobian_propagation",
+            "conditional_local",
+        ),
+        "a.curve_point": ("not_applicable", None, None),
+    }
+    source_text = Path(registry.__file__).read_text(encoding="utf-8")
+    assert "1.96" not in source_text
+    assert ".ppf" not in source_text
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["c.spot_summary.sd_ddof1", "c.spot_summary.sem", "a.fit_parameter_se"],
+)
+def test_registry_se_and_sd_never_carry_level_endpoints_or_scale(source: str) -> None:
+    for value in (0.0, 0.8, 12.5):
+        typed = registry.typed_uncertainty(source, value=value)
+        assert typed.status == "available"
+        assert typed.value == value
+        assert (typed.confidence_level, typed.lower, typed.upper) == (None, None, None)
+        assert typed.scale_factor is None
+    zero = registry.typed_uncertainty(source, value=0.0)
+    assert zero.kind == registry.REVIEWED_UNCERTAINTY_SOURCES[source].kind
+    for forbidden in (
+        {"confidence_level": 0.95},
+        {"lower": 0.0},
+        {"upper": 1.0},
+    ):
+        with pytest.raises(ValueError, match="never carry"):
+            registry.typed_uncertainty(source, value=1.0, **forbidden)
+    with pytest.raises(ValueError, match="requires a stored reason"):
+        registry.typed_uncertainty(source)
+    missing = registry.typed_uncertainty(source, reason="unavailable_sd_sem")
+    assert (missing.kind, missing.status, missing.reason) == (
+        "unavailable",
+        "unavailable",
+        "unavailable_sd_sem",
+    )
+    assert missing.value is None
+    with pytest.raises(ValueError, match="negative"):
+        registry.typed_uncertainty(source, value=-1.0)
+    with pytest.raises(ValueError, match="finite"):
+        registry.typed_uncertainty(source, value=float("nan"))
+    with pytest.raises(ValueError, match="finite number"):
+        registry.typed_uncertainty(source, value=True)
+
+
+def test_registry_interval_keeps_stored_level_zero_width_and_nulls_unavailable_level() -> (
+    None
+):
+    typed = registry.typed_uncertainty(
+        "c.spot_summary.t_ci", lower=1.2, upper=3.4, confidence_level=0.9
+    )
+    assert (typed.kind, typed.confidence_level, typed.lower, typed.upper) == (
+        "confidence_interval",
+        0.9,
+        1.2,
+        3.4,
+    )
+    assert typed.value is None and typed.scale_factor is None
+    flat = registry.typed_uncertainty(
+        "c.spot_summary.t_ci", lower=2.0, upper=2.0, confidence_level=0.95
+    )
+    assert flat.lower == flat.upper == 2.0
+    unavailable = registry.typed_uncertainty(
+        "c.spot_summary.t_ci",
+        confidence_level=0.95,
+        reason="unavailable_single_or_missing_spot_variance",
+    )
+    assert unavailable.kind == "unavailable"
+    assert unavailable.confidence_level is None
+    with pytest.raises(ValueError, match="stored confidence level"):
+        registry.typed_uncertainty("c.spot_summary.t_ci", lower=1.0, upper=2.0)
+    with pytest.raises(ValueError, match="both endpoints"):
+        registry.typed_uncertainty(
+            "c.spot_summary.t_ci", lower=1.0, confidence_level=0.95
+        )
+    with pytest.raises(ValueError, match="no scalar"):
+        registry.typed_uncertainty("c.spot_summary.t_ci", value=1.0)
+    with pytest.raises(ValueError, match="invalid level or endpoint order"):
+        registry.typed_uncertainty(
+            "c.spot_summary.t_ci", lower=3.0, upper=2.0, confidence_level=0.95
+        )
+
+
+def test_registry_rejects_unknown_sources_and_direct_invariant_violations() -> None:
+    with pytest.raises(ValueError, match="Unregistered"):
+        registry.typed_uncertainty("c.bootstrap.quantile", value=1.0)
+    valid = registry.typed_uncertainty("c.spot_summary.sem", value=0.5)
+    fields = {
+        name: getattr(valid, name) for name in registry.TypedUncertainty.__slots__
+    }
+    for change, match in (
+        ({"scale_factor": 1.96}, "scale factor"),
+        ({"confidence_level": 0.95}, "never carry"),
+        ({"kind": "confidence_interval"}, "differs from its registered source"),
+        ({"method": "sample_sem"}, "differ from the registry"),
+        ({"scope": "between_spot"}, "differ from the registry"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            registry.TypedUncertainty(**{**fields, **change})
+    family = registry.typed_uncertainty("c.family_observable")
+    assert (family.kind, family.method, family.scope, family.reason) == (
+        "unavailable",
+        None,
+        None,
+        "no_stored_uncertainty_for_observable",
+    )
+    with pytest.raises(ValueError, match="no stored uncertainty value"):
+        registry.typed_uncertainty("c.family_observable", value=0.0)
+    with pytest.raises(ValueError, match="accepts no values"):
+        registry.typed_uncertainty("a.curve_point", reason="x")
+
+
+@pytest.mark.parametrize(
+    ("series", "method"),
+    [
+        ("center_cm1", "conditional_fit_covariance_diagonal_se"),
+        ("height", "conditional_fit_covariance_diagonal_se"),
+        ("area", "conditional_fit_covariance_jacobian_propagation"),
+        ("fwhm_cm1", "conditional_fit_covariance_jacobian_propagation"),
+    ],
+)
+def test_registry_a_rows_map_series_and_legacy_status(series: str, method: str) -> None:
+    se = registry.a_row_uncertainty(series, "conditional_local_1se", 0.3, None)
+    assert (se.kind, se.method, se.scope, se.confidence_level, se.scale_factor) == (
+        "standard_error",
+        method,
+        "conditional_local",
+        None,
+        None,
+    )
+    missing = registry.a_row_uncertainty(
+        series, "unavailable", None, "rank_deficient_covariance"
+    )
+    assert (missing.kind, missing.method, missing.reason) == (
+        "unavailable",
+        method,
+        "rank_deficient_covariance",
+    )
+    for status, error, reason in (
+        ("conditional_local_1se", None, None),
+        ("conditional_local_1se", 0.3, "reason"),
+        ("unavailable", 0.3, "reason"),
+        ("unavailable", None, None),
+        ("not_applicable", None, None),
+        ("available", 0.3, None),
+    ):
+        with pytest.raises(ValueError):
+            registry.a_row_uncertainty(series, status, error, reason)
+
+
+def test_registry_a_curve_points_are_not_applicable_only() -> None:
+    for series in ("observed", "model", "residual", "component"):
+        typed = registry.a_row_uncertainty(series, "not_applicable", None, None)
+        assert (typed.kind, typed.method, typed.scope, typed.status) == (
+            "not_applicable",
+            None,
+            None,
+            "not_applicable",
+        )
+        with pytest.raises(ValueError):
+            registry.a_row_uncertainty(series, "conditional_local_1se", 0.1, None)
+        with pytest.raises(ValueError):
+            registry.a_row_uncertainty(series, "not_applicable", 0.1, None)
+    with pytest.raises(ValueError, match="no registered uncertainty"):
+        registry.a_row_uncertainty("apex", "not_applicable", None, None)
