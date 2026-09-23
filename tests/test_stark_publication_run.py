@@ -159,7 +159,8 @@ def test_complete_portable_package_report_and_tables(tmp_path):
     from sers_core.stark_publication_run import _write_package
     from sers_core.reporting import load_report_manifest
     from sers_core.stark_fit_figures import StarkFigureProfile
-    fixture = _fixture(tmp_path)
+    from tests.test_stark_preprocessing_evidence import complete_stark_fixture_assessment
+    fixture = complete_stark_fixture_assessment(_fixture(tmp_path))
     protocol = fixture.protocol
     protocol.referenced_artifacts = ()
     stage = tmp_path / 'package'
@@ -315,21 +316,26 @@ def test_exact_plan_alias_retains_explicit_metadata_before_public_fit(tmp_path, 
     from types import SimpleNamespace
     import sers_core.stark_publication_run as run
     import sers_core.pipeline as pipeline
+    from sers_core.fitters import LEGACY_FIT_POLICY
     raw = native_file(tmp_path)
     manifest = tmp_path / 'inputs.json'
     manifest.write_text(json.dumps({str(raw): {'sha256': sha256(raw.read_bytes()).hexdigest(),
         'experimental_metadata': {'electrode_id': 'declared-electrode'}}}))
     declared = str(raw).upper()
-    protocol = SimpleNamespace(plan=SimpleNamespace(candidates=SimpleNamespace(record_ids=(declared,))),
+    protocol = SimpleNamespace(plan=SimpleNamespace(schema_version=1,
+        candidates=SimpleNamespace(record_ids=(declared,))),
         config=None, selection_id='selection', payload={'analysis_config': {}})
     monkeypatch.setattr(run, 'load_frozen_publication_run', lambda path: protocol)
     monkeypatch.setattr(run, '_validation_evidence', lambda *args: [])
     captured = []
+    policies = []
     def capture(records, config, plan, **kwargs):
         captured.extend(records)
+        policies.append(kwargs['fit_policy'])
         raise RuntimeError('captured public fit inputs')
     monkeypatch.setattr(pipeline, 'run_analysis_on_records', capture)
     with pytest.raises(RuntimeError, match='captured public fit'):
         run_stark_publication('stub protocol', manifest, tmp_path / 'new-output')
     assert captured[0].filepath == declared
     assert captured[0].metadata['publication_metadata']['electrode_id'] == 'declared-electrode'
+    assert policies == [LEGACY_FIT_POLICY]

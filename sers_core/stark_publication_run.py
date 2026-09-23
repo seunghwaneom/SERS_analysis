@@ -471,9 +471,12 @@ def run_stark_publication(protocol_path: str | Path, input_manifest_path: str | 
                'primary_fit_execution': 'executed_with_frozen_source_checks'}
     validation = _validation_evidence(protocol, context, mode)
     _check_cancel(cancel_check)
+    from .fitters import LEGACY_FIT_POLICY, STAGED_FIT_POLICY
     from .pipeline import run_analysis_on_records
     result = run_analysis_on_records(records, protocol.config, protocol.plan,
-                                     progress_callback=progress_callback, cancel_check=cancel_check)
+                                     progress_callback=progress_callback, cancel_check=cancel_check,
+                                     fit_policy=(LEGACY_FIT_POLICY if protocol.plan.schema_version == 1
+                                                 else STAGED_FIT_POLICY))
     if result.plan is None or result.draft is not None:
         raise ValueError('Public analysis returned an unresolved draft; freeze a fresh assessment.')
     return _publish_result(output, protocol, input_path, result, mode, raw_hashes, metadata,

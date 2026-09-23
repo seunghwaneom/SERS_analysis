@@ -141,15 +141,21 @@ def _thaw_frozen_json(value: object) -> object:
     return _canonical_json_value(value)
 
 
-def _semantic_value(value: object, *, omit_plan_hash: bool = False) -> object:
+def _semantic_value(
+    value: object, *, omit_plan_hash: bool = False, legacy_v1: bool = False,
+) -> object:
     if isinstance(value, np.ndarray):
-        return _semantic_value(value.tolist(), omit_plan_hash=omit_plan_hash)
+        return _semantic_value(value.tolist(), omit_plan_hash=omit_plan_hash, legacy_v1=legacy_v1)
     if is_dataclass(value):
         result: dict[str, object] = {}
         for item in fields(value):
             if item.name == "candidate_filter_cm1" and getattr(value, item.name) is None:
                 continue
             if omit_plan_hash and item.name in {"content_sha256", "decided_at"}:
+                continue
+            # Schema-1 plans predate warning_codes and must keep their historical
+            # content hashes; their validators already require the field empty.
+            if legacy_v1 and item.name == "warning_codes" and not getattr(value, item.name):
                 continue
             if (
                 omit_plan_hash
@@ -166,6 +172,7 @@ def _semantic_value(value: object, *, omit_plan_hash: bool = False) -> object:
             result[item.name] = _semantic_value(
                 getattr(value, item.name),
                 omit_plan_hash=omit_plan_hash,
+                legacy_v1=legacy_v1,
             )
         return result
     if _is_frozen_json_mapping(value) or isinstance(value, _FrozenJsonArray):
@@ -181,15 +188,15 @@ def _semantic_value(value: object, *, omit_plan_hash: bool = False) -> object:
             )
         ):
             return {
-                item[0]: _semantic_value(item[1], omit_plan_hash=omit_plan_hash)
+                item[0]: _semantic_value(item[1], omit_plan_hash=omit_plan_hash, legacy_v1=legacy_v1)
                 for item in value
             }
-        return [_semantic_value(item, omit_plan_hash=omit_plan_hash) for item in value]
+        return [_semantic_value(item, omit_plan_hash=omit_plan_hash, legacy_v1=legacy_v1) for item in value]
     if isinstance(value, list):
-        return [_semantic_value(item, omit_plan_hash=omit_plan_hash) for item in value]
+        return [_semantic_value(item, omit_plan_hash=omit_plan_hash, legacy_v1=legacy_v1) for item in value]
     if isinstance(value, Mapping):
         return {
-            str(key): _semantic_value(item, omit_plan_hash=omit_plan_hash)
+            str(key): _semantic_value(item, omit_plan_hash=omit_plan_hash, legacy_v1=legacy_v1)
             for key, item in value.items()
         }
     return value
@@ -602,7 +609,7 @@ def analysis_plan_content_sha256(
         if isinstance(plan, AnalysisPlanDraft)
         else "resolved_analysis_plan"
     )
-    payload = _semantic_value(plan, omit_plan_hash=True)
+    payload = _semantic_value(plan, omit_plan_hash=True, legacy_v1=plan.schema_version == 1)
     assert isinstance(payload, dict)
     return canonical_sha256({"artifact_type": artifact_type, **payload})
 

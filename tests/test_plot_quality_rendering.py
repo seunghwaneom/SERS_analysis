@@ -242,7 +242,8 @@ def test_registry_spot_filter_can_skip_empty_voltage_sets():
     registry = AnalysisGalleryRegistry(scientific_result())
     figure = registry.build(GallerySelection("region-one", "voltage", spot_id="missing"))
     try:
-        assert any("No eligible voltage overview" in text.get_text() for axis in figure.axes for text in axis.texts)
+        assert not any(axis.has_data() for axis in figure.axes)
+        assert any(text.get_text() for axis in figure.axes for text in axis.texts)
     finally:
         close_figure(figure)
 

@@ -9,6 +9,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 import numpy as np
 import pytest
 
+from sers_core.config import analysis_plan_content_sha256
 from sers_core.pipeline import _prepare_staged_working_records
 from sers_core.publication_provenance import ProvenanceGraph, ProvenanceNode
 from sers_core.reporting import write_report_manifest
@@ -18,10 +19,31 @@ from sers_core.stark_publication_graph import build_package_graph
 from sers_core.stark_publication_run import _methods, _write_tables
 from tests.test_stark_publication_graph import _fixture, _rewrite_figure_source
 from tests.test_stark_publication_run import config_for
+from tests.test_reporting import _staged_reporting_result
+
+
+def complete_stark_fixture_assessment(fixture):
+    """Keep the synthetic publication fixture's v2 comparison complete."""
+    result = fixture.result
+    original = result.plan.recommendations[0]
+    comparison = _staged_reporting_result(result.raw_records[0].filepath).plan.recommendations[0]
+    assessments = (
+        replace(original.assessments[0], matrix_fit_provenance=()),
+        original.assessments[1],
+        replace(comparison.assessments[2], matrix_fit_provenance=original.assessments[0].matrix_fit_provenance),
+        comparison.assessments[3],
+    )
+    recommendation = replace(original, assessments=assessments)
+    plan = replace(result.plan, recommendations=(recommendation,))
+    plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
+    fixture.result = replace(result, plan=plan, region_results=(
+        replace(result.region_results[0], recommendation=recommendation),
+    ))
+    return fixture
 
 
 def preprocessing_fixture(directory):
-    fixture = _fixture(directory)
+    fixture = complete_stark_fixture_assessment(_fixture(directory))
     config = replace(config_for(fixture.result), despike_enabled=True,
                      spectrum_normalization='minmax', endpoint_leveling_enabled=True)
     records = []

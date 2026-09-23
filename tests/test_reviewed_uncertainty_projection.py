@@ -9,6 +9,7 @@ CSV, and reference digests are deterministic.
 from __future__ import annotations
 
 import csv
+from dataclasses import replace
 import io
 import json
 from hashlib import sha256
@@ -18,6 +19,9 @@ import pytest
 
 from sers_core import _reviewed_uncertainty as registry
 from sers_core import reviewed_a_publication as api
+from sers_core import reporting
+from sers_core.config import analysis_plan_content_sha256
+from sers_core.scenarios import analysis_plan_to_dict, archived_analysis_plan_from_dict
 from sers_core.potential_response_reporting import (
     PotentialFigureSelection,
     PotentialFigureSpec,
@@ -28,7 +32,7 @@ from sers_core.potential_response_reporting import (
 from sers_core.potential_response_types import PotentialResponseResult
 from sers_core.publication_export import FixedPageSpec
 from sers_core.reporting import build_a_references
-from sers_core.types import canonical_sha256
+from sers_core.types import canonical_sha256, freeze_json_mapping
 import tests.test_potential_response_reporting as c_fixtures
 from tests.test_reporting import _a_reference_result
 
@@ -274,7 +278,36 @@ def _c_placeholder_prepared(case: str):
 
 
 def _a_result():
-    return _a_reference_result(A_FIXTURE_PATH)
+    """Reconstruct the pre-v2 historical fixture, then authenticate its v1 plan."""
+    result = _a_reference_result(A_FIXTURE_PATH)
+    plan = result.plan
+    recommendation = plan.recommendations[0]
+    legacy = replace(
+        recommendation,
+        assessment_input_sha256=None,
+        assessments=tuple(
+            replace(
+                assessment, aicc=21.0 + index, eligible=index == 2,
+                rejection_reasons=() if index == 2 else ("not_selected",),
+                fit_status=None, warning_codes=(),
+            )
+            for index, assessment in enumerate(recommendation.assessments)
+        ),
+    )
+    plan = replace(
+        plan, schema_version=1,
+        candidates=replace(plan.candidates, candidates=()),
+        selected_regions=(replace(plan.selected_regions[0], candidate_ids=()),),
+        recommendations=(legacy,),
+    )
+    plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
+    context = reporting._plain_json(result.producer_context)
+    context["producer_policy_version"] = "sers-a-producer-policy/v1"
+    result.plan = archived_analysis_plan_from_dict(analysis_plan_to_dict(plan))
+    result.region_results[0].region = result.plan.selected_regions[0]
+    result.region_results[0].recommendation = legacy
+    result.producer_context = freeze_json_mapping(context)
+    return result
 
 
 def _a_selection(result, family: str) -> api.AFigureSelection:

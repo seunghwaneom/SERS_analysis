@@ -70,6 +70,7 @@ from sers_core.types import (
     ModelAssessment,
     ModelChoice,
     ParameterUncertainty,
+    PeakCandidate,
     PeakComponentFit,
     ResidualDiagnostics,
     SelectedRegion,
@@ -201,9 +202,9 @@ def staged_recording_result(
     region = SelectedRegion(
         "region-a",
         (2215.0, 2245.0),
-        (),
+        ("candidate-a", "candidate-b"),
         "cli_plan",
-        "Archival region.",
+        "Recording fixture region.",
     )
     choices = (
         ModelChoice("pseudo_voigt", 1),
@@ -223,9 +224,10 @@ def staged_recording_result(
             21.0 + index,
             22.0 + index,
             5.0,
-            index == 0,
-            () if index == 0 else ("not_selected",),
+            True,
+            (),
             (residual,),
+            fit_status="fit_success",
         )
         for index, choice in enumerate(choices)
     )
@@ -235,6 +237,7 @@ def staged_recording_result(
         choices[0],
         assessments,
         "Single component selected.",
+        assessment_input_sha256="a" * 64,
     )
     decision = FinalRegionDecision(
         region.region_id,
@@ -250,7 +253,8 @@ def staged_recording_result(
             acquisition_profile=profile,
             candidates=CandidateSet(
                 profile.region_search.search_range_cm1,
-                (),
+                (PeakCandidate("candidate-a", 2230.0, 10.0, 4.0, 1, 1, 1.0, ()),
+                 PeakCandidate("candidate-b", 2235.0, 10.0, 4.0, 1, 1, 1.0, ())),
                 profile.discovery,
                 ("source-a",),
             ),
