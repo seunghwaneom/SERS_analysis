@@ -44,7 +44,7 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
         session, section, monkeypatch):
     rows = (
         StagedResultRow("r1", "r1", "spot/a.asc", "spot", 0.1, "PV", 1,
-                        "component-1", 2240.0, 12.0, 20.0, 4.0, 1.2, (), None),
+                        "component-0-peak-" + "a" * 64, 2240.0, 12.0, 20.0, 4.0, 1.2, (), None),
         StagedResultRow("r1", "r1", "spot/b.asc", "spot", 0.1, "PV", 1,
                         "component-1", 2241.0, 13.0, None, 4.1, 1.3, (), None),
     )
@@ -64,6 +64,9 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
     assert list(section.summary_table.value["불확도"]) == ["불확도 없음"] * 2
     assert "spot/a.asc" in section.summary_details.object
     assert "spot/a.asc" not in section.summary_table.value.to_string()
+    assert list(section.summary_table.value["성분"]) == ["성분 1", "성분 2"]
+    assert "a" * 64 not in section.summary_table.value.to_string()
+    assert "a" * 64 in section.summary_details.object
     assert section.joint_button.disabled is False
     assert calls == []
     assert session.workflow.potential_result is None

@@ -35,6 +35,7 @@ import io
 import json
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import asdict
 from html import escape
@@ -642,6 +643,12 @@ class CustomRoleRow(RoleRow):
             "rationale": band["rationale"], "center_mode": band["center_mode"],
             "width_mode": band["width_mode"],
         })
+
+
+def _component_label(component_id: str) -> str:
+    """Readable component name; the raw identifier stays in the 상세 fold."""
+    match = re.match(r"component-(\d+)", component_id)
+    return f"성분 {int(match.group(1)) + 1}" if match else "성분 (상세 참조)"
 
 
 class PotentialResponseSection:
@@ -1649,7 +1656,7 @@ class PotentialResponseSection:
         rows = workflow.potential_summary_rows if self._resolved_a() else ()
         columns = list(self.summary_table.value.columns)
         self.summary_table.value = _frame(({
-            "영역": row.region_id, "성분": row.component_id,
+            "영역": row.region_id, "성분": _component_label(row.component_id),
             "파일": Path(row.filepath).name, "SPOT": row.spot,
             "전위 (V)": ux.format_number_ko(row.potential_v, "voltage"),
             "중심 (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
