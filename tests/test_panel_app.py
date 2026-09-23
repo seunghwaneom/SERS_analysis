@@ -176,9 +176,14 @@ def test_build_app_keeps_the_supported_minimum_width(session):
     assert app.min_width == theme.MIN_VIEWPORT[0] == 1160
 
 
-def test_build_app_does_not_create_a_second_workflow(session):
+def test_build_app_keeps_one_session_and_exposes_the_passive_flow_state(session):
     app = build_app(session)
+
     assert app.session is session
+    assert tuple(app.steps) == (
+        "source", "background", "discovery", "review", "potential", "save",
+    )
+    assert app.progress.state is session
 
 
 def test_markup_never_inlines_a_font_stack(session, shell):

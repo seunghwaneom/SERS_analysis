@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 
+from .candidate_discovery import record_content_digests
+from .discovery_background import DiscoveryBackground, prepare_discovery_background
 from .batch_plan import BatchExclusion, BatchPlanSource, FrozenBatchPlan, freeze_batch_plan
 from .config import (
     AnalysisConfig,
@@ -65,7 +67,7 @@ from .potential_response_workflow import (
 )
 from .run_spec import NIRRunInputs, NIRRunSpec, build_run_spec
 from .spot_summary import summary_cohort_id
-from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SelectedRegion, SpectralRecord, canonical_sha256, freeze_json_mapping
+from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SelectedRegion, SpectralRecord, canonical_sha256, freeze_json_mapping, native_record_content_sha256
 
 
 P0_BATCH_REVISION = "sers-p0-session-batch/v1"
@@ -254,6 +256,36 @@ class ReviewedFigureApprovalReceipt:
         }
 
 
+class InclusionMismatchError(ValueError):
+    """A and C do not admit exactly the same raw selected cohort."""
+
+    reason_code = "inclusion_mismatch"
+
+
+@dataclass(frozen=True, slots=True)
+class JointRoleProposal:
+    """Editable component-role proposal, not an approved C BandRole."""
+
+    region_id: str
+    component_index: int
+    role: str
+    candidate_id: str
+    bounds_cm1: tuple[float, float]
+    origin: str
+    rationale: str = ""
+    confirmed_by: str = ""
+    center_mode: str = "linear"
+    width_mode: str = "constant"
+
+
+@dataclass(frozen=True, slots=True)
+class JointRegionProposal:
+    region_id: str
+    region_label: str
+    bounds_cm1: tuple[float, float]
+    rows: tuple[JointRoleProposal, ...]
+
+
 class _SourceScopeError(ValueError):
     """A captured source path, identity, type, canonical path or ancestry changed."""
 
@@ -297,6 +329,11 @@ class _WorkflowState:
     native_exclusions_acknowledged: bool = False
     native_cohort_id: str | None = None
     full_candidates: CandidateSet | None = None
+    background: DiscoveryBackground | None = None
+    background_cohort_id: str | None = None
+    background_config: AnalysisConfig | None = None
+    joint_a_binding: str | None = None
+    joint_role_proposals: tuple[JointRegionProposal, ...] = ()
     warnings: tuple[str, ...] = ()
     result: AnalysisResult | None = None
     publication_package: object | None = None
@@ -407,6 +444,32 @@ class SessionWorkflow:
     @property
     def native_admission(self) -> AdmissionResult | None:
         return self._state.native_admission
+
+    @property
+    def background(self) -> DiscoveryBackground | None:
+        return self._state.background
+
+    @property
+    def joint_role_proposals(self) -> tuple[JointRegionProposal, ...]:
+        return self._state.joint_role_proposals
+
+    @property
+    def staged_result_rows(self):
+        from .staged_result_projection import staged_result_rows
+
+        return staged_result_rows(self.result) if self.result is not None and self.result.plan is not None else ()
+
+    @property
+    def staged_result_failures(self):
+        from .staged_result_projection import failed_fit_rows
+
+        return failed_fit_rows(self.result) if self.result is not None and self.result.plan is not None else ()
+
+    @property
+    def potential_summary_rows(self):
+        from .staged_result_projection import potential_summary_rows
+
+        return potential_summary_rows(self.result) if self.result is not None and self.result.plan is not None else ()
 
     @property
     def native_exclusions_acknowledged(self) -> bool:
@@ -588,7 +651,9 @@ class SessionWorkflow:
         if (not state.potential_records or state.potential_review is None
                 or state.potential_settings is None):
             return None
-        return canonical_sha256({
+        if state.joint_a_binding is not None and state.joint_a_binding != self._joint_a_identity(state):
+            return None
+        payload = {
             "source": state.potential_source,
             "experiment_id": state.potential_experiment_id,
             "metadata": state.potential_metadata,
@@ -597,7 +662,39 @@ class SessionWorkflow:
             "ancillary_bindings": [
                 binding.to_dict() for binding in state.potential_ancillary_bindings
             ],
+        }
+        if state.joint_a_binding is not None:
+            payload["joint_a_binding"] = state.joint_a_binding
+        return canonical_sha256(payload)
+
+    @staticmethod
+    def _joint_a_identity(state: _WorkflowState) -> str | None:
+        result = state.result
+        if not isinstance(result, AnalysisResult) or result.plan is None or state.native_cohort_id is None:
+            return None
+        raw = tuple(result.raw_records)
+        if (not raw or tuple(record.filepath for record in raw)
+                != tuple(record.filepath for record in state.records)):
+            return None
+        return canonical_sha256({
+            "source": state.source,
+            "cohort": state.native_cohort_id,
+            "plan": result.plan.content_sha256,
+            "records": [(record.filepath, native_record_content_sha256(record)) for record in raw],
         })
+
+    def _retire_joint(self) -> None:
+        if self._state.joint_a_binding is None:
+            return
+        self._invalidate_potential_evidence()
+        self._state.joint_a_binding = None
+        self._state.joint_role_proposals = ()
+        self._state.potential_source = ""
+        self._state.potential_source_admission = None
+        self._state.potential_metadata = {}
+        self._state.potential_ancillary_bindings = ()
+        self._state.potential_ancillary_admissions = ()
+        self._state.potential_settings = None
 
     def _retire_potential_result_review(self) -> None:
         self._state.potential_result_ref = None
@@ -1222,6 +1319,7 @@ class SessionWorkflow:
             preprocessing_provenance=provenance,
         ))
         prior = self._state
+        self._retire_joint()
         state = _WorkflowState(
             source=str(source_path), controller=controller,
             a_source_admission=self._capture_potential_source_admission(
@@ -1298,8 +1396,15 @@ class SessionWorkflow:
 
     @staticmethod
     def _without_potential_evidence(state: _WorkflowState) -> _WorkflowState:
+        bound = state.joint_a_binding is not None
         return replace(
             state,
+            potential_source="" if bound else state.potential_source,
+            potential_source_admission=None if bound else state.potential_source_admission,
+            potential_metadata={} if bound else state.potential_metadata,
+            potential_ancillary_bindings=() if bound else state.potential_ancillary_bindings,
+            potential_ancillary_admissions=() if bound else state.potential_ancillary_admissions,
+            potential_settings=None if bound else state.potential_settings,
             potential_intake_records=(),
             potential_experiment_id=None,
             potential_records=(),
@@ -1317,10 +1422,14 @@ class SessionWorkflow:
             potential_last_export=None,
             potential_warnings=(),
             potential_approval_identity=None,
+            joint_a_binding=None,
+            joint_role_proposals=(),
         )
 
     @staticmethod
     def _without_a_evidence(state: _WorkflowState) -> _WorkflowState:
+        if state.joint_a_binding is not None:
+            state = SessionWorkflow._without_potential_evidence(state)
         return replace(
             state,
             result=None,
@@ -1414,6 +1523,8 @@ class SessionWorkflow:
             potential_last_export=None,
             potential_warnings=(),
             potential_approval_identity=None,
+            joint_a_binding=None,
+            joint_role_proposals=(),
         )
         if hasattr(self._local, "state"):
             self._local.state = state
@@ -2310,6 +2421,8 @@ class SessionWorkflow:
         result: PotentialResponseResult | None = None,
         require_final_sources: bool = False,
     ) -> None:
+        if state.joint_a_binding is not None and state.joint_a_binding != self._joint_a_identity(state):
+            raise ValueError("The joint-fit approval is stale against its confirmed A source and plan.")
         admission = state.potential_source_admission
         if admission is not None:
             self._validate_source_admission(
@@ -3349,11 +3462,18 @@ class SessionWorkflow:
             provenance=controller.draft.preprocessing_provenance,
         )
         self._state.config = config
+        active = plan if plan is not None else controller.draft
+        background = (
+            self._state.background
+            if (active.lifecycle == "needs_discovery" and self._state.background_config == config
+                and self._state.background_cohort_id == self._state.native_cohort_id)
+            else None
+        )
         return run_analysis_on_records(
-            self.records, config, plan if plan is not None else controller.draft,
+            self.records, config, active,
             assessment_only=assessment_only, cancel_check=self._check_cancel,
             progress_callback=self._progress,
-            input_admission=self.native_admission,
+            input_admission=self.native_admission, discovery_background=background,
         )
 
     def _discover_in_window(self):
@@ -3418,6 +3538,9 @@ class SessionWorkflow:
         self._state.native_cohort_id = None
         self._state.records = []
         self._state.full_candidates = None
+        self._state.background = None
+        self._state.background_cohort_id = None
+        self._state.background_config = None
         self._state.warnings = tuple(
             f"{item.filepath}: {item.reason}" for item in admission.skipped
         )
@@ -3457,14 +3580,136 @@ class SessionWorkflow:
         self._state.native_cohort_id = selected_id
         self._state.records = list(selected)
         self._state.full_candidates = None
+        self._state.background = None
+        self._state.background_cohort_id = None
+        self._state.background_config = None
         self._state.warnings = partial_parse_warnings(selected)
         self._invalidate_result()
         self._invalidate_cpa_batch()
         self._changed(f"Selected {len(selected)} native spectra from one cohort.")
         return selected
 
+    def initialize_joint_from_confirmed_a(self) -> Mapping[str, Any]:
+        """Opt in to C using exactly the A-admitted raw cohort and C's raw review."""
+        self._guard()
+        self._mark_worker_task("potential_response")
+        state = self._state
+        if not isinstance(state.result, AnalysisResult) or state.result.plan is None:
+            raise ValueError("A resolved A result is required before optional joint fitting.")
+        self._current_a_references()
+        binding = self._joint_a_identity(state)
+        if binding is None:
+            raise ValueError("The confirmed A result, cohort and raw records differ.")
+        raw = tuple(state.result.raw_records)
+        from .potential_response_inputs import load_potential_response_records
+
+        try:
+            strict = load_potential_response_records(state.source, cancel_check=self._check_cancel)
+        except (InputAdmissionError, OSError, ValueError) as error:
+            raise InclusionMismatchError(
+                "inclusion_mismatch: C strict raw admission differs from A's acknowledged intake."
+            ) from error
+        selected = tuple(record for record in strict if summary_cohort_id(record) == state.native_cohort_id)
+        expected = tuple((record.filepath, native_record_content_sha256(record)) for record in raw)
+        actual = tuple((record.filepath, native_record_content_sha256(record)) for record in selected)
+        if actual != expected:
+            raise InclusionMismatchError(
+                "inclusion_mismatch: C strict loader selected a different A-admitted raw cohort."
+            )
+        if not selected:
+            raise InclusionMismatchError("inclusion_mismatch: C has no matching A-admitted raw cohort.")
+        scope = self._capture_admitted_scope(
+            state.a_source_admission, tuple(record.filepath for record in raw), label="potential-response",
+        )
+        low = max(float(min(record.wavenumbers)) for record in raw)
+        high = min(float(max(record.wavenumbers)) for record in raw)
+        if low >= high:
+            raise ValueError("The A raw cohort has no common C review window.")
+        bounds = (low, high)
+        review = review_potential_response_records(raw, window_cm1=bounds, cancel_check=self._check_cancel)
+        self._check_cancel()
+        reviewed = review.get("candidate_set", {})
+        candidate_ids = {
+            item["candidate_id"] for item in reviewed.get("candidates", ())
+            if isinstance(item, Mapping) and isinstance(item.get("candidate_id"), str)
+        } if isinstance(reviewed, Mapping) else set()
+        proposals = []
+        used_ids: set[str] = set()
+        for region, decision in zip(
+            state.result.plan.selected_regions, state.result.plan.final_decisions, strict=True,
+        ):
+            rows = []
+            for index in range(decision.choice.component_count):
+                original = region.candidate_ids[index] if index < len(region.candidate_ids) else None
+                automatic = original in candidate_ids and original not in used_ids
+                candidate_id = original if automatic else f"{region.region_id}-component-{index + 1}"
+                if not automatic:
+                    suffix = 2
+                    while candidate_id in used_ids or candidate_id in candidate_ids:
+                        candidate_id = f"{region.region_id}-component-{index + 1}-{suffix}"
+                        suffix += 1
+                used_ids.add(candidate_id)
+                rows.append(JointRoleProposal(
+                    region.region_id, index, f"{region.region_id}_component_{index + 1}",
+                    candidate_id, region.bounds_cm1,
+                    "automatic" if automatic else "manual",
+                ))
+            proposals.append(JointRegionProposal(
+                region.region_id, region.region_id, region.bounds_cm1, tuple(rows),
+            ))
+        self._retire_potential_result_review()
+        state.potential_source = state.source
+        state.potential_source_admission = scope
+        state.potential_metadata = {}
+        state.potential_ancillary_bindings = ()
+        state.potential_ancillary_admissions = ()
+        state.potential_window_cm1 = bounds
+        state.potential_intake_records = raw
+        state.potential_experiment_id = state.native_cohort_id
+        state.potential_records = raw
+        state.potential_review = deepcopy(dict(review))
+        state.potential_settings = None
+        state.potential_result = None
+        state.potential_result_approval_identity = None
+        state.potential_approval_identity = None
+        state.potential_last_export = None
+        state.potential_warnings = ()
+        state.joint_a_binding = binding
+        state.joint_role_proposals = tuple(proposals)
+        self._changed("C native review prepared from the confirmed A raw cohort; confirm component roles.")
+        return state.potential_review
+
+    def prepare_background_view(self) -> DiscoveryBackground:
+        """Publish the selected cohort's corrected evidence without discovery."""
+        controller = self._require_controller()
+        state = self._state
+        if state.config is None or state.native_cohort_id is None or not state.records:
+            raise ValueError("Select a native cohort before preparing its background view.")
+        self._check_cancel()
+        config = _analysis_config(
+            state.source, controller.draft.acquisition_profile,
+            source_kind=controller.profile_source_kind,
+            provenance=controller.draft.preprocessing_provenance,
+        )
+        digests = record_content_digests(state.records)
+        background = state.background
+        if (background is not None and background.profile_sha256 == config.acquisition_profile_sha256
+                and background.record_digests == digests
+                and state.background_cohort_id == state.native_cohort_id
+                and state.background_config == config):
+            return background
+        prepared = prepare_discovery_background(state.records, config, cancel_check=self._check_cancel)
+        self._check_cancel()
+        state.config = config
+        state.background = prepared
+        state.background_config = config
+        state.background_cohort_id = state.native_cohort_id
+        self._changed("Selected native background view prepared.")
+        return prepared
+
     def discover(self):
         controller = self._require_controller()
+        self._retire_joint()
         self._check_cancel()
         if self._state.native_admission is None:
             self.load_native_records()
@@ -3477,6 +3722,7 @@ class SessionWorkflow:
             acknowledged=self.native_exclusions_acknowledged
         )
         warnings = partial_parse_warnings(self._state.records)
+        self.prepare_background_view()
         controller.preview((self._state.source,))
         self._invalidate_cpa_batch()
         self._state.warnings = warnings + controller.draft.candidates.warnings
@@ -3485,6 +3731,7 @@ class SessionWorkflow:
         return self.draft
 
     def _invalidate_result(self) -> None:
+        self._retire_joint()
         self._state.result = None
         self._state.publication_package = None
         self._state.last_export = None
@@ -3655,6 +3902,7 @@ class SessionWorkflow:
 
     def assess(self):
         controller = self._require_controller()
+        self._retire_joint()
         controller.assess((self._state.source,))
         self._invalidate_cpa_batch()
         self._invalidate_result()
@@ -3693,6 +3941,7 @@ class SessionWorkflow:
 
     def run_final(self):
         controller = self._require_controller()
+        self._retire_joint()
         plan = controller.promote()
         self._invalidate_cpa_batch()
         result = self._run_pipeline(plan)

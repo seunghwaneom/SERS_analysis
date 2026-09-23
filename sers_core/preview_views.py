@@ -9,7 +9,9 @@ from matplotlib.figure import Figure
 
 from .gallery_rendering import AnalysisGalleryRegistry, GallerySelection
 from .plotting import MATPLOTLIB_LOCK
-from .types import AnalysisPlanDraft, SpectralRecord
+from .discovery_background import DiscoveryBackgroundTrace
+from .spot_summary import SpotSummary, build_spot_mean_figure
+from .types import AnalysisPlanDraft, PeakCandidate, SpectralRecord
 
 #: DESIGN.md section 2 tokens. This is a preview figure, so it follows the
 #: console palette; publication figures keep their own scientific colour sets.
@@ -54,6 +56,41 @@ def raw_preview(record: SpectralRecord, draft: AnalysisPlanDraft | None,
                       color=ACCENT_DARK, transform=axis.get_xaxis_transform(),
                       clip_on=False)
         axis.grid(alpha=.16, color=BORDER)
+        return _png(figure)
+
+
+def background_record_preview(
+    trace: DiscoveryBackgroundTrace, *, search_range_cm1: tuple[float, float],
+    candidates: Sequence[PeakCandidate] = (),
+    selected_regions: Sequence[tuple[float, float]] = (),
+) -> bytes:
+    """Show exactly the corrected native search samples used for detection."""
+    with MATPLOTLIB_LOCK:
+        figure = Figure(figsize=(10, 3.6), layout="constrained")
+        axis = figure.subplots()
+        if trace.reason is None:
+            axis.plot(trace.x_context[trace.search_mask],
+                      trace.corrected_context[trace.search_mask], color=ACCENT, lw=1)
+        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel="Corrected intensity (a.u.)",
+                 title=Path(trace.filepath).name)
+        axis.set_xlim(*search_range_cm1)
+        for candidate in candidates:
+            axis.axvline(candidate.center_cm1, color=SIGNAL, alpha=.65, ls=":")
+        for low, high in selected_regions:
+            axis.axvspan(low, high, color=ACCENT_SOFT, alpha=.55)
+        axis.grid(alpha=.16, color=BORDER)
+        return _png(figure)
+
+
+def background_spot_mean_preview(
+    summary: SpotSummary, *, candidates: Sequence[PeakCandidate] = (),
+) -> bytes:
+    """Display the corrected selected-SPOT mean with discovery markers."""
+    with MATPLOTLIB_LOCK:
+        figure = build_spot_mean_figure(summary)
+        for axis in figure.axes:
+            for candidate in candidates:
+                axis.axvline(candidate.center_cm1, color=SIGNAL, alpha=.65, ls=":")
         return _png(figure)
 
 

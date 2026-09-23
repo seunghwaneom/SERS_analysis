@@ -32,6 +32,15 @@ def test_a_result_review_is_explicit_and_final_save_starts_disabled(tmp_path):
         assert hasattr(section, "approve_figure_button"), (
             "A has no final figure/data/destination approval control"
         )
+        review = section.review_layout()
+        save = section.save_layout()
+        review_controls = next(item for item in review.objects
+                               if section.prepare_result_review_button in getattr(item, "objects", ()))
+        assert section.approve_result_review_button in review_controls.objects
+        assert section.prepare_figure_button in save.objects
+        assert section.approve_figure_button in save.objects
+        assert section.reviewed_export_button in save.objects
+        assert section.reviewed_export_button not in review.objects
         assert not section.prepare_result_review_button.disabled
         assert workflow.a_result_references is None
         assert section.reviewed_export_button.disabled

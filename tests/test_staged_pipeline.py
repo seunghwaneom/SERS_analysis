@@ -399,7 +399,11 @@ def test_discovery_result_exposes_baseline_corrected_plot_evidence() -> None:
         verbose=False,
     )
 
-    result = run_analysis_on_records([record], config)
+    from sers_core.discovery_background import prepare_discovery_background
+
+    background = prepare_discovery_background([record], config)
+    with patch.object(ProjectBaselineProvider, "estimate", side_effect=AssertionError("second baseline")):
+        result = run_analysis_on_records([record], config, discovery_background=background)
 
     working = result.records[0]
     context_mask = np.ones(working.wavenumbers.shape, dtype=bool)
@@ -414,6 +418,51 @@ def test_discovery_result_exposes_baseline_corrected_plot_evidence() -> None:
     assert np.array_equal(evidence[0]["x"], expected.x)
     assert np.array_equal(evidence[0]["corrected"], expected.corrected)
     assert evidence[0]["x"].size == int(np.count_nonzero(context_mask))
+
+
+def _reusable_background_case():
+    from sers_core.discovery_background import prepare_discovery_background
+
+    profile = built_in_acquisition_profile()
+    x = np.linspace(2100.0, 2400.0, 601)
+    record = SpectralRecord(
+        filepath="/synthetic/reusable.asc", datetime=datetime(2026, 1, 1), voltage=0.0,
+        suffix=0, spot_folder="SPOT A", spot_letter="A", wavenumbers=x,
+        intensities=50 + np.exp(-0.5 * ((x - 2240) / 3) ** 2) * 100,
+        metadata={"intensity_units": "counts", "nested": {"detector": "original"}},
+    )
+    config = AnalysisConfig(
+        base_dir="/synthetic", acquisition_profile=profile,
+        acquisition_profile_sha256=acquisition_profile_sha256(profile),
+        profile_source_kind="built_in", profile_base_id=profile.profile_id,
+        spectrum_normalization="none", verbose=False,
+    )
+    return record, config, prepare_discovery_background([record], config)
+
+
+def test_reused_background_rejects_changed_preprocessing_config() -> None:
+    record, config, background = _reusable_background_case()
+    changed = replace(config, spectrum_normalization="minmax")
+    with pytest.raises(ValueError, match="Discovery background source or profile is stale"):
+        run_analysis_on_records([record], changed, discovery_background=background)
+    reused = run_analysis_on_records([record], config, discovery_background=background)
+    fresh = run_analysis_on_records([record], config)
+    assert reused.draft.candidates == fresh.draft.candidates
+
+
+def test_reused_background_does_not_alias_mutable_result_records() -> None:
+    record, config, background = _reusable_background_case()
+    result = run_analysis_on_records([record], config, discovery_background=background)
+    retained = background.working_records[0]
+    assert result.records[0] is not retained
+    assert not retained.wavenumbers.flags.writeable
+    assert not retained.intensities.flags.writeable
+    assert retained.metadata is not result.records[0].metadata
+    result.records[0].intensities[0] = -1
+    result.records[0].metadata["nested"]["detector"] = "changed"
+    assert retained.metadata["nested"]["detector"] == "original"
+    second = run_analysis_on_records([record], config, discovery_background=background)
+    assert second.draft.candidates == result.draft.candidates
 
 
 def test_final_region_inputs_use_constant_corrected_first_difference_mad_sigma() -> None:

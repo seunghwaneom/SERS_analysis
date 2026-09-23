@@ -1,6 +1,9 @@
 """Status-line regression coverage for analyst action refusals."""
 from __future__ import annotations
 
+from dataclasses import replace
+from types import SimpleNamespace
+
 import pytest
 
 from sers_core.session_workflow import SessionWorkflow
@@ -35,3 +38,22 @@ def test_failed_action_status_names_the_failed_action_then_clears(session):
     assert session.notice_label == ""
     assert "테스트 작업" not in app.shell.status.object
     assert previous_status in app.shell.status.object
+
+
+def test_saved_cpa_export_does_not_hide_unsaved_bound_result_lanes(session, tmp_path):
+    workflow = session.workflow
+    a_result = SimpleNamespace(plan=object(), draft=None)
+    c_result = SimpleNamespace()
+    workflow._state.result = a_result
+    workflow._state.joint_role_proposals = (SimpleNamespace(),)
+    workflow._state.potential_result = c_result
+    workflow._state.cpa_batch = replace(
+        workflow.cpa_batch, last_export=tmp_path / "legacy-cpa-export"
+    )
+    notice = session.register_discard_notice(SimpleNamespace(object=""))
+
+    assert session.unsaved_result_lanes == ("a_result", "joint_fit_c_result")
+    assert not session.confirm_discard(("source", "replacement"), notice)
+    assert 'role="alert"' in notice.object
+    assert workflow.result is a_result
+    assert workflow.potential_result is c_result

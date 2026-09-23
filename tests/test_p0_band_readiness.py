@@ -14,6 +14,7 @@ from test_p0_session_workflow_integration import (
     _load_through_source_callback,
     _run_worker,
     _write_cpa_source,
+    _fast_preset,
 )
 
 
@@ -33,18 +34,14 @@ def test_mixed_batch_runs_and_exports_cc_while_unreviewed_cn_stays_not_run(
         section = SourceSection(state)
         _load_through_source_callback(section, tmp_path)
 
-        widgets = section.batch_form.widgets
-        widgets["bands"].value = ["CC", "CN"]
-        widgets["permit_unconfirmed_analysis"].value = True
-        widgets["source_approved"].value = True
-        widgets["candidate_model_approved"].value = True
-        widgets["review_approved"].value = True
-        widgets["roles_approved"].value = True
-        widgets["starts"].value = 2
-        widgets["asymmetric_starts"].value = 2
-        widgets["max_optimization_rounds"].value = 1
-        widgets["check_sensitivity"].value = False
-        section.batch_form._submit()
+        assert workflow.background is not None
+        assert section.discover_button.disabled is False
+        assert not hasattr(section, "batch_form")
+        workflow.freeze_cpa_batch(
+            selected_bands=("CC", "CN"), permit_unconfirmed_analysis=True,
+            approvals={"source": True, "candidate_model": True, "review": True, "roles": True},
+            preset=_fast_preset(),
+        )
 
         context = workflow.cpa_batch
         assert state.notice == ""
@@ -57,10 +54,7 @@ def test_mixed_batch_runs_and_exports_cc_while_unreviewed_cn_stays_not_run(
         assert bands["CN"].status == "not_run"
         assert bands["CN"].reason == CN_UNRESOLVED_REVIEW_REASON
         section.render()
-        assert "CC not_run" in section.batch_status.object
-        assert "CN not_run" in section.batch_status.object
-        assert CN_UNRESOLVED_REVIEW_REASON in section.batch_status.object
-        assert section.batch_run_blocked_reason() is None
+        assert section.discover_blocked_reason() is None
 
         import sers_core.cpa_band as cpa_band
 
@@ -78,7 +72,7 @@ def test_mixed_batch_runs_and_exports_cc_while_unreviewed_cn_stays_not_run(
         monkeypatch.setattr(cpa_band, "compare_cpa_band", observed_compare)
         monkeypatch.setattr(workflow, "_run_pipeline", reject_unreviewed_cn)
 
-        _run_worker(state, lambda: section._on_batch_run(None))
+        _run_worker(state, lambda: state.execute(workflow.run_cpa_batch, "legacy core batch"))
         assert workflow.error is None
         assert engine_calls == {"CC": 1, "CN": 0}
 
@@ -106,8 +100,7 @@ def test_mixed_batch_runs_and_exports_cc_while_unreviewed_cn_stays_not_run(
         assert results["CN"] is None
 
         output = tmp_path / "mixed-frozen-output"
-        section.batch_export_path.value = str(output)
-        section._on_batch_export(None)
+        workflow.export_cpa_batch(str(output))
         assert state.notice == ""
         assert workflow.cpa_batch.last_export == output
 

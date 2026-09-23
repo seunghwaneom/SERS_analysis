@@ -15,7 +15,9 @@ from threading import Event
 
 import pytest
 
-from sers_core.session_workflow import SessionWorkflow
+from sers_core.session_workflow import (
+    JointRegionProposal, JointRoleProposal, SessionWorkflow,
+)
 from sers_panel.sections.potential import PotentialResponseSection
 from sers_panel.state import SessionState
 
@@ -102,6 +104,123 @@ def fill_roles(section, settings_payload):
         controls[key].value = int(settings_payload[key])
     controls["noise_model"].value = settings_payload["noise_model"]
     controls["noise_tolerance"].value = float(settings_payload["noise_tolerance"])
+
+
+def test_opt_in_uses_bridge_and_prefills_editable_grouped_component_rows(
+        session, section, monkeypatch):
+    from types import SimpleNamespace
+
+    workflow = session.workflow
+    monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: ()))
+    workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    proposals = (
+        JointRegionProposal("region-1", "region-1", (2180.0, 2260.0), (
+            JointRoleProposal("region-1", 0, "region-1_component_1", "reviewed-1",
+                              (2190.0, 2210.0), "automatic"),
+            JointRoleProposal("region-1", 1, "region-1_component_2", "manual-2",
+                              (2230.0, 2250.0), "manual"),
+        )),
+    )
+    calls = []
+
+    def bridge():
+        calls.append("bridge")
+        workflow._state.joint_role_proposals = proposals
+        workflow._state.potential_review = {
+            "input_sha256": "a" * 64,
+            "window_cm1": (2180.0, 2260.0),
+            "candidate_set": {"candidates": [{
+                "candidate_id": "reviewed-1", "center_cm1": 2200.0,
+                "width_cm1": 20.0,
+            }]},
+        }
+        return workflow._state.potential_review
+
+    monkeypatch.setattr(workflow, "initialize_joint_from_confirmed_a", bridge)
+    section.summary_layout()  # The app composes this before any click.
+    # The synthetic review has no file-backed native admission; the core bridge
+    # tests verify that attachment separately. Keep actual worker/poll routing.
+    monkeypatch.setattr(workflow, "_verify_potential_current_files",
+                        lambda *_args, **_kwargs: None)
+    wait(session, lambda: setattr(section.joint_button, "clicks",
+                                  section.joint_button.clicks + 1))
+    assert calls == ["bridge"]
+    assert workflow.error is None, workflow.error
+    assert section._joint_lane is not None and section._joint_lane.visible is True
+    assert list(section.joint_roles) == ["region-1_component_1", "region-1_component_2"]
+    first = section.joint_roles["region-1_component_1"]
+    second = section.joint_roles["region-1_component_2"]
+    assert first.candidate.value == "reviewed-1"
+    assert first.origin.value == "automatic"
+    assert second.manual_candidate.value == "manual-2"
+    assert second.origin.value == "manual"
+    assert second.rationale.value == ""
+    assert first.confirmed_by.value == second.confirmed_by.value == ""
+    second.rationale.value = "analyst evidence"
+    first.confirmed_by.value = second.confirmed_by.value = "analyst"
+    assert [row["candidate_id"] for row in section._role_rows()] == [
+        "reviewed-1", "manual-2",
+    ]
+    assert [row["confirmed_by"] for row in section._role_rows()] == [
+        "analyst", "analyst",
+    ]
+    assert "CC_low" not in section.joint_roles
+    assert section.settings_controls["models"].value  # C defaults, not A family.
+
+
+def test_real_confirmed_a_source_opens_c_raw_review_with_editable_roles(tmp_path):
+    from tests.test_reviewed_a_publication import resolved_a_workflow
+
+    workflow = resolved_a_workflow(tmp_path)
+    state = SessionState(workflow)
+    section = PotentialResponseSection(state)
+    try:
+        assert workflow.potential_review is None
+        assert workflow.potential_result is None
+        wait(state, lambda: setattr(section.joint_button, "clicks",
+                                    section.joint_button.clicks + 1))
+        assert workflow.error is None, workflow.error
+        assert workflow.potential_review is not None
+        assert workflow.joint_role_proposals
+        assert len(section.joint_roles) == sum(
+            len(group.rows) for group in workflow.joint_role_proposals)
+        assert len(workflow.potential_records) == len(workflow.result.raw_records)
+        assert section.apply_button.disabled is False
+        assert section.run_button.disabled is True
+        assert workflow.potential_result is None
+        assert all(row.confirmed_by.value == "" for row in section.joint_roles.values())
+        for row in section.joint_roles.values():
+            row.confirmed_by.value = "analyst"
+            if row.origin.value == "manual":
+                row.rationale.value = "reviewed native band"
+        low, high = workflow.potential_window_cm1
+        section.settings_controls["cc_window_low"].value = low
+        section.settings_controls["cc_window_high"].value = high
+        section._on_apply_roles(None)
+        assert state.notice == "", state.notice
+        assert workflow.potential_settings is not None
+        assert workflow.potential_settings.review_input_sha256 == (
+            workflow.potential_review["input_sha256"])
+        assert [band.role for band in workflow.potential_settings.bands] == list(section.joint_roles)
+        assert workflow.potential_approved is False
+        assert workflow.potential_result is None
+    finally:
+        workflow.close()
+
+
+def test_joint_layout_has_no_second_source_or_experiment_intake(session, section):
+    layout = section.summary_layout()
+    def descendants(container):
+        for child in getattr(container, "objects", ()):
+            yield child
+            yield from descendants(child)
+    parts = tuple(descendants(layout))
+    assert section.form.widgets["source"] not in parts
+    assert section.load_button not in parts
+    assert section.experiment_select not in parts
+    assert section.experiment_button not in parts
+    assert section.joint_button in parts
+    assert section._joint_lane is not None and section._joint_lane.visible is False
 
 
 # -- order of operations -----------------------------------------------

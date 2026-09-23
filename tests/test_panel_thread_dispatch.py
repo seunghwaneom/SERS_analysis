@@ -8,6 +8,9 @@ from types import SimpleNamespace
 import panel as pn
 import pytest
 
+from sers_core.session_workflow import SessionWorkflow
+from sers_panel.state import SessionState
+
 
 @pytest.mark.parametrize("entry", ["root", "package"])
 def test_panel_entries_do_not_create_a_callback_thread_pool(monkeypatch, entry):
@@ -35,3 +38,29 @@ def test_panel_entries_do_not_create_a_callback_thread_pool(monkeypatch, entry):
     finally:
         pn.config.nthreads = None
         pn.config.nthreads = previous
+
+
+def test_bound_discard_confirmation_rearms_when_c_result_changes():
+    workflow = SessionWorkflow()
+    state = SessionState(workflow)
+    try:
+        a_result = SimpleNamespace(plan=object(), draft=None)
+        c_result = SimpleNamespace()
+        workflow._state.result = a_result
+        workflow._state.joint_role_proposals = (SimpleNamespace(),)
+        workflow._state.potential_result = c_result
+        notice = state.register_discard_notice(SimpleNamespace(object=""))
+
+        assert state.unsaved_result_lanes == ("a_result", "joint_fit_c_result")
+        assert not state.confirm_discard(("cohort", "next"), notice)
+        assert workflow.result is a_result
+        assert workflow.potential_result is c_result
+
+        workflow._state.potential_result = replacement = SimpleNamespace()
+        assert not state.confirm_discard(("cohort", "next"), notice)
+        assert state.confirm_discard(("cohort", "next"), notice)
+        assert workflow.result is a_result
+        assert workflow.potential_result is replacement
+        assert notice.object == ""
+    finally:
+        workflow.close()

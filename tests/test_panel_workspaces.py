@@ -1,9 +1,8 @@
-"""Workspaces A/B/C on the Panel console, driven without a browser.
+"""Unified Panel flow contracts, driven without a browser.
 
-The contracts here are the ones the researcher workflow depends on: a
-workspace switch is display only, intake stops at the admission ledger until
-a cohort is chosen explicitly, and the SPOT mean is a description of the
-selected cohort that never becomes a fitting input.
+The page keeps all six analyst steps visible. Intake stops at the admission
+ledger until a cohort is chosen explicitly, and the SPOT mean remains a
+description of the selected cohort rather than a fitting input.
 """
 from __future__ import annotations
 
@@ -14,7 +13,7 @@ import numpy as np
 import pytest
 
 from sers_core.session_workflow import SessionWorkflow
-from sers_panel.app import build_app, workspace_phase
+from sers_panel.app import build_app
 from sers_panel.sections.source import SourceSection
 from sers_panel.sections.summary import SummarySection
 from sers_panel.state import SessionState
@@ -49,51 +48,67 @@ def load_and_apply(session, section, root):
     worker = session.workflow._worker
     if worker is not None:
         worker.join(timeout=20)
+        assert not worker.is_alive()
     session.refresh(force=True)
     section._on_cohort(None)
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+        assert not worker.is_alive()
     session.refresh(force=True)
 
 
-# -- navigation is presentation only -----------------------------------
+# -- one always-visible unified page -----------------------------------
 
 
-def test_workspace_switch_toggles_columns_without_touching_the_workflow(session):
+STEP_KEYS = ("source", "background", "discovery", "review", "potential", "save")
+
+
+def test_unified_page_exposes_six_always_visible_steps_without_workspace_router(session):
     app = build_app(session)
-    revision = session.workflow.revision
-    assert app.columns["intake"].visible and app.columns["staged"].visible
-    assert not app.columns["summary"].visible and not app.columns["potential"].visible
 
-    app.nav.selector.value = "B"
-    assert app.columns["intake"].visible and app.columns["summary"].visible
-    assert not app.columns["staged"].visible
-
-    app.nav.selector.value = "C"
-    assert app.columns["potential"].visible
-    assert not app.columns["intake"].visible
-    assert session.workflow.revision == revision
+    assert tuple(app.steps) == STEP_KEYS
+    assert all(step.visible for step in app.steps.values())
+    assert not hasattr(app, "nav")
+    assert not hasattr(app, "columns")
 
 
-def test_switching_workspaces_keeps_submitted_forms(session, tmp_path):
+def test_entered_forms_persist_while_all_steps_remain_visible(session):
     app = build_app(session)
     source = app.sections["source"]
+    summary = app.sections["summary"]
+    potential = app.sections["potential"]
+
     source.form.widgets["low"].value = 2210.0
-    source.form._submit()
-    app.nav.selector.value = "C"
-    app.nav.selector.value = "A"
-    assert source.form.value["low"] == 2210.0
+    summary.display_select.value = "raw"
+    potential.summary_family.value = "area_fwhm"
+    session.refresh(force=True)
+
+    assert source.form.widgets["low"].value == 2210.0
+    assert summary.display_select.value == "raw"
+    assert potential.summary_family.value == "area_fwhm"
+    assert all(step.visible for step in app.steps.values())
 
 
-def test_the_phase_callout_follows_published_state(session, tmp_path):
+def test_passive_progress_projects_published_state_without_workflow_action(session):
     app = build_app(session)
-    assert workspace_phase(session.workflow, "A") == 1
-    assert workspace_phase(session.workflow, "B") == 1
-    assert workspace_phase(session.workflow, "C") == 1
-    write_spot(tmp_path, "SPOT A1")
-    load_and_apply(session, app.sections["source"], tmp_path)
-    assert workspace_phase(session.workflow, "B") == 2
-    assert workspace_phase(session.workflow, "A") == 1
-    app.nav.selector.value = "B"
-    assert "현재 단계: 2" in app.nav.phase.object
+    workflow = session.workflow
+    revision = workflow.revision
+
+    assert app.progress.flags == (False, False, False, False, False, False)
+    workflow._state.records = (object(),)
+    workflow._state.native_cohort_id = "cohort"
+    workflow._state.background = object()
+    workflow._state.controller = SimpleNamespace(
+        draft=SimpleNamespace(candidates=object(), selected_regions=(object(),)),
+    )
+    workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    workflow._state.a_result_review = object()
+    workflow._state.a_figure_review = object()
+    app.progress.render()
+
+    assert app.progress.flags == (True, True, True, True, True, True)
+    assert workflow.revision == revision
 
 
 # -- intake: explicit cohort, no silent pooling -------------------------
@@ -232,16 +247,16 @@ def test_the_spot_mean_needs_a_cohort_and_a_checked_spot(session, tmp_path):
     assert section.build_button.disabled is True
 
 
-def test_building_the_mean_never_fits_and_offers_the_archive(session, tmp_path):
+def test_prepared_background_mean_never_fits_and_offers_the_archive(session, tmp_path):
     write_spot(tmp_path, "SPOT A1")
     write_spot(tmp_path, "SPOT A2")
     section = SummarySection(session)
     load_and_apply(session, SourceSection(session), tmp_path)
-    assert section.download.disabled is True
-    section._on_build(None)
+
+    assert section._summary is not None
+    assert section.download.disabled is False
     assert session.notice == ""
     assert "포함 SPOT 2" in section.evidence.object
-    assert section.download.disabled is False
     assert section._archive().getvalue()[:2] == b"PK"
     assert session.workflow.result is None
     assert session.workflow.draft is None or session.workflow.draft.candidates is None
@@ -267,17 +282,21 @@ def test_unchecking_a_spot_excludes_it_by_identity(session, tmp_path):
     assert "포함 SPOT 1 · 제외 SPOT 1" in section.evidence.object
 
 
-def test_the_built_mean_is_dropped_when_the_records_change(session, tmp_path):
+def test_the_background_mean_is_refreshed_when_records_change(session, tmp_path):
     write_spot(tmp_path / "one", "SPOT A1")
     write_spot(tmp_path / "two", "SPOT A1")
     section = SummarySection(session)
     source = SourceSection(session)
     load_and_apply(session, source, tmp_path / "one")
-    section._on_build(None)
-    assert section.download.disabled is False
+    first_summary = section._summary
+    assert first_summary is not None
+
     load_and_apply(session, source, tmp_path / "two")
-    assert section.download.disabled is True
-    assert section._summary is None
+
+    assert section._summary is not None
+    assert section._summary is not first_summary
+    assert section._built_inputs == section.current_inputs()
+    assert section.download.disabled is False
 
 
 @pytest.mark.parametrize("change", ["uncheck_one", "uncheck_all", "mode", "endpoint"])
@@ -297,27 +316,30 @@ def test_a_built_mean_is_marked_stale_and_unsaveable_after_inputs_change(
 
     if change == "uncheck_one":
         section.table.selection = [0]
-    elif change == "uncheck_all":
-        section.table.selection = []
-    elif change == "mode":
-        section.display_select.value = "endpoint"
+        # The prepared background mean updates on the published SPOT selection.
+        assert section.download.disabled is False
+        assert section.stale_notice.object == ""
     else:
-        section.high_target.value = 175.0
-    assert section.download.disabled is True
-    assert 'role="alert"' in section.stale_notice.object
-    with pytest.raises(ValueError):
-        section._archive()
+        if change == "uncheck_all":
+            section.table.selection = []
+        elif change == "mode":
+            section.display_select.value = "endpoint"
+        else:
+            section.high_target.value = 175.0
+        assert section.download.disabled is True
+        assert 'role="alert"' in section.stale_notice.object
+        with pytest.raises(ValueError):
+            section._archive()
 
 
-def test_restoring_the_inputs_or_rebuilding_clears_the_stale_mark(session, tmp_path):
+def test_changing_selected_spots_refreshes_the_prepared_background_mean(session, tmp_path):
     write_spot(tmp_path, "SPOT A1")
     write_spot(tmp_path, "SPOT A2")
     section = SummarySection(session)
     load_and_apply(session, SourceSection(session), tmp_path)
-    section._on_build(None)
+
     section.table.selection = [1]
-    assert section.download.disabled is True
-    section._on_build(None)
+
     assert section.download.disabled is False
     assert section.stale_notice.object == ""
     assert "포함 SPOT 1 · 제외 SPOT 1" in section.evidence.object
@@ -326,22 +348,20 @@ def test_restoring_the_inputs_or_rebuilding_clears_the_stale_mark(session, tmp_p
     assert section.download.disabled is False
 
 
-def test_baseline_mode_uses_the_loaded_draft_and_is_blocked_up_front_without_one(
+def test_baseline_mode_uses_prepared_background_and_is_blocked_without_one(
         session, tmp_path, monkeypatch):
     write_spot(tmp_path, "SPOT A1")
     section = SummarySection(session)
     load_and_apply(session, SourceSection(session), tmp_path)
-    # Loading already creates a draft carrying the submitted baseline method,
-    # so B's baseline mode does not need A's candidate discovery.
-    assert session.workflow.draft is not None
+
+    assert session.workflow.background is not None
     section.display_select.value = "baseline"
     assert section.build_button.disabled is False
 
-    monkeypatch.setattr(SessionWorkflow, "draft", property(lambda _self: None))
+    monkeypatch.setattr(SessionWorkflow, "background", property(lambda _self: None))
     section.display_select.value = "raw"
     section.display_select.value = "baseline"
     assert section.build_button.disabled is True
-    assert "후보 탐색" in section.build_button.description
     section.display_select.value = "raw"
     assert section.build_button.disabled is False
 
@@ -385,19 +405,20 @@ def test_the_browser_offers_configured_roots_and_explains_refusals(
 # -- layout: advanced batch work stays out of the basic path --------------
 
 
-def test_the_cpa_batch_review_is_collapsed_behind_one_accordion(session):
+def test_source_layout_has_no_cpa_batch_controls(session):
     import panel as pn
 
     section = SourceSection(session)
     column = section.layout()
-    assert section.batch_form.submit_button not in column.objects
-    batch = [obj for obj in column.objects
-             if isinstance(obj, pn.Accordion) and "CPA" in obj._names[0]]
-    assert len(batch) == 1
-    assert batch[0].active == []
-    inner = batch[0].objects[0]
-    assert section.batch_form.submit_button in inner.objects
-    assert section.batch_export_button in inner.objects
+
+    assert not hasattr(section, "batch_form")
+    assert not hasattr(section, "batch_export_button")
+    accordions = column.select(pn.Accordion)
+    assert all(
+        "CPA" not in str(name)
+        for accordion in accordions
+        for name in getattr(accordion, "_names", ())
+    )
 
 
 def test_the_mean_is_gated_while_busy(session, tmp_path):
@@ -448,6 +469,11 @@ def test_cohort_change_over_an_unsaved_result_needs_a_second_press(session, tmp_
     first, second = section.cohort_select.options.values()
     section.cohort_select.value = first
     section._on_cohort(None)
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+        assert not worker.is_alive()
+    session.refresh(force=True)
     _with_unsaved_result(session)
 
     section.cohort_select.value = second
@@ -500,6 +526,11 @@ def test_a_saved_result_does_not_ask_before_a_cohort_change(session, tmp_path):
     first, second = section.cohort_select.options.values()
     section.cohort_select.value = first
     section._on_cohort(None)
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+        assert not worker.is_alive()
+    session.refresh(force=True)
     _with_unsaved_result(session)
     session.workflow._state.last_export = tmp_path / "summary_manifest.json"
 
@@ -517,8 +548,8 @@ def test_every_console_checkbox_has_an_accessible_name(session):
     app = build_app(session)
     boxes = [
         box
-        for column in app.columns.values()
-        for box in column.select(pn.widgets.Checkbox)
+        for step in app.steps.values()
+        for box in step.select(pn.widgets.Checkbox)
     ]
     assert boxes
     for box in boxes:

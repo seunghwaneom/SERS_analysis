@@ -162,101 +162,78 @@ class ConsoleShell:
         )
 
 
-WORKSPACES = {
-    "A · 피크 분석": "A",
-    "B · SPOT 요약": "B",
-    "C · 관측 전위 응답": "C",
-}
-
-_STEPS = {
-    "A": ("자료·실험 집단 선택", "후보·영역 지정", "모델 검토·확정",
-          "최종 분석 실행", "결과 검토·저장"),
-    "B": ("자료·실험 집단 선택", "SPOT 선택·평균 만들기·저장"),
-    "C": ("자료·실험 집단 선택", "원자료·후보 검토",
-          "역할·모델 확인·현재 검토본 승인", "observed-profile 분석 실행",
-          "결과 검토·저장"),
-}
+_FLOW_STEPS = (
+    ("source", "1 · 자료·코호트"),
+    ("background", "2 · 배경 제거·SPOT 평균"),
+    ("discovery", "3 · 후보·영역"),
+    ("review", "4 · 모델 피팅·결과 검토"),
+    ("potential", "5 · 전위별 정리 (+ 선택 joint 피팅)"),
+    ("save", "6 · 그림·데이터 승인·저장"),
+)
 
 
-def workspace_phase(workflow: Any, workspace: str) -> int:
-    """The 1-based step the analyst is at, derived from published state only."""
-    if workspace == "A":
-        draft, result = workflow.draft, workflow.result
-        if result is not None and result.plan is not None and result.draft is None:
-            return 5
-        if draft is not None and draft.selected_regions:
-            return 4 if len(draft.partial_decisions) == len(draft.selected_regions) else 3
-        if draft is not None and draft.candidates is not None:
-            return 2
-        return 1
-    if workspace == "B":
-        return 2 if workflow.records else 1
-    if workflow.potential_result is not None:
-        return 5
-    if workflow.potential_approved:
-        return 4
-    if workflow.potential_review is not None:
-        return 3
-    if workflow.potential_records:
-        return 2
-    return 1
+def unified_progress_flags(workflow: Any) -> tuple[bool, bool, bool, bool, bool, bool]:
+    """Project published workflow state onto the six visible steps.
 
-
-class WorkspaceNav:
-    """A/B/C selection and the stage callout.
-
-    Presentation only: the selected workspace never enters a workflow call, a
-    hash or a form snapshot, so switching preserves entered forms, results and
-    approval. It toggles visibility of columns that were built once.
+    This reads state only. It deliberately does not navigate, configure, fit,
+    approve, or otherwise change the workflow.
     """
+    source_ready = bool(
+        getattr(workflow, "records", ()) and getattr(workflow, "native_cohort_id", None)
+    )
+    background_ready = source_ready and getattr(workflow, "background", None) is not None
+    draft = getattr(workflow, "draft", None)
+    regions_ready = bool(
+        background_ready
+        and draft is not None
+        and getattr(draft, "candidates", None) is not None
+        and getattr(draft, "selected_regions", ())
+    )
+    result = getattr(workflow, "result", None)
+    resolved = bool(
+        result is not None
+        and getattr(result, "plan", None) is not None
+        and getattr(result, "draft", None) is None
+    )
+    review_ready = resolved and getattr(workflow, "a_result_review", None) is not None
+    potential_ready = resolved
+    save_ready = (
+        getattr(workflow, "a_figure_review", None) is not None
+        or getattr(workflow, "a_reviewed_export", None) is not None
+    )
+    return (
+        source_ready,
+        background_ready,
+        regions_ready,
+        review_ready,
+        potential_ready,
+        save_ready,
+    )
 
-    def __init__(self, state: SessionState, columns: dict[str, pn.Column]) -> None:
-        from sers_core.spot_combination import spot_record_id
 
+class UnifiedProgress:
+    """Passive six-step progress line backed only by published state."""
+
+    def __init__(self, state: SessionState) -> None:
         self.state = state
-        self.columns = columns
-        self._spot_record_id = spot_record_id
-        css = [theme.component_css()]
-        self.selector = pn.widgets.RadioButtonGroup(
-            label="작업 공간", options=WORKSPACES, value="A", color="default",
-            stylesheets=css,
+        self.flags = unified_progress_flags(state.workflow)
+        self.pane = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=[theme.component_css()]
         )
-        self.selector.param.watch(lambda _e: self.render(), "value")
-        self.phase = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.state.subscribe(self.render)
         self.render()
 
-    @property
-    def workspace(self) -> str:
-        return str(self.selector.value)
-
     def render(self) -> None:
-        workflow = self.state.workflow
-        workspace = self.workspace
-        for name, column in self.columns.items():
-            column.visible = name in _VISIBLE[workspace]
-        records = workflow.potential_records if workspace == "C" else workflow.records
-        spots = len({self._spot_record_id(record) for record in records})
-        phase = workspace_phase(workflow, workspace)
-        steps = _STEPS[workspace]
-        self.phase.object = (
-            f'<p class="sers-evidence">현재 단계: {phase} · {steps[phase - 1]} | '
-            f"선택 기록 {len(records)}개 · SPOT 경로 {spots}개 (독립 전극 수가 아님). "
-            "작업 공간 전환은 표시 동작이며 입력·결과·승인을 바꾸지 않습니다.</p>"
+        self.flags = unified_progress_flags(self.state.workflow)
+        items = " · ".join(
+            f'<span data-step="{key}" data-complete="{str(complete).lower()}">'
+            f"{label} {'완료' if complete else '대기'}</span>"
+            for (key, label), complete in zip(_FLOW_STEPS, self.flags, strict=True)
         )
+        self.pane.object = f'<p class="sers-evidence">진행 상태: {items}</p>'
 
-    def layout(self) -> pn.Column:
-        css = [theme.component_css()]
-        return pn.Column(self.selector, self.phase, sizing_mode="stretch_width",
-                         stylesheets=css)
-
-
-#: Which built columns each workspace shows. Intake is shared by A and B.
-_VISIBLE = {
-    "A": {"intake", "staged"},
-    "B": {"intake", "summary"},
-    "C": {"potential"},
-}
+    def layout(self) -> pn.pane.HTML:
+        return self.pane
 
 
 def build_app(state: SessionState | None = None) -> pn.Column:
@@ -287,27 +264,54 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     }
     theme.bind_disabled_descriptions(shell, *sections.values())
     css = [theme.component_css()]
-    columns = {
-        "intake": pn.Column(sections["source"].layout(), sizing_mode="stretch_width",
-                            stylesheets=css),
-        "staged": pn.Column(
+
+    def heading(label: str) -> pn.pane.HTML:
+        return pn.pane.HTML(
+            f'<h2 class="sers-heading">{label}</h2>', stylesheets=css
+        )
+
+    # The section entry points are composed once in analyst order. Every step
+    # stays in the document; no presentation control changes workflow state.
+    steps = {
+        "source": pn.Column(
+            sections["source"].layout(), sizing_mode="stretch_width", stylesheets=css,
+        ),
+        "background": pn.Column(
+            sections["summary"].layout(), sizing_mode="stretch_width", stylesheets=css,
+        ),
+        "discovery": pn.Column(
+            heading("3 · 후보·영역"),
             sections["source"].discovery_layout(),
             sections["candidates"].layout(),
-            sections["models"].layout(),
-            sections["results"].layout(),
-            sizing_mode="stretch_width", stylesheets=css,
+            sizing_mode="stretch_width",
+            stylesheets=css,
         ),
-        "summary": pn.Column(sections["summary"].layout(), sizing_mode="stretch_width",
-                             stylesheets=css),
-        "potential": pn.Column(sections["potential"].layout(),
-                               sizing_mode="stretch_width", stylesheets=css),
+        "review": pn.Column(
+            heading("4 · 모델 피팅·결과 검토"),
+            sections["models"].layout(),
+            sections["results"].review_layout(),
+            sizing_mode="stretch_width",
+            stylesheets=css,
+        ),
+        "potential": pn.Column(
+            sections["potential"].summary_layout(),
+            sizing_mode="stretch_width",
+            stylesheets=css,
+        ),
+        "save": pn.Column(
+            heading("6 · 그림·데이터 승인·저장"),
+            sections["results"].save_layout(),
+            sections["potential"].save_layout(),
+            sizing_mode="stretch_width",
+            stylesheets=css,
+        ),
     }
-    nav = WorkspaceNav(session, columns)
+    progress = UnifiedProgress(session)
 
     layout = shell.layout()
     body = pn.Column(
-        nav.layout(),
-        *columns.values(),
+        progress.layout(),
+        *steps.values(),
         styles={"padding": theme.SPACE["space-4"]},
         sizing_mode="stretch_width",
         stylesheets=css,
@@ -319,8 +323,8 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.shell = shell  # type: ignore[attr-defined]
     layout.session = session  # type: ignore[attr-defined]
     layout.sections = sections  # type: ignore[attr-defined]
-    layout.nav = nav  # type: ignore[attr-defined]
-    layout.columns = columns  # type: ignore[attr-defined]
+    layout.steps = steps  # type: ignore[attr-defined]
+    layout.progress = progress  # type: ignore[attr-defined]
     return layout
 
 

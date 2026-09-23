@@ -62,6 +62,104 @@ def _balanced_records() -> list[SpectralRecord]:
     ]
 
 
+def test_discovery_background_spot_mean_uses_only_selected_corrected_contributors(monkeypatch) -> None:
+    from sers_core.config import AnalysisConfig, acquisition_profile_sha256, built_in_acquisition_profile
+    from sers_core.discovery_background import prepare_discovery_background, summarize_discovery_background
+    from sers_core.spot_combination import spot_record_id
+    from sers_core.preprocess import ProjectBaselineProvider
+
+    x = np.linspace(2100.0, 2400.0, 301)
+    records = [
+        _record("A", 0, 10 + 0.02 * x + np.sin(x / 10), x=x),
+        _record("A", 0, 15 + 0.02 * x + np.sin(x / 10), repeat=1, x=x),
+        _record("B", 0, 20 + 0.03 * x + np.sin(x / 10), x=x),
+    ]
+    profile = built_in_acquisition_profile()
+    config = AnalysisConfig(base_dir="C:/experiment", acquisition_profile=profile,
+                            acquisition_profile_sha256=acquisition_profile_sha256(profile),
+                            profile_source_kind="built_in", profile_base_id=profile.profile_id,
+                            verbose=False)
+    calls = []
+    original = ProjectBaselineProvider.estimate
+
+    def counted(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectBaselineProvider, "estimate", counted)
+    background = prepare_discovery_background(records, config)
+    prepared_calls = len(calls)
+    chosen = spot_record_id(records[0])
+    summary = summarize_discovery_background(background, [chosen])
+    assert len(calls) == prepared_calls == len(records)
+    assert summary.provenance["selected_spot_ids"] == [chosen]
+    assert summary.provenance["contributor_record_ids"] == sorted([records[0].filepath, records[1].filepath])
+    assert summary.curves[0].replicate_counts == (2,)
+    corrected = [trace.corrected_context[trace.search_mask] for trace in background.traces
+                 if trace.spot_id == chosen]
+    np.testing.assert_allclose(summary.curves[0].mean, np.mean(corrected, axis=0))
+    assert summary.curves[0].x[0] >= background.effective_search_range_cm1[0]
+    assert summary.curves[0].x[-1] <= background.effective_search_range_cm1[1]
+
+
+def test_discovery_background_checks_acquisition_metadata_and_reports_units() -> None:
+    from sers_core.config import AnalysisConfig, acquisition_profile_sha256, built_in_acquisition_profile
+    from sers_core.discovery_background import prepare_discovery_background, summarize_discovery_background
+    from sers_core.spot_summary import summarize_spots
+
+    x = np.linspace(2100.0, 2400.0, 301)
+    values = 20 + 0.02 * x + np.sin(x / 10)
+    records = [
+        _record("A", 0, values, x=x, metadata={"intensity_units": "detector units"}),
+        _record("B", 0, values, x=x, metadata={"intensity_units": "detector units", "laser_power_mw": 20}),
+    ]
+    profile = built_in_acquisition_profile()
+    config = AnalysisConfig(base_dir="C:/experiment", acquisition_profile=profile,
+                            acquisition_profile_sha256=acquisition_profile_sha256(profile),
+                            profile_source_kind="built_in", profile_base_id=profile.profile_id,
+                            verbose=False)
+    background = prepare_discovery_background(records, config)
+    with pytest.raises(ValueError) as expected:
+        summarize_spots(records)
+    with pytest.raises(ValueError) as actual:
+        summarize_discovery_background(background)
+    assert str(actual.value) == str(expected.value)
+    comparable = [replace(records[1], metadata={**records[1].metadata, "laser_power_mw": 2.0})]
+    clean = prepare_discovery_background([records[0], *comparable], config)
+    assert summarize_discovery_background(clean).provenance["intensity_units"] == "detector units"
+    normalized = prepare_discovery_background([records[0], *comparable],
+                                               replace(config, spectrum_normalization="minmax"))
+    assert "normalized" in summarize_discovery_background(normalized).provenance["intensity_units"]
+
+
+def test_discovery_background_display_interpolation_never_extrapolates() -> None:
+    from sers_core.config import AnalysisConfig, acquisition_profile_sha256, built_in_acquisition_profile
+    from sers_core.discovery_background import prepare_discovery_background, summarize_discovery_background
+
+    x_a = np.linspace(2180.0, 2300.0, 481)
+    x_b = np.linspace(2192.0, 2286.0, 189)
+    records = [
+        _record("A", 0, 10 + 0.1 * x_a + np.sin(x_a / 10), x=x_a),
+        _record("B", 0, 20 + 0.1 * x_b + np.sin(x_b / 10), x=x_b),
+    ]
+    profile = built_in_acquisition_profile()
+    config = AnalysisConfig(base_dir="C:/experiment", acquisition_profile=profile,
+                            acquisition_profile_sha256=acquisition_profile_sha256(profile),
+                            profile_source_kind="built_in", profile_base_id=profile.profile_id,
+                            verbose=False)
+    background = prepare_discovery_background(records, config)
+    summary = summarize_discovery_background(background)
+    curve = summary.curves[0]
+    assert summary.provenance["grid_rule"] == "common_overlap_coarsest_median_spacing_linear_display_only"
+    assert curve.x[0] >= max(trace.x_context[trace.search_mask][0] for trace in background.traces)
+    assert curve.x[-1] <= min(trace.x_context[trace.search_mask][-1] for trace in background.traces)
+    np.testing.assert_allclose(curve.mean, np.mean([
+        np.interp(curve.x, trace.x_context[trace.search_mask],
+                  trace.corrected_context[trace.search_mask])
+        for trace in background.traces
+    ], axis=0))
+
+
 def test_feature_seam_and_hierarchical_equal_spot_weighting() -> None:
     from sers_core.spot_summary import summary_cohort_id, summarize_spots
 

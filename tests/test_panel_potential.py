@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+from types import SimpleNamespace
 
 import pytest
 
 from sers_core.session_workflow import SessionWorkflow
 from sers_panel.app import build_app
+from sers_core.staged_result_projection import StagedResultRow
 from sers_panel.sections.potential import (
     PotentialResponseSection,
     valid_bootstrap_models,
@@ -36,6 +39,78 @@ def write_source(tmp_path):
     source = tmp_path / "sample.asc"
     source.write_text("2200 1\n2201 2\n", encoding="utf-8")
     return source
+
+
+def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
+        session, section, monkeypatch):
+    rows = (
+        StagedResultRow("r1", "r1", "spot/a.asc", "spot", 0.1, "PV", 1,
+                        "component-1", 2240.0, 12.0, 20.0, 4.0, 1.2, (), None),
+        StagedResultRow("r1", "r1", "spot/b.asc", "spot", 0.1, "PV", 1,
+                        "component-1", 2241.0, 13.0, None, 4.1, 1.3, (), None),
+    )
+    monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: rows))
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    calls = []
+    monkeypatch.setattr(session.workflow, "initialize_joint_from_confirmed_a",
+                        lambda: calls.append("joint"))
+    section.render()
+    summary = section.summary_layout()
+    assert summary is not None
+    assert len(section.summary_table.value) == 2
+    assert list(section.summary_table.value["filepath"]) == ["spot/a.asc", "spot/b.asc"]
+    assert list(section.summary_table.value["potential_v"]) == [0.1, 0.1]
+    assert section.summary_table.value["area"].iloc[0] == 20.0
+    assert math.isnan(section.summary_table.value["area"].iloc[1])
+    assert section.joint_button.disabled is False
+    assert calls == []
+    assert session.workflow.potential_result is None
+
+
+def test_default_a_plot_families_use_resolved_values_without_joint_fit(
+        session, section, tmp_path, monkeypatch):
+    from tests.test_reporting import _staged_reporting_result
+
+    result = _staged_reporting_result(str(tmp_path / "source.asc"))
+    session.workflow._state.result = result
+    numerical_runs = []
+    monkeypatch.setattr(session.workflow, "run_approved_potential_response",
+                        lambda: numerical_runs.append("C"))
+    section.render()
+    region = result.region_results[0].region.region_id
+    section.summary_region.value = region
+    assert "data:image/png;base64," in section.summary_plot.object
+    section.summary_family.value = "area_fwhm"
+    assert "data:image/png;base64," in section.summary_plot.object
+    assert len(session.workflow.potential_summary_rows) == 2
+    assert session.workflow.potential_result is None
+    assert numerical_runs == []
+
+
+def test_joint_save_lane_requires_a_linked_c_result_and_its_own_approval(
+        session, section, monkeypatch):
+    from sers_core.session_workflow import JointRegionProposal
+
+    monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: ()))
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    session.workflow._state.a_figure_review = object()  # A receipt never authorizes C.
+    section.render()
+    lane = section.save_layout()
+    assert lane.visible is False
+    session.workflow._state.potential_result = _PublishedFigurePayload({"groups": []})
+    session.workflow.busy = True  # Do not build numerical figures from an empty result.
+    section.render()
+    assert lane.visible is False  # An independent standalone C result is not linked.
+    session.workflow._state.joint_role_proposals = (
+        JointRegionProposal("region-1", "region-1", (2200.0, 2280.0), ()),
+    )
+    section.render()
+    assert lane.visible is True
+    assert section.approve_figure_button.disabled is True
+    assert section.reviewed_export_button.disabled is True
+    session.workflow._state.potential_result = None
+    section.render()
+    assert lane.visible is False
 
 
 # -- the configuration boundary ----------------------------------------

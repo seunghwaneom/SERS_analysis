@@ -49,6 +49,137 @@ def _record(
     )
 
 
+def test_shared_background_matches_legacy_candidates_and_detection_input(monkeypatch) -> None:
+    from sers_core import candidate_discovery
+    from sers_core.config import AnalysisConfig, acquisition_profile_sha256
+    from sers_core.discovery_background import prepare_discovery_background
+
+    x = np.linspace(2175.0, 2305.0, 521)
+    records = [
+        _record(f"shared-{index}", x[::-1], (
+            7 + 0.025 * (x - x[0])
+            + _gaussian(x, 2218 + shift, 1.1, 2)
+            + _gaussian(x, 2250 + shift, 1.5, 1.4)
+        )[::-1])
+        for index, shift in enumerate((0.0, 0.25, -0.25))
+    ]
+    profile = _endpoint_profile(minimum_width_cm1=0.1)
+    config = AnalysisConfig(
+        base_dir="/synthetic", acquisition_profile=profile,
+        acquisition_profile_sha256=acquisition_profile_sha256(profile),
+        profile_source_kind="built_in", profile_base_id=profile.profile_id,
+        spectrum_normalization="none", verbose=False,
+    )
+    provider = _SyntheticProvider()
+    # This provider returns the input as corrected and records every primary call.
+    from sers_core.discovery_background import discover_peak_candidates_from_background
+    background = prepare_discovery_background(records, config, provider=provider)
+    assert provider.calls == ["endpoint"] * len(records)
+    assert background.profile_sha256 == config.acquisition_profile_sha256
+    assert background.record_digests == record_content_digests(records)
+    assert all(not trace.corrected_context.flags.writeable for trace in background.traces)
+
+    # Compare the same provider policy on both routes, including all flags and widths.
+    expected = discover_peak_candidates(list(background.working_records), profile, _SyntheticProvider())
+    inputs = []
+    original_find_peaks = candidate_discovery.find_peaks
+
+    def observed_find_peaks(values, *args, **kwargs):
+        inputs.append(np.asarray(values).copy())
+        return original_find_peaks(values, *args, **kwargs)
+
+    monkeypatch.setattr(candidate_discovery, "find_peaks", observed_find_peaks)
+    actual = discover_peak_candidates_from_background(background, profile)
+    assert provider.calls == ["endpoint"] * len(records)
+    assert len(inputs) == len(records)
+    for values, trace in zip(inputs, background.traces, strict=True):
+        np.testing.assert_array_equal(values, trace.corrected_context[trace.search_mask])
+    assert actual.candidates == expected.candidates
+    assert [(c.candidate_id, c.center_cm1, c.width_cm1,
+             c.support_record_count, c.flags) for c in actual.candidates] == [
+        (c.candidate_id, c.center_cm1, c.width_cm1, c.support_record_count, c.flags)
+        for c in expected.candidates
+    ]
+    assert len(actual.candidates) >= 2
+
+
+def test_background_challenger_path_preserves_candidate_flags() -> None:
+    from sers_core.config import AnalysisConfig, acquisition_profile_sha256
+    from sers_core.candidate_discovery import discover_peak_candidates_from_background
+    from sers_core.discovery_background import prepare_discovery_background
+
+    x = np.linspace(2200.0, 2280.0, 801)
+    record = _record("challenged", x, _gaussian(x, 2240, 0.8))
+    profile = _arpls_profile(
+        challengers=BaselineChallengeSpec(enabled=True, methods=("iarpls",),
+                                         center_drift_cm1=1.0, width_relative_drift=0.25,
+                                         count_mismatch_is_sensitive=True),
+        minimum_width_cm1=0.1,
+    )
+    config = AnalysisConfig(base_dir="/synthetic", acquisition_profile=profile,
+                            acquisition_profile_sha256=acquisition_profile_sha256(profile),
+                            profile_source_kind="built_in", profile_base_id=profile.profile_id,
+                            spectrum_normalization="none", verbose=False)
+    challenger = _gaussian(x, 2242.0, 0.8)
+    provider = _SyntheticProvider(challenger)
+    background = prepare_discovery_background([record], config, provider=provider)
+    assert provider.calls == ["arpls"]
+    expected = discover_peak_candidates(list(background.working_records), profile,
+                                        _SyntheticProvider(challenger))
+    actual = discover_peak_candidates_from_background(background, profile)
+    assert provider.calls == ["arpls", "iarpls"]
+    assert actual.candidates == expected.candidates
+    assert actual.warnings == expected.warnings
+    assert "baseline_sensitive" in actual.candidates[0].flags
+
+
+def test_background_keeps_nonconverged_and_unavailable_records() -> None:
+    from sers_core.config import AnalysisConfig, acquisition_profile_sha256
+    from sers_core.discovery_background import (
+        discover_peak_candidates_from_background, prepare_discovery_background,
+        summarize_discovery_background,
+    )
+
+    x = np.linspace(2200, 2280, 321)
+    records = [_record(name, x, _gaussian(x, 2240, 1.5)) for name in ("finite", "invalid")]
+    records[0] = replace(records[0], filepath="/synthetic/Spot A/finite.asc")
+    records[1] = replace(records[1], filepath="/synthetic/Spot B/invalid.asc",
+                         spot_folder="SPOT B", spot_letter="B")
+    profile = _endpoint_profile(minimum_width_cm1=0.1)
+    config = AnalysisConfig(base_dir="/synthetic", acquisition_profile=profile,
+                            acquisition_profile_sha256=acquisition_profile_sha256(profile),
+                            profile_source_kind="built_in", profile_base_id=profile.profile_id,
+                            verbose=False)
+
+    class PartialProvider:
+        def estimate(self, x, y, spec, *, cancel_check=None):
+            corrected = np.asarray(y, dtype=float).copy()
+            if len(self.calls) == 1:
+                corrected[4] = np.nan
+            self.calls.append(spec.method)
+            return BaselineResult(x=x, baseline=np.zeros_like(x), corrected=corrected,
+                                  diagnostics={}, converged=False, iterations=1,
+                                  termination="iteration_limit")
+
+        def __init__(self):
+            self.calls = []
+
+    background = prepare_discovery_background(records, config, provider=PartialProvider())
+    assert tuple(trace.record_id for trace in background.traces) == tuple(sorted(r.filepath for r in records))
+    assert background.traces[0].reason is None
+    assert background.traces[1].reason == "nonfinite_corrected_trace"
+    assert any("nonconverged" in warning for warning in background.warnings)
+    assert any("unavailable" in warning for warning in background.warnings)
+    summary = summarize_discovery_background(background, [background.traces[0].spot_id])
+    assert summary.provenance["contributor_record_ids"] == [records[0].filepath]
+    assert summary.provenance["warnings"]
+    with pytest.raises(ValueError, match="unavailable"):
+        summarize_discovery_background(background, [background.traces[1].spot_id])
+    result = discover_peak_candidates_from_background(background, profile)
+    assert result.record_ids == (records[0].filepath,)
+    assert result.candidates
+
+
 def test_record_content_digest_keeps_the_existing_native_projection() -> None:
     x = np.asarray([2200.0, 2201.0], dtype=float)
     y = np.asarray([10.0, 11.5], dtype=float)

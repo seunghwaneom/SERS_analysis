@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from dataclasses import replace
+from zipfile import ZipFile
 
 from sers_core.session_workflow import SessionWorkflow
 from sers_panel.sections.source import SourceSection
@@ -41,6 +43,10 @@ def load_and_apply(session, section, root):
         worker.join(timeout=20)
     session.refresh(force=True)
     section._on_cohort(None)
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=30)
+        assert not worker.is_alive()
     session.refresh(force=True)
 
 
@@ -61,6 +67,133 @@ def test_endpoint_failure_is_shown_at_b_and_clears_after_success(session, tmp_pa
 
     assert session.notice == ""
     assert section.build_error.object == ""
+
+
+def test_corrected_views_exist_before_discovery_and_gain_markers(session, tmp_path, monkeypatch):
+    write_spot(tmp_path, "SPOT A1")
+    write_spot(tmp_path, "SPOT B1")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+    session.refresh(force=True)
+
+    assert session.workflow.background is not None
+    assert session.workflow.draft.candidates is None
+    assert section.display_select.value == "baseline"
+    assert section.record_select.options
+    assert "data:image/png;base64," in section.record_preview.object
+    assert "data:image/png;base64," in section.figure.object
+    assert section._summary.provenance["display_mode"] == "baseline_corrected"
+    assert section._summary.provenance["baseline_method"] == session.workflow.background.method
+    assert len(section._summary.provenance["contributor_record_ids"]) == len(session.workflow.records)
+    assert section.download.disabled is False
+    with ZipFile(section._archive()) as archive:
+        assert {"spot_mean.png", "spot_mean.pdf", "spot_mean.svg", "spot_mean.csv",
+                "summary_ko.csv", "provenance.json"} == set(archive.namelist())
+
+    from sers_core import preview_views
+
+    seen = []
+    mean_markers = []
+    original = preview_views.background_record_preview
+    original_mean = preview_views.background_spot_mean_preview
+
+    def capture(trace, **kwargs):
+        seen.append((trace.record_id, tuple(kwargs["candidates"]), kwargs["search_range_cm1"]))
+        return original(trace, **kwargs)
+
+    def capture_mean(summary, **kwargs):
+        mean_markers.append(tuple(kwargs["candidates"]))
+        return original_mean(summary, **kwargs)
+
+    monkeypatch.setattr(preview_views, "background_record_preview", capture)
+    monkeypatch.setattr(preview_views, "background_spot_mean_preview", capture_mean)
+    session.workflow.discover()
+    session.refresh(force=True)
+    assert seen[-1][1] == session.workflow.draft.candidates.candidates
+    assert seen[-1][2] == session.workflow.background.display_window_cm1
+    assert mean_markers[-1] == session.workflow.draft.candidates.candidates
+
+    from sers_core.preprocess import ProjectBaselineProvider
+
+    def forbid_second_baseline(*args, **kwargs):
+        raise AssertionError("a display mean must reuse the prepared correction")
+
+    monkeypatch.setattr(ProjectBaselineProvider, "estimate", forbid_second_baseline)
+    section.table.selection = [0]
+    assert section._summary.provenance["selected_spot_ids"] == [section.selected_ids()[0]]
+    assert len(section._summary.provenance["contributor_record_ids"]) == 3
+
+
+def test_nonconverged_record_remains_visible_and_missing_trace_is_unavailable(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    background = session.workflow.background
+    assert background is not None
+    first = background.traces[0]
+    session.workflow._state.background = replace(
+        background, traces=(replace(first, converged=False, termination="iteration_limit"),
+                            *background.traces[1:]),
+        warnings=(*background.warnings, "baseline:arpls:record:nonconverged:iteration_limit"),
+    )
+    session.refresh(force=True)
+    assert section.record_select.options
+    assert "data:image/png;base64," in section.record_preview.object
+    assert section._summary is not None
+    assert first.record_id in section._summary.provenance["contributor_record_ids"]
+    assert 'role="alert"' in section.evidence.object
+    assert section.record_status.object
+
+    session.workflow._state.background = replace(
+        background, traces=(replace(first, corrected_context=np.array([]), reason="unavailable"),
+                            *background.traces[1:]),
+    )
+    session.refresh(force=True)
+    assert len(section.record_select.options) == len(background.traces)
+    assert section._summary is None
+    assert 'role="alert"' in section.record_status.object
+    assert 'role="alert"' in section.build_error.object
+
+
+def test_incomplete_selected_spot_coverage_is_a_guarded_build_error(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1", voltages=(0.0, 1.0))
+    write_spot(tmp_path, "SPOT B1", voltages=(0.0,))
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    section.render()
+    assert section.build_error.object
+    assert 'role="alert"' in section.build_error.object
+    section.table.selection = [0]
+    assert section._summary is not None
+    section.table.selection = [0, 1]
+    assert section.build_error.object
+
+
+def test_busy_summary_refresh_does_not_render_record_preview(session, tmp_path, monkeypatch):
+    write_spot(tmp_path, "SPOT A1")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+    from sers_core import preview_views
+
+    calls = []
+    monkeypatch.setattr(preview_views, "background_record_preview",
+                        lambda *args, **kwargs: calls.append(1) or b"image")
+    session.workflow.busy = True
+    try:
+        section.render()
+        assert calls == []
+        assert section.record_preview.object
+    finally:
+        session.workflow.busy = False
+    section.render()
+    assert calls == []  # Same published trace and overlays reuse the existing image.
+    section.record_select.value = None
+    section.record_select.value = 0
+    assert calls == [1]
 
 
 def test_spot_table_uses_local_pagination(session):

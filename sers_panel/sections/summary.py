@@ -1,17 +1,10 @@
-"""Workspace B: the descriptive SPOT mean and its review archive.
-
-This is a description of the selected cohort, not a fit and not a fitting
-input. Same-potential repeats inside a SPOT are averaged first, every SPOT gets
-equal weight, and the shaded band is the between-SPOT sample SD (ddof=1),
-never an SEM or a confidence interval. Unchecking a SPOT excludes it from this
-descriptive mean only; it does not hide a figure and it does not touch the
-quantitative analysis in workspace A.
-"""
+"""Background-first per-record and descriptive selected-SPOT views."""
 
 from __future__ import annotations
 
 import base64
 from html import escape
+from pathlib import Path
 from io import BytesIO
 from typing import Any
 
@@ -25,8 +18,8 @@ from .. import theme
 from ..state import SelectionTracker, SessionState
 
 DISPLAY_MODES = {
-    "원 강도 (native counts)": "raw",
-    "개별 배경 제거 후 평균": "baseline",
+    "배경 제거 후 평균 (후보 탐색과 동일)": "baseline",
+    "원 강도 (표시 전용)": "raw",
     "끝점 강도 비례 맞춤 (표시 전용)": "endpoint",
 }
 SPOT_COLUMNS = ["spot_id", "SPOT", "원 스펙트럼 수", "전위 수"]
@@ -43,7 +36,15 @@ class SummarySection:
         self._summary: Any = None
         self._built_inputs: tuple[Any, ...] | None = None
         self._build_error_inputs: tuple[Any, ...] | None = None
+        self._restoring_selection = False
+        self._record_preview_key: tuple[Any, ...] | None = None
         css = [theme.component_css()]
+        self.record_select = pn.widgets.Select(
+            label="보정 기록", options={}, sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.record_select.param.watch(lambda _event: self._render_record(), "value")
+        self.record_preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.record_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         self.table = pn.widgets.Tabulator(
             pd.DataFrame(columns=SPOT_COLUMNS),
@@ -54,7 +55,7 @@ class SummarySection:
         self.table.param.watch(self._on_selection, "selection")
 
         self.display_select = pn.widgets.Select(
-            label="평균 그림 처리 (표시 전용)", options=DISPLAY_MODES, value="raw",
+            label="SPOT 평균 표시 방식", options=DISPLAY_MODES, value="baseline",
             stylesheets=css)
         self.low_target = pn.widgets.FloatInput(
             label="낮은 파수 끝점 목표 강도 (counts)", value=300.0, stylesheets=css)
@@ -72,7 +73,8 @@ class SummarySection:
         self.figure = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.stale_notice = pn.pane.HTML("", sizing_mode="stretch_width", stylesheets=css)
-        for widget in (self.display_select, self.low_target, self.high_target, self.edge_width):
+        self.display_select.param.watch(lambda _event: self.render(), "value")
+        for widget in (self.low_target, self.high_target, self.edge_width):
             widget.param.watch(lambda _event: self._sync_button(), "value")
         self.download = pn.widgets.FileDownload(
             callback=self._archive, filename="spot-mean-review.zip",
@@ -84,8 +86,12 @@ class SummarySection:
     # -- selection identity --------------------------------------------
 
     def _on_selection(self, _event: Any) -> None:
+        if self._restoring_selection:
+            return
         self.tracker.remember(self._rows, list(self.table.selection or ()))
         self._sync_button()
+        if self.display_select.value == "baseline" and self.blocked_reason() is None:
+            self._try_build()
 
     def selected_ids(self) -> tuple[str, ...]:
         return self.tracker.selected_ids(self._rows)
@@ -96,7 +102,7 @@ class SummarySection:
         mode = self.display_select.value
         inputs: tuple[Any, ...] = (self._records_key, self.selected_ids(), mode)
         if mode == "baseline":
-            inputs += (id(workflow.draft),)
+            inputs += (id(workflow.background),)
         elif mode == "endpoint":
             inputs += (float(self.low_target.value), float(self.high_target.value),
                        float(self.edge_width.value))
@@ -115,9 +121,8 @@ class SummarySection:
             return "먼저 자료를 불러오고 코호트를 적용하세요."
         if not self.selected_ids():
             return "평균할 SPOT을 하나 이상 체크하세요."
-        if self.display_select.value == "baseline" and workflow.draft is None:
-            return ("배경 제거 평균에는 확정된 배경 보정 방식이 필요합니다. "
-                    "A에서 후보 탐색을 먼저 실행하거나 원 강도 표시를 쓰세요.")
+        if self.display_select.value == "baseline" and workflow.background is None:
+            return "코호트 적용 뒤 배경 제거 결과가 준비되어야 합니다."
         return None
 
     def _on_build(self, _event: Any) -> None:
@@ -135,27 +140,36 @@ class SummarySection:
             self._build_error_inputs = None
             self.build_error.object = ""
 
-    def _build(self) -> None:
-        from sers_core.spot_summary import summarize_spots
+    def _try_build(self) -> None:
+        try:
+            self._build()
+        except (ValueError, RuntimeError) as error:
+            self._summary = None
+            self._built_inputs = None
+            self._build_error_inputs = self.current_inputs()
+            self.build_error.object = f'<div class="sers-error" role="alert">{escape(str(error))}</div>'
+            self._render_summary()
+        else:
+            self._build_error_inputs = None
+            self.build_error.object = ""
 
+    def _build(self) -> None:
         workflow = self.state.workflow
         inputs = self.current_inputs()
         mode = self.display_select.value
-        baseline = None
-        targets = None
         if mode == "baseline":
-            if workflow.draft is None:
-                raise ValueError(
-                    "배경 제거 평균에는 확정된 배경 보정 방식이 필요합니다. "
-                    "A에서 후보 탐색을 먼저 실행하거나 원 강도 표시를 쓰세요."
-                )
-            baseline = workflow.draft.acquisition_profile.discovery.baseline
-        elif mode == "endpoint":
-            targets = (float(self.low_target.value), float(self.high_target.value))
-        self._summary = summarize_spots(
-            tuple(workflow.records), self.selected_ids(), baseline=baseline,
-            endpoint_targets=targets, endpoint_window_cm1=float(self.edge_width.value),
-        )
+            from sers_core.discovery_background import summarize_discovery_background
+
+            self._summary = summarize_discovery_background(workflow.background, self.selected_ids())
+        else:
+            from sers_core.spot_summary import summarize_spots
+
+            targets = ((float(self.low_target.value), float(self.high_target.value))
+                       if mode == "endpoint" else None)
+            self._summary = summarize_spots(
+                tuple(workflow.records), self.selected_ids(), endpoint_targets=targets,
+                endpoint_window_cm1=float(self.edge_width.value),
+            )
         self._built_inputs = inputs
         self._render_summary()
 
@@ -178,18 +192,81 @@ class SummarySection:
         key = tuple(id(record) for record in workflow.records)
         rows = self._spot_rows()
         if rows != self._rows:
-            self._rows = rows
-            self.table.value = pd.DataFrame(rows) if rows else pd.DataFrame(columns=SPOT_COLUMNS)
-            # New rows default to every SPOT; a rebuild keeps the remembered ids.
-            indices = self.tracker.indices_for(rows) if key == self._records_key else list(range(len(rows)))
-            self.table.selection = indices
-            self.tracker.remember(rows, indices)
+            self._restoring_selection = True
+            try:
+                self._rows = rows
+                self.table.value = pd.DataFrame(rows) if rows else pd.DataFrame(columns=SPOT_COLUMNS)
+                # New rows default to every SPOT; a rebuild keeps the remembered ids.
+                indices = self.tracker.indices_for(rows) if key == self._records_key else list(range(len(rows)))
+                self.table.selection = indices
+                self.tracker.remember(rows, indices)
+            finally:
+                self._restoring_selection = False
         if key != self._records_key:
             # The selected records changed underneath the figure; it is stale.
             self._records_key = key
             self._summary = None
             self._render_summary()
+        background = workflow.background
+        options = {
+            f"{index + 1} · {Path(trace.filepath).name} · {trace.spot_id}": index
+            for index, trace in enumerate(background.traces if background is not None else ())
+        }
+        if options != self.record_select.options:
+            self.record_select.options = options
+            if self.record_select.value not in options.values():
+                self.record_select.value = next(iter(options.values()), None)
+        self._render_record()
+        if self.display_select.value == "baseline" and self.blocked_reason() is None:
+            if self._summary is None or self.is_stale():
+                self._try_build()
+            else:
+                self._render_summary()  # Candidate markers can arrive after discovery.
         self._sync_button()
+
+    def _render_record(self) -> None:
+        workflow = self.state.workflow
+        background = workflow.background
+        index = self.record_select.value
+        if background is None or index is None or not 0 <= index < len(background.traces):
+            self._record_preview_key = None
+            self.record_preview.object = ""
+            self.record_status.object = ""
+            return
+        if workflow.busy:
+            self.record_status.object = '<p class="sers-muted-note">작업 중 · 이전 미리보기를 유지합니다.</p>'
+            return
+        trace = background.traces[index]
+        method = escape(background.method)
+        name = escape(Path(trace.filepath).name)
+        if trace.reason is not None:
+            self._record_preview_key = None
+            self.record_preview.object = '<p class="sers-muted-note">보정 기록을 표시할 수 없습니다.</p>'
+            self.record_status.object = (
+                f'<div class="sers-error" role="alert">{name} · {method} · '
+                f'사용 불가: {escape(trace.reason)}</div>'
+            )
+            return
+        from sers_core.preview_views import background_record_preview
+
+        draft = workflow.draft
+        candidates = draft.candidates.candidates if draft and draft.candidates else ()
+        regions = tuple(region.bounds_cm1 for region in draft.selected_regions) if draft else ()
+        preview_key = (id(trace), background.display_window_cm1, tuple(candidates), regions)
+        warning = (f' · 수렴하지 않음 ({escape(trace.termination)}) · 평균에 포함'
+                   if trace.converged is False else '')
+        self.record_status.object = f'<p class="sers-evidence">{name} · {method}{warning}</p>'
+        if preview_key == self._record_preview_key:
+            return
+        png = background_record_preview(
+            trace, search_range_cm1=background.display_window_cm1,
+            candidates=candidates, selected_regions=regions,
+        )
+        self.record_preview.object = (
+            f'<img src="data:image/png;base64,{base64.b64encode(png).decode("ascii")}" '
+            'alt="배경 제거된 개별 기록과 후보" style="width:100%;height:auto;">'
+        )
+        self._record_preview_key = preview_key
 
     def _sync_button(self) -> None:
         if (self._build_error_inputs is not None
@@ -218,10 +295,18 @@ class SummarySection:
             self.evidence.object = ""
             self.download.disabled = True
             return
-        from sers_core.spot_summary_ui import summary_preview_png
-
         status = ux.summary_status(summary.provenance)
-        encoded = base64.b64encode(summary_preview_png(summary)).decode("ascii")
+        if summary.provenance.get("display_mode") == "baseline_corrected":
+            from sers_core.preview_views import background_spot_mean_preview
+
+            draft = self.state.workflow.draft
+            candidates = draft.candidates.candidates if draft and draft.candidates else ()
+            png = background_spot_mean_preview(summary, candidates=candidates)
+        else:
+            from sers_core.spot_summary_ui import summary_preview_png
+
+            png = summary_preview_png(summary)
+        encoded = base64.b64encode(png).decode("ascii")
         self.figure.object = (
             f'<img src="data:image/png;base64,{encoded}" '
             'alt="선택 SPOT 평균과 SPOT 간 SD" style="width:100%;height:auto;">'
@@ -230,8 +315,11 @@ class SummarySection:
         parts = [
             f'<p class="sers-evidence">포함 SPOT {status["included_spots"]} · '
             f'제외 SPOT {status["excluded_spots"]} · 포함 기록 '
-            f'{status["included_records"]}/{status["cohort_records"]} · '
-            f'표시 {escape(status["display_mode"])} · 강도 단위 {escape(status["units"])}'
+            f'{status["included_records"] or len(summary.provenance.get("contributor_record_ids", ()))}/'
+            f'{status["cohort_records"] or len(self.state.workflow.records)} · '
+            f'표시 {escape(status["display_mode"])} · '
+            f'보정 방식 {escape(str(summary.provenance.get("baseline_method", "해당 없음")))} · '
+            f'강도 단위 {escape(status["units"])}'
             + (f" · 관측 범위 {coverage[0]:g}–{coverage[1]:g} cm⁻¹" if coverage else "")
             + "</p>"
         ]
@@ -244,13 +332,16 @@ class SummarySection:
             '<p class="sers-muted-note">미확인 측정 메타데이터: '
             f'{escape(", ".join(status["unverified"]) or "없음")}</p>'
         )
+        if summary.provenance.get("warnings"):
+            parts.append('<div class="sers-error" role="alert">수렴하지 않은 기록이 '
+                         '보정 평균에 포함되었습니다.</div>')
         self.evidence.object = "".join(parts)
         self._sync_button()
 
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h2 class="sers-heading">B · SPOT 종합 평균 (기술 통계)</h2>',
+            pn.pane.HTML('<h2 class="sers-heading">2 · 배경 제거·SPOT 평균</h2>',
                          stylesheets=css),
             pn.pane.HTML(
                 '<p class="sers-muted-note">같은 전위에서 SPOT 내부 반복을 먼저 평균하고 '
@@ -258,6 +349,9 @@ class SummarySection:
                 'CI가 아닙니다. 이 화면의 원자료/처리 표시는 <b>피팅 입력이 아니며</b>, '
                 '체크 해제는 이 기술 통계 평균에서 제외하는 동작입니다. 그림만 숨기는 '
                 '동작이나 정량 피팅 입력의 제외와는 다릅니다.</p>', stylesheets=css),
+            self.record_select,
+            self.record_preview,
+            self.record_status,
             self.table,
             self.display_select,
             pn.Accordion(("끝점 표시 정규화 (표시 전용)", pn.Column(

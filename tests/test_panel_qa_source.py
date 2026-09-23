@@ -66,6 +66,17 @@ def test_source_warnings_separate_processing_receipts_from_real_alerts(session):
     assert 'role="alert"' not in section.warnings.object
 
 
+def test_intake_has_no_cpa_batch_and_discovery_has_no_raw_preview(session):
+    section = SourceSection(session)
+    assert not hasattr(section, "batch_form")
+    assert not hasattr(section, "batch_status")
+    assert not hasattr(section, "record_select")
+    assert "CPA P0" not in str(section.layout())
+    assert "A·B 공통" not in str(section.layout())
+    assert "원본 기록" not in str(section.discovery_layout())
+    assert section.discover_button in section.discovery_layout().objects
+
+
 def test_source_tables_use_local_pagination(session):
     section = SourceSection(session)
 

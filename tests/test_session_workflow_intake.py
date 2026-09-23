@@ -127,6 +127,48 @@ def test_native_intake_retains_sibling_cohorts_without_discovery(tmp_path, monke
     assert workflow.native_admission is admission
 
 
+def test_background_publishes_before_discovery_and_reuses_only_exact_binding(tmp_path, monkeypatch):
+    source = _mixed_source(tmp_path)
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 1800.0, 2300.0, "endpoint")
+    workflow.load_native_records()
+    workflow.select_native_cohort(workflow.native_cohorts[0])
+    assert workflow.background is None
+    assert workflow.draft.candidates is None
+
+    from sers_core.discovery_background import prepare_discovery_background as prepare
+
+    calls = []
+
+    def counted(records, config, **kwargs):
+        calls.append(tuple(record.filepath for record in records))
+        return prepare(records, config, **kwargs)
+
+    monkeypatch.setattr("sers_core.session_workflow.prepare_discovery_background", counted)
+    workflow.prepare_background_view()
+    background = workflow.background
+    assert background is not None
+    assert len(calls) == 1
+    assert workflow.draft.candidates is None
+    workflow.discover()
+    assert workflow.background is background
+    assert len(calls) == 1
+    assert workflow.draft.candidates is not None
+
+    workflow._state.background = replace(background, record_digests=())
+    workflow.discover()
+    assert len(calls) == 2
+    assert workflow.background.record_digests
+    workflow._state.background = replace(workflow.background, profile_sha256="a" * 64)
+    workflow.discover()
+    assert len(calls) == 3
+    assert workflow.background.profile_sha256 == workflow.config.acquisition_profile_sha256
+    workflow.select_native_cohort(workflow.native_cohort_id)
+    assert workflow.background is None
+    workflow.configure(str(source), 1800.0, 2300.0, "endpoint")
+    assert workflow.background is None
+
+
 def test_pipeline_receives_complete_intake_not_only_selected_cohort(tmp_path, monkeypatch):
     workflow = SessionWorkflow()
     workflow.configure(str(_mixed_source(tmp_path)), 1800.0, 2300.0)
@@ -161,6 +203,22 @@ def test_partial_native_admission_remains_blocked_at_selection(tmp_path):
     with pytest.raises(InputAdmissionError):
         workflow.select_native_cohort(workflow.native_cohorts[0])
     assert workflow.records == []
+
+
+def test_background_worker_does_not_publish_before_poll(tmp_path):
+    workflow = SessionWorkflow()
+    workflow.configure(str(_mixed_source(tmp_path)), 1800.0, 2300.0, "endpoint")
+    workflow.load_native_records()
+    workflow.select_native_cohort(workflow.native_cohorts[0])
+    workflow.start(workflow.prepare_background_view, "Background")
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+    assert workflow.background is None
+    workflow.poll()
+    assert workflow.background is not None
+    assert workflow.draft.candidates is None
 
 
 def test_potential_intake_requires_explicit_experiment_without_review(tmp_path, monkeypatch):

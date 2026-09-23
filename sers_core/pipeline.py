@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 import logging
 from time import perf_counter
@@ -8,7 +9,8 @@ from typing import TYPE_CHECKING, Callable, Mapping, TypedDict
 import numpy as np
 
 from .analysis import build_group_maps, build_summaries, compute_correlated_slope_inference
-from .candidate_discovery import discover_peak_candidates, record_content_digests
+from .candidate_discovery import discover_peak_candidates_from_background, record_content_digests
+from .discovery_background import DiscoveryBackground, _result_for_trace, prepare_discovery_background
 from .config import (
     AnalysisConfig,
     _reset_outdated_assessment_policy,
@@ -1941,6 +1943,7 @@ def run_analysis_on_records(
     cancel_check: CancelCheck | None = None,
     input_admission: AdmissionResult | None = None,
     fit_policy: str = STAGED_FIT_POLICY,
+    discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     """Run staged analysis and optionally retain the complete intake ledger.
 
@@ -1991,6 +1994,7 @@ def run_analysis_on_records(
         cancel_check=cancel_check,
         stage_timings=stage_timings,
         fit_policy=fit_policy,
+        discovery_background=discovery_background if combination is None else None,
     )
     stage_timings["total"] = perf_counter() - started
     if combination is not None:
@@ -2011,6 +2015,7 @@ def _run_analysis_on_records(
     cancel_check: CancelCheck | None = None,
     stage_timings: dict[str, float],
     fit_policy: str = STAGED_FIT_POLICY,
+    discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     _validate_input_records(records)
     if plan is not None:
@@ -2102,12 +2107,16 @@ def _run_analysis_on_records(
     if isinstance(active, AnalysisPlanDraft) and active.lifecycle == "needs_discovery":
         discovery_config = config
         started = perf_counter()
-        working = _prepare_staged_working_records(
-            records,
-            discovery_config,
-            active.acquisition_profile,
-            cancel_check=cancel_check,
-        )
+        background = discovery_background
+        if background is None:
+            background = prepare_discovery_background(records, discovery_config, cancel_check=cancel_check)
+        elif (background.profile_sha256 != config.acquisition_profile_sha256
+              or background.record_digests != record_content_digests(records)
+              or background.config != config):
+            raise ValueError("Discovery background source or profile is stale.")
+        working = [replace(record, wavenumbers=record.wavenumbers.copy(),
+                           intensities=record.intensities.copy(), metadata=deepcopy(record.metadata))
+                   for record in background.working_records]
         stage_timings["preprocessing"] = perf_counter() - started
         _emit_staged_progress(
             progress_callback,
@@ -2117,19 +2126,17 @@ def _run_analysis_on_records(
             cancel_check,
         )
         started = perf_counter()
-        provider = ProjectBaselineProvider(
-            maximum_spacing_ratio=active.acquisition_profile.discovery.maximum_spacing_ratio
-        )
         captured_provider = _CapturedDiscoveryBaselineProvider(
-            provider,
-            working,
-            active.acquisition_profile,
+            ProjectBaselineProvider(
+                maximum_spacing_ratio=active.acquisition_profile.discovery.maximum_spacing_ratio,
+            ), working, active.acquisition_profile,
         )
-        candidates = discover_peak_candidates(
-            working,
-            active.acquisition_profile,
-            captured_provider,
-            cancel_check=cancel_check,
+        captured_provider.primary_results.update({
+            trace.record_id: _result_for_trace(trace)
+            for trace in background.usable_traces
+        })
+        candidates = discover_peak_candidates_from_background(
+            background, active.acquisition_profile, cancel_check=cancel_check,
         )
         stage_timings["candidate_discovery"] = perf_counter() - started
         candidate_ids = set(candidates.record_ids)

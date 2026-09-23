@@ -1,8 +1,7 @@
-"""Workspace C: observed potential response (CC / CN / 2176), guided.
+"""Potential summary from confirmed A fits, with an optional reviewed C joint fit.
 
-Separate from the staged NIR analysis and run on raw native counts. The
-observed profile is not calibrated and the 2176 identity is not settled by
-candidate review, so nothing here may be presented as a calibrated conclusion.
+The optional C engine runs on the same admitted raw native counts. Its observed
+profile is uncalibrated; neither A model families nor chemistry assign C roles.
 
 The order is the researcher's: source and window first, raw records loaded
 and one experiment chosen explicitly, then the raw review (hash and
@@ -37,6 +36,7 @@ import json
 import math
 import os
 from collections.abc import Mapping
+from dataclasses import asdict
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -613,6 +613,33 @@ class PotentialResponseSection:
         self._figure_scope_render_key: tuple[Any, ...] | None = None
         self._figure_payload_cache_key: int | None = None
         self._figure_payload_cache: Mapping[str, Any] | None = None
+        self._joint_proposals_key: Any = None
+        self.joint_roles: dict[str, RoleRow] = {}
+        self._save_lane: pn.Column | None = None
+        self._joint_lane: pn.Column | None = None
+        self.summary_table = pn.widgets.Tabulator(
+            _frame((), ["region_id", "component_id", "filepath", "spot", "potential_v",
+                        "center_cm1", "height", "area", "fwhm_cm1", "reduced_chi2",
+                        "warnings", "standard_errors"]),
+            show_index=False, page_size=12, disabled=True,
+            sizing_mode="stretch_width", stylesheets=css)
+        self.summary_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.summary_region = pn.widgets.Select(
+            label="A 영역", options={"선택 · 영역": None}, value=None, stylesheets=css)
+        self.summary_family = pn.widgets.Select(
+            label="A 전위별 그림", options={
+                "중심·높이": "potential_position_intensity",
+                "면적·FWHM": "area_fwhm",
+            }, value="potential_position_intensity", stylesheets=css)
+        self.summary_plot = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self._summary_plot_key: tuple[Any, ...] | None = None
+        for widget in (self.summary_region, self.summary_family):
+            widget.param.watch(lambda _event: self.render_summary_plot(), "value")
+        self.joint_button = pn.widgets.Button(
+            label="선택 · 확인된 A 영역으로 joint 피팅 시작", color="primary",
+            disabled=True, stylesheets=css)
+        self.joint_button.on_click(self._on_joint)
+        self.joint_groups = pn.Column(sizing_mode="stretch_width", stylesheets=css)
 
         # -- intake -----------------------------------------------------
         metadata_widgets = {
@@ -967,8 +994,27 @@ class PotentialResponseSection:
         for key in ("cc_window_low", "cc_window_high", "u0", "reference_record_id"):
             controls[key].value = values[key]
         state = ux.role_form_values(settings, candidate_ids=self._candidate_bounds)
-        for role, row in self.roles.items():
-            row.hydrate(state["values"][role])
+        if self.state.workflow.joint_role_proposals:
+            by_role = {band.role: band for band in settings.bands}
+            for role, row in self.joint_roles.items():
+                band = by_role.get(role)
+                if band is None:
+                    row.use.value = False
+                    continue
+                row.hydrate({
+                    "use": True,
+                    "candidate": band.candidate_id if band.origin == "automatic" else None,
+                    "use_candidate_bounds": False,
+                    "low": band.bounds_cm1[0], "high": band.bounds_cm1[1],
+                    "confirmed_by": band.confirmed_by,
+                    "origin": band.origin,
+                    "manual_candidate": band.candidate_id if band.origin == "manual" else "",
+                    "rationale": band.rationale,
+                    "center_mode": band.center_mode, "width_mode": band.width_mode,
+                })
+        else:
+            for role, row in self.roles.items():
+                row.hydrate(state["values"][role])
         self._role_order = tuple(state["order"])
         self.extra_bands.value = (
             json.dumps(list(state["extras"]), ensure_ascii=False, indent=2, allow_nan=False)
@@ -1024,6 +1070,9 @@ class PotentialResponseSection:
         return review.get("input_sha256") if review else None
 
     def _role_rows(self) -> tuple[dict[str, Any], ...]:
+        if self.state.workflow.joint_role_proposals:
+            return tuple(row.payload(self._candidate_bounds)
+                         for row in self.joint_roles.values() if row.use.value)
         guided = {
             role: row.payload(self._candidate_bounds)
             for role, row in self.roles.items() if row.use.value
@@ -1067,6 +1116,15 @@ class PotentialResponseSection:
             self._hydrate()
 
         self.state.execute(action, "설정 JSON 적용", background=False)
+
+    def _on_joint(self, _event: Any) -> None:
+        workflow = self.state.workflow
+        if workflow.busy or not self._resolved_a():
+            self.state.notice = "먼저 A 모델을 확정하고 최종 결과를 실행하세요."
+            self.state.refresh(force=True)
+            return
+        self.state.execute(workflow.initialize_joint_from_confirmed_a,
+                           "A 확정 영역으로 C 원자료 검토")
 
     def _on_run(self, _event: Any) -> None:
         reason = self.run_blocked_reason()
@@ -1489,8 +1547,10 @@ class PotentialResponseSection:
     # -- rendering -----------------------------------------------------
 
     def render(self) -> None:
+        self._render_summary()
         self._render_intake()
         self._render_review()
+        self._render_joint_roles()
         self._render_roles()
         self._render_approval()
         self._render_result()
@@ -1498,6 +1558,113 @@ class PotentialResponseSection:
         self._render_figure_controls()
         self._sync_validation()
         self._sync_buttons()
+        if self._save_lane is not None:
+            self._save_lane.visible = (
+                self.state.workflow.potential_result is not None
+                and bool(self.state.workflow.joint_role_proposals)
+            )
+        if self._joint_lane is not None:
+            self._joint_lane.visible = bool(self.state.workflow.joint_role_proposals)
+
+    def _resolved_a(self) -> bool:
+        result = self.state.workflow.result
+        return result is not None and result.plan is not None and result.draft is None
+
+    def _render_summary(self) -> None:
+        workflow = self.state.workflow
+        rows = workflow.potential_summary_rows if self._resolved_a() else ()
+        columns = list(self.summary_table.value.columns)
+        self.summary_table.value = _frame(
+            ({**asdict(row), "warnings": ", ".join(row.warnings),
+              "standard_errors": row.standard_errors} for row in rows), columns)
+        self.summary_note.object = (
+            f'<p class="sers-evidence">적용 전위 기록 {len(rows)}개 · '
+            '중복 전위 기록은 별개로 유지하며 OCV는 궤적에서 제외합니다. '
+            'A 피팅 결과를 다시 계산하지 않습니다.</p>'
+            if self._resolved_a() else
+            '<p class="sers-muted-note">A 최종 결과가 확정되면 전위별 표가 나타납니다.</p>'
+        )
+        regions = {"선택 · 영역": None}
+        regions.update({row.region_id: row.region_id for row in rows})
+        if regions != self.summary_region.options:
+            self.summary_region.options = regions
+            if self.summary_region.value not in regions.values():
+                self.summary_region.value = None
+        self.joint_button.disabled = workflow.busy or not self._resolved_a() or bool(
+            workflow.joint_role_proposals)
+        if not workflow.busy:
+            self.render_summary_plot()
+
+    def render_summary_plot(self) -> None:
+        """Plot confirmed A rows without invoking either fitter."""
+        workflow = self.state.workflow
+        region_id = self.summary_region.value
+        family = self.summary_family.value
+        result = workflow.result
+        key = (id(result), region_id, family)
+        if key == self._summary_plot_key or workflow.busy:
+            return
+        self._summary_plot_key = key
+        self.summary_plot.object = ""
+        if not self._resolved_a() or region_id is None:
+            return
+        from sers_core.plotting import MATPLOTLIB_LOCK
+        from sers_core.reviewed_a_publication import (
+            AFigureSelection, _render_figure, _resolved_rows,
+        )
+
+        rows = [row for row in workflow.potential_summary_rows if row.region_id == region_id]
+        if not rows:
+            return
+        selection = AFigureSelection(
+            family, region_id, f"{rows[0].model_family}/{rows[0].component_count}",
+            tuple(dict.fromkeys(row.filepath for row in rows)),
+            tuple(range(rows[0].component_count)),
+        )
+        with MATPLOTLIB_LOCK:
+            figure = _render_figure(
+                selection, _resolved_rows(result, selection), FixedPageSpec(180, 180),
+            )
+            buffer = io.BytesIO()
+            figure.savefig(buffer, format="png", dpi=120)
+            figure.clear()
+        self.summary_plot.object = (
+            '<img alt="A 확정 결과 전위별 그림" style="width:100%;height:auto;" '
+            f'src="data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode("ascii")}">'
+        )
+
+    def _render_joint_roles(self) -> None:
+        proposals = self.state.workflow.joint_role_proposals
+        if proposals == self._joint_proposals_key:
+            return
+        self._joint_proposals_key = proposals
+        self.joint_roles = {}
+        css = [theme.component_css()]
+        groups = []
+        labels = ux.candidate_choice_labels(self._candidate_rows)
+        for group in proposals:
+            controls = []
+            for proposal in group.rows:
+                row = RoleRow(proposal.role, group.region_label, css)
+                row.set_candidates(labels)
+                row.hydrate({
+                    "use": True,
+                    "candidate": proposal.candidate_id if proposal.origin == "automatic" else None,
+                    "use_candidate_bounds": False,
+                    "low": proposal.bounds_cm1[0], "high": proposal.bounds_cm1[1],
+                    "confirmed_by": proposal.confirmed_by,
+                    "origin": proposal.origin,
+                    "manual_candidate": proposal.candidate_id if proposal.origin == "manual" else "",
+                    "rationale": proposal.rationale,
+                    "center_mode": proposal.center_mode, "width_mode": proposal.width_mode,
+                })
+                self.joint_roles[proposal.role] = row
+                controls.extend((row.basic_layout(css), row.advanced_layout(css)))
+            groups.append(pn.Column(
+                pn.pane.HTML(f'<h4>{escape(group.region_label)} · '
+                             f'{len(group.rows)}개 성분</h4>', stylesheets=css),
+                *controls, stylesheets=css, sizing_mode="stretch_width"))
+        self.joint_groups.objects = groups
 
     def _sync_figure_button(self) -> None:
         reason = self.prepare_figure_blocked_reason()
@@ -1953,7 +2120,90 @@ class PotentialResponseSection:
 
     # -- layout --------------------------------------------------------
 
+    def summary_layout(self) -> pn.Column:
+        """Step 5: no-fit A projection and opt-in raw C review/fit."""
+        css = [theme.component_css()]
+        controls = self.settings_controls
+        self._joint_lane = pn.Column(
+            pn.pane.HTML('<p class="sers-muted-note">선택 joint 피팅은 확인된 A의 원자료와 '
+                         '코호트를 C 원자료 검토에 사용합니다. 성분 역할과 모형은 분석자가 '
+                         '별도로 확인합니다. 보정된 화학종 판정이 아닙니다.</p>', stylesheets=css),
+            self.intake_evidence,
+            self.record_select, self.preview,
+            self.review_evidence, self.source_table, self.review_warnings,
+            self.review_table,
+            self.joint_groups,
+            self.window_evidence,
+            pn.Row(controls["models"], controls["background"], controls["noise_model"],
+                   stylesheets=css),
+            pn.Accordion(("C · 상세 설정", pn.Column(
+                pn.Row(controls["cc_window_low"], controls["cc_window_high"],
+                       controls["knot_spacing_cm1"], controls["baseline_penalty"],
+                       stylesheets=css),
+                pn.Row(controls["starts"], controls["max_nfev"], controls["seed"],
+                       controls["noise_max_iterations"], controls["noise_tolerance"],
+                       controls["minimum_points"], stylesheets=css),
+                pn.Row(controls["eta"], controls["fit_eta"], controls["asymmetry"],
+                       controls["fit_asymmetry"], controls["u0"],
+                       controls["reference_record_id"], stylesheets=css),
+                stylesheets=css)), sizing_mode="stretch_width", stylesheets=css),
+            pn.Row(self.apply_button, self.hydrate_button, stylesheets=css),
+            self.apply_reason, self.applied_note, self.applied_table,
+            pn.Row(self.form_download, self.settings_download, self.template_download,
+                   stylesheets=css),
+            self.approve_button, self.approval_evidence,
+            self.run_button, self.run_reason,
+            self.result_summary, self.model_table, self.result_warnings,
+            self.result_figures, self.result_details,
+            pn.Row(self.prepare_result_review_button,
+                   self.approve_result_review_button, stylesheets=css),
+            self.result_review_reason, self.result_review_evidence,
+            pn.Accordion(("선택 · C bootstrap 검증", pn.Column(
+                pn.Row(self.replicates, self.block_size, self.seed, stylesheets=css),
+                pn.Row(self.model, self.shared, stylesheets=css),
+                self.model_hint, self.validate_button,
+                stylesheets=css)), sizing_mode="stretch_width", stylesheets=css),
+            visible=bool(self.state.workflow.joint_role_proposals),
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        return pn.Column(
+            pn.pane.HTML('<h2 class="sers-heading">5 · 전위별 정리 (+ 선택 joint 피팅)</h2>',
+                         stylesheets=css),
+            self.summary_note, self.summary_table,
+            pn.Row(self.summary_region, self.summary_family, stylesheets=css),
+            self.summary_plot, self.joint_button, self._joint_lane,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+
+    def save_layout(self) -> pn.Column:
+        """Step 6: independent C result/figure/data approval and fresh save."""
+        css = [theme.component_css()]
+        self._save_lane = pn.Column(
+            pn.pane.HTML('<h3 class="sers-heading">선택 joint 피팅 · C 그림·데이터 승인·저장</h3>',
+                         stylesheets=css),
+            pn.Row(self.figure_type_select, self.figure_group_select, stylesheets=css),
+            pn.Row(self.figure_model_select, self.figure_record_select, stylesheets=css),
+            self.figure_records_select, self.figure_component_select,
+            pn.Row(self.figure_width_preset, self.figure_width_input,
+                   self.figure_height_input, self.figure_dpi_input, stylesheets=css),
+            self.figure_svg_checkbox, self.prepare_figure_button,
+            self.figure_prepare_reason, self.prepared_figure_pane,
+            self.data_download, self.export_path, self.approve_figure_button,
+            self.reviewed_export_button, self.reviewed_export_reason,
+            self.export_paths,
+            pn.Accordion(("선택 · 별도 C 전체 진단 보고서", self.export_button),
+                         stylesheets=css),
+            visible=(self.state.workflow.potential_result is not None
+                     and bool(self.state.workflow.joint_role_proposals)),
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        return self._save_lane
+
     def layout(self) -> pn.Column:
+        """Compatibility with callers that have not yet composed the six steps."""
+        return self.summary_layout()
+
+    def _legacy_layout(self) -> pn.Column:
         css = [theme.component_css()]
         widgets = self.form.widgets
         meta = [widgets[key] for key in widgets if key.startswith("meta_")]

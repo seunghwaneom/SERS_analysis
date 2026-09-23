@@ -1,4 +1,4 @@
-"""Stage 3: fitted-model comparison and per-region confirmation.
+"""Step 4: fitted-model comparison and per-region confirmation.
 
 The core owns the fit policy; this section presents its published choices.
 """
@@ -21,7 +21,7 @@ class ModelSection:
         css = [theme.component_css()]
 
         self.assess_button = pn.widgets.Button(
-            label="3 · 모델 피팅 평가", disabled=True, stylesheets=css,
+            label="4 · 모델 피팅 평가", disabled=True, stylesheets=css,
             description="피팅 영역을 먼저 지정해야 합니다.")
         self.assess_button.on_click(self._on_assess)
         # Model edits retire the A result; SessionState asks before an unsaved one.
@@ -195,7 +195,7 @@ class ModelSection:
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h2 class="sers-heading">3 · 모델 비교와 선택</h2>',
+            pn.pane.HTML('<h3 class="sers-heading">모델 비교와 선택</h3>',
                          stylesheets=css),
             self.assess_button,
             self.assess_discard_notice,

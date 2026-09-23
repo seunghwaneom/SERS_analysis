@@ -119,6 +119,40 @@ def _receipt(prepared, data, destination):
     }
 
 
+def test_default_potential_projection_keeps_replicates_ocv_and_missing_uncertainty(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from sers_core.nir_publication_quantities import publication_quantities
+    from sers_core.staged_result_projection import (
+        failed_fit_rows, potential_summary_rows, staged_result_rows,
+    )
+    from tests.test_reporting import _staged_reporting_result
+
+    result = _staged_reporting_result(str(tmp_path / "first.asc"))
+    region = result.region_results[0]
+    fit = region.fits[0]
+    duplicate = replace(fit, filepath=str(tmp_path / "second.asc"), warnings=("budget_limit",))
+    ocv = replace(fit, filepath=str(tmp_path / "ocv.asc"), is_voltage_applied=False)
+    failed = replace(fit, filepath=str(tmp_path / "failed.asc"), components=(), success=False,
+                     error="fit_failed")
+    region.fits = (fit, duplicate, ocv, failed)
+    monkeypatch.setattr("sers_core.fitters.fit_region", lambda *a, **k: pytest.fail("projection refitted"), raising=False)
+
+    rows = staged_result_rows(result)
+    trends = potential_summary_rows(result)
+    ledger = failed_fit_rows(result)
+    assert len(rows) == 6
+    assert len(ledger) == 1 and ledger[0].filepath == failed.filepath
+    assert ledger[0].reason == "fit_failed"
+    assert len(trends) == 4
+    assert {row.filepath for row in trends} == {fit.filepath, duplicate.filepath}
+    assert {row.potential_v for row in trends} == {-0.5}
+    assert all(row.potential_v is None for row in rows if row.filepath == ocv.filepath)
+    assert {row.warnings for row in trends if row.filepath == duplicate.filepath} == {("budget_limit",)}
+    expected = publication_quantities(fit, fit.region_bounds_cm1)
+    assert [row.area for row in rows[:2]] == pytest.approx([item.area for item in expected.components])
+    assert all(row.standard_errors is None for row in rows)
+
+
 def test_resolved_a_preparation_preserves_native_and_potential_quantities(tmp_path):
     api = _api()
     result = _a_reference_result(str(tmp_path / "source.asc"))

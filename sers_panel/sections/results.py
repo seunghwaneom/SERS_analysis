@@ -1,4 +1,4 @@
-"""Stages 4 and 5: the final run, the result gallery, and export.
+"""Steps 4 and 6: the final run and reviewed export.
 
 The export gate is the notebook's triple: a result exists, it carries a plan,
 and it no longer carries a draft. A draft still attached means the result was
@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import panel as pn
 
 from .. import theme
@@ -42,11 +43,23 @@ class ResultSection:
         self.final_button = pn.widgets.Button(
             label="4 · 최종 분석 실행", color="success", disabled=True,
             stylesheets=css,
-            description="선택한 모든 영역의 적격 모델을 확정해야 합니다.")
+            description="선택한 모든 영역의 피팅 모델을 확정해야 합니다.")
         self.final_button.on_click(lambda _e: self.state.execute(
             self.state.workflow.run_final, "최종 피팅 · 기울기 분석"))
 
         self.summary = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.per_record_table = pn.widgets.Tabulator(
+            pd.DataFrame(columns=["영역", "기록", "SPOT", "전위 (V)", "모델", "성분",
+                                  "중심 (cm⁻¹)", "높이", "면적", "FWHM (cm⁻¹)",
+                                  "축소 χ²", "경고"]),
+            disabled=True, show_index=False, selectable=False, page_size=12,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.failed_fit_ledger = pn.widgets.Tabulator(
+            pd.DataFrame(columns=["영역", "기록", "SPOT", "전위 (V)", "모델", "사유", "경고"]),
+            disabled=True, show_index=False, selectable=False, page_size=12,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
 
         self.region_select = pn.widgets.Select(label="결과 영역", options={},
                                                stylesheets=css)
@@ -437,7 +450,38 @@ class ResultSection:
                 '<p class="sers-muted-note">최종 분석을 완료하면 피팅·잔차·'
                 '전위별 변화·출판 검토 그림이 표시됩니다.</p>'
             )
+        self._render_result_rows()
         self._sync_gallery_options()
+
+    def _render_result_rows(self) -> None:
+        workflow = self.state.workflow
+        result = workflow.result
+        resolved = result is not None and result.plan is not None and result.draft is None
+        rows = workflow.staged_result_rows if resolved else ()
+        failures = workflow.staged_result_failures if resolved else ()
+        self.per_record_table.value = pd.DataFrame(({
+            "영역": row.region_label,
+            "기록": row.filepath,
+            "SPOT": row.spot,
+            "전위 (V)": row.potential_v,
+            "모델": f"{row.model_family}/{row.component_count}",
+            "성분": row.component_id,
+            "중심 (cm⁻¹)": row.center_cm1,
+            "높이": row.height,
+            "면적": row.area,
+            "FWHM (cm⁻¹)": row.fwhm_cm1,
+            "축소 χ²": row.reduced_chi2,
+            "경고": ", ".join(row.warnings),
+        } for row in rows), columns=self.per_record_table.value.columns)
+        self.failed_fit_ledger.value = pd.DataFrame(({
+            "영역": row.region_label,
+            "기록": row.filepath,
+            "SPOT": row.spot,
+            "전위 (V)": row.potential_v,
+            "모델": f"{row.model_family}/{row.component_count}",
+            "사유": row.reason,
+            "경고": ", ".join(row.warnings),
+        } for row in failures), columns=self.failed_fit_ledger.value.columns)
 
     def _sync_gallery_options(self) -> None:
         from sers_core.gallery_rendering import GALLERY_CATEGORIES
@@ -524,30 +568,33 @@ class ResultSection:
         self._preview_key = key
         self._preview_html = self.preview.object
 
-    def layout(self) -> pn.Column:
+    def review_layout(self) -> pn.Column:
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h2 class="sers-heading">4 · 최종 분석</h2>',
-                         stylesheets=css),
             self.final_button,
             pn.pane.HTML(
-                '<p class="sers-muted-note">선택한 모든 영역의 적격 모델을 '
+                '<p class="sers-muted-note">선택한 모든 영역의 피팅 모델을 '
                 '확정해야 실행할 수 있습니다.</p>', stylesheets=css),
-            pn.pane.HTML('<h2 class="sers-heading">5 · 결과와 출판 검토</h2>',
-                         stylesheets=css),
             self.summary,
-            pn.pane.HTML(
-                '<p class="sers-muted-note">기울기는 선택한 전위 구간의 경험적 '
-                '결과입니다. 조건부 피팅 오차, 독립 실험 재현성, 분석 선택의 '
-                '민감도를 구분해 해석하세요.</p>', stylesheets=css),
             pn.Row(self.region_select, self.category_select, stylesheets=css),
             pn.Row(self.figure_select, self.spot_select, self.voltage_select,
                    stylesheets=css),
             self.preview,
+            pn.pane.HTML('<h3 class="sers-heading">기록별 성분 결과</h3>', stylesheets=css),
+            self.per_record_table,
+            pn.pane.HTML('<h3 class="sers-heading">피팅 실패 기록</h3>', stylesheets=css),
+            self.failed_fit_ledger,
             pn.pane.HTML('<h3 class="sers-heading">A · 결과·근거 검토</h3>', stylesheets=css),
             pn.Row(self.prepare_result_review_button, self.approve_result_review_button,
                    self.reference_download, stylesheets=css),
             self.result_review_evidence,
+            sizing_mode="stretch_width",
+            stylesheets=css,
+        )
+
+    def save_layout(self) -> pn.Column:
+        css = [theme.component_css()]
+        return pn.Column(
             pn.pane.HTML('<h3 class="sers-heading">A · 그림과 수치 데이터 준비</h3>',
                          stylesheets=css),
             pn.Row(self.figure_type_select, self.figure_region_select, stylesheets=css),
@@ -569,3 +616,8 @@ class ResultSection:
             sizing_mode="stretch_width",
             stylesheets=css,
         )
+
+    def layout(self) -> pn.Column:
+        """Keep direct section users working; the unified page places the blocks apart."""
+        return pn.Column(self.review_layout(), self.save_layout(),
+                         sizing_mode="stretch_width", stylesheets=[theme.component_css()])

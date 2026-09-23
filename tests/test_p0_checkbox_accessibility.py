@@ -1,8 +1,6 @@
+"""The surviving intake checkboxes keep accessible native boolean semantics."""
 from __future__ import annotations
 
-from typing import Any
-
-import pytest
 from bokeh.document import Document
 from bokeh.models import CheckboxGroup
 
@@ -11,69 +9,39 @@ from sers_panel.sections.source import SourceSection
 from sers_panel.state import SessionState
 
 
-P0_CHECKBOX_FIELDS = (
-    "permit_unconfirmed_analysis",
-    "source_approved",
-    "candidate_model_approved",
-    "review_approved",
-    "roles_approved",
-    "check_sensitivity",
-)
-
-
-def test_p0_checkboxes_are_natively_labelled_and_keep_boolean_submit_contract(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_intake_checkboxes_are_native_labelled_and_submit_boolean_snapshot():
     workflow = SessionWorkflow()
-    state = SessionState(workflow)
     try:
-        section = SourceSection(state)
-        widgets = section.batch_form.widgets
-        defaults = (False, False, False, False, False, True)
-
-        for field, default in zip(P0_CHECKBOX_FIELDS, defaults, strict=True):
+        section = SourceSection(SessionState(workflow))
+        widgets = section.form.widgets
+        assert not hasattr(section, "batch_form")
+        for field, default in (("auto_range", True), ("endpoint_leveling", False)):
             widget = widgets[field]
             assert widget.value is default
             model = widget.get_root(Document())
             assert isinstance(model, CheckboxGroup)
             assert model.labels == [widget.label]
             assert model.active == ([0] if default else [])
-
             model.active = [] if default else [0]
             assert widget.value is not default
             model.active = [0] if default else []
             assert widget.value is default
 
-        submitted = {
-            "permit_unconfirmed_analysis": True,
-            "source_approved": True,
-            "candidate_model_approved": False,
-            "review_approved": True,
-            "roles_approved": False,
-            "check_sensitivity": False,
-        }
-        for field, value in submitted.items():
-            widgets[field].value = value
+        acknowledgement = section.exclusion_acknowledgement
+        model = acknowledgement.get_root(Document())
+        assert isinstance(model, CheckboxGroup)
+        assert model.labels == [acknowledgement.label]
+        assert acknowledgement.value is False
 
-        captured: dict[str, Any] = {}
-        monkeypatch.setattr(
-            workflow,
-            "freeze_cpa_batch",
-            lambda **kwargs: captured.update(kwargs),
-        )
-        section.batch_form._submit()
-
-        snapshot = section.batch_form.value
+        # No source is loaded: take a snapshot without launching an analysis.
+        section.form._on_submit = None
+        widgets["endpoint_leveling"].value = True
+        section.form._submit()
+        snapshot = section.form.value
         assert snapshot is not None
-        assert {field: snapshot[field] for field in P0_CHECKBOX_FIELDS} == submitted
-        assert all(isinstance(snapshot[field], bool) for field in P0_CHECKBOX_FIELDS)
-        assert captured["permit_unconfirmed_analysis"] is True
-        assert captured["approvals"] == {
-            "source": True,
-            "candidate_model": False,
-            "review": True,
-            "roles": False,
-        }
-        assert captured["preset"].cc_settings.check_sensitivity is False
+        assert snapshot["endpoint_leveling"] is True
+        assert snapshot["auto_range"] is True
+        assert isinstance(snapshot["endpoint_leveling"], bool)
+        assert isinstance(snapshot["auto_range"], bool)
     finally:
         workflow.close()

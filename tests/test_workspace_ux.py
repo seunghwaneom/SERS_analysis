@@ -840,6 +840,41 @@ def test_metadata_override_payload_only_emits_entered_fields():
         workspace_ux.metadata_override_payload({"laser_power_mw": "abc"})
 
 
+def test_background_png_previews_mark_discovered_candidates(tmp_path):
+    from sers_core.discovery_background import DiscoveryBackgroundTrace
+    from sers_core import preview_views
+    from sers_core.spot_summary import SpotMean, SpotSummary
+
+    assert callable(getattr(preview_views, "background_record_preview", None))
+    assert callable(getattr(preview_views, "background_spot_mean_preview", None))
+    background_record_preview = preview_views.background_record_preview
+    background_spot_mean_preview = preview_views.background_spot_mean_preview
+    from sers_core.types import PeakCandidate
+
+    x = np.linspace(1800, 2300, 501)
+    trace = DiscoveryBackgroundTrace(
+        record_id="record", filepath=str(tmp_path / "spectrum.asc"), spot_id="A",
+        voltage=0.0, x_context=x, corrected_context=np.sin(x / 20),
+        baseline=np.zeros_like(x), search_mask=np.ones(x.shape, dtype=bool),
+        converged=True, termination="endpoint", reason=None,
+    )
+    candidate = PeakCandidate(candidate_id="candidate", center_cm1=2200.0,
+                              prominence=1.0, width_cm1=3.0,
+                              support_record_count=1, total_record_count=1,
+                              support_fraction=1.0, observations=())
+    plain = background_record_preview(trace, search_range_cm1=(1800, 2300))
+    marked = background_record_preview(trace, search_range_cm1=(1800, 2300),
+                                       candidates=(candidate,))
+    assert plain.startswith(PNG_MAGIC) and marked.startswith(PNG_MAGIC) and plain != marked
+    curve = SpotMean(("applied", True, 0.0), x, np.sin(x / 20), None,
+                     np.sin(x / 20)[None, :], ("A",), (1,))
+    summary = SpotSummary((curve,), {"display_mode": "baseline_corrected",
+                                     "n_spots": 1, "intensity_units": "counts"})
+    mean = background_spot_mean_preview(summary)
+    marked_mean = background_spot_mean_preview(summary, candidates=(candidate,))
+    assert mean.startswith(PNG_MAGIC) and marked_mean.startswith(PNG_MAGIC) and mean != marked_mean
+
+
 def test_raw_preview_marks_selected_candidate_positions(tmp_path):
     record = _Record(tmp_path / "a.asc")
     plain = raw_preview(record, None)

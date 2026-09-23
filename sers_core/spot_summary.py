@@ -114,6 +114,13 @@ def _metadata_value(record: SpectralRecord, key: str) -> object:
     return direct
 
 
+def _check_acquisition_metadata(records: Sequence[SpectralRecord]) -> None:
+    for key in (*_SHARED_KEYS, *_PUBLICATION_SHARED_KEYS):
+        values = {canonical_sha256(_metadata_value(record, key)) for record in records}
+        if len(values) > 1:
+            raise ValueError(f"Conflicting acquisition metadata: {key}. Split the cohort first.")
+
+
 def match_endpoint_intensities(
     x: np.ndarray,
     y: np.ndarray,
@@ -296,14 +303,7 @@ def summarize_spots(
         for record in selected_members
     ):
         raise ValueError("Use acquired spectra, not synthetic combined inputs.")
-    for key in _SHARED_KEYS:
-        values = {canonical_sha256(_metadata_value(record, key)) for record in selected_members}
-        if len(values) > 1:
-            raise ValueError(f"Conflicting acquisition metadata: {key}. Split the cohort first.")
-    for key in _PUBLICATION_SHARED_KEYS:
-        values = {canonical_sha256(_metadata_value(record, key)) for record in selected_members}
-        if len(values) > 1:
-            raise ValueError(f"Conflicting acquisition metadata: {key}. Split the cohort first.")
+    _check_acquisition_metadata(selected_members)
 
     native: list[tuple[SpectralRecord, np.ndarray, np.ndarray, str]] = []
     members_audit = []

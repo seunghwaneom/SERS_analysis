@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from math import ceil
 import json
-from typing import Mapping, cast
+from typing import TYPE_CHECKING, Mapping, cast
 
 import numpy as np
 from scipy.signal import find_peaks, peak_widths, savgol_filter
@@ -25,6 +25,10 @@ from .types import (
     canonical_sha256,
     freeze_json_mapping,
 )
+
+
+if TYPE_CHECKING:
+    from .discovery_background import DiscoveryBackground
 
 
 _FLAG_ORDER: tuple[CandidateFlag, ...] = (
@@ -1230,6 +1234,16 @@ def _apply_challenger_evidence(
         replace(item, flags=_ordered_flags(flags_by_id[item.candidate_id]))
         for item in primary
     )
+
+
+def discover_peak_candidates_from_background(
+    background: "DiscoveryBackground", profile: AcquisitionProfile, *,
+    cancel_check: CancelCheck | None = None,
+) -> CandidateSet:
+    """Detect from the prepared native-grid correction without re-estimation."""
+    from .discovery_background import discover_peak_candidates_from_background as detect
+
+    return detect(background, profile, cancel_check=cancel_check)
 
 
 def discover_peak_candidates(

@@ -21,6 +21,8 @@ from sers_core.io import (
     load_spectral_record,
 )
 from sers_core.session_workflow import SessionWorkflow
+from sers_core.cpa_preset import P0CPAPreset
+from dataclasses import replace
 from sers_panel.sections.source import SourceSection
 from sers_panel.state import SessionState
 
@@ -162,25 +164,20 @@ def test_source_callback_requires_explicit_current_exclusion_review(
         workflow.close()
 
 
-def _freeze_through_source_callback(
-    section: SourceSection,
+def _freeze_legacy_core(
+    workflow: SessionWorkflow,
     *,
     permit_unconfirmed_analysis: bool,
     approvals: dict[str, bool],
 ) -> None:
-    widgets = section.batch_form.widgets
-    widgets["bands"].value = ["CC"]
-    widgets["permit_unconfirmed_analysis"].value = permit_unconfirmed_analysis
-    widgets["source_approved"].value = approvals["source"]
-    widgets["candidate_model_approved"].value = approvals["candidate_model"]
-    widgets["review_approved"].value = approvals["review"]
-    widgets["roles_approved"].value = approvals["roles"]
-    widgets["starts"].value = 2
-    widgets["asymmetric_starts"].value = 2
-    widgets["max_optimization_rounds"].value = 1
-    widgets["check_sensitivity"].value = False
-    section.batch_form._submit()
-    assert section.state.notice == ""
+    default = P0CPAPreset()
+    settings = replace(default.cc_settings, starts=2, asymmetric_starts=2,
+                       max_optimization_rounds=1, check_sensitivity=False)
+    workflow.freeze_cpa_batch(
+        selected_bands=("CC",), permit_unconfirmed_analysis=permit_unconfirmed_analysis,
+        approvals=approvals, preset=P0CPAPreset(cc_fit_range_cm1=settings.bounds_cm1,
+                                                 settings=settings),
+    )
 
 
 def test_reviewed_partial_admission_keeps_other_gates_and_frozen_exclusion(
@@ -205,8 +202,9 @@ def test_reviewed_partial_admission_keeps_other_gates_and_frozen_exclusion(
         excluded = admission.skipped[0]
 
         section.exclusion_acknowledgement.value = True
-        section._on_cohort(None)
+        _run_worker(state, lambda: section._on_cohort(None))
         assert workflow.native_exclusions_acknowledged is True
+        assert workflow.background is not None
 
         _run_worker(state, lambda: section._on_discover(None))
         assert workflow.error is None
@@ -214,8 +212,8 @@ def test_reviewed_partial_admission_keeps_other_gates_and_frozen_exclusion(
         assert workflow.native_admission is admission
         assert workflow.native_admission.skipped == (excluded,)
 
-        _freeze_through_source_callback(
-            section,
+        _freeze_legacy_core(
+            workflow,
             permit_unconfirmed_analysis=False,
             approvals=approvals,
         )
@@ -232,8 +230,8 @@ def test_reviewed_partial_admission_keeps_other_gates_and_frozen_exclusion(
         assert UNCONFIRMED_ANALYSIS_PERMISSION_LABEL in str(metadata_error.value)
 
         approval_blocked = {**approvals, "candidate_model": False}
-        _freeze_through_source_callback(
-            section,
+        _freeze_legacy_core(
+            workflow,
             permit_unconfirmed_analysis=True,
             approvals=approval_blocked,
         )
@@ -245,8 +243,8 @@ def test_reviewed_partial_admission_keeps_other_gates_and_frozen_exclusion(
             workflow.run_cpa_batch()
         assert "candidate_model" in str(approval_error.value)
 
-        _freeze_through_source_callback(
-            section,
+        _freeze_legacy_core(
+            workflow,
             permit_unconfirmed_analysis=True,
             approvals=approvals,
         )
@@ -255,7 +253,7 @@ def test_reviewed_partial_admission_keeps_other_gates_and_frozen_exclusion(
         assert frozen.exclusions[0].source_path == str(malformed)
         assert frozen.exclusions[0].reason == excluded.reason
 
-        _run_worker(state, lambda: section._on_batch_run(None))
+        _run_worker(state, lambda: state.execute(workflow.run_cpa_batch, "legacy core batch"))
         assert workflow.error is None
         completed = workflow.cpa_batch
         assert completed.plan is not None
@@ -267,8 +265,7 @@ def test_reviewed_partial_admission_keeps_other_gates_and_frozen_exclusion(
         assert payload.as_dict()["model_evidence"]["fits"]
 
         output = tmp_path / "frozen-output"
-        section.batch_export_path.value = str(output)
-        section._on_batch_export(None)
+        workflow.export_cpa_batch(str(output))
         assert state.notice == ""
         assert workflow.cpa_batch.last_export == output
 
@@ -313,7 +310,7 @@ def test_source_change_resets_exclusion_acknowledgement(
         section = SourceSection(state)
         _load_partial_through_source_callback(section, partial_root)
         section.exclusion_acknowledgement.value = True
-        section._on_cohort(None)
+        _run_worker(state, lambda: section._on_cohort(None))
         assert workflow.native_exclusions_acknowledged is True
 
         section.form.widgets["source"].value = str(complete_root)

@@ -591,6 +591,264 @@ def test_a_geometry_reprepare_reuses_rows_and_only_retires_final_approval(
     assert workflow.a_reviewed_export is None
 
 
+def test_joint_bridge_reviews_exact_raw_a_cohort_and_proposes_component_rows(tmp_path, monkeypatch):
+    from sers_core.types import native_record_content_sha256
+
+    workflow = resolved_a_workflow(tmp_path)
+    raw = tuple(workflow.result.raw_records)
+    called = []
+    from sers_core.session_workflow import review_potential_response_records as review_raw
+
+    def reviewed(records, **kwargs):
+        called.append(tuple(records))
+        review = review_raw(records, **kwargs)
+        review["candidate_set"]["candidates"] = [
+            *review["candidate_set"]["candidates"],
+            {"candidate_id": workflow.result.plan.selected_regions[0].candidate_ids[0]},
+        ]
+        return review
+
+    monkeypatch.setattr("sers_core.session_workflow.review_potential_response_records", reviewed)
+    review = workflow.initialize_joint_from_confirmed_a()
+    assert review is workflow.potential_review
+    assert len(called) == 1
+    assert [record.filepath for record in called[0]] == [record.filepath for record in raw]
+    assert [native_record_content_sha256(record) for record in called[0]] == [
+        native_record_content_sha256(record) for record in raw
+    ]
+    assert workflow.potential_source == workflow._state.source
+    assert workflow.potential_experiment_id == workflow.native_cohort_id
+    assert workflow.potential_records == raw
+    assert workflow._state.potential_source_admission == workflow._state.a_source_admission
+    group, = workflow.joint_role_proposals
+    assert group.region_id == workflow.result.plan.selected_regions[0].region_id
+    assert len(group.rows) == workflow.result.plan.final_decisions[0].choice.component_count
+    assert group.rows[0].origin == "automatic"
+    assert group.rows[0].candidate_id == workflow.result.plan.selected_regions[0].candidate_ids[0]
+    assert all(row.confirmed_by == "" for row in group.rows)
+    assert len({row.candidate_id for row in group.rows}) == len(group.rows)
+    monkeypatch.setattr(
+        "sers_core.session_workflow.review_potential_response_records",
+        lambda records, **kwargs: {**review_raw(records, **kwargs), "candidate_set": {"candidates": []}},
+    )
+    workflow.initialize_joint_from_confirmed_a()
+    manual, = workflow.joint_role_proposals[0].rows
+    assert manual.origin == "manual" and manual.rationale == ""
+
+
+def test_joint_role_proposals_use_one_row_per_confirmed_component(tmp_path):
+    from sers_core.models import pseudo_voigt
+    from sers_core.types import ModelChoice
+
+    source = tmp_path / "Spot A"
+    source.mkdir()
+    x = np.linspace(2160, 2320, 321)
+    for voltage in (-0.4, -0.2, 0.0, 0.2):
+        y = (80 + pseudo_voigt(x, 180, 2220 + voltage, 3, 0.4)
+             + pseudo_voigt(x, 140, 2250 + voltage, 3, 0.4))
+        np.savetxt(source / f"sample_{voltage:+.1f}V.asc", np.c_[x, y])
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200, 2280, "endpoint")
+    workflow.discover()
+    peaks = sorted(workflow.draft.candidates.candidates,
+                   key=lambda item: min(abs(item.center_cm1 - target) for target in (2220, 2250)))[:2]
+    assert len(peaks) == 2 and peaks[0].candidate_id != peaks[1].candidate_id
+    workflow.select_candidates(tuple(item.candidate_id for item in peaks), merge=True)
+    workflow.assess()
+    card, = build_staged_decision_cards(workflow.draft)
+    choice = ModelChoice("pseudo_voigt", 2)
+    assert choice in card.choices
+    workflow.decide(card.region_id, choice)
+    workflow.run_final()
+    workflow.initialize_joint_from_confirmed_a()
+    group, = workflow.joint_role_proposals
+    assert group.region_id == card.region_id
+    assert len(group.rows) == 2
+    assert [row.component_index for row in group.rows] == [0, 1]
+    assert len({row.role for row in group.rows}) == 2
+    assert len({row.candidate_id for row in group.rows}) == 2
+    assert all(row.confirmed_by == "" for row in group.rows)
+
+
+def test_joint_bridge_refuses_strict_c_inclusion_mismatch_without_expansion(tmp_path):
+    from sers_core.session_workflow import InclusionMismatchError
+
+    workflow = resolved_a_workflow(tmp_path)
+    source = Path(workflow._state.source)
+    (source / "broken.asc").write_text("not a spectrum", encoding="utf-8")
+    workflow.load_native_records()
+    workflow.select_native_cohort(workflow.native_cohorts[0], acknowledge_exclusions=True)
+    workflow.discover()
+    candidate = min(workflow.draft.candidates.candidates,
+                    key=lambda item: abs(item.center_cm1 - 2240))
+    workflow.select_candidates((candidate.candidate_id,))
+    workflow.assess()
+    card, = build_staged_decision_cards(workflow.draft)
+    workflow.decide(card.region_id, card.recommendation or card.choices[0])
+    workflow.run_final()
+    assert workflow.native_exclusions_acknowledged
+    before = workflow.result
+    with pytest.raises(InclusionMismatchError) as failure:
+        workflow.initialize_joint_from_confirmed_a()
+    assert failure.value.reason_code == "inclusion_mismatch"
+    assert workflow.result is before
+    assert workflow.potential_records == ()
+    assert workflow.joint_role_proposals == ()
+
+
+@pytest.mark.parametrize("mutation", ["region", "model", "cohort", "source"])
+def test_bound_joint_authority_retires_on_a_upstream_mutation(tmp_path, mutation):
+    workflow = resolved_a_workflow(tmp_path)
+    workflow.initialize_joint_from_confirmed_a()
+    from sers_core.potential_response_types import BandRole
+
+    group, = workflow.joint_role_proposals
+    row = group.rows[0]
+    settings = PotentialResponseSettings(
+        window_cm1=workflow.potential_window_cm1,
+        cc_window_cm1=workflow.potential_window_cm1, models=("R",),
+        bands=(BandRole(row.role, row.candidate_id, row.bounds_cm1, "analyst",
+                        origin="manual", rationale="reviewed native window"),),
+    )
+    workflow.apply_reviewed_potential_response_settings(settings)
+    workflow.approve_potential_response()
+    assert workflow.potential_approved
+    state = workflow._state
+    state.potential_result = object()
+    state.potential_result_review = object()
+    state.potential_prepared_figure = object()
+    state.potential_figure_review = object()
+    state.potential_reviewed_export = tmp_path / "previous-c"
+    if mutation == "region":
+        selected_ids = workflow.result.plan.selected_regions[0].candidate_ids
+        workflow.controller.invalidate_for_source_change((workflow._state.source,))
+        workflow.discover()
+        workflow.select_candidates(selected_ids)
+    elif mutation == "model":
+        card, = build_staged_decision_cards(workflow.draft)
+        workflow.decide(card.region_id, next(choice for choice in card.choices
+                                             if choice != workflow.result.plan.final_decisions[0].choice))
+    elif mutation == "cohort":
+        workflow.select_native_cohort(workflow.native_cohort_id)
+    else:
+        workflow.configure(workflow._state.source, 2201, 2280, "endpoint")
+    assert not workflow.potential_approved
+    assert workflow.potential_review is None
+    assert workflow.potential_result is None
+    assert workflow.potential_result_review is None
+    assert workflow.potential_prepared_figure is None
+    assert workflow.potential_figure_review is None
+    assert workflow.potential_reviewed_export is None
+    assert workflow.joint_role_proposals == ()
+    assert workflow.potential_source == ""
+
+
+def _approved_bound_joint(tmp_path):
+    from sers_core.potential_response_types import BandRole
+
+    workflow = resolved_a_workflow(tmp_path)
+    workflow.initialize_joint_from_confirmed_a()
+    row = workflow.joint_role_proposals[0].rows[0]
+    workflow.apply_reviewed_potential_response_settings(PotentialResponseSettings(
+        window_cm1=workflow.potential_window_cm1,
+        cc_window_cm1=workflow.potential_window_cm1, models=("R",),
+        bands=(BandRole(row.role, row.candidate_id, row.bounds_cm1, "analyst",
+                        origin="manual", rationale="reviewed native window"),),
+    ))
+    workflow.approve_potential_response()
+    assert workflow.potential_approved
+    assert workflow._state.joint_a_binding is not None
+    return workflow
+
+
+@pytest.mark.parametrize("operation", ["run_final", "assess"])
+def test_bound_joint_retires_when_a_worker_is_cancelled(tmp_path, monkeypatch, operation):
+    workflow = _approved_bound_joint(tmp_path)
+    entered, release = Event(), Event()
+
+    def gated(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(30)
+        workflow._check_cancel()
+
+    if operation == "run_final":
+        monkeypatch.setattr(workflow, "_run_pipeline", gated)
+    else:
+        monkeypatch.setattr(type(workflow.controller), "assess", gated)
+    try:
+        workflow.start(getattr(workflow, operation), "A rerun")
+        assert entered.wait(30)
+        workflow.cancel()
+        release.set()
+        _wait_for_worker(workflow)
+        workflow.poll()
+        assert workflow.error is None
+        assert not workflow.potential_approved
+        assert workflow.potential_review is None
+        assert workflow._state.joint_a_binding is None
+    finally:
+        release.set()
+        workflow.close()
+
+
+def test_bound_joint_retires_when_a_final_worker_fails(tmp_path, monkeypatch):
+    workflow = _approved_bound_joint(tmp_path)
+
+    def failed(*_args, **_kwargs):
+        raise RuntimeError("synthetic pipeline failure")
+
+    monkeypatch.setattr(workflow, "_run_pipeline", failed)
+    try:
+        workflow.start(workflow.run_final, "A rerun")
+        _wait_for_worker(workflow)
+        workflow.poll()
+        assert workflow.error == "RuntimeError: synthetic pipeline failure"
+        assert not workflow.potential_approved
+        assert workflow.potential_review is None
+        assert workflow._state.joint_a_binding is None
+    finally:
+        workflow.close()
+
+
+def test_bound_joint_survives_a_result_reference_preparation(tmp_path):
+    workflow = _approved_bound_joint(tmp_path)
+    try:
+        binding = workflow._state.joint_a_binding
+        workflow.prepare_a_result_review()
+        assert workflow.potential_approved
+        assert workflow._state.joint_a_binding == binding
+    finally:
+        workflow.close()
+
+
+def test_queued_bound_a_invalidation_cannot_restore_joint_authority(tmp_path):
+    workflow = resolved_a_workflow(tmp_path)
+    workflow.initialize_joint_from_confirmed_a()
+    workflow._state.potential_approval_identity = "a" * 64
+    workflow._state.potential_result = object()
+    workflow._state.potential_result_review = object()
+    workflow._state.potential_figure_review = object()
+    entered, release = Event(), Event()
+
+    def invalidate():
+        workflow._invalidate_a_evidence()
+        entered.set()
+        assert release.wait(10)
+
+    workflow.start(invalidate, "Retire A")
+    assert entered.wait(10)
+    workflow.cancel()
+    release.set()
+    _wait_for_worker(workflow)
+    workflow.poll()
+    assert workflow.potential_review is None
+    assert workflow._state.potential_approval_identity is None
+    assert workflow.potential_result is None
+    assert workflow.potential_result_review is None
+    assert workflow.potential_figure_review is None
+    assert workflow.potential_source == ""
+
+
 def test_cross_domain_configuration_preserves_all_unaffected_reviewed_state(
     tmp_path,
 ):

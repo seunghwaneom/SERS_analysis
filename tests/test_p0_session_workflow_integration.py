@@ -103,26 +103,20 @@ def _load_through_source_callback(
     _run_worker(section.state, submit)
     section.render()
     assert section.cohort_select.value
-    section._on_cohort(None)
+    _run_worker(section.state, lambda: section._on_cohort(None))
+    assert section.state.workflow.background is not None
 
 
-def _freeze_cc_through_source_callback(section: SourceSection) -> None:
-    widgets = section.batch_form.widgets
-    widgets["bands"].value = ["CC"]
-    widgets["permit_unconfirmed_analysis"].value = True
-    widgets["source_approved"].value = True
-    widgets["candidate_model_approved"].value = True
-    widgets["review_approved"].value = True
-    widgets["roles_approved"].value = True
-    widgets["starts"].value = 2
-    widgets["asymmetric_starts"].value = 2
-    widgets["max_optimization_rounds"].value = 1
-    widgets["check_sensitivity"].value = False
-    section.batch_form._submit()
+def _freeze_cc_directly(workflow: SessionWorkflow) -> None:
+    workflow.freeze_cpa_batch(
+        selected_bands=("CC",), permit_unconfirmed_analysis=True,
+        approvals={"source": True, "candidate_model": True, "review": True, "roles": True},
+        preset=_fast_preset(),
+    )
 
 
 @pytest.mark.parametrize("publish_before_wait", [False, True], ids=["ordinary", "already-published"])
-def test_source_section_runs_real_cc_engine_and_frozen_export_end_to_end(
+def test_source_intake_and_legacy_core_cc_engine_export_end_to_end(
     tmp_path: Path, publish_before_wait: bool,
 ) -> None:
     asc = _write_cpa_source(tmp_path)
@@ -133,7 +127,9 @@ def test_source_section_runs_real_cc_engine_and_frozen_export_end_to_end(
         _load_through_source_callback(
             section, tmp_path, publish_before_wait=publish_before_wait
         )
-        _freeze_cc_through_source_callback(section)
+        assert not hasattr(section, "batch_form")
+        assert section.discover_button.disabled is False
+        _freeze_cc_directly(workflow)
 
         frozen = workflow.cpa_batch
         assert frozen.plan is not None
@@ -142,8 +138,8 @@ def test_source_section_runs_real_cc_engine_and_frozen_export_end_to_end(
         assert frozen.plan.records[0].target_id
         assert frozen.plan.selected_bands == ("CC",)
 
-        # Exercise the actual SourceSection run callback and SessionWorkflow worker.
-        _run_worker(state, lambda: section._on_batch_run(None))
+        # The legacy engine remains callable directly; it is not a Panel action.
+        _run_worker(state, lambda: state.execute(workflow.run_cpa_batch, "legacy core batch"))
         assert workflow.error is None
 
         context = workflow.cpa_batch
@@ -157,7 +153,7 @@ def test_source_section_runs_real_cc_engine_and_frozen_export_end_to_end(
             f"{choice.family}/{choice.component_count}" for choice in CPA_BAND_MODELS
         )
 
-        # Core-direct and public Panel callback paths use the same numerical engine.
+        # The retained core engine retains its exact comparison evidence.
         direct = compare_cpa_band(workflow.records[0], context.preset.cc_settings)
         emitted = payload.as_dict()["model_evidence"]
         assert len(emitted["fits"]) == len(direct.fits) == 5
@@ -171,8 +167,7 @@ def test_source_section_runs_real_cc_engine_and_frozen_export_end_to_end(
         np.testing.assert_array_equal(payload.raw_y, workflow.records[0].intensities)
 
         output = tmp_path / "frozen-output"
-        section.batch_export_path.value = str(output)
-        section._on_batch_export(None)
+        workflow.export_cpa_batch(str(output))
         assert workflow.cpa_batch.last_export == output
         assert (output / P0_OUTPUT_MARKER).is_file()
         assert {path.name for path in output.iterdir()} >= {

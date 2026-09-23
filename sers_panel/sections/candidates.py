@@ -1,4 +1,4 @@
-"""Stage 2: candidate review and the fitting regions built from it.
+"""Step 3: candidate review and the fitting regions built from it.
 
 Selection travels as candidate ids, not row numbers. The table is rebuilt on
 every published change, and a positional selection would then point at whatever
@@ -55,7 +55,7 @@ class CandidateSection:
             stylesheets=css, description="후보를 하나 이상 선택해야 합니다.")
         self.add_button.on_click(self._on_add)
         self.select_button = pn.widgets.Button(
-            label="2 · 선택 후보로 영역 지정", disabled=True, stylesheets=css,
+            label="3 · 선택 후보로 영역 지정", disabled=True, stylesheets=css,
             description="후보를 하나 이상 선택해야 합니다.")
         self.select_button.on_click(self._on_select)
 
@@ -273,7 +273,7 @@ class CandidateSection:
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h2 class="sers-heading">2 · 후보와 피팅 영역</h2>',
+            pn.pane.HTML('<h3 class="sers-heading">후보와 피팅 영역</h3>',
                          stylesheets=css),
             self.table,
             self.merge_checkbox,

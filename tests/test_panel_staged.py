@@ -69,6 +69,11 @@ def test_discovery_is_gated_until_a_cohort_is_applied(session, tmp_path):
     assert section.discover_button.disabled is True
     assert section.cohort_button.disabled is False
     section._on_cohort(None)
+    worker = session.workflow._worker
+    assert worker is not None
+    worker.join(timeout=60)
+    assert not worker.is_alive()
+    session.refresh(force=True)
     assert session.workflow.native_cohort_id
     assert section.discover_button.disabled is False
 
@@ -168,6 +173,11 @@ def _discovered_two_peak_section(session):
     source = SourceSection(session)
     load_cohort(session, source, Path(__file__).parent / "fixtures" / "gui_analysis_visual")
     source._on_cohort(None)
+    worker = session.workflow._worker
+    assert worker is not None
+    worker.join(timeout=60)
+    assert not worker.is_alive()
+    session.refresh(force=True)
     source._on_discover(None)
     worker = session.workflow._worker
     if worker is not None:
@@ -397,6 +407,68 @@ def test_bulk_button_accepts_remaining_after_explicit_decision(session, tmp_path
 # -- stages 4 and 5: the final run and the export gate -----------------
 
 
+def test_result_review_and_save_have_separate_controls(session):
+    section = ResultSection(session)
+    review = section.review_layout()
+    save = section.save_layout()
+    assert section.final_button in review.objects
+    assert section.result_review_evidence in review.objects
+    assert section.per_record_table in review.objects
+    assert section.failed_fit_ledger in review.objects
+    assert section.export_path in save.objects
+    assert section.reviewed_export_button in save.objects
+    assert section.export_path not in review.objects
+    assert section.final_button not in save.objects
+
+
+def test_per_record_table_projects_workflow_rows_without_fitting(session, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from tests.test_reporting import _staged_reporting_result
+
+    result = _staged_reporting_result(str(tmp_path / "original.asc"))
+    region = result.region_results[0]
+    fit = region.fits[0]
+    duplicate = replace(fit, filepath=str(tmp_path / "second.asc"), warnings=("budget_limit",))
+    failed = replace(fit, filepath=str(tmp_path / "failed.asc"), success=False,
+                     components=(), error="fit_failed")
+    region.fits = (fit, duplicate, failed)
+    session.workflow._state.result = result
+    monkeypatch.setattr("sers_core.pipeline._run_staged_final_fits",
+                        lambda *a, **k: pytest.fail("refitted"))
+
+    section = ResultSection(session)
+    rows = session.workflow.staged_result_rows
+    columns = section.per_record_table.value
+    assert len(columns) == len(rows) == 4
+    assert {"영역", "기록", "SPOT", "전위 (V)", "모델", "성분", "중심 (cm⁻¹)",
+            "높이", "면적", "FWHM (cm⁻¹)", "축소 χ²", "경고"} <= set(columns.columns)
+    assert columns["중심 (cm⁻¹)"].tolist() == [row.center_cm1 for row in rows]
+    assert columns["면적"].tolist() == [row.area for row in rows]
+    assert columns["기록"].tolist() == [row.filepath for row in rows]
+    assert len(section.failed_fit_ledger.value) == 1
+    assert section.failed_fit_ledger.value.iloc[0]["기록"] == failed.filepath
+    assert section.failed_fit_ledger.value.iloc[0]["사유"] == "fit_failed"
+
+    session.workflow._state.result = None
+    session.refresh(force=True)
+    assert section.per_record_table.value.empty
+    assert section.failed_fit_ledger.value.empty
+
+
+def test_three_component_model_row_preserves_both_families(session):
+    from sers_core.types import ModelChoice
+
+    section = ModelSection(session)
+    choices = tuple(ModelChoice(family, count) for count in (1, 2, 3)
+                    for family in ("pseudo_voigt", "asymmetric_pseudo_voigt"))
+    card = SimpleNamespace(region_id="region-a", choices=choices,
+                           warning_codes=((),) * len(choices), decision=None,
+                           recommendation=choices[0], status="recommended")
+    selector = section._decision_row(card).objects[0]
+    assert tuple(selector.options.values()) == choices
+
+
 def test_final_run_needs_every_region_decided(session):
     section = ResultSection(session)
     assert section.final_button.disabled is True
@@ -458,12 +530,9 @@ def test_every_stage_is_gated_while_busy(session, tmp_path):
 
 
 def test_previews_are_suppressed_while_busy(session, tmp_path):
-    source = SourceSection(session)
     results = ResultSection(session)
     session.workflow.busy = True
-    source.render_preview()
     results.render_preview()
-    assert "잠시 쉽니다" in source.preview.object
     assert "잠시 쉽니다" in results.preview.object
 
 
@@ -471,29 +540,27 @@ def test_previews_are_suppressed_while_busy(session, tmp_path):
 
 
 def test_the_console_carries_every_stage(session):
-    """The staged path comes first and in analyst order.
-
-    The optional potential-response path is appended after it and is covered
-    separately; this asserts the staged order rather than the whole console.
-    """
     app = build_app(session)
-    assert list(app.sections)[:4] == ["source", "candidates", "models", "results"]
+    assert set(app.sections) == {
+        "source", "summary", "candidates", "models", "results", "potential",
+    }
+    assert len({id(section) for section in app.sections.values()}) == 6
 
 
-def test_stage_labels_follow_current_fitting_flow(session):
-    app = build_app(session)
-    labels = {
-        app.sections["source"].discover_button.label,
-        app.sections["candidates"].select_button.label,
-        app.sections["models"].assess_button.label,
-        app.sections["results"].final_button.label,
-    }
-    assert labels == {
-        "1 · 선택 코호트에서 후보 탐색",
-        "2 · 선택 후보로 영역 지정",
-        "3 · 모델 피팅 평가",
-        "4 · 최종 분석 실행",
-    }
+def test_candidate_model_and_result_controls_belong_to_their_review_steps(session):
+    candidates = CandidateSection(session)
+    models = ModelSection(session)
+    results = ResultSection(session)
+    candidate_layout = candidates.layout()
+    model_layout = models.layout()
+    review = results.review_layout()
+    save = results.save_layout()
+    assert any(candidates.select_button in getattr(item, "objects", ())
+               for item in candidate_layout.objects)
+    assert models.assess_button in model_layout.objects
+    assert results.final_button in review.objects
+    assert results.reviewed_export_button in save.objects
+    assert results.reviewed_export_button not in review.objects
 
 
 # -- an unsaved A result is not discarded by a region or model edit ------
@@ -609,7 +676,7 @@ def test_model_decision_over_an_unsaved_result_needs_a_second_press(session):
     assert models.decision_discard_notice.object == ""
 
 
-def test_a_saved_cpa_batch_export_counts_as_saved(session, tmp_path):
+def test_legacy_cpa_batch_export_does_not_save_unified_a(session, tmp_path):
     from dataclasses import replace
 
     _with_unsaved_result(session)
@@ -617,4 +684,4 @@ def test_a_saved_cpa_batch_export_counts_as_saved(session, tmp_path):
     session.workflow._state.cpa_batch = replace(
         session.workflow._state.cpa_batch, last_export=tmp_path / "batch"
     )
-    assert session.unsaved_result_warning() is None
+    assert session.unsaved_result_warning() is not None

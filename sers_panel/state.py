@@ -23,6 +23,9 @@ POLL_PERIOD_MS = 1000
 class SessionState:
     """One analyst session plus the tick that publishes its worker results."""
 
+    _A_RESULT_LANE = "a_result"
+    _JOINT_FIT_C_RESULT_LANE = "joint_fit_c_result"
+
     def __init__(self, workflow: SessionWorkflow | None = None) -> None:
         self.workflow = workflow if workflow is not None else SessionWorkflow()
         self._owns_workflow = workflow is None
@@ -36,8 +39,8 @@ class SessionState:
         self.notice: str = ""
         #: The analyst action label paired with the displayed refusal.
         self.notice_label: str = ""
-        #: The action armed by an unsaved-result warning: (key, result object).
-        self._discard_armed: tuple[Any, Any] | None = None
+        #: The action armed by an unsaved-result warning: (key, lane result objects).
+        self._discard_armed: tuple[Any, tuple[Any | None, Any | None]] | None = None
         self._discard_notices: list[Any] = []
         if self._owns_workflow:
             atexit.register(self.close)
@@ -83,30 +86,63 @@ class SessionState:
             return conflict
         return None
 
-    # -- discarding an unsaved A result --------------------------------
+    # -- discarding unsaved unified results ----------------------------
 
-    def unsaved_result_warning(self) -> str | None:
-        """Why the next input change would lose a finished, unsaved A result."""
+    @property
+    def unsaved_result_lanes(self) -> tuple[str, ...]:
+        """Machine lane ids that an upstream action would retire unsaved."""
         workflow = self.workflow
         result = workflow.result
+        lanes: list[str] = []
         # Assessment also publishes a draft-bearing result; only a resolved
         # final result (a plan and no draft, the export condition) is at stake.
         if (
-            result is None
-            or getattr(result, "plan", None) is None
-            or getattr(result, "draft", None) is not None
-            or workflow.last_export is not None
-            # Every draft edit and run_final retire the batch first, so a saved
-            # batch export means the current result is that batch's CN result.
-            or workflow.cpa_batch.last_export is not None
-            or workflow.publication_package is not None
-            or workflow.a_reviewed_export is not None
+            result is not None
+            and getattr(result, "plan", None) is not None
+            and getattr(result, "draft", None) is None
+            and workflow.last_export is None
+            and workflow.publication_package is None
+            and workflow.a_reviewed_export is None
         ):
+            lanes.append(self._A_RESULT_LANE)
+        if (
+            workflow.joint_role_proposals
+            and workflow.potential_result is not None
+            and workflow.potential_last_export is None
+            and workflow.potential_reviewed_export is None
+        ):
+            lanes.append(self._JOINT_FIT_C_RESULT_LANE)
+        return tuple(lanes)
+
+    def unsaved_result_warning(self) -> str | None:
+        """Why the next input change would retire unsaved unified result lanes."""
+        lanes = self.unsaved_result_lanes
+        if not lanes:
             return None
+        lane_names = {
+            self._A_RESULT_LANE: "A 최종 결과",
+            self._JOINT_FIT_C_RESULT_LANE: "A에 연결된 joint-fit C 결과",
+        }
+        retirement_names = {
+            self._A_RESULT_LANE: "A 최종 결과·모델 결정·피팅 영역",
+            self._JOINT_FIT_C_RESULT_LANE: "joint-fit C 결과·검토·그림·저장 승인",
+        }
         return (
-            "저장하지 않은 A 최종 결과가 있습니다. 계속하면 최종 결과·모델 결정·"
-            "피팅 영역이 모두 지워집니다. 먼저 5단계에서 저장하거나, 그대로 "
-            "진행하려면 이 버튼을 한 번 더 누르세요."
+            f"저장하지 않은 {'와 '.join(lane_names[lane] for lane in lanes)}가 있습니다. "
+            f"계속하면 {' 및 '.join(retirement_names[lane] for lane in lanes)}이(가) "
+            "모두 폐기됩니다. 먼저 6단계에서 저장하거나, 그대로 진행하려면 이 버튼을 "
+            "한 번 더 누르세요."
+        )
+
+    def _unsaved_lane_result_objects(
+        self, lanes: tuple[str, ...]
+    ) -> tuple[Any | None, Any | None]:
+        workflow = self.workflow
+        return (
+            workflow.result if self._A_RESULT_LANE in lanes else None,
+            workflow.potential_result
+            if self._JOINT_FIT_C_RESULT_LANE in lanes
+            else None,
         )
 
     def register_discard_notice(self, notice: Any) -> Any:
@@ -117,26 +153,27 @@ class SessionState:
     def confirm_discard(self, key: tuple[Any, ...], notice: Any) -> bool:
         """True when the action may proceed.
 
-        With an unsaved result, the first press only warns in ``notice``; the
-        same action with the same inputs and the same result confirms.
+        With unsaved result lanes, the first press only warns in ``notice``;
+        the same action with the same inputs and lane result objects confirms.
         """
         from html import escape
 
         warning = self.unsaved_result_warning()
-        result = self.workflow.result
+        lane_results = self._unsaved_lane_result_objects(self.unsaved_result_lanes)
         if warning is None:
             self.clear_discard()
             return True
-        # Compare the result object itself: an id() can be reused by a rerun.
+        # Compare result objects themselves: an id() can be reused by a rerun.
         if (
             self._discard_armed is not None
             and self._discard_armed[0] == key
-            and self._discard_armed[1] is result
+            and self._discard_armed[1][0] is lane_results[0]
+            and self._discard_armed[1][1] is lane_results[1]
         ):
             self.clear_discard()
             return True
         self.clear_discard()
-        self._discard_armed = (key, result)
+        self._discard_armed = (key, lane_results)
         notice.object = f'<div class="sers-error" role="alert">{escape(warning)}</div>'
         return False
 
