@@ -195,7 +195,7 @@ def test_three_candidate_pool_can_select_lower_count_and_replay_final_fit(actual
 
 
 @pytest.mark.parametrize("saturated", (False, True))
-def test_bounded_global_rounds_rescue_stability_but_not_scientific_rejection(saturated):
+def test_matrix_assessment_finishes_after_one_fixed_round_with_quality_warnings(saturated):
     region, inputs, records, _ = n_peak_inputs(1, "pseudo_voigt")
     if saturated:
         inputs = replace(inputs, selected_candidates=tuple(
@@ -214,9 +214,9 @@ def test_bounded_global_rounds_rescue_stability_but_not_scientific_rejection(sat
         inputs, region, fitter.profile, choice, ((matrix, results, provenance, diagnostics),),
     )
     assert all(result.success for result in results)
-    assert assessment.eligible is not saturated
-    assert diagnostics["optimization_rounds"] == (3 if saturated else 2)
-    assert diagnostics["optimization_termination"] == ("round_limit" if saturated else "eligible")
-    assert diagnostics["common_basin_start_count"] >= 2
+    assert assessment.eligible and assessment.fit_status == "fit_success"
+    assert assessment.rejection_reasons == ()
+    assert diagnostics["optimization_rounds"] == 1
+    assert diagnostics["optimization_termination"] == "best_finite"
     if saturated:
-        assert "possible_saturation" in assessment.rejection_reasons
+        assert "possible_saturation" in assessment.warning_codes

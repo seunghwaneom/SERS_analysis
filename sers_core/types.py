@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 CancelCheck: TypeAlias = Callable[[], None]
 
-ANALYSIS_PLAN_SCHEMA_VERSION = 1
+ANALYSIS_PLAN_SCHEMA_VERSION = 2
 
 JsonScalar: TypeAlias = None | bool | int | float | str
 FrozenJsonValue: TypeAlias = (
@@ -34,7 +34,10 @@ CandidateFlag = Literal[
     "width_unavailable",
     "irregular_grid",
 ]
-DecisionStatus = Literal["recommended", "ambiguous", "no_eligible_model"]
+DecisionStatus = Literal[
+    "recommended", "review_required_no_finite_aicc", "fit_failed",
+    "ambiguous", "no_eligible_model",  # archived v1 only
+]
 VoltageMatrixRowStatus = Literal[
     "included_global",
     "duplicate_replicate",
@@ -1202,8 +1205,10 @@ class ModelAssessment:
     chi2_p_value: float | None = None
     fit_status: FitStatus | None = None
     matrix_fit_provenance: tuple[MatrixFitProvenance, ...] = ()
+    warning_codes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "warning_codes", _typed_tuple("warning_codes", self.warning_codes, str))
         rejection_reasons = _typed_tuple(
             "rejection_reasons", self.rejection_reasons, str
         )
@@ -1250,8 +1255,10 @@ class ComponentRecommendation:
     rationale: str
     assessment_operation: AssessmentOperationStatus = "ready"
     assessment_input_sha256: str | None = None
+    warning_codes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "warning_codes", _typed_tuple("warning_codes", self.warning_codes, str))
         assessments = _typed_tuple("assessments", self.assessments, ModelAssessment)
         object.__setattr__(self, "assessments", assessments)
         _require_literal(
@@ -1285,7 +1292,7 @@ class FinalRegionDecision:
 
 @dataclass(frozen=True, slots=True)
 class AnalysisPlanDraft:
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
     lifecycle: DraftLifecycle
     acquisition_profile: AcquisitionProfile
     candidates: CandidateSet | None
@@ -1299,7 +1306,7 @@ class AnalysisPlanDraft:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedAnalysisPlan:
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
     acquisition_profile: AcquisitionProfile
     candidates: CandidateSet
     selected_regions: tuple[SelectedRegion, ...]
@@ -1372,6 +1379,7 @@ class FitResult:
     fit_strategy: Literal["individual", "global_voltage_set"] = "individual"
     global_fit_id: str | None = None
     global_shared_parameters: FrozenJsonMap = ()
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)

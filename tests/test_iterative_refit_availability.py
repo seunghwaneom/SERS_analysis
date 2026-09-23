@@ -2,13 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from sers_core.config import (
-    build_analysis_plan_draft,
-    can_iterative_refit_region,
-    iterative_refit_region,
-)
-from sers_core.types import is_numerically_recoverable
-from test_local_gui_workflow import _numerically_recoverable_draft
+import sers_core.config as plan_config
+from sers_core.config import build_analysis_plan_draft
+from tests.test_staged_plan import candidate_set, profile, recommendation, region
 
 
 @pytest.mark.parametrize(
@@ -46,39 +42,29 @@ from test_local_gui_workflow import _numerically_recoverable_draft
         ),
     ],
 )
-def test_mixed_optimizer_and_quality_failures_can_request_refit(reasons: tuple[str, ...]) -> None:
-    # Given the mixed failure classes observed in the saved user assessment.
-    template = _numerically_recoverable_draft()
-    recommendation = template.recommendations[0]
-    assessment = replace(
-        recommendation.assessments[0],
-        fit_status="fit_success",
-        rejection_reasons=reasons,
-    )
+def test_mixed_optimizer_and_quality_warnings_never_offer_refit(reasons: tuple[str, ...]) -> None:
+    acquisition = profile()
+    selected = region()
+    current = recommendation(selected.region_id)
+    warning = replace(current.assessments[0], warning_codes=reasons)
     draft = build_analysis_plan_draft(
-        lifecycle="assessed",
-        acquisition_profile=template.acquisition_profile,
-        candidates=template.candidates,
-        selected_regions=template.selected_regions,
-        recommendations=(replace(
-            recommendation,
-            assessments=(assessment, *recommendation.assessments[1:]),
-        ),),
-        preprocessing_provenance=template.preprocessing_provenance,
+        lifecycle="assessed", acquisition_profile=acquisition,
+        candidates=candidate_set(acquisition), selected_regions=(selected,),
+        recommendations=(replace(current, assessments=(warning, *current.assessments[1:])),),
     )
-
-    # When requesting more numerical effort on the same rejected region.
-    assert can_iterative_refit_region(draft, "region-1")
-    requested = iterative_refit_region(draft, "region-1")
-
-    # Then retry permission does not waive quality gates or confirm a model.
-    assert requested.selected_regions == draft.selected_regions
-    assert requested.candidates == draft.candidates
-    assert requested.partial_decisions == ()
-    assert requested.recommendations == ()
-    assert requested.lifecycle == "regions_selected"
-    assert not assessment.eligible
-    assert assessment.rejection_reasons == reasons
+    assert warning.eligible and warning.fit_status == "fit_success"
+    assert warning.rejection_reasons == ()
+    assert all(
+        not hasattr(plan_config, name)
+        for name in (
+            "_iterative_refit_requests",
+            "iterative_refit_request",
+            "iterative_refit_max_rounds",
+            "can_iterative_refit_region",
+            "iterative_refit_region",
+        )
+    )
+    assert draft.content_sha256 and draft.recommendations[0].assessments[0].warning_codes == reasons
 
 
 @pytest.mark.parametrize(
@@ -91,15 +77,19 @@ def test_mixed_optimizer_and_quality_failures_can_request_refit(reasons: tuple[s
         ("unknown_numerical_reason", "multi_start_no_common_basin"),
     ],
 )
-def test_quality_only_or_acquisition_blockers_do_not_gain_retry_permission(
+def test_quality_only_or_acquisition_warnings_remain_fitted(
     reasons: tuple[str, ...],
 ) -> None:
-    # Given no genuine numerical cause, or a separate immutable/unknown blocker.
-    template = _numerically_recoverable_draft().recommendations[0].assessments[0]
-    assessment = replace(template, fit_status="fit_success", rejection_reasons=reasons)
-
-    # When the shared policy classifies the rejected fit.
-    permitted = is_numerically_recoverable(assessment)
-
-    # Then these exclusions retain the original bounded-recovery policy.
-    assert not permitted
+    acquisition = profile()
+    selected = region()
+    current = recommendation(selected.region_id)
+    warning = replace(current.assessments[0], warning_codes=reasons)
+    draft = build_analysis_plan_draft(
+        lifecycle="assessed", acquisition_profile=acquisition,
+        candidates=candidate_set(acquisition), selected_regions=(selected,),
+        recommendations=(replace(current, assessments=(warning, *current.assessments[1:])),),
+    )
+    assessment = draft.recommendations[0].assessments[0]
+    assert assessment.eligible and assessment.fit_status == "fit_success"
+    assert assessment.rejection_reasons == ()
+    assert assessment.warning_codes == reasons

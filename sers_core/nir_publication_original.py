@@ -8,7 +8,7 @@ import numpy as np
 
 from .candidate_discovery import discover_peak_candidates
 from .config import AnalysisConfig, build_analysis_plan_draft, candidate_region_bounds
-from .fitters import StagedRegionFitter, assess_region_models
+from .fitters import LEGACY_FIT_POLICY, StagedRegionFitter, assess_region_models
 from .nir_publication_types import JsonObject, JsonValue
 from .pipeline import _build_staged_region_input, _prepare_staged_working_records, _thaw_staged_json
 from .scenarios import analysis_plan_to_dict
@@ -211,6 +211,7 @@ def diagnose_original_cohort(
             fit_tolerance=config.assessment_fit_tolerance,
             random_seed=config.random_seed,
             cancel_check=cancel_check,
+            policy=LEGACY_FIT_POLICY,
         )
         choice = recommendation.recommendation or ModelChoice("pseudo_voigt", 1)
         fitter = StagedRegionFitter(
@@ -219,6 +220,7 @@ def diagnose_original_cohort(
             fit_attempts=config.fit_attempts,
             fit_maxfev=config.fit_maxfev,
             random_seed=config.random_seed,
+            policy=LEGACY_FIT_POLICY,
         )
         assessment = _assessment_projection(recommendation)
         baseline_provenance = _thaw_staged_json(inputs.baseline_provenance)

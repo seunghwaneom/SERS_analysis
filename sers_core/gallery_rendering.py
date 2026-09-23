@@ -170,8 +170,8 @@ class AnalysisGalleryRegistry:
         region = self._regions.get(selection.region_id)
         if region is None:
             return plotting._build_empty_gallery_status_figure(name)
-        if region.recommendation.status == "no_eligible_model":
-            return plotting._build_no_eligible_status_figure()
+        if region.recommendation.status in {"fit_failed", "no_eligible_model"}:
+            return plotting._build_fit_status_figure(region.recommendation.status)
         if name == "representative-fit-residual":
             fit = plotting._select_representative_rows(
                 self._representative_rows[selection.region_id], spot_id=selection.spot_id,
@@ -191,7 +191,7 @@ class AnalysisGalleryRegistry:
                 return next(iter(figures.values()))
             figure, axis = plotting._subplots(figsize=(8.0, 4.5))
             axis.set_axis_off()
-            axis.text(0.5, 0.5, "No eligible voltage overview for this selection",
+            axis.text(0.5, 0.5, "선택한 기록에 유한한 피팅 결과가 없습니다.",
                       ha="center", va="center", transform=axis.transAxes)
             return figure
         if name == "spot-slope-small-multiples" and selection.spot_id is not None:

@@ -93,9 +93,8 @@ def test_tk_global_manual_qa_projects_named_state_into_visible_canvas() -> None:
     )
 
     expected_markers = {
-        "manual_happy_one_peak_global_fit": ("ELIGIBLE", "COMPLETE"),
-        "manual_ambiguous_recommendation": ("AMBIGUOUS",),
-        "manual_no_eligible_status_panels": ("NO ELIGIBLE",),
+        "manual_happy_one_peak_global_fit": ("COMPLETE",),
+        "manual_ambiguous_recommendation": ("NEAR TIE",),
         "manual_less_than_two_global_voltages": ("INSUFFICIENT", "VOLTAGE"),
         "manual_replicate_and_missing_voltage_status": ("REPLICATE", "MISSING"),
         "manual_candidate_matrix_failure": ("FAILED", "MATRIX"),
@@ -203,7 +202,7 @@ def test_tk_global_manual_qa_projects_named_state_into_visible_canvas() -> None:
         _manual_qa_surface_spec(happy), _MANUAL_QA_FIGURES[happy]
     )
 
-    assert "ELIGIBLE" in " ".join(app.controls.candidate_listbox.rows)
+    assert tuple(app.controls.candidate_listbox.rows) == _manual_qa_surface_spec(happy).body_lines
     assert app.workflow_header.stages[-1].state_label.values["text"] == "DONE"
     assert app.analysis_visualization.title_var.value != "Analysis canvas"
     assert app.analysis_visualization.evidence_controls.hidden
@@ -390,7 +389,6 @@ def _manual_qa_wait_idle_test_app(tmp_path):
         discover_button=Control(),
         select_button=Control(),
         assess_button=Control(),
-        widen_button=Control(),
         decide_button=Control(),
         run_button=Control(),
         export_button=Control(),
@@ -612,64 +610,18 @@ def test_tk_390_width_uses_compact_layout_without_horizontal_minimum() -> None:
     assert EMBEDDED_ANALYSIS_CANVAS_HEIGHT >= 320
 
 
-def test_tk_manual_qa_no_eligible_uses_status_panels_without_fixture_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from sers_local_gui import app as tk_module
-    from sers_local_gui.app import _draw_manual_qa_canvas, _manual_qa_surface_spec
+def test_tk_manual_qa_has_no_new_run_no_eligible_fixture() -> None:
+    from sers_local_gui.app import (
+        _MANUAL_QA_SNAPSHOTS, _MANUAL_QA_FIGURES,
+        _MANUAL_QA_ENABLED, _MANUAL_QA_SURFACES,
+    )
 
-    monkeypatch.setattr(
-        tk_module,
-        "_draw_manual_qa_fixture_family",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("no-eligible projection rendered scientific fixture evidence")
-        ),
-    )
-    figure = Figure(figsize=(14.4, 3.2), dpi=100)
-    _draw_manual_qa_canvas(
-        figure,
-        _manual_qa_surface_spec("manual_no_eligible_status_panels"),
-        (
-            "voltage-matrix-qc",
-            "global-model-evidence",
-            "spot-slope-small-multiples",
-            "aggregate-slope-forest",
-        ),
-        layout_width=1440,
-    )
-    embedded_canvas = FigureCanvasAgg(figure)
-    embedded_canvas.draw()
-    assert embedded_canvas.get_width_height() == (1440, 320)
-    assert min(axis.get_window_extent(embedded_canvas.get_renderer()).height for axis in figure.axes) >= 150
-    visible = " ".join(
-        (
-            *(axis.get_title() for axis in figure.axes),
-            *(text.get_text() for axis in figure.axes for text in axis.texts),
-        )
-    ).lower()
-    assert visible.count("no eligible model") == 4
-    assert visible.count("status panel") == 4
-    assert not any(
-        axis.lines or axis.collections or axis.images or axis.patches
-        for axis in figure.axes
-    )
-    for figure_key in (
-        "voltage-matrix-qc",
-        "global-model-evidence",
-        "spot-slope-small-multiples",
-        "aggregate-slope-forest",
+    for scenarios in (
+        _MANUAL_QA_SNAPSHOTS, _MANUAL_QA_FIGURES,
+        _MANUAL_QA_ENABLED, _MANUAL_QA_SURFACES,
     ):
-        standalone = Figure(figsize=(4.8, 2.6), dpi=100)
-        _draw_manual_qa_canvas(
-            standalone,
-            _manual_qa_surface_spec("manual_no_eligible_status_panels"),
-            (figure_key,),
-        )
-        saved = BytesIO()
-        standalone.savefig(saved, format="png", dpi=100)
-        with Image.open(saved) as image:
-            assert image.size == (480, 260)
-
+        assert "manual_no_eligible_status_panels" not in scenarios
+    assert set(_MANUAL_QA_SNAPSHOTS) == set(_MANUAL_QA_FIGURES) == set(_MANUAL_QA_ENABLED) == set(_MANUAL_QA_SURFACES)
 
 def test_selected_candidate_ids_follow_discovery_order() -> None:
     from sers_local_gui.app import _selected_ids_in_candidate_order

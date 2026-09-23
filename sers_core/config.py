@@ -9,9 +9,9 @@ import numpy as np
 from scipy.special import gammaincc
 
 from .types import (
-    ANALYSIS_PLAN_SCHEMA_VERSION,
     AcquisitionProfile,
     AcquisitionProfileSourceKind,
+    ANALYSIS_PLAN_SCHEMA_VERSION,
     AnalysisPlanDraft,
     BaselineChallengeSpec,
     BaselineSpec,
@@ -31,12 +31,12 @@ from .types import (
     _canonical_json_value,
     _FrozenJsonArray,
     _is_frozen_json_mapping,
-    is_numerically_recoverable,
 )
 
 
 BUILT_IN_ACQUISITION_PROFILE_ID = "nir-cn-v1"
 STABLE_ACQUISITION_PROFILE_ID = "nir-cn-stable-v2"
+_CURRENT_PLAN_SCHEMA_VERSION = ANALYSIS_PLAN_SCHEMA_VERSION
 _ASSESSMENT_ORDER = (
     ("pseudo_voigt", 1),
     ("asymmetric_pseudo_voigt", 1),
@@ -643,8 +643,8 @@ def build_decision_reason(
          if f"{item.choice.family}_{item.choice.component_count}" == chosen_choice_id),
         None,
     )
-    if chosen is None or not chosen.eligible:
-        raise ValueError(f"Choice {chosen_choice_id!r} must be assessed and eligible.")
+    if chosen is None or chosen.fit_status == "fit_failed" or not chosen.eligible:
+        raise ValueError(f"Choice {chosen_choice_id!r} must have a finite fitted solution.")
     alternatives = tuple(
         item.aicc for item in recommendation.assessments
         if item.choice != chosen.choice and item.eligible
@@ -654,14 +654,14 @@ def build_decision_reason(
     if chosen.aicc is not None and isfinite(chosen.aicc) and alternatives:
         difference = round(chosen.aicc - min(alternatives), 2)
         delta = f"{difference if difference else 0.0:+.2f}"
-    flags = set(chosen.rejection_reasons)
+    flags = set(chosen.warning_codes)
     if chosen.fit_status not in {None, "fit_success"}:
         flags.add(f"fit_status={chosen.fit_status}")
     flag_text = ",".join(sorted(flags)) or "none"
     digest = recommendation.assessment_input_sha256
     hash8 = digest[:8] if digest is not None else "unavailable"
     return (
-        f"auto-v1; {provenance}; chosen {chosen_choice_id} ({recommendation.status}); "
+        f"auto-v2; {provenance}; chosen {chosen_choice_id} ({recommendation.status}); "
         f"delta_AICc_vs_best_other {delta}; flags: {flag_text}; assessed {hash8}"
     )
 
@@ -721,6 +721,7 @@ def _decision_is_supported(
     recommendation: ComponentRecommendation,
     *,
     selected_peak_count: int,
+    schema_version: int = 2,
 ) -> bool:
     assessment = next(
         (
@@ -732,6 +733,18 @@ def _decision_is_supported(
     )
     if assessment is None:
         return False
+    if schema_version == 2:
+        if (
+            recommendation.assessment_operation != "ready"
+            or recommendation.assessment_input_sha256 is None
+            or not 1 <= decision.choice.component_count <= selected_peak_count
+            or assessment.fit_status != "fit_success"
+            or not assessment.eligible
+        ):
+            return False
+        if decision.choice == recommendation.recommendation:
+            return True
+        return decision.origin in {"analyst_override", "migrated"} and bool((decision.override_reason or "").strip())
     if selected_peak_count == 0 and recommendation.assessment_input_sha256 is None:
         return assessment.eligible or (
             decision.origin == "analyst_override"
@@ -783,13 +796,20 @@ def _validate_recommendation(
     *,
     selected_peak_count: int,
     legacy_component_count: int | None = None,
+    schema_version: int = 2,
 ) -> None:
     actual = tuple(
         (assessment.choice.family, assessment.choice.component_count)
         for assessment in recommendation.assessments
     )
-    if recommendation.status not in {"recommended", "ambiguous", "no_eligible_model"}:
+    valid_statuses = (
+        {"recommended", "review_required_no_finite_aicc", "fit_failed"}
+        if schema_version == 2 else {"recommended", "ambiguous", "no_eligible_model"}
+    )
+    if recommendation.status not in valid_statuses:
         raise ValueError(f"Unsupported recommendation status: {recommendation.status!r}.")
+    if schema_version == 1 and recommendation.warning_codes:
+        raise ValueError("Legacy recommendation cannot carry v2 warnings.")
     if (
         selected_peak_count == 0
         and recommendation.assessment_input_sha256 is None
@@ -817,7 +837,7 @@ def _validate_recommendation(
             raise ValueError("Requested component count exceeds the selected candidate pool.")
         counts = (
             range(1, selected_peak_count + 1)
-            if legacy_component_count is None
+            if legacy_component_count is None or schema_version == 2
             else (legacy_component_count,)
         )
         expected = tuple(
@@ -831,6 +851,14 @@ def _validate_recommendation(
             "in the selected candidate pool and both model families. Reassess the selected region."
         )
     for assessment in recommendation.assessments:
+        if schema_version == 1 and assessment.warning_codes:
+            raise ValueError("Legacy assessment cannot carry v2 warnings.")
+        if schema_version == 2 and (
+            assessment.fit_status not in {"fit_success", "fit_failed"}
+            or assessment.eligible != (assessment.fit_status == "fit_success")
+            or assessment.rejection_reasons
+        ):
+            raise ValueError("V2 fitted assessments require warning-only quality evidence.")
         for field_name in (
             "neg2_log_likelihood",
             "aic",
@@ -909,6 +937,19 @@ def _validate_recommendation(
         for assessment in recommendation.assessments
         if assessment.eligible
     )
+    if schema_version == 2:
+        ranked = sorted(
+            (item for item in eligible_assessments if item.aicc is not None and isfinite(item.aicc)),
+            key=lambda item: (item.aicc, item.n_parameters, item.choice.family, item.choice.component_count),
+        )
+        expected_status = (
+            "recommended" if ranked else
+            "review_required_no_finite_aicc" if eligible_assessments else "fit_failed"
+        )
+        expected_choice = ranked[0].choice if ranked else None
+        if recommendation.status != expected_status or recommendation.recommendation != expected_choice:
+            raise ValueError("V2 recommendation must select the minimum finite AICc fitted model.")
+        return
     if recommendation.assessment_input_sha256 is not None and any(
         assessment.eligible and assessment.fit_status != "fit_success"
         for assessment in recommendation.assessments
@@ -943,8 +984,8 @@ def _validate_draft_structure(
         raise ValueError(
             "AnalysisPlanDraft.preprocessing_provenance must be a canonical FrozenJsonMap."
         )
-    if draft.schema_version != ANALYSIS_PLAN_SCHEMA_VERSION:
-        raise ValueError("AnalysisPlanDraft.schema_version must be 1.")
+    if draft.schema_version != (1 if allow_outdated_assessment_policy else _CURRENT_PLAN_SCHEMA_VERSION):
+        raise ValueError("AnalysisPlanDraft schema version does not match its assessment policy.")
     if check_hash and draft.content_sha256 != analysis_plan_content_sha256(draft):
         raise ValueError("AnalysisPlanDraft content_sha256 mismatch.")
     validate_acquisition_profile(draft.acquisition_profile)
@@ -1025,6 +1066,7 @@ def _validate_draft_structure(
         _validate_recommendation(
             item,
             selected_peak_count=len(regions_by_id[item.region_id].candidate_ids),
+            schema_version=draft.schema_version,
             legacy_component_count=(
                 len(regions_by_id[item.region_id].candidate_ids)
                 if allow_outdated_assessment_policy and _uses_outdated_fixed_count_assessment(
@@ -1049,9 +1091,10 @@ def _validate_draft_structure(
             item,
             recommendation,
             selected_peak_count=len(regions_by_id[item.region_id].candidate_ids),
+            schema_version=draft.schema_version,
         ):
             raise ValueError(
-                "Every partial decision must select an exact-hash globally eligible "
+                "Every partial decision must select an exact-hash fitted "
                 "assessment within the selected candidate pool; overrides require a reason."
             )
     if draft.lifecycle == "awaiting_decisions":
@@ -1081,6 +1124,7 @@ def build_analysis_plan_draft(
     recommendations: tuple[ComponentRecommendation, ...] = (),
     partial_decisions: tuple[FinalRegionDecision, ...] = (),
     preprocessing_provenance: Mapping[str, object] | FrozenJsonMap = _EMPTY_PLAN_PROVENANCE,
+    schema_version: int = _CURRENT_PLAN_SCHEMA_VERSION,
 ) -> AnalysisPlanDraft:
     frozen_provenance = (
         preprocessing_provenance
@@ -1088,7 +1132,7 @@ def build_analysis_plan_draft(
         else freeze_json_mapping(preprocessing_provenance)
     )
     draft = AnalysisPlanDraft(
-        schema_version=1,
+        schema_version=schema_version,
         lifecycle=lifecycle,
         acquisition_profile=acquisition_profile,
         candidates=candidates,
@@ -1100,7 +1144,7 @@ def build_analysis_plan_draft(
         content_sha256="",
     )
     draft = replace(draft, content_sha256=analysis_plan_content_sha256(draft))
-    return validate_analysis_plan_draft(draft)
+    return validate_archived_analysis_plan(draft) if schema_version == 1 else validate_analysis_plan_draft(draft)
 
 
 def candidate_region_bounds(
@@ -1134,250 +1178,20 @@ def candidate_region_bounds(
     return max(search_low, low), min(search_high, high)
 
 
-def _widened_no_eligible_region_bounds(
-    draft: AnalysisPlanDraft,
-    region: SelectedRegion,
-) -> tuple[float, float] | None:
-    assert draft.candidates is not None
-    domain_low, domain_high = draft.candidates.search_range_cm1
-    low, high = region.bounds_cm1
-    step = draft.acquisition_profile.region_search.step_cm1
-    widened_low = low - step
-    widened_high = high + step
-    if widened_low < domain_low or widened_high > domain_high:
-        return None
-    return widened_low, widened_high
-
-
-def _iterative_refit_requests(
-    provenance: FrozenJsonMap | Mapping[str, object],
-    region_id: str,
-) -> list[dict[str, object]]:
-    values = _thaw_frozen_json(provenance)
-    if not isinstance(values, dict):
-        return []
-    iterative = values.get("iterative_refit")
-    regions = iterative.get("regions") if isinstance(iterative, dict) else None
-    requests = regions.get(region_id) if isinstance(regions, dict) else None
-    if not isinstance(requests, list):
-        return []
-    return [item for item in requests if isinstance(item, dict)]
-
-
-def iterative_refit_request(
-    draft: AnalysisPlanDraft,
-    region_id: str,
-) -> dict[str, object] | None:
-    region = next(
-        (item for item in draft.selected_regions if item.region_id == region_id),
-        None,
-    )
-    if region is None:
-        return None
-    expected_bounds = list(region.bounds_cm1)
-    expected_candidates = list(region.candidate_ids)
-    return next(
-        (
-            request
-            for request in reversed(
-                _iterative_refit_requests(draft.preprocessing_provenance, region_id)
-            )
-            if request.get("bounds_cm1") == expected_bounds
-            and request.get("candidate_ids") == expected_candidates
-        ),
-        None,
-    )
-
-
-def iterative_refit_max_rounds(
-    provenance: FrozenJsonMap | Mapping[str, object],
-    region: SelectedRegion,
-) -> int:
-    requests = _iterative_refit_requests(provenance, region.region_id)
-    expected_bounds = list(region.bounds_cm1)
-    expected_candidates = list(region.candidate_ids)
-    return 6 if any(
-        request.get("bounds_cm1") == expected_bounds
-        and request.get("candidate_ids") == expected_candidates
-        and request.get("requested_max_rounds") == 6
-        for request in requests
-    ) else 3
-
-
-def can_iterative_refit_region(
-    draft: AnalysisPlanDraft,
-    region_id: str,
-) -> bool:
-    if draft.lifecycle not in {"assessed", "awaiting_decisions"}:
-        return False
-    region = next(
-        (item for item in draft.selected_regions if item.region_id == region_id),
-        None,
-    )
-    recommendation = next(
-        (item for item in draft.recommendations if item.region_id == region_id),
-        None,
-    )
-    if region is None or not region.candidate_ids or recommendation is None:
-        return False
-    request = iterative_refit_request(draft, region_id)
-    return (
-        recommendation.status == "no_eligible_model"
-        and recommendation.assessment_operation == "ready"
-        and recommendation.assessment_input_sha256 is not None
-        and any(is_numerically_recoverable(item) for item in recommendation.assessments)
-        and not (request is not None and bool(request.get("attempts")))
-    )
-
-
-def iterative_refit_region(
-    draft: AnalysisPlanDraft,
-    region_id: str,
-) -> AnalysisPlanDraft:
-    validate_analysis_plan_draft(draft)
-    if draft.lifecycle not in {"assessed", "awaiting_decisions"}:
-        raise ValueError("Assess models before requesting an iterative refit.")
-    region = next(
-        (item for item in draft.selected_regions if item.region_id == region_id),
-        None,
-    )
-    if region is None:
-        raise ValueError("Choose a region present in the assessment.")
-    recommendation = next(
-        (item for item in draft.recommendations if item.region_id == region_id),
-        None,
-    )
-    if recommendation is None or recommendation.status != "no_eligible_model":
-        raise ValueError("Choose a region with no eligible model before iterative refit.")
-    if not region.candidate_ids:
-        raise ValueError("Iterative refit requires selected peak candidates.")
-    if recommendation.assessment_operation != "ready" or recommendation.assessment_input_sha256 is None:
-        raise ValueError("Iterative refit requires a completed exact-input assessment.")
-    if not any(is_numerically_recoverable(item) for item in recommendation.assessments):
-        raise ValueError("Iterative refit requires a numerical rejection.")
-    matching = iterative_refit_request(draft, region_id)
-    if matching is not None and matching.get("attempts"):
-        raise ValueError("A completed iterative refit already exists for this region scope.")
-
-    provenance = _thaw_frozen_json(draft.preprocessing_provenance)
-    assert isinstance(provenance, dict)
-    iterative = provenance.setdefault("iterative_refit", {
-        "schema": "sers-iterative-refit/v1",
-        "policy": "same_range_rounds_4_to_6/v1",
-        "regions": {},
-    })
-    regions = iterative.setdefault("regions", {})
-    requests = regions.setdefault(region_id, [])
-    requests.append({
-        "bounds_cm1": region.bounds_cm1,
-        "candidate_ids": region.candidate_ids,
-        "requested_max_rounds": 6,
-        "requested_from": {
-            "assessment_input_sha256": recommendation.assessment_input_sha256,
-            "rejection_reasons": {
-                f"{item.choice.family}_{item.choice.component_count}": item.rejection_reasons
-                for item in recommendation.assessments
-            },
-        },
-        "attempts": [],
-    })
-    return build_analysis_plan_draft(
-        lifecycle="regions_selected",
-        acquisition_profile=draft.acquisition_profile,
-        candidates=draft.candidates,
-        suggested_regions=draft.suggested_regions,
-        selected_regions=draft.selected_regions,
-        preprocessing_provenance=provenance,
-    )
-
-
-def can_widen_no_eligible_region(
-    draft: AnalysisPlanDraft,
-    region_id: str,
-) -> bool:
-    if (
-        draft.lifecycle not in {"assessed", "awaiting_decisions"}
-        or draft.candidates is None
-    ):
-        return False
-    recommendation = next(
-        (item for item in draft.recommendations if item.region_id == region_id),
-        None,
-    )
-    region = next(
-        (item for item in draft.selected_regions if item.region_id == region_id),
-        None,
-    )
-    return (
-        recommendation is not None
-        and recommendation.status == "no_eligible_model"
-        and region is not None
-        and _widened_no_eligible_region_bounds(draft, region) is not None
-    )
-
-
-def widen_no_eligible_region(
-    draft: AnalysisPlanDraft,
-    region_id: str,
-) -> AnalysisPlanDraft:
-    validate_analysis_plan_draft(draft)
-    if draft.lifecycle not in {"assessed", "awaiting_decisions"}:
-        raise ValueError("Assess models before widening an ineligible region.")
-    if draft.candidates is None:
-        raise ValueError("Candidate evidence is required before widening a region.")
-    recommendation = next(
-        (item for item in draft.recommendations if item.region_id == region_id),
-        None,
-    )
-    if recommendation is None or recommendation.status != "no_eligible_model":
-        raise ValueError("Choose a region with no eligible model before widening it.")
-    region = next(
-        (item for item in draft.selected_regions if item.region_id == region_id),
-        None,
-    )
-    if region is None:
-        raise ValueError("Choose a region present in the assessment.")
-    widened_bounds = _widened_no_eligible_region_bounds(draft, region)
-    if widened_bounds is None:
-        raise ValueError(
-            "The selected region cannot be widened on both sides within the "
-            "discovered data range."
-        )
-    rationale_suffix = " Range widened after no eligible model."
-    widened_region = replace(
-        region,
-        bounds_cm1=widened_bounds,
-        rationale=(
-            region.rationale
-            if rationale_suffix.strip() in region.rationale
-            else f"{region.rationale}{rationale_suffix}"
-        ),
-    )
-    selected_regions = tuple(
-        widened_region if item.region_id == region_id else item
-        for item in draft.selected_regions
-    )
-    return build_analysis_plan_draft(
-        lifecycle="regions_selected",
-        acquisition_profile=draft.acquisition_profile,
-        candidates=draft.candidates,
-        suggested_regions=draft.suggested_regions,
-        selected_regions=selected_regions,
-        preprocessing_provenance=draft.preprocessing_provenance,
-    )
-
-
 def can_accept_recommended_decisions(draft: AnalysisPlanDraft) -> bool:
+    try:
+        validate_analysis_plan_draft(draft)
+    except (TypeError, ValueError):
+        return False
+    decided = {item.region_id for item in draft.partial_decisions}
     return (
-        draft.lifecycle == "assessed"
+        draft.lifecycle in {"assessed", "awaiting_decisions"}
         and bool(draft.selected_regions)
-        and not draft.partial_decisions
-        and draft.acquisition_profile.region_search.selection_policy == "automatic"
         and len(draft.recommendations) == len(draft.selected_regions)
         and all(
-            recommendation.status == "recommended"
-            and recommendation.recommendation is not None
+            recommendation.recommendation is not None
             for recommendation in draft.recommendations
+            if recommendation.region_id not in decided
         )
     )
 
@@ -1389,16 +1203,19 @@ def accept_recommended_decisions(
 ) -> AnalysisPlanDraft:
     validate_analysis_plan_draft(draft)
     if not can_accept_recommended_decisions(draft):
-        raise ValueError(
-            "Automatic acceptance requires an assessed automatic draft with "
-            "one unambiguous recommendation per selected region and no saved decisions."
-        )
+        raise ValueError("Remaining regions require a fitted recommendation.")
+    if len(draft.partial_decisions) == len(draft.selected_regions):
+        return draft
     recommendations = {
         recommendation.region_id: recommendation
         for recommendation in draft.recommendations
     }
+    preserved = {item.region_id: item for item in draft.partial_decisions}
     decisions_list: list[FinalRegionDecision] = []
     for region in draft.selected_regions:
+        if region.region_id in preserved:
+            decisions_list.append(preserved[region.region_id])
+            continue
         choice = recommendations[region.region_id].recommendation
         assert choice is not None
         decisions_list.append(
@@ -1433,8 +1250,8 @@ def _validate_resolved_plan_structure(
     *,
     allow_outdated_assessment_policy: bool = False,
 ) -> ResolvedAnalysisPlan:
-    if plan.schema_version != ANALYSIS_PLAN_SCHEMA_VERSION:
-        raise ValueError("ResolvedAnalysisPlan.schema_version must be 1.")
+    if plan.schema_version != (1 if allow_outdated_assessment_policy else _CURRENT_PLAN_SCHEMA_VERSION):
+        raise ValueError("ResolvedAnalysisPlan schema version does not match its assessment policy.")
     if not _is_frozen_json_mapping(plan.preprocessing_provenance):
         raise ValueError(
             "ResolvedAnalysisPlan.preprocessing_provenance must be a canonical FrozenJsonMap."
@@ -1495,6 +1312,7 @@ def _validate_resolved_plan_structure(
         _validate_recommendation(
             item,
             selected_peak_count=len(regions_by_id[item.region_id].candidate_ids),
+            schema_version=plan.schema_version,
             legacy_component_count=(
                 len(regions_by_id[item.region_id].candidate_ids)
                 if allow_outdated_assessment_policy and _uses_outdated_fixed_count_assessment(
@@ -1510,9 +1328,10 @@ def _validate_resolved_plan_structure(
             decision,
             recommendation,
             selected_peak_count=len(regions_by_id[decision.region_id].candidate_ids),
+            schema_version=plan.schema_version,
         ):
             raise ValueError(
-                "Final decision must select an exact-hash globally eligible assessment "
+                "Final decision must select an exact-hash fitted assessment "
                 "within the selected candidate pool; overrides require a reason."
             )
     return plan
@@ -1526,12 +1345,13 @@ def validate_archived_analysis_plan(
     plan: AnalysisPlanDraft | ResolvedAnalysisPlan,
 ) -> AnalysisPlanDraft | ResolvedAnalysisPlan:
     """Authenticate an immutable archive without migrating its assessment policy."""
+    legacy = plan.schema_version == 1
     if isinstance(plan, AnalysisPlanDraft):
         return _validate_draft_structure(
-            plan, check_hash=True, allow_outdated_assessment_policy=True,
+            plan, check_hash=True, allow_outdated_assessment_policy=legacy,
         )
     return _validate_resolved_plan_structure(
-        plan, allow_outdated_assessment_policy=True,
+        plan, allow_outdated_assessment_policy=legacy,
     )
 
 
@@ -1539,8 +1359,20 @@ def _reset_outdated_assessment_policy(
     plan: AnalysisPlanDraft | ResolvedAnalysisPlan,
 ) -> AnalysisPlanDraft | ResolvedAnalysisPlan:
     """Authenticate old fixed-count artifacts before requiring a fresh assessment."""
-    if _legacy_requested_component_count(plan.preprocessing_provenance) is not None:
-        return plan
+    validate_archived_analysis_plan(plan)
+    if plan.schema_version == 1:
+        if isinstance(plan, AnalysisPlanDraft) and plan.lifecycle in {"needs_discovery", "needs_baseline_review", "discovered"}:
+            return build_analysis_plan_draft(
+                lifecycle=plan.lifecycle, acquisition_profile=plan.acquisition_profile,
+                candidates=plan.candidates, suggested_regions=plan.suggested_regions,
+                preprocessing_provenance=plan.preprocessing_provenance,
+            )
+        return build_analysis_plan_draft(
+            lifecycle="regions_selected", acquisition_profile=plan.acquisition_profile,
+            candidates=plan.candidates, selected_regions=plan.selected_regions,
+            suggested_regions=plan.suggested_regions if isinstance(plan, AnalysisPlanDraft) else (),
+            preprocessing_provenance=plan.preprocessing_provenance,
+        )
     regions = {region.region_id: region for region in plan.selected_regions}
     if not any(
         recommendation.region_id in regions
@@ -1571,7 +1403,9 @@ def _reset_outdated_assessment_policy(
 
 
 def resolve_analysis_plan(draft: AnalysisPlanDraft) -> ResolvedAnalysisPlan:
-    _validate_draft_structure(draft, check_hash=True)
+    _validate_draft_structure(
+        draft, check_hash=True, allow_outdated_assessment_policy=draft.schema_version == 1,
+    )
     if draft.lifecycle not in {"assessed", "awaiting_decisions"}:
         raise ValueError("Draft lifecycle is not eligible for promotion.")
     if not draft.selected_regions:
@@ -1579,7 +1413,7 @@ def resolve_analysis_plan(draft: AnalysisPlanDraft) -> ResolvedAnalysisPlan:
     if len(draft.partial_decisions) != len(draft.selected_regions):
         raise ValueError("Promotion requires exactly one final decision per selected region.")
     resolved = ResolvedAnalysisPlan(
-        schema_version=1,
+        schema_version=draft.schema_version,
         acquisition_profile=draft.acquisition_profile,
         candidates=draft.candidates,
         selected_regions=draft.selected_regions,
@@ -1589,7 +1423,7 @@ def resolve_analysis_plan(draft: AnalysisPlanDraft) -> ResolvedAnalysisPlan:
         content_sha256="",
     )
     resolved = replace(resolved, content_sha256=analysis_plan_content_sha256(resolved))
-    return validate_resolved_analysis_plan(resolved)
+    return validate_archived_analysis_plan(resolved) if draft.schema_version == 1 else validate_resolved_analysis_plan(resolved)
 
 
 def replace_migration_baseline(

@@ -27,6 +27,7 @@ from sers_core.config import (
 )
 from sers_core.scenarios import analysis_plan_to_dict
 from sers_core.types import (
+    AnalysisPlanDraft,
     BaselineChallengeSpec,
     BaselineSpec,
     CandidateSet,
@@ -34,6 +35,7 @@ from sers_core.types import (
     FinalRegionDecision,
     ModelAssessment,
     ModelChoice,
+    PeakCandidate,
     ResolvedAnalysisPlan,
     SelectedRegion,
 )
@@ -120,7 +122,11 @@ def _candidate_set(profile, *, record_ids=("record.asc",)) -> CandidateSet:
     )
 
 
-def _assessments(*, all_ineligible: bool = False) -> tuple[ModelAssessment, ...]:
+def _assessments(
+    *,
+    all_failed: bool = False,
+    finite_aicc: bool = True,
+) -> tuple[ModelAssessment, ...]:
     choices = (
         ModelChoice("pseudo_voigt", 1),
         ModelChoice("asymmetric_pseudo_voigt", 1),
@@ -133,16 +139,27 @@ def _assessments(*, all_ineligible: bool = False) -> tuple[ModelAssessment, ...]
             record_count=1,
             n_points=40,
             n_parameters=5 if choice.component_count == 1 else 10,
-            neg2_log_likelihood=10.0 + index,
-            aic=20.0 + index,
-            aicc=21.0 + index,
-            bic=22.0 + index,
-            covariance_condition=10.0,
-            eligible=not all_ineligible and index == 0,
-            rejection_reasons=("no_converged_basin",) if all_ineligible or index else (),
+            neg2_log_likelihood=None if all_failed else 10.0 + index,
+            aic=None if all_failed else 20.0 + index,
+            aicc=(21.0 + index) if finite_aicc and not all_failed else None,
+            bic=None if all_failed else 22.0 + index,
+            covariance_condition=None if all_failed else 10.0,
+            eligible=not all_failed,
+            rejection_reasons=(),
             residuals=(),
+            fit_status="fit_failed" if all_failed else "fit_success",
+            warning_codes=("synthetic_fit_failure",) if all_failed else (),
         )
         for index, choice in enumerate(choices)
+    )
+
+
+def _single_candidate_set(profile, *, center: float = 2240.0) -> CandidateSet:
+    return replace(
+        _candidate_set(profile),
+        candidates=(
+            PeakCandidate("peak-1", center, 20.0, 3.0, 1, 1, 1.0, ()),
+        ),
     )
 
 
@@ -151,17 +168,11 @@ def _resolved_plan(profile=None, *, speed_profile: str = "accurate") -> Resolved
     region = SelectedRegion(
         region_id="region-a",
         bounds_cm1=(2210.0, 2250.0),
-        candidate_ids=(),
+        candidate_ids=("peak-1",),
         selection_origin="cli_plan",
         rationale="Test region.",
     )
-    recommendation = ComponentRecommendation(
-        region_id=region.region_id,
-        status="recommended",
-        recommendation=ModelChoice("pseudo_voigt", 1),
-        assessments=_assessments(),
-        rationale="Unambiguous fixture.",
-    )
+    recommendation = replace(_peak_first_recommendation(), region_id=region.region_id)
     decision = FinalRegionDecision(
         region_id=region.region_id,
         choice=ModelChoice("pseudo_voigt", 1),
@@ -174,7 +185,7 @@ def _resolved_plan(profile=None, *, speed_profile: str = "accurate") -> Resolved
         build_analysis_plan_draft(
             lifecycle="assessed",
             acquisition_profile=value,
-            candidates=_candidate_set(value),
+            candidates=_single_candidate_set(value),
             selected_regions=(region,),
             recommendations=(recommendation,),
             partial_decisions=(decision,),
@@ -185,30 +196,23 @@ def _resolved_plan(profile=None, *, speed_profile: str = "accurate") -> Resolved
 
 def _awaiting_plan(profile=None):
     value = profile or built_in_acquisition_profile()
+    candidates = replace(
+        _candidate_set(value),
+        candidates=(
+            PeakCandidate("peak-a", 2220.0, 20.0, 3.0, 1, 1, 1.0, ()),
+            PeakCandidate("peak-b", 2250.0, 20.0, 3.0, 1, 1, 1.0, ()),
+        ),
+    )
     regions = (
-        SelectedRegion("region-a", (2205.0, 2235.0), (), "cli_plan", "A"),
-        SelectedRegion("region-b", (2240.0, 2270.0), (), "cli_plan", "B"),
+        SelectedRegion("region-a", (2205.0, 2235.0), ("peak-a",), "cli_plan", "A"),
+        SelectedRegion("region-b", (2240.0, 2270.0), ("peak-b",), "cli_plan", "B"),
     )
-    recommended = ComponentRecommendation(
-        regions[0].region_id,
-        "recommended",
-        ModelChoice("pseudo_voigt", 1),
-        _assessments(),
-        "Recommended fixture.",
-    )
-    ambiguous_assessments = list(_assessments())
-    ambiguous_assessments[1] = replace(ambiguous_assessments[1], eligible=True, rejection_reasons=())
-    ambiguous = ComponentRecommendation(
-        regions[1].region_id,
-        "ambiguous",
-        ModelChoice("pseudo_voigt", 1),
-        tuple(ambiguous_assessments),
-        "Ambiguous fixture.",
-    )
+    recommended = replace(_peak_first_recommendation(), region_id=regions[0].region_id)
+    second = replace(_peak_first_recommendation(), region_id=regions[1].region_id)
     partial = FinalRegionDecision(
         regions[0].region_id,
         ModelChoice("pseudo_voigt", 1),
-        "cli_auto_unambiguous",
+        "analyst_accept",
         None,
         None,
         None,
@@ -216,9 +220,9 @@ def _awaiting_plan(profile=None):
     return build_analysis_plan_draft(
         lifecycle="awaiting_decisions",
         acquisition_profile=value,
-        candidates=_candidate_set(value),
+        candidates=candidates,
         selected_regions=regions,
-        recommendations=(recommended, ambiguous),
+        recommendations=(recommended, second),
         partial_decisions=(partial,),
         preprocessing_provenance=_provenance(value),
     )
@@ -226,18 +230,19 @@ def _awaiting_plan(profile=None):
 
 def _zero_decision_ambiguous_plan(profile=None):
     value = profile or built_in_acquisition_profile()
-    region = SelectedRegion("region-a", (2210.0, 2250.0), (), "cli_plan", "A")
-    recommendation = ComponentRecommendation(
-        region.region_id,
-        "ambiguous",
-        ModelChoice("pseudo_voigt", 1),
-        _assessments(),
-        "Ambiguous fixture with no decisions yet.",
+    region = SelectedRegion(
+        "region-a", (2210.0, 2250.0), ("peak-1",), "cli_plan", "A"
     )
+    assessed = _peak_first_recommendation(
+        status="review_required_no_finite_aicc",
+        winner=None,
+        finite_aicc=False,
+    )
+    recommendation = replace(assessed, region_id=region.region_id)
     return build_analysis_plan_draft(
         lifecycle="awaiting_decisions",
         acquisition_profile=value,
-        candidates=_candidate_set(value),
+        candidates=_single_candidate_set(value),
         selected_regions=(region,),
         recommendations=(recommendation,),
         partial_decisions=(),
@@ -247,18 +252,21 @@ def _zero_decision_ambiguous_plan(profile=None):
 
 def _no_eligible_plan(profile=None):
     value = profile or built_in_acquisition_profile()
-    region = SelectedRegion("region-a", (2210.0, 2250.0), (), "cli_plan", "A")
-    recommendation = ComponentRecommendation(
-        region.region_id,
-        "no_eligible_model",
-        None,
-        _assessments(all_ineligible=True),
-        "No eligible fixture.",
+    region = SelectedRegion(
+        "region-a", (2210.0, 2250.0), ("peak-1",), "cli_plan", "A"
+    )
+    recommendation = replace(
+        _peak_first_recommendation(
+            status="fit_failed",
+            winner=None,
+            eligible=(False, False),
+        ),
+        region_id=region.region_id,
     )
     return build_analysis_plan_draft(
         lifecycle="assessed",
         acquisition_profile=value,
-        candidates=_candidate_set(value),
+        candidates=_single_candidate_set(value),
         selected_regions=(region,),
         recommendations=(recommendation,),
         preprocessing_provenance=_provenance(value),
@@ -280,33 +288,45 @@ def _peak_first_recommendation(
     operation: str = "ready",
     assessment_hash: str | None = "a" * 64,
     fit_status: str | None = "fit_success",
+    finite_aicc: bool = True,
+    warning_codes: tuple[str, ...] = (),
 ) -> ComponentRecommendation:
     choices = (
         ModelChoice("pseudo_voigt", 1),
         ModelChoice("asymmetric_pseudo_voigt", 1),
     )
+    assessments = tuple(
+        ModelAssessment(
+            choice=choice,
+            record_count=1,
+            n_points=40,
+            n_parameters=5,
+            neg2_log_likelihood=(10.0 + index) if eligible[index] else None,
+            aic=(20.0 + index) if eligible[index] else None,
+            aicc=(21.0 + index) if eligible[index] and finite_aicc else None,
+            bic=(22.0 + index) if eligible[index] else None,
+            covariance_condition=10.0 if eligible[index] else None,
+            eligible=eligible[index],
+            rejection_reasons=(),
+            residuals=(),
+            fit_status=(
+                "fit_success"
+                if eligible[index] and fit_status != "fit_failed"
+                else "fit_failed"
+            ),
+            warning_codes=warning_codes if eligible[index] else ("synthetic_fit_failure",),
+        )
+        for index, choice in enumerate(choices)
+    )
     return ComponentRecommendation(
         region_id="peak-first-region",
         status=status,
-        recommendation=winner if winner is not None else choices[0],
-        assessments=tuple(
-            ModelAssessment(
-                choice=choice,
-                record_count=1,
-                n_points=40,
-                n_parameters=5,
-                neg2_log_likelihood=10.0 + index,
-                aic=20.0 + index,
-                aicc=21.0 + index,
-                bic=22.0 + index,
-                covariance_condition=10.0,
-                eligible=eligible[index],
-                rejection_reasons=() if eligible[index] else ("global_ineligible",),
-                residuals=(),
-                fit_status=fit_status,
-            )
-            for index, choice in enumerate(choices)
+        recommendation=(
+            winner
+            if winner is not None
+            else choices[0] if status == "recommended" else None
         ),
+        assessments=assessments,
         rationale="Pooled global assessment fixture.",
         assessment_operation=operation,
         assessment_input_sha256=assessment_hash,
@@ -329,8 +349,10 @@ def _peak_first_decision(
     )
 
 
-def test_recommended_and_ambiguous_decision_paths_enforce_reason_and_eligibility() -> None:
-    recommended = _peak_first_recommendation()
+def test_fitted_warning_choices_and_no_finite_aicc_overrides_require_provenance() -> None:
+    recommended = _peak_first_recommendation(
+        warning_codes=("active_parameter_bound",),
+    )
     winner = recommended.recommendation
     assert winner is not None
     alternate = recommended.assessments[1].choice
@@ -344,7 +366,7 @@ def test_recommended_and_ambiguous_decision_paths_enforce_reason_and_eligibility
         _peak_first_decision(
             alternate,
             origin="analyst_override",
-            reason="The globally eligible alternate better matches the documented sample.",
+            reason="The fitted alternate is retained for the documented sample.",
         ),
         recommended,
         selected_peak_count=1,
@@ -355,35 +377,51 @@ def test_recommended_and_ambiguous_decision_paths_enforce_reason_and_eligibility
         selected_peak_count=1,
     )
 
-    ambiguous = _peak_first_recommendation(status="ambiguous")
+    no_finite_aicc = _peak_first_recommendation(
+        status="review_required_no_finite_aicc",
+        finite_aicc=False,
+    )
     assert not config_module._decision_is_supported(
-        _peak_first_decision(ambiguous.assessments[0].choice),
-        ambiguous,
+        _peak_first_decision(no_finite_aicc.assessments[0].choice),
+        no_finite_aicc,
         selected_peak_count=1,
     )
     assert config_module._decision_is_supported(
         _peak_first_decision(
-            ambiguous.assessments[0].choice,
-            reason="Both globally eligible choices remain plausible.",
+            no_finite_aicc.assessments[0].choice,
+            origin="analyst_override",
+            reason="AICc is unavailable; the fitted model was reviewed directly.",
         ),
-        ambiguous,
-        selected_peak_count=1,
-    )
-    ineligible = _peak_first_recommendation(eligible=(False, True))
-    assert not config_module._decision_is_supported(
-        _peak_first_decision(ineligible.assessments[0].choice),
-        ineligible,
+        no_finite_aicc,
         selected_peak_count=1,
     )
 
 
-def test_no_eligible_unsupported_stale_cancelled_and_failed_states_never_start_final() -> None:
+def test_zero_finite_unsupported_stale_cancelled_and_failed_states_never_start_final() -> None:
     choice = ModelChoice("pseudo_voigt", 1)
     cases = (
-        ("no_eligible_model", _peak_first_recommendation(status="no_eligible_model", eligible=(False, False)), 1),
-        ("unsupported_selection", _peak_first_recommendation(operation="unsupported_selection", assessment_hash=None), 1),
+        (
+            "zero_finite",
+            _peak_first_recommendation(
+                status="fit_failed",
+                eligible=(False, False),
+            ),
+            1,
+        ),
+        (
+            "unsupported_selection",
+            _peak_first_recommendation(
+                operation="unsupported_selection",
+                assessment_hash=None,
+            ),
+            1,
+        ),
         ("empty_peak_selection", _peak_first_recommendation(), 0),
-        ("cancelled", _peak_first_recommendation(operation="cancelled", assessment_hash=None), 1),
+        (
+            "cancelled",
+            _peak_first_recommendation(operation="cancelled", assessment_hash=None),
+            1,
+        ),
         ("failed", _peak_first_recommendation(fit_status="fit_failed"), 1),
     )
     final_fit_calls: list[str] = []
@@ -399,7 +437,15 @@ def test_no_eligible_unsupported_stale_cancelled_and_failed_states_never_start_f
 
     stale = _peak_first_recommendation(assessment_hash="a" * 64)
     stale_plan = SimpleNamespace(
-        selected_regions=(SelectedRegion("peak-first-region", (2210.0, 2250.0), ("peak-0",), "cli_plan", "Stale-input fixture."),),
+        selected_regions=(
+            SelectedRegion(
+                "peak-first-region",
+                (2210.0, 2250.0),
+                ("peak-0",),
+                "cli_plan",
+                "Stale-input fixture.",
+            ),
+        ),
         recommendations=(stale,),
         final_decisions=(_peak_first_decision(choice),),
         acquisition_profile=object(),
@@ -441,7 +487,10 @@ def test_staged_parser_help_is_lazy_and_removed_peak_mode_is_rejected(runner, ca
         with pytest.raises(SystemExit) as help_exit:
             parser.parse_args(["--help"])
     assert help_exit.value.code == 0
-    assert "--analysis-plan" in capsys.readouterr().out
+    help_text = capsys.readouterr().out
+    assert {"--analysis-plan", "--decide", "--report-output", "--fallback-region"} <= set(
+        help_text.split()
+    )
 
     with pytest.raises(SystemExit) as removed_exit:
         parser.parse_args(["--peak-mode", "single"])
@@ -751,7 +800,7 @@ def test_discover_only_writes_canonical_draft_and_exits_zero(runner, tmp_path) -
     (
         (_awaiting_plan, 3, "awaiting_decisions"),
         (_zero_decision_ambiguous_plan, 3, "awaiting_decisions"),
-        (_no_eligible_plan, 4, "assessed"),
+        (_no_eligible_plan, 3, "assessed"),
     ),
 )
 def test_unresolved_lifecycle_exit_codes_write_plan_without_final_output(
@@ -834,6 +883,144 @@ def test_regions_advance_discovered_draft_and_callbacks_are_forwarded(runner, tm
 
     assert outcome.exit_code == 0
     assert len(calls) == 2
+
+
+def test_synthetic_staged_cli_min_chi_square_resolves(tmp_path) -> None:
+    from sers_core.reporting import load_report_manifest
+    from sers_core.scenarios import analysis_plan_from_dict
+
+    source = tmp_path / "synthetic-spectra"
+    source.mkdir()
+    x = np.linspace(2200.0, 2280.0, 321)
+    for index, voltage in enumerate((0.0, 0.2, 0.4)):
+        center = 2240.0 + 0.04 * index
+        y = 20.0 + 80.0 * np.exp(-0.5 * ((x - center) / 1.25) ** 2)
+        (source / f"synthetic_{voltage:.1f}V.asc").write_text(
+            "\n".join(
+                f"{point:.8f} {intensity:.12f}"
+                for point, intensity in zip(x, y, strict=True)
+            ),
+            encoding="utf-8",
+        )
+
+    profile = _profile_payload()
+    profile["region_search"]["selection_policy"] = "explicit"
+    profile_path = tmp_path / "explicit-profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    assessment_path = tmp_path / "assessment.json"
+    resolved_path = tmp_path / "resolved.json"
+    report_path = tmp_path / "resolved-report"
+    script = Path(__file__).resolve().parents[1] / "SERS data analysis local.py"
+    common = [
+        sys.executable,
+        str(script),
+        "--data-root",
+        str(source),
+        "--acquisition-profile",
+        str(profile_path),
+        "--baseline-method",
+        "endpoint",
+        "--baseline-challengers",
+        "",
+        "--speed-profile",
+        "fast",
+        "--fit-attempts",
+        "2",
+        "--fit-maxfev",
+        "3000",
+        "--plot-scope",
+        "none",
+    ]
+    assessed = subprocess.run(
+        [
+            *common,
+            "--region",
+            "2232",
+            "2248",
+            "--write-analysis-plan",
+            str(assessment_path),
+        ],
+        cwd=script.parent,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert assessed.returncode == 3, assessed.stdout
+    draft = analysis_plan_from_dict(json.loads(assessment_path.read_text(encoding="utf-8")))
+    assert isinstance(draft, AnalysisPlanDraft)
+    assert len(draft.recommendations) == 1
+    recommendation = draft.recommendations[0]
+    finite = [
+        assessment
+        for assessment in recommendation.assessments
+        if assessment.fit_status == "fit_success"
+        and assessment.aicc is not None
+        and np.isfinite(assessment.aicc)
+    ]
+    assert finite
+    expected = min(
+        finite,
+        key=lambda assessment: (
+            float(assessment.aicc),
+            assessment.n_parameters,
+            assessment.choice.family,
+            assessment.choice.component_count,
+        ),
+    ).choice
+    assert recommendation.recommendation == expected
+
+    resolved = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--data-root",
+            str(source),
+            "--analysis-plan",
+            str(assessment_path),
+            "--decide",
+            recommendation.region_id,
+            expected.family,
+            str(expected.component_count),
+            "--decided-by",
+            "synthetic-analyst",
+            "--write-analysis-plan",
+            str(resolved_path),
+            "--report-output",
+            str(report_path),
+            "--plot-scope",
+            "none",
+        ],
+        cwd=script.parent,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert resolved.returncode == 0, resolved.stdout
+    offline_source = tmp_path / "synthetic-spectra-unavailable"
+    source.rename(offline_source)
+    assert not source.exists()
+    assert offline_source.is_dir()
+
+    resolved_plan = analysis_plan_from_dict(
+        json.loads(resolved_path.read_text(encoding="utf-8"))
+    )
+    assert isinstance(resolved_plan, ResolvedAnalysisPlan)
+    assert resolved_plan.final_decisions[0].choice == expected
+    report = load_report_manifest(report_path / "summary_manifest.json")
+    assert report["plan"]["schema_version"] == 2
+    assert (
+        report["plan"]["preprocessing_provenance"]["optimization_audit"]["schema"]
+        == "sers-a-optimization-audit/v2"
+    )
+    assert report["diagnostics"]["assessment_policy"]["schema"] == "sers-model-assessment-policy/v2"
+    assert report["regions"][0]["final_decision"]["choice"] == {
+        "family": expected.family,
+        "component_count": expected.component_count,
+    }
 
 
 def test_invalid_plan_hash_exits_two_before_loading_or_fitting(runner, tmp_path) -> None:
@@ -992,35 +1179,14 @@ def test_plan_json_parser_rejects_strict_types_before_cli_loading(
     pipeline.assert_not_called()
 
 
-def test_formal_cli_writes_normalized_no_eligible_assessments_and_exits_four(
+def test_formal_cli_writes_fit_failed_assessment_and_requests_region_reselection(
     runner,
     tmp_path,
+    capsys,
 ) -> None:
-    original = _no_eligible_plan()
-    normalized_recommendation = replace(
-        original.recommendations[0],
-        assessments=tuple(
-            replace(
-                assessment,
-                neg2_log_likelihood=None,
-                aic=None,
-                aicc=None,
-                bic=None,
-                covariance_condition=None,
-            )
-            for assessment in original.recommendations[0].assessments
-        ),
-    )
-    plan = build_analysis_plan_draft(
-        lifecycle="assessed",
-        acquisition_profile=original.acquisition_profile,
-        candidates=original.candidates,
-        selected_regions=original.selected_regions,
-        recommendations=(normalized_recommendation,),
-        preprocessing_provenance=original.preprocessing_provenance,
-    )
-    input_path = tmp_path / "no-eligible.json"
-    output_path = tmp_path / "no-eligible-output.json"
+    plan = _no_eligible_plan()
+    input_path = tmp_path / "fit-failed.json"
+    output_path = tmp_path / "fit-failed-output.json"
     _write_plan(input_path, plan)
     result = SimpleNamespace(
         draft=plan,
@@ -1052,10 +1218,23 @@ def test_formal_cli_writes_normalized_no_eligible_assessments_and_exits_four(
         outcome = runner.run_from_args(args, run_plots=False)
 
     payload = json.loads(output_path.read_text(encoding="utf-8"))
-    serialized = payload["recommendations"][0]["assessments"]
-    assert outcome.exit_code == 4
-    assert all(item["aicc"] is None for item in serialized)
-    assert all(item["covariance_condition"] is None for item in serialized)
+    recommendation = payload["recommendations"][0]
+    assert outcome.exit_code == 3
+    assert recommendation["status"] == "fit_failed"
+    assert all(item["fit_status"] == "fit_failed" for item in recommendation["assessments"])
+    actions = [
+        json.loads(line.split(": ", 1)[1])
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("STAGED_NEXT_ACTION:")
+    ]
+    assert len(actions) == 1
+    action = actions[0]
+    assert action["action"] == "reselect_region"
+    assert action["plan_path"] == str(output_path.resolve())
+    assert action["reason_code"] == "no_finite_solution"
+    assert action["region_id"] == plan.selected_regions[0].region_id
+    assert action["runnable"] is False
+    assert action["reason"]
 
 
 def test_diagnostics_serialization_cancellation_prevents_commit_and_commit_wins_late_cancel(
@@ -1234,7 +1413,7 @@ def test_report_output_rejects_unassessed_draft_with_usage_error(runner, tmp_pat
     result = AnalysisResult(records=(), raw_records=(), draft=draft, plan=None,
                             region_results=(), diagnostics={})
     args = runner.build_parser().parse_args(["--report-output", str(tmp_path / "report")])
-    with pytest.raises(runner.CLIUsageError, match="no eligible global model in every region"):
+    with pytest.raises(runner.CLIUsageError, match="resolved final result"):
         runner._complete_staged_outcome(
             args, result=result, config=None, run_spec=None, analysis_plan=draft,
             discover_only=False, cancel_check=None,
@@ -1276,85 +1455,76 @@ def test_invalid_report_request_preserves_all_existing_output_targets(runner, tm
     assert {path.name for path in report_path.iterdir()} == {"existing.txt"}
 
 
-def test_report_preflight_preserves_successful_route_order(runner, tmp_path, monkeypatch):
-    from sers_core import assessment_reporting, reporting, voltage_independent_reporting
+def test_report_preflight_preserves_the_resolved_route_only(runner, tmp_path, monkeypatch):
+    from sers_core import reporting, voltage_independent_reporting
 
-    cases = (
-        (
-            "resolved",
-            SimpleNamespace(
-                draft=None, plan=object(), region_results=(), diagnostics={},
-                voltage_independent_results=(),
-            ),
-            "resolved",
-            0,
-        ),
-        (
-            "independent",
-            SimpleNamespace(
-                draft=_awaiting_plan(), plan=None, region_results=(), diagnostics={},
-                voltage_independent_results=(
-                    SimpleNamespace(
-                        records=(), record_errors=(),
-                        region=SimpleNamespace(region_id="region-a"),
-                        global_rejection_reasons=("fixture",),
-                    ),
-                ),
-            ),
-            "independent",
-            3,
-        ),
-        (
-            "no-eligible",
-            SimpleNamespace(
-                draft=_no_eligible_plan(), plan=None, region_results=(), diagnostics={},
-                voltage_independent_results=(),
-            ),
-            "no-eligible",
-            4,
-        ),
+    events: list[str] = []
+    monkeypatch.setattr(
+        runner,
+        "_serialize_staged_outputs",
+        lambda *_args, **_kwargs: events.append("serialize"),
+    )
+    monkeypatch.setattr(
+        reporting,
+        "write_report_manifest",
+        lambda *_args, **_kwargs: events.append("resolved"),
+    )
+    resolved = SimpleNamespace(
+        draft=None,
+        plan=object(),
+        region_results=(),
+        diagnostics={},
+        voltage_independent_results=(),
+    )
+    args = runner.build_parser().parse_args([
+        "--report-output", str(tmp_path / "resolved"),
+    ])
+
+    outcome = runner._complete_staged_outcome(
+        args,
+        result=resolved,
+        config=None,
+        run_spec=None,
+        analysis_plan=resolved.plan,
+        discover_only=False,
+        cancel_check=None,
     )
 
-    for case, result, expected_route, expected_exit in cases:
-        events: list[str] = []
-        monkeypatch.setattr(
-            runner, "_serialize_staged_outputs",
-            lambda *_args, **_kwargs: events.append("serialize"),
-        )
-        monkeypatch.setattr(
-            assessment_reporting, "_require_no_eligible_result",
-            lambda _result: events.append("validate"),
-        )
-        monkeypatch.setattr(
-            assessment_reporting, "write_assessment_report",
-            lambda *_args, **_kwargs: (
-                events.append("no-eligible")
-                or SimpleNamespace(output_dir=tmp_path / case)
+    assert outcome.exit_code == 0
+    assert events == ["serialize", "resolved"]
+
+    monkeypatch.setattr(
+        voltage_independent_reporting,
+        "write_voltage_independent_report",
+        lambda *_args, **_kwargs: events.append("independent"),
+    )
+    unresolved = SimpleNamespace(
+        draft=_no_eligible_plan(),
+        plan=None,
+        region_results=(),
+        diagnostics={},
+        voltage_independent_results=(
+            SimpleNamespace(
+                records=(),
+                record_errors=(),
+                region=SimpleNamespace(region_id="region-a"),
+                global_rejection_reasons=(),
             ),
+        ),
+    )
+    with pytest.raises(runner.CLIUsageError, match="resolved final result"):
+        runner._complete_staged_outcome(
+            runner.build_parser().parse_args([
+                "--report-output", str(tmp_path / "unresolved"),
+            ]),
+            result=unresolved,
+            config=None,
+            run_spec=None,
+            analysis_plan=unresolved.draft,
+            discover_only=False,
+            cancel_check=None,
         )
-        monkeypatch.setattr(
-            reporting, "write_report_manifest",
-            lambda *_args, **_kwargs: events.append("resolved"),
-        )
-        monkeypatch.setattr(
-            voltage_independent_reporting, "write_voltage_independent_report",
-            lambda *_args, **_kwargs: events.append("independent") or tmp_path / case,
-        )
-        args = runner.build_parser().parse_args([
-            "--report-output", str(tmp_path / case),
-        ])
-
-        outcome = runner._complete_staged_outcome(
-            args, result=result, config=None, run_spec=None,
-            analysis_plan=result.plan or result.draft,
-            discover_only=False, cancel_check=None,
-        )
-
-        assert outcome.exit_code == expected_exit
-        if case == "no-eligible":
-            assert events == ["validate", "serialize", expected_route]
-        else:
-            assert events == ["serialize", expected_route]
+    assert events == ["serialize", "resolved", "serialize"]
 
 
 def test_uvvis_run_config_preserves_legacy_positional_contract(runner) -> None:

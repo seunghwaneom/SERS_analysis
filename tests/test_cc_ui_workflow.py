@@ -279,8 +279,6 @@ def _native_cc_workspace(tmp_path: Path) -> None:
         root.update()
         for button in (
             app.controls.assess_button,
-            app.controls.refit_button,
-            app.controls.widen_button,
             app.controls.decide_button,
             app.controls.run_button,
             app.controls.cancel_button,

@@ -38,6 +38,7 @@ from .types import (
     CenterCovariance,
     CenterCovarianceOrderEntry,
     ComponentRecommendation,
+    DecisionStatus,
     FitResult,
     FrozenJsonMap,
     ModelAssessment,
@@ -177,6 +178,8 @@ GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT = 48
 GLOBAL_VOLTAGE_COMMON_BASIN_DELTA_CHI2 = 1.0
 GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS = 3
 GLOBAL_VOLTAGE_RECOVERY_MAX_ROUNDS = 6
+STAGED_FIT_POLICY = "best_finite_native_chi2_aicc/v2"
+LEGACY_FIT_POLICY = "legacy_eligibility_v1"
 
 
 def _canonical_voltage_path(value: str | Path) -> str:
@@ -276,11 +279,15 @@ def _region_assessment_input_digest(
     fit_tolerance: float,
     fit_maxfev: int,
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+    policy: str = STAGED_FIT_POLICY,
 ) -> str:
+    if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
+        raise ValueError("Unknown staged fit policy.")
+    domain = "sers-region-assessment/v1" if policy == LEGACY_FIT_POLICY else "sers-region-assessment/v2"
     selected_candidate_ids = list(region.candidate_ids)
     _, choices, _ = assessment_policy_for_selected_peaks(region)
     payload = {
-        "schema": "sers-region-assessment/v1",
+        "schema": domain,
         "region_id": region.region_id,
         "region_bounds_hex": [
             float(np.float64(value)).hex() for value in region.bounds_cm1
@@ -332,7 +339,10 @@ def _region_assessment_input_digest(
             "jacobian_policy": "analytic_csr/v1",
             "same_grid_warm_reuse_policy": "finite_final_gradient/v1",
             "warm_start_continuation_policy": "finite_budget_limited_iterate/v1",
-            "assessment_reoptimization_policy": "scientific_gates_retained_independent_starts/v2",
+            "assessment_reoptimization_policy": (
+                "scientific_gates_retained_independent_starts/v2"
+                if policy == LEGACY_FIT_POLICY else STAGED_FIT_POLICY
+            ),
             "assessment_max_rounds": assessment_max_rounds,
             "round_total_start_count": "requested_attempt_count_times_round",
             "round_max_nfev": "requested_max_nfev_times_round",
@@ -347,7 +357,7 @@ def _region_assessment_input_digest(
         },
     }
     return sha256(
-        b"sers-region-assessment/v1\0" + _canonical_json_bytes(payload)
+        domain.encode("ascii") + b"\0" + _canonical_json_bytes(payload)
     ).hexdigest()
 
 
@@ -362,6 +372,7 @@ def build_region_assessment_scope(
     fit_tolerance: float,
     fit_maxfev: int,
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+    policy: str = STAGED_FIT_POLICY,
 ) -> tuple[tuple[VoltageSetMatrix, ...], tuple[VoltageSetMatrix, ...], str]:
     matrices = build_voltage_matrices(region, inputs, records_by_id)
     assessment_input_sha256 = _region_assessment_input_digest(
@@ -374,6 +385,7 @@ def build_region_assessment_scope(
         fit_tolerance=fit_tolerance,
         fit_maxfev=fit_maxfev,
         assessment_max_rounds=assessment_max_rounds,
+        policy=policy,
     )
     eligible = tuple(
         matrix for matrix in matrices if matrix.status == "global_eligible"
@@ -1204,10 +1216,11 @@ class AlternativeFitEvidence:
 @dataclass(slots=True)
 class _ConvergedAttempt:
     parameters: np.ndarray
-    covariance: np.ndarray
+    covariance: np.ndarray | None
     prediction: np.ndarray
     neg2_log_likelihood: float
     fwhm_cm1: tuple[float, ...]
+    budget_limited: bool = False
 
 
 @dataclass(slots=True)
@@ -1389,10 +1402,11 @@ def _voltage_audit_payload(
     rounds: list[dict[str, object]],
     execution: str = "executed",
     nonexecution_reason: str | None = None,
+    policy: str = STAGED_FIT_POLICY,
 ) -> dict[str, object]:
     """Build a JSON-safe matrix audit without introducing solver work."""
     return {
-        "schema": "sers-a-optimization-audit/v1",
+        "schema": "sers-a-optimization-audit/v1" if policy == LEGACY_FIT_POLICY else "sers-a-optimization-audit/v2",
         "scope": "matrix",
         "matrix_id": matrix_id,
         "region_id": region_id,
@@ -1573,6 +1587,8 @@ def assess_model_eligibility(
     evidence: AlternativeFitEvidence,
     region: SelectedRegion,
     profile: AcquisitionProfile,
+    *,
+    policy: str = STAGED_FIT_POLICY,
 ) -> ModelAssessment:
     reasons: list[str] = []
 
@@ -1734,9 +1750,11 @@ def assess_model_eligibility(
         reduced_chi2=reduced_chi2,
         chi2_p_value=chi2_p_value,
         covariance_condition=covariance_condition,
-        eligible=not reasons,
-        rejection_reasons=tuple(reasons),
+        eligible=(not reasons if policy == LEGACY_FIT_POLICY else evidence.all_values_finite),
+        rejection_reasons=tuple(reasons) if policy == LEGACY_FIT_POLICY else (),
         residuals=evidence.residuals,
+        fit_status=("fit_success" if evidence.all_values_finite else "fit_failed") if policy != LEGACY_FIT_POLICY else None,
+        warning_codes=tuple(reasons) if policy != LEGACY_FIT_POLICY else (),
     )
 
 
@@ -1748,8 +1766,52 @@ def recommend_region_model(
     component_identity_ambiguous: bool = False,
     near_crossing_warning: bool = False,
     warning_policy: Literal["ranked_winner", "all_eligible"] = "ranked_winner",
+    policy: str = STAGED_FIT_POLICY,
 ) -> ComponentRecommendation:
     assessments = tuple(assessments)
+    if policy == STAGED_FIT_POLICY:
+        fitted = tuple(item for item in assessments if item.fit_status == "fit_success" or item.eligible)
+        ranked = sorted(
+            (item for item in fitted if item.aicc is not None and np.isfinite(item.aicc)),
+            key=lambda item: (float(item.aicc), item.n_parameters, item.choice.family, item.choice.component_count),
+        )
+        if not ranked:
+            return ComponentRecommendation(
+                region_id, "review_required_no_finite_aicc" if fitted else "fit_failed",
+                None, assessments,
+                "유한한 AICc가 없습니다. 피팅된 모델을 직접 검토하세요." if fitted
+                else "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+            )
+        winner = ranked[0]
+        warnings: list[str] = []
+        if len(ranked) > 1 and float(ranked[1].aicc) - float(winner.aicc) < 2.0:
+            warnings.append("aicc_near_tie")
+        bic_ranked = sorted(
+            (item for item in fitted if item.bic is not None and np.isfinite(item.bic)),
+            key=lambda item: (float(item.bic), item.n_parameters, item.choice.family, item.choice.component_count),
+        )
+        if bic_ranked and bic_ranked[0].choice != winner.choice:
+            warnings.append("bic_disagreement")
+        if baseline_sensitive:
+            warnings.append("baseline_sensitive")
+        if component_identity_ambiguous:
+            warnings.append("component_identity_ambiguous")
+        if near_crossing_warning:
+            warnings.append("near_crossing")
+        warning_assessments = (winner,) if warning_policy == "ranked_winner" else fitted
+        if any(item.chi2_p_value is not None and np.isfinite(item.chi2_p_value)
+               and item.chi2_p_value < 0.05 for item in warning_assessments):
+            warnings.append("chi_square_lack_of_fit")
+        if any(residual.unresolved_peak_count for item in warning_assessments for residual in item.residuals):
+            warnings.append("unresolved_residual_peak")
+        if any(residual.flags for item in warning_assessments for residual in item.residuals):
+            warnings.append("residual_flags")
+        return ComponentRecommendation(
+            region_id, "recommended", winner.choice, assessments,
+            "Minimum finite AICc among fitted models.", warning_codes=tuple(warnings),
+        )
+    if policy != LEGACY_FIT_POLICY:
+        raise ValueError("Unknown staged fit policy.")
     eligible = tuple(item for item in assessments if item.eligible)
     if not eligible:
         return ComponentRecommendation(
@@ -2065,7 +2127,11 @@ class StagedRegionFitter:
         fit_tolerance: float = 1e-12,
         random_seed: int = 0,
         assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+        policy: str = STAGED_FIT_POLICY,
     ) -> None:
+        if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
+            raise ValueError("Unknown staged fit policy.")
+        self.policy = policy
         if fit_attempts <= 0 or fit_maxfev <= 0:
             raise ValueError("fit_attempts and fit_maxfev must be positive.")
         if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
@@ -2111,9 +2177,11 @@ class StagedRegionFitter:
         *,
         assessment: ModelAssessment | None = None,
         assessment_input_sha256: str | None = None,
-        decision_status: Literal["recommended", "ambiguous", "no_eligible_model"] = "ambiguous",
+        decision_status: DecisionStatus | None = None,
         cancel_check: CancelCheck | None = None,
     ) -> tuple[FitResult, ...]:
+        if self.policy == STAGED_FIT_POLICY and decision_status in ("ambiguous", "no_eligible_model"):
+            raise ValueError("Archived decision status is not valid under the v2 fit policy.")
         self.last_voltage_matrices = ()
         self.last_matrix_fit_provenance = ()
         self.last_voltage_audit = {}
@@ -2218,6 +2286,7 @@ class StagedRegionFitter:
                     rounds=[],
                     execution="not_executed",
                     nonexecution_reason=f"matrix_status:{matrix.status}",
+                    policy=self.policy,
                 )
             for row in matrix.rows:
                 index = index_by_identity[(row.record_id, row.canonical_filepath)]
@@ -2248,9 +2317,11 @@ class StagedRegionFitter:
         assessment_input_sha256: str | None = None,
         expected_selected_choice_id: str | None = None,
         assessment_matrices: Iterable[VoltageSetMatrix] | None = None,
-        decision_status: Literal["recommended", "ambiguous", "no_eligible_model"] = "ambiguous",
+        decision_status: DecisionStatus | None = None,
         cancel_check: CancelCheck | None = None,
     ) -> tuple[tuple[FitResult, ...], MatrixFitProvenance]:
+        if self.policy == STAGED_FIT_POLICY and decision_status in ("ambiguous", "no_eligible_model"):
+            raise ValueError("Archived decision status is not valid under the v2 fit policy.")
         self._validate_inputs(inputs, choice)
         if matrix.status != "global_eligible" or matrix.matrix_input_sha256 is None:
             raise ValueError("fit_voltage_matrix requires a globally eligible, integrity-valid matrix.")
@@ -2295,6 +2366,7 @@ class StagedRegionFitter:
             fit_tolerance=self.fit_tolerance,
             fit_maxfev=self.fit_maxfev,
             assessment_max_rounds=self.assessment_max_rounds,
+            policy=self.policy,
         )
         choice_id = f"{choice.family}_{choice.component_count}"
         selected_choice_id = choice_id
@@ -2326,7 +2398,7 @@ class StagedRegionFitter:
         indices = _validated_voltage_matrix_input_indices(matrix, self.region, inputs)
         optimization_state = _VoltageOptimizationState()
         optimization_round_history: list[dict[str, object]] = []
-        for round_number in range(1, self.assessment_max_rounds + 1):
+        for round_number in range(1, (self.assessment_max_rounds if self.policy == LEGACY_FIT_POLICY else 1) + 1):
             if cancel_check is not None:
                 cancel_check()
             optimization_state.round_number = round_number
@@ -2352,9 +2424,15 @@ class StagedRegionFitter:
             assessment, _ = _pooled_global_assessment(
                 inputs, self.region, self.profile, choice,
                 ((matrix, fitted, provenance, diagnostics),),
+                policy=self.policy,
             )
             diagnostics["optimization_rounds"] = round_number
             diagnostics["optimization_rejection_reasons"] = assessment.rejection_reasons
+            if self.policy == STAGED_FIT_POLICY:
+                diagnostics["optimization_warning_codes"] = assessment.warning_codes
+                for result in fitted:
+                    if result.success:
+                        result.warnings = tuple(dict.fromkeys(result.warnings + assessment.warning_codes))
             optimization_round_history.append(
                 {
                     "round": round_number,
@@ -2380,6 +2458,8 @@ class StagedRegionFitter:
                     "fit_status": assessment.fit_status,
                     "eligible": bool(assessment.eligible),
                     "rejection_reasons": list(assessment.rejection_reasons),
+                    **({"warning_codes": list(assessment.warning_codes)}
+                       if self.policy == STAGED_FIT_POLICY else {}),
                 }
             )
             diagnostics["optimization_round_history"] = optimization_round_history
@@ -2393,11 +2473,15 @@ class StagedRegionFitter:
                             "eligible": bool(assessment.eligible),
                             "fit_status": assessment.fit_status,
                             "rejection_reasons": list(assessment.rejection_reasons),
+                            **({"warning_codes": list(assessment.warning_codes)}
+                               if self.policy == STAGED_FIT_POLICY else {}),
                         }
                         optimization_state.audit_rounds[-1]["eligibility"] = deepcopy(
                             round_audit["eligibility"]
                         )
-            if assessment.eligible:
+            if self.policy == STAGED_FIT_POLICY:
+                termination = "best_finite" if assessment.fit_status == "fit_success" else "fit_failed"
+            elif assessment.eligible:
                 termination = "eligible"
             elif (
                 round_number >= GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS
@@ -2425,7 +2509,7 @@ class StagedRegionFitter:
         fitted: tuple[FitResult, ...],
         assessment_digest: str,
         selected_choice_id: str,
-        decision_status: Literal["recommended", "ambiguous", "no_eligible_model"],
+        decision_status: DecisionStatus | None,
     ) -> tuple[tuple[FitResult, ...], MatrixFitProvenance]:
         for result in fitted:
             result.global_fit_id = matrix.matrix_id
@@ -2504,7 +2588,12 @@ class StagedRegionFitter:
             assessment_digest,
             selected_choice_id,
             "fit_success" if successful else "fit_failed",
-            decision_status,
+            decision_status or (
+                "ambiguous" if self.policy == LEGACY_FIT_POLICY else
+                "fit_failed" if not successful else
+                "recommended" if any(result.aicc is not None and np.isfinite(result.aicc) for result in fitted)
+                else "review_required_no_finite_aicc"
+            ),
             tuple(row.identity for row in objective_rows),
             covariance,
             covariance.method if covariance is not None else None,
@@ -2861,9 +2950,9 @@ class StagedRegionFitter:
     @staticmethod
     def _sort_components(
         parameters: np.ndarray,
-        covariance: np.ndarray,
+        covariance: np.ndarray | None,
         choice: ModelChoice,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
         if choice.component_count == 1:
             return parameters, covariance
@@ -2881,7 +2970,7 @@ class StagedRegionFitter:
         )
         return (
             parameters[permutation],
-            covariance[np.ix_(permutation, permutation)],
+            covariance[np.ix_(permutation, permutation)] if covariance is not None else None,
         )
 
     @staticmethod
@@ -2971,7 +3060,7 @@ class StagedRegionFitter:
     def _components(
         self,
         parameters: np.ndarray,
-        covariance: np.ndarray,
+        covariance: np.ndarray | None,
         choice: ModelChoice,
         inputs: RegionModelInput,
     ) -> tuple[PeakComponentFit, ...]:
@@ -2983,24 +3072,23 @@ class StagedRegionFitter:
             for index in range(choice.component_count)
         )
         candidate_ids = self._associate_candidates(centers, inputs)
-        diagonal = np.diag(covariance)
+        diagonal = np.diag(covariance) if covariance is not None else None
         components: list[PeakComponentFit] = []
         for index in range(choice.component_count):
             offset = index * block_size
             uncertainties: list[ParameterUncertainty] = []
-            for parameter_index in range(offset, offset + block_size):
-                variance = float(diagonal[parameter_index])
-                standard_error = (
-                    float(np.sqrt(variance))
-                    if np.isfinite(variance) and variance >= 0.0
-                    else float("nan")
-                )
-                uncertainties.append(
-                    ParameterUncertainty(
-                        name=names[parameter_index],
-                        standard_error=standard_error,
-                    )
-                )
+            if diagonal is not None:
+                for parameter_index in range(offset, offset + block_size):
+                    variance = float(diagonal[parameter_index])
+                    if np.isfinite(variance) and variance >= 0.0:
+                        uncertainties.append(ParameterUncertainty(
+                            name=names[parameter_index],
+                            standard_error=float(np.sqrt(variance)),
+                        ))
+                    elif self.policy == LEGACY_FIT_POLICY:
+                        uncertainties.append(ParameterUncertainty(
+                            name=names[parameter_index], standard_error=float("nan"),
+                        ))
             components.append(
                 PeakComponentFit(
                     component_id=(
@@ -3134,6 +3222,7 @@ class StagedRegionFitter:
                     rounds=state.audit_rounds,
                     execution="not_executed",
                     nonexecution_reason=reason,
+                    policy=self.policy,
                 ),
             }
 
@@ -3411,7 +3500,12 @@ class StagedRegionFitter:
                     else None
                 ),
             )
-            if np.all(np.isfinite(full_candidate)):
+            if np.all(np.isfinite(full_candidate)) and (
+                self.policy == LEGACY_FIT_POLICY or (
+                    warmed is not None and (warmed.success or warmed.status == 0)
+                    and np.all(np.isfinite(warmed.x)) and np.isfinite(warmed.cost)
+                )
+            ):
                 native_residual = full_residuals(full_candidate)
                 native_cost = float(native_residual @ native_residual)
                 if np.isfinite(native_cost) and (
@@ -3520,10 +3614,14 @@ class StagedRegionFitter:
                 optimized.x if finite else None,
                 reason="nonfinite_solver_output" if not finite else None,
             )
-            if finite and (optimized.success or optimized.status == 0):
-                cost = float(2.0 * optimized.cost)
+            if finite and (self.policy == STAGED_FIT_POLICY or optimized.success or optimized.status == 0):
+                native_residual = full_residuals(optimized.x)
+                cost = (float(native_residual @ native_residual)
+                        if self.policy == STAGED_FIT_POLICY else float(2.0 * optimized.cost))
+                if not np.isfinite(cost):
+                    finite = False
                 previous = state.iterates.get(attempt_index)
-                if previous is None or cost < previous[0]:
+                if finite and (previous is None or cost < previous[0]):
                     state.iterates[attempt_index] = (cost, optimized.x.copy())
                     state.audit_start_ids[attempt_index] = start_id
                     event["retained_parameters"] = _audit_parameters(optimized.x)
@@ -3548,7 +3646,7 @@ class StagedRegionFitter:
         state.audit_rounds.append(round_audit)
         optimization_seconds = perf_counter() - optimization_started
         attempts = tuple(state.attempts.values())
-        if not attempts:
+        if not attempts and (self.policy == LEGACY_FIT_POLICY or not state.iterates):
             self._last_voltage_fit_diagnostics = {
                 "best_finite_full_grid_chi2": min(
                     (cost for cost, _ in state.iterates.values()), default=None
@@ -3565,6 +3663,7 @@ class StagedRegionFitter:
                     fit_maxfev=self.fit_maxfev,
                     random_seed=state.audit_rng_seed,
                     rounds=state.audit_rounds,
+                    policy=self.policy,
                 ),
             }
             counts: dict[tuple[str, str], int] = {}
@@ -3589,7 +3688,20 @@ class StagedRegionFitter:
                 for index in indices
             ]
 
-        best_cost, best = min(attempts, key=lambda item: item[0])
+        if self.policy == LEGACY_FIT_POLICY:
+            best_cost, best = min(attempts, key=lambda item: item[0])
+            budget_limited_winner = False
+        else:
+            # Retained slots precede successes on ties; slot insertion order and
+            # strict improvement preserve the earlier round within each slot.
+            finite_vectors = list(state.iterates.values()) + [
+                (cost, np.asarray(solution.x, dtype=float)) for cost, solution in attempts
+            ]
+            best_cost, best_vector = min(finite_vectors, key=lambda item: item[0])
+            best = OptimizeResult(x=best_vector, cost=best_cost / 2.0)
+            budget_limited_winner = not any(
+                np.array_equal(best_vector, solution.x) for _, solution in attempts
+            )
         best_finite_cost = min(
             (cost for cost, _ in state.iterates.values()), default=best_cost
         )
@@ -3629,17 +3741,28 @@ class StagedRegionFitter:
             )
         )
         covariance_started = perf_counter()
-        covariance_bundle = _global_voltage_covariance(
-            best.jac,
-            full_residual_sizes,
-            local_size=local_size,
-            shared_size=len(shared_initial),
-            component_count=choice.component_count,
+        winning_jacobian = None
+        if self.policy == STAGED_FIT_POLICY:
+            try:
+                winning_jacobian = full_evaluation.jacobian(best.x) if analytic else None
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                pass
+        else:
+            winning_jacobian = best.jac
+        covariance_bundle = (
+            _global_voltage_covariance(
+                winning_jacobian, full_residual_sizes, local_size=local_size,
+                shared_size=len(shared_initial), component_count=choice.component_count,
+            ) if winning_jacobian is not None else None
         )
-        record_covariances = covariance_bundle.records
-        center_covariance_values = covariance_bundle.centers
-        covariance_method = covariance_bundle.method
-        covariance_condition = covariance_bundle.condition
+        record_covariances = (
+            covariance_bundle.records if covariance_bundle is not None
+            and covariance_bundle.centers is not None
+            else (None,) * len(indices)
+        ) if self.policy == STAGED_FIT_POLICY else covariance_bundle.records
+        center_covariance_values = covariance_bundle.centers if covariance_bundle is not None else None
+        covariance_method = covariance_bundle.method if covariance_bundle is not None else None
+        covariance_condition = covariance_bundle.condition if covariance_bundle is not None else float("inf")
         covariance_seconds = perf_counter() - covariance_started
         global_parameter_names = tuple(
             f"row_{row_index}.component_{component_index}.{field}"
@@ -3676,7 +3799,7 @@ class StagedRegionFitter:
                     )
                 )
                 for row_index in range(len(indices))
-            )
+            ) if state.converged_solutions else float("inf")
             for component in range(choice.component_count)
         )
         fwhm_relative_spans: list[float] = []
@@ -3692,14 +3815,14 @@ class StagedRegionFitter:
             )
             denominator = max(
                 abs(float(np.median(values))), np.finfo(np.float64).eps
-            )
-            fwhm_relative_spans.append(float(np.ptp(values) / denominator))
+            ) if values.size else float("inf")
+            fwhm_relative_spans.append(float(np.ptp(values) / denominator) if values.size else float("inf"))
         self._last_voltage_fit_diagnostics = {
             "parameters": np.asarray(best.x, dtype=float),
             "center_covariance_values": center_covariance_values,
             "covariance_method": covariance_method,
             "covariance_condition": covariance_condition,
-            "normal_rank": covariance_bundle.normal_rank,
+            "normal_rank": covariance_bundle.normal_rank if covariance_bundle is not None else None,
             "jacobian_mode": self._voltage_jacobian_mode,
             "optimizer_calls": optimizer_calls,
             "reused_warm_result_count": reused_warm_results,
@@ -3717,7 +3840,7 @@ class StagedRegionFitter:
             "best_finite_full_grid_chi2": best_finite_cost,
             "stronger_unconverged_start": (
                 best_finite_cost < best_cost - 1e-8 * max(1.0, abs(best_cost))
-            ),
+            ) if self.policy == LEGACY_FIT_POLICY else budget_limited_winner,
             "successful_full_grid_attempt_count": len(attempts),
             "common_basin_start_count": len(common_basin_attempts),
             "successful_full_grid_chi2": tuple(cost for cost, _ in attempts),
@@ -3734,6 +3857,7 @@ class StagedRegionFitter:
                 fit_maxfev=self.fit_maxfev,
                 random_seed=state.audit_rng_seed,
                 rounds=state.audit_rounds,
+                policy=self.policy,
             ),
         }
 
@@ -3806,6 +3930,10 @@ class StagedRegionFitter:
                     covariance=ordered_covariance,
                     success=True,
                     error=None,
+                    warnings=(
+                        (("budget_limited_best_finite",) if budget_limited_winner else ())
+                        + (("covariance_unavailable",) if ordered_covariance is None else ())
+                    ) if self.policy == STAGED_FIT_POLICY else (),
                     rmse=rmse,
                     r2_like=r2_like,
                     reduced_chi2=global_reduced_chi2,
@@ -3856,7 +3984,7 @@ class StagedRegionFitter:
         ).encode("utf-8")
         record_seed = int.from_bytes(sha256(seed_payload).digest()[:8], "little")
         record_audit: dict[str, object] = {
-            "schema": "sers-a-optimization-audit/v1",
+            "schema": "sers-a-optimization-audit/v1" if self.policy == LEGACY_FIT_POLICY else "sers-a-optimization-audit/v2",
             "scope": "independent_record",
             "record_id": inputs.record_ids[index],
             "region_id": self.region.region_id,
@@ -3901,15 +4029,47 @@ class StagedRegionFitter:
         lower, upper = self._bounds(choice)
         rng = self._rng(inputs, index, choice)
 
+        retained: _ConvergedAttempt | None = None
+
+        def retain(parameters: np.ndarray, prediction: np.ndarray, *,
+                   covariance: np.ndarray | None = None, budget_limited: bool = True) -> None:
+            nonlocal retained
+            if self.policy == LEGACY_FIT_POLICY:
+                return
+            vector = np.asarray(parameters, dtype=float)
+            if (vector.shape != lower.shape or not np.all(np.isfinite(vector))
+                or np.any(vector < lower) or np.any(vector > upper)
+                or prediction.shape != y.shape or not np.all(np.isfinite(prediction))):
+                return
+            fwhm = self._parameter_fwhm(vector, choice)
+            if not all(np.isfinite(value) for value in fwhm):
+                return
+            chi2 = float(np.sum(((y - prediction) / sigma) ** 2))
+            if not np.isfinite(chi2):
+                return
+            if retained is not None:
+                previous = float(np.sum(((y - retained.prediction) / sigma) ** 2))
+                if chi2 > previous or (chi2 == previous and (budget_limited or not retained.budget_limited)):
+                    return
+            sorted_vector, sorted_covariance = self._sort_components(vector.copy(), covariance, choice)
+            retained = _ConvergedAttempt(
+                sorted_vector, sorted_covariance, np.asarray(prediction, dtype=float).copy(),
+                estimated_noise_information_criteria(y, prediction, sigma, len(parameter_names))[0],
+                self._parameter_fwhm(sorted_vector, choice), budget_limited,
+            )
+
         def model(x_values: np.ndarray, *parameters: float) -> np.ndarray:
             if cancel_check is not None:
                 cancel_check()
-            return composite_pseudo_voigt(
+            predicted = composite_pseudo_voigt(
                 x_values,
                 np.asarray(parameters, dtype=float),
                 family=choice.family,
                 component_count=choice.component_count,
             )
+            if x_values.shape == x.shape and np.array_equal(x_values, x):
+                retain(np.asarray(parameters, dtype=float), predicted)
+            return predicted
 
         def jacobian(x_values: np.ndarray, *parameters: float) -> np.ndarray:
             if cancel_check is not None:
@@ -3927,6 +4087,7 @@ class StagedRegionFitter:
         for attempt_index in range(self.fit_attempts):
             if cancel_check is not None:
                 cancel_check()
+            retained = None
             attempt_parameters = self._attempt_parameters(
                 initial,
                 lower,
@@ -3970,9 +4131,13 @@ class StagedRegionFitter:
                     xtol=self.fit_tolerance,
                     gtol=self.fit_tolerance,
                 )
+                covariance_value = (
+                    np.asarray(covariance, dtype=float) if self.policy == LEGACY_FIT_POLICY
+                    else _validated_covariance_matrix(np.asarray(covariance, dtype=float))
+                )
                 ordered_parameters, ordered_covariance = self._sort_components(
                     np.asarray(parameters, dtype=float),
-                    np.asarray(covariance, dtype=float),
+                    covariance_value,
                     choice,
                 )
                 prediction = composite_pseudo_voigt(
@@ -3995,20 +4160,21 @@ class StagedRegionFitter:
                 )
                 if (
                     np.all(np.isfinite(ordered_parameters))
-                    and np.all(np.isfinite(ordered_covariance))
+                    and (self.policy != LEGACY_FIT_POLICY or (
+                        ordered_covariance is not None and np.all(np.isfinite(ordered_covariance))
+                    ))
                     and np.all(np.isfinite(prediction))
                     and np.isfinite(neg2_log_likelihood)
                     and all(np.isfinite(value) for value in fwhm_values)
                 ):
-                    attempts.append(
-                        _ConvergedAttempt(
-                            parameters=ordered_parameters,
-                            covariance=ordered_covariance,
-                            prediction=prediction,
-                            neg2_log_likelihood=neg2_log_likelihood,
-                            fwhm_cm1=fwhm_values,
-                        )
-                    )
+                    if self.policy == LEGACY_FIT_POLICY:
+                        attempts.append(_ConvergedAttempt(
+                            ordered_parameters, ordered_covariance, prediction,
+                            neg2_log_likelihood, fwhm_values,
+                        ))
+                    else:
+                        retain(np.asarray(parameters, dtype=float), prediction,
+                               covariance=covariance_value, budget_limited=False)
                     event["final_parameters"] = _audit_parameters(ordered_parameters)
                 else:
                     event["final_parameters"] = _audit_parameters(
@@ -4049,6 +4215,9 @@ class StagedRegionFitter:
                         " ".join(str(exc).split())[:240],
                     )
                 )
+            if self.policy == STAGED_FIT_POLICY and retained is not None:
+                attempts.append(retained)
+                event["final_parameters"] = _audit_parameters(retained.parameters)
             if event["full"] is None:
                 event["full"] = _audit_solver_outcome(
                     None,
@@ -4081,6 +4250,7 @@ class StagedRegionFitter:
                     "eligible": None,
                     "fit_status": "fit_failed",
                     "rejection_reasons": [],
+                    **({"warning_codes": []} if self.policy == STAGED_FIT_POLICY else {}),
                 },
                 "events": list(events) if isinstance(events, list) else [],
             }]
@@ -4103,6 +4273,13 @@ class StagedRegionFitter:
             return _RecordFitDetails(result, (), first_difference_mad_sigma(y), None, (), ())
 
         best = min(attempts, key=lambda item: item.neg2_log_likelihood)
+        if self.policy == STAGED_FIT_POLICY and best.budget_limited:
+            try:
+                derivatives = jacobian(x, *best.parameters) / sigma[:, None]
+                covariance, _ = _validated_covariance_from_normal(derivatives.T @ derivatives)
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                covariance = None
+            best = replace(best, covariance=covariance)
         neg2_log_likelihood, aic, aicc, bic = (
             estimated_noise_information_criteria(
                 y,
@@ -4174,6 +4351,10 @@ class StagedRegionFitter:
             covariance=best.covariance,
             success=True,
             error=None,
+            warnings=(
+                (("budget_limited_best_finite",) if best.budget_limited else ())
+                + (("covariance_unavailable",) if best.covariance is None else ())
+            ) if self.policy == STAGED_FIT_POLICY else (),
             rmse=rmse,
             r2_like=r2_like,
             reduced_chi2=reduced_chi2,
@@ -4235,10 +4416,11 @@ class StagedRegionFitter:
                 "eligible": None,
                 "fit_status": "fit_success",
                 "rejection_reasons": [],
+                **({"warning_codes": []} if self.policy == STAGED_FIT_POLICY else {}),
             },
             "events": list(events) if isinstance(events, list) else [],
         }]
-        return _RecordFitDetails(
+        detail = _RecordFitDetails(
             result=result,
             attempts=tuple(attempts),
             robust_noise_sigma=first_difference_mad_sigma(y),
@@ -4246,6 +4428,21 @@ class StagedRegionFitter:
             center_spans_cm1=center_spans,
             fwhm_relative_spans=tuple(fwhm_relative_spans),
         )
+        if self.policy == STAGED_FIT_POLICY:
+            single = replace(inputs, **{
+                name: (getattr(inputs, name)[index],) for name in (
+                    "record_ids", "filepaths", "x_values", "corrected_y_values",
+                    "fit_masks", "sigma_values", "baseline_values",
+                )
+            })
+            assessment = assess_model_eligibility(
+                _alternative_evidence(single, choice, (detail,)), self.region, self.profile,
+            )
+            result.warnings = tuple(dict.fromkeys(result.warnings + assessment.warning_codes))
+            round_rows = record_audit["rounds"]
+            if isinstance(round_rows, list) and round_rows:
+                round_rows[0]["eligibility"]["warning_codes"] = list(result.warnings)
+        return detail
 
 
 def _worst_covariance(
@@ -4278,14 +4475,17 @@ def _alternative_evidence(
     inputs: RegionModelInput,
     choice: ModelChoice,
     details: tuple[_RecordFitDetails, ...],
+    *,
+    policy: str = STAGED_FIT_POLICY,
 ) -> AlternativeFitEvidence:
     results = tuple(item.result for item in details)
     complete = len(results) == len(inputs.record_ids) and all(
         item.success for item in results
     )
     finite = complete and all(
-        result.covariance is not None
-        and np.all(np.isfinite(result.covariance))
+        (policy != LEGACY_FIT_POLICY or (
+            result.covariance is not None and np.all(np.isfinite(result.covariance))
+        ))
         and result.fitted_y is not None
         and np.all(np.isfinite(result.fitted_y))
         and result.neg2_log_likelihood is not None
@@ -4465,6 +4665,8 @@ def _pooled_global_assessment(
         ],
         ...,
     ],
+    *,
+    policy: str = STAGED_FIT_POLICY,
 ) -> tuple[ModelAssessment, bool]:
     objective_record_count = sum(
         row.row_status in ("included_global", "duplicate_replicate")
@@ -4489,14 +4691,14 @@ def _pooled_global_assessment(
         )
         and all(result.success for result in results)
         and all(
-            value is not None and np.isfinite(float(value))
+            result.neg2_log_likelihood is not None
+            and np.isfinite(result.neg2_log_likelihood)
+            and (policy == LEGACY_FIT_POLICY or result.fitted_y is not None)
+            and (policy != LEGACY_FIT_POLICY or all(
+                value is not None and np.isfinite(float(value))
+                for value in (result.aic, result.aicc, result.bic)
+            ))
             for result in results
-            for value in (
-                result.neg2_log_likelihood,
-                result.aic,
-                result.aicc,
-                result.bic,
-            )
         )
         for matrix, results, provenance, _ in matrix_runs
     )
@@ -4640,8 +4842,9 @@ def _pooled_global_assessment(
         chi2_dof=chi2_dof,
         all_fits_complete=complete,
         all_values_finite=complete
-        and covariance is not None
-        and np.all(np.isfinite(covariance))
+        and (policy != LEGACY_FIT_POLICY or (
+            covariance is not None and np.all(np.isfinite(covariance))
+        ))
         and all(
             np.isfinite(value)
             for component in components
@@ -4668,7 +4871,7 @@ def _pooled_global_assessment(
         residuals=tuple(residuals),
         selected_candidate_flags=_ordered_flags(inputs.selected_candidates),
     )
-    assessment = assess_model_eligibility(evidence, region, profile)
+    assessment = assess_model_eligibility(evidence, region, profile, policy=policy)
     additional_rejections: list[str] = []
     if not complete:
         additional_rejections.append("matrix_fit_failed")
@@ -4696,22 +4899,24 @@ def _pooled_global_assessment(
     ):
         additional_rejections.append("multi_start_no_common_basin")
     if additional_rejections:
-        rejection_reasons = tuple(
-            dict.fromkeys(assessment.rejection_reasons + tuple(additional_rejections))
-        )
-        assessment = replace(
-            assessment,
-            eligible=False,
-            rejection_reasons=rejection_reasons,
-        )
+        if policy == LEGACY_FIT_POLICY:
+            rejection_reasons = tuple(dict.fromkeys(assessment.rejection_reasons + tuple(additional_rejections)))
+            assessment = replace(assessment, eligible=False, rejection_reasons=rejection_reasons)
+        else:
+            assessment = replace(assessment, warning_codes=tuple(dict.fromkeys(
+                assessment.warning_codes + tuple(additional_rejections))))
+    fitted = complete if policy == LEGACY_FIT_POLICY else any(
+        result.success for _, results, _, _ in matrix_runs for result in results
+    )
     assessment = replace(
         assessment,
-        fit_status="fit_success" if complete else "fit_failed",
+        eligible=fitted if policy == STAGED_FIT_POLICY else assessment.eligible,
+        fit_status="fit_success" if fitted else "fit_failed",
         matrix_fit_provenance=tuple(
             provenance for _, _, provenance, _ in matrix_runs
         ),
     )
-    near_crossing = assessment.eligible and any(
+    near_crossing = fitted and any(
         bool(diagnostics.get("near_crossing_warning"))
         for _, _, _, diagnostics in matrix_runs
     )
@@ -4785,6 +4990,7 @@ def assess_region_models(
     progress_callback: Callable[[int, int], None] | None = None,
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     optimization_audit: dict[str, dict[str, dict[str, object]]] | None = None,
+    policy: str = STAGED_FIT_POLICY,
 ) -> ComponentRecommendation:
     """Compare both families for counts 1..N in the selected candidate pool.
 
@@ -4806,7 +5012,7 @@ def assess_region_models(
     if assessment_operation != "ready":
         return ComponentRecommendation(
             region_id=region.region_id,
-            status="no_eligible_model",
+            status="no_eligible_model" if policy == LEGACY_FIT_POLICY else "fit_failed",
             recommendation=None,
             assessments=(),
             rationale=policy_rationale,
@@ -4820,6 +5026,7 @@ def assess_region_models(
         fit_tolerance=fit_tolerance,
         random_seed=random_seed,
         assessment_max_rounds=assessment_max_rounds,
+        policy=policy,
     )
     assessments: list[ModelAssessment] = []
     identity_ambiguous = False
@@ -4844,6 +5051,7 @@ def assess_region_models(
                 fit_tolerance=fit_tolerance,
                 fit_maxfev=fit_maxfev,
                 assessment_max_rounds=assessment_max_rounds,
+                policy=policy,
             )
         )
         pooled_assessments: list[ModelAssessment] = []
@@ -4851,6 +5059,36 @@ def assess_region_models(
         has_integrity_error = any(
             matrix.status == "input_integrity_error" for matrix in matrices
         )
+        if policy == STAGED_FIT_POLICY and not eligible_matrices and not has_integrity_error:
+            # A single-voltage cohort is fitted by the same independent solver
+            # as final per-record routing, not by a separate CPA fallback.
+            for choice in choices:
+                _, details = fitter._fit_choice(
+                    inputs, choice, cancel_check=cancel_check,
+                    progress_callback=emit_progress,
+                )
+                if optimization_audit is not None:
+                    optimization_audit.setdefault(
+                        f"{choice.family}_{choice.component_count}", {}
+                    )["record_runs"] = [dict(item) for item in fitter._last_record_audits]
+                evidence = _alternative_evidence(inputs, choice, details)
+                fitted = any(item.result.success for item in details)
+                assessments.append(replace(
+                    assess_model_eligibility(evidence, region, profile),
+                    eligible=fitted, fit_status="fit_success" if fitted else "fit_failed",
+                ))
+                identity_ambiguous |= _component_identity_is_ambiguous(details, choice)
+            return replace(
+                recommend_region_model(
+                    region.region_id, tuple(assessments),
+                    baseline_sensitive=any(
+                        "baseline_sensitive" in candidate.flags
+                        for candidate in inputs.selected_candidates
+                    ) or _baseline_provenance_is_nonconverged(inputs.baseline_provenance),
+                    component_identity_ambiguous=identity_ambiguous,
+                ),
+                assessment_input_sha256=assessment_input_sha256,
+            )
         for choice in choices:
             choice_id = f"{choice.family}_{choice.component_count}"
             choice_audit = (
@@ -4909,7 +5147,7 @@ def assess_region_models(
                             assessment_input_sha256,
                             f"{choice.family}_{choice.component_count}",
                             "fit_failed",
-                            "ambiguous",
+                            "ambiguous" if policy == LEGACY_FIT_POLICY else "fit_failed",
                             tuple(
                                 row.identity
                                 for row in matrix.rows
@@ -4938,6 +5176,7 @@ def assess_region_models(
                                     rounds=[],
                                     execution="not_executed",
                                     nonexecution_reason="solver_exception",
+                                    policy=policy,
                                 ),
                             }
                     matrix_runs.append(
@@ -4974,6 +5213,7 @@ def assess_region_models(
                             rounds=[],
                             execution="not_executed",
                             nonexecution_reason=reason,
+                            policy=policy,
                         ),
                     }
             assessment, choice_near_crossing = _pooled_global_assessment(
@@ -4982,18 +5222,23 @@ def assess_region_models(
                 profile,
                 choice,
                 tuple(matrix_runs),
+                policy=policy,
             )
             if has_integrity_error:
-                assessment = replace(
-                    assessment,
-                    eligible=False,
-                    rejection_reasons=tuple(
-                        dict.fromkeys(
-                            assessment.rejection_reasons
-                            + ("matrix_input_integrity_error",)
-                        )
-                    ),
-                )
+                if policy == LEGACY_FIT_POLICY:
+                    assessment = replace(
+                        assessment, eligible=False,
+                        rejection_reasons=tuple(dict.fromkeys(
+                            assessment.rejection_reasons + ("matrix_input_integrity_error",)
+                        )),
+                    )
+                else:
+                    assessment = replace(
+                        assessment, eligible=False, fit_status="fit_failed",
+                        warning_codes=tuple(dict.fromkeys(
+                            assessment.warning_codes + ("matrix_input_integrity_error",)
+                        )),
+                    )
             pooled_assessments.append(assessment)
             near_crossing_warning = (
                 near_crossing_warning or choice_near_crossing
@@ -5003,6 +5248,7 @@ def assess_region_models(
         recommendation = recommend_region_model(
             region.region_id,
             tuple(pooled_assessments),
+            policy=policy,
             baseline_sensitive=any(
                 "baseline_sensitive" in candidate.flags
                 for candidate in inputs.selected_candidates
@@ -5030,9 +5276,14 @@ def assess_region_models(
             choice_audit["record_runs"] = [
                 dict(item) for item in fitter._last_record_audits
             ]
-        evidence = _alternative_evidence(inputs, choice, details)
+        evidence = _alternative_evidence(inputs, choice, details, policy=policy)
         assessments.append(
-            assess_model_eligibility(evidence, region, profile)
+            replace(
+                assess_model_eligibility(evidence, region, profile, policy=policy),
+                **({"eligible": any(item.result.success for item in details),
+                    "fit_status": "fit_success" if any(item.result.success for item in details) else "fit_failed"}
+                   if policy == STAGED_FIT_POLICY else {}),
+            )
         )
         identity_ambiguous = identity_ambiguous or (
             _component_identity_is_ambiguous(details, choice)
@@ -5044,6 +5295,7 @@ def assess_region_models(
     return recommend_region_model(
         region.region_id,
         tuple(assessments),
+        policy=policy,
         baseline_sensitive=any(
             "baseline_sensitive" in candidate.flags
             for candidate in inputs.selected_candidates

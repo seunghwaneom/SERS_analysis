@@ -313,6 +313,36 @@ def test_legacy_migration_rejects_invalid_retained_execution_configuration(
         migrate_legacy_workspace_to_staged_draft(legacy_workspace(**{field: value}))
 
 
+def test_workspace_round_trips_v2_warning_choices_without_auto_aicc() -> None:
+    from sers_core.config import build_analysis_plan_draft
+    from sers_core.explorer_redesign import build_staged_decision_cards
+    from sers_core.types import SelectedRegion
+    from tests.test_explorer_staged import _candidate_set, _profile, _recommendation
+
+    profile = _profile()
+    candidates = _candidate_set(profile)
+    recommendation = _recommendation("region-1")
+    review = replace(
+        recommendation, status="review_required_no_finite_aicc", recommendation=None,
+        assessments=tuple(replace(item, aicc=None, warning_codes=("aicc_undefined",))
+                          for item in recommendation.assessments),
+    )
+    plan = build_analysis_plan_draft(
+        lifecycle="assessed", acquisition_profile=profile, candidates=candidates,
+        selected_regions=(SelectedRegion("region-1", (2220.0, 2225.0),
+                                         ("candidate-a",), "automatic", "review"),),
+        recommendations=(review,),
+    )
+    payload = workspace_state_to_dict(ExplorerWorkspaceState(name="review"), plan)
+    restored = analysis_plan_from_dict(payload["analysis_plan"])
+    card, = build_staged_decision_cards(restored)
+    assert restored.schema_version == 2
+    assert card.status == "review_required_no_finite_aicc"
+    assert card.recommendation is None
+    assert len(card.choices) == len(review.assessments)
+    assert card.warning_codes == (("aicc_undefined",), ("aicc_undefined",))
+
+
 def test_staged_workspace_v3_round_trips_a_valid_plan_and_rejects_missing_profile() -> None:
     from sers_core.scenarios import load_workspace_state
 

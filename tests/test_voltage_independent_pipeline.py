@@ -7,22 +7,13 @@ import pytest
 from sers_core import cpa_band, pipeline
 from sers_core.candidate_discovery import record_content_digests
 from sers_core.config import (
-    AnalysisConfig,
-    acquisition_profile_sha256,
-    build_analysis_plan_draft,
-    built_in_acquisition_profile,
-    validate_acquisition_profile,
+    AnalysisConfig, acquisition_profile_sha256, build_analysis_plan_draft,
+    built_in_acquisition_profile, validate_acquisition_profile,
 )
 from sers_core.fitters import build_region_assessment_scope
 from sers_core.types import (
-    BaselineSpec,
-    CandidateSet,
-    ComponentRecommendation,
-    ModelAssessment,
-    PeakCandidate,
-    SelectedRegion,
-    SpectralRecord,
-    freeze_json_mapping,
+    BaselineSpec, CandidateSet, ComponentRecommendation, MatrixFitProvenance,
+    ModelAssessment, PeakCandidate, SelectedRegion, SpectralRecord, freeze_json_mapping,
 )
 
 
@@ -77,89 +68,64 @@ def _case(*, bounds=(1930.0, 2100.0), pool=4, count=3, short_record=False):
 
 
 def _assessor(inputs, region, profile, **kwargs):
-    digest = build_region_assessment_scope(
+    _, matrices, digest = build_region_assessment_scope(
         region, inputs, profile, kwargs["records_by_id"],
         random_seed=kwargs["random_seed"], fit_attempts=kwargs["fit_attempts"],
         fit_tolerance=kwargs["fit_tolerance"], fit_maxfev=kwargs["fit_maxfev"],
-    )[2]
+    )
     return ComponentRecommendation(
-        region.region_id, "no_eligible_model", None,
+        region.region_id, "fit_failed", None,
         tuple(ModelAssessment(
             choice, len(inputs.record_ids), 100, 10, None, None, None, None, None,
-            False, ("component_width_outside_limits", "possible_saturation"), (),
-            fit_status="fit_failed",
+            False, (), (), fit_status="fit_failed",
+            warning_codes=("component_width_outside_limits", "possible_saturation"),
+            matrix_fit_provenance=tuple(MatrixFitProvenance(
+                matrix.matrix_id, matrix.matrix_input_sha256, digest,
+                f"{choice.family}_{choice.component_count}", "fit_failed", "fit_failed",
+                tuple(row.identity for row in matrix.rows if row.row_status in ("included_global", "duplicate_replicate")),
+                None, None, None, False,
+            ) for matrix in matrices),
         ) for choice in cpa_band.voltage_independent_models(len(region.candidate_ids))),
-        "Global decomposition rejected.", assessment_input_sha256=digest,
-    )
-
-
-def _failed_fit(raw_x, raw_y, choice, settings, *, bounds=None, degree=1, **kwargs):
-    bounds = bounds or settings.bounds_cm1
-    mask = (raw_x >= bounds[0]) & (raw_x <= bounds[1])
-    x, y = raw_x[mask], raw_y[mask]
-    count = choice.component_count
-    block = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
-    return cpa_band.BandModelFit(
-        choice=choice, bounds_cm1=bounds, baseline_degree=degree, success=False,
-        flags=("optimizer_not_converged",), n_points=x.size,
-        n_parameters=count * block + degree + 2, successful_starts=0, near_best_starts=0,
-        rmse_counts=float(np.std(y)), aicc=100.0, bic=100.0, residual_lag1=None,
-        noise_sigma_counts=2.0, jacobian_condition=float("inf"),
-        centers_cm1=tuple(np.linspace(1960, 2040, count)), fwhm_cm1=(20.0,) * count,
-        heights_counts=(1.0,) * count, center_standard_errors_cm1=(None,) * count,
-        center_start_spans_cm1=(float("inf"),) * count, component_areas=(1.0,) * count,
-        band_area=float(count), band_centroid_cm1=2000.0,
-        parameters=np.zeros((count, block)), baseline_coefficients=np.zeros(degree + 1),
-        x=x, raw_y=y, baseline=np.zeros_like(y), components=np.zeros((count, x.size)),
-        fitted_y=np.zeros_like(y), optimization_rounds=3, optimization_termination="round_limit",
+        "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.", assessment_input_sha256=digest,
     )
 
 
 @pytest.fixture
 def controlled_fits(monkeypatch):
     monkeypatch.setattr(pipeline, "assess_region_models", _assessor)
-    monkeypatch.setattr(cpa_band, "_fit_model", _failed_fit)
+    monkeypatch.setattr(cpa_band, "compare_voltage_independent_band", lambda *_a, **_k: pytest.fail("No new fallback fits"))
 
 
 @pytest.mark.parametrize("assessment_only", [False, True])
-def test_public_failed_global_assessment_retains_all_raw_spectra_and_selected_counts(controlled_fits, assessment_only):
+def test_public_fit_failure_keeps_raw_records_and_offers_no_independent_fallback(controlled_fits, assessment_only):
     records, config, selected = _case(count=35, short_record=True)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=assessment_only)
-    assert result.plan is None and not result.region_results
-    assert result.draft.recommendations[0].status == "no_eligible_model"
-    fallback, = result.voltage_independent_results
-    assert len(fallback.records) == 34
-    assert fallback.record_errors[0][0] == records[-1].filepath
-    assert "60" in fallback.record_errors[0][1]
-    assert fallback.global_assessment_input_sha256 == result.draft.recommendations[0].assessment_input_sha256
-    assert fallback.global_rejection_reasons == ("component_width_outside_limits", "possible_saturation")
-    for raw, working, independent in zip(records, result.records, fallback.records):
-        assert independent.status == "failed"
-        assert independent.preferred_model is None
-        assert independent.fits[-1].key == "asymmetric_pseudo_voigt/4"
-        assert all("possible_saturation" not in fit.flags for fit in independent.fits)
-        for fit in independent.fits:
-            mask = (raw.wavenumbers >= fit.bounds_cm1[0]) & (raw.wavenumbers <= fit.bounds_cm1[1])
-            np.testing.assert_array_equal(fit.raw_y, working.intensities[mask])
-            assert not fit.component_labels or fit.component_identity_status == "effective_envelope"
+    assert result.plan is None and result.region_results == ()
+    assert result.draft.recommendations[0].status == "fit_failed"
+    assert result.draft.recommendations[0].recommendation is None
+    assert all(not item.eligible and item.fit_status == "fit_failed" and not item.rejection_reasons
+               for item in result.draft.recommendations[0].assessments)
+    assert result.raw_records == tuple(records)
+    assert result.voltage_independent_results == ()
+    assert not result.voltage_independent_finalized
 
 
 @pytest.mark.parametrize("assessment_only", [False, True])
-def test_current_rejected_cache_generates_fallback_without_repeating_global_fits(controlled_fits, monkeypatch, assessment_only):
+def test_cached_failed_assessment_never_produces_independent_fit(controlled_fits, monkeypatch, assessment_only):
     records, config, selected = _case(pool=1)
     first = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
 
-    def unexpected_global(*args, **kwargs):
-        raise AssertionError("Current global assessment must not be refitted")
+    def unexpected_global(*_args, **_kwargs):
+        pytest.fail("A current assessment must not be rerun")
 
     monkeypatch.setattr(pipeline, "assess_region_models", unexpected_global)
     cached = pipeline.run_analysis_on_records(records, config, first.draft, assessment_only=assessment_only)
-    assert cached.draft == first.draft
-    assert cached.voltage_independent_results[0].global_assessment_input_sha256 == first.voltage_independent_results[0].global_assessment_input_sha256
-    assert tuple(item.filepath for item in cached.voltage_independent_results[0].records) == tuple(item.filepath for item in records)
+    assert cached.draft.recommendations == first.draft.recommendations
+    assert cached.draft.selected_regions == first.draft.selected_regions
+    assert cached.voltage_independent_results == ()
 
 
-def test_stale_cached_global_scope_does_not_receive_independent_results(controlled_fits):
+def test_stale_cached_global_scope_reselects_without_independent_results(controlled_fits):
     records, config, selected = _case(pool=1)
     first = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
     stale = build_analysis_plan_draft(
@@ -170,81 +136,87 @@ def test_stale_cached_global_scope_does_not_receive_independent_results(controll
     )
     result = pipeline.run_analysis_on_records(records, config, stale)
     assert result.draft.lifecycle == "regions_selected"
-    assert not result.voltage_independent_results
+    assert result.diagnostics["assessment_invalidation_reason"] == "assessment_input_mismatch"
+    assert result.voltage_independent_results == ()
 
 
 @pytest.mark.parametrize("bounds", [(2190.0, 2300.0), (1950.0, 2100.0), (1930.0, 2050.0), (1899.0, 2100.0), (1930.0, 2121.0)])
-def test_rejected_global_outside_native_band_domain_has_no_fallback(controlled_fits, monkeypatch, bounds):
+def test_failed_region_has_no_fallback_regardless_of_band_domain(controlled_fits, bounds):
     records, config, selected = _case(bounds=bounds, pool=1)
-
-    def unexpected_independent(*args, **kwargs):
-        raise AssertionError("Non-target region must not use independent fallback")
-
-    monkeypatch.setattr(pipeline, "compare_voltage_independent_band", unexpected_independent)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    assert result.draft.recommendations[0].status == "no_eligible_model"
+    assert result.draft.recommendations[0].status == "fit_failed"
     assert not result.voltage_independent_results
 
 
-def test_passing_or_blocked_global_assessment_has_no_fallback(controlled_fits, monkeypatch):
+def test_fitted_and_blocked_assessments_have_no_independent_branch(controlled_fits, monkeypatch):
     records, config, selected = _case(pool=1)
 
     def assess(inputs, region, profile, **kwargs):
-        rejected = _assessor(inputs, region, profile, **kwargs)
-        return replace(
-            rejected, status="recommended", recommendation=rejected.assessments[0].choice,
-            assessments=tuple(replace(item, eligible=True, fit_status="fit_success", rejection_reasons=()) for item in rejected.assessments),
-        )
+        failed = _assessor(inputs, region, profile, **kwargs)
+        winner = failed.assessments[0].choice
+        return replace(failed, status="recommended", recommendation=winner,
+                       assessments=tuple(replace(item, eligible=True, fit_status="fit_success",
+                                                 aicc=1.0 if item.choice == winner else 2.0)
+                                         for item in failed.assessments))
 
     monkeypatch.setattr(pipeline, "assess_region_models", assess)
-    result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    assert result.draft.recommendations[0].status == "recommended"
-    assert not result.voltage_independent_results
+    fitted = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
+    assert fitted.draft.recommendations[0].status == "recommended"
+    assert fitted.voltage_independent_results == ()
 
     def blocked(inputs, region, profile, **kwargs):
-        return ComponentRecommendation(region.region_id, "no_eligible_model", None, (), "blocked", "unsupported_selection")
+        del inputs, profile, kwargs
+        return ComponentRecommendation(region.region_id, "fit_failed", None, (), "blocked", "unsupported_selection")
 
     monkeypatch.setattr(pipeline, "assess_region_models", blocked)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    assert not result.voltage_independent_results
+    assert result.draft.recommendations[0].assessment_operation == "unsupported_selection"
+    assert result.voltage_independent_results == ()
 
 
 @pytest.mark.parametrize("error", [CancelledError, RuntimeError, ValueError])
-def test_independent_optimizer_cancellation_and_programming_errors_propagate(controlled_fits, monkeypatch, error):
+def test_retired_independent_optimizer_is_not_invoked(controlled_fits, monkeypatch, error):
     records, config, selected = _case(pool=1)
 
-    def interrupted(*args, **kwargs):
-        raise error("stop independent optimization")
+    def unexpected(*_args, **_kwargs):
+        raise error("independent fitting is retired")
 
-    monkeypatch.setattr(cpa_band, "_fit_model", interrupted)
-    with pytest.raises(error, match="stop independent optimization"):
-        pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
+    assert not hasattr(pipeline, "compare_voltage_independent_band")
+    monkeypatch.setattr(cpa_band, "compare_voltage_independent_band", unexpected)
+    result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
+    assert result.draft.recommendations[0].status == "fit_failed"
+    assert result.voltage_independent_results == ()
 
 
 @pytest.mark.parametrize("tamper", ["dropped", "duplicate_error", "reorder", "hash", "metadata", "raw"])
-def test_independent_result_rejects_incomplete_or_changed_source_ledger(controlled_fits, tamper):
+def test_failed_assessment_rejects_changed_source_or_hash(controlled_fits, tamper):
     records, config, selected = _case(pool=1)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    fallback, = result.voltage_independent_results
-    with pytest.raises(ValueError):
-        if tamper == "dropped":
-            fallback = replace(fallback, records=fallback.records[:-1])
-        elif tamper == "duplicate_error":
-            fallback = replace(fallback, record_errors=((records[0].filepath, "also rejected"),))
-        elif tamper == "reorder":
-            fallback = replace(fallback, records=fallback.records[::-1])
-        elif tamper == "hash":
-            fallback = replace(fallback, global_assessment_input_sha256="e" * 64)
-        elif tamper == "metadata":
-            fallback = replace(fallback, records=(replace(fallback.records[0], voltage=100.0), *fallback.records[1:]))
-        else:
-            altered = replace(records[0], intensities=records[0].intensities + 1)
-            replace(result, raw_records=(altered, *records[1:]))
-            return
-        replace(result, voltage_independent_results=(fallback,))
+    if tamper == "dropped":
+        changed = records[:-1]
+    elif tamper == "duplicate_error":
+        changed = [*records, records[0]]
+    elif tamper == "reorder":
+        changed = records[::-1]
+    elif tamper == "hash":
+        changed_plan = replace(result.draft, content_sha256="e" * 64)
+        with pytest.raises(ValueError, match="content_sha256"):
+            pipeline.run_analysis_on_records(records, config, changed_plan)
+        return
+    elif tamper == "metadata":
+        changed = [replace(records[0], metadata={**records[0].metadata, "is_voltage_applied": False}), *records[1:]]
+    else:
+        changed = [replace(records[0], intensities=records[0].intensities + 1), *records[1:]]
+    if tamper == "reorder":
+        replay = pipeline.run_analysis_on_records(changed, config, result.draft)
+        assert replay.draft.recommendations == result.draft.recommendations
+        assert replay.voltage_independent_results == ()
+    else:
+        with pytest.raises(ValueError, match="record|candidate|content|filepath|unique"):
+            pipeline.run_analysis_on_records(changed, config, result.draft)
 
 
-def test_independent_branch_validation_requires_assessed_mode_and_selected_region_order(controlled_fits):
+def test_selected_region_order_and_hash_remain_bound(controlled_fits):
     records, config, selected = _case(pool=1)
     second = replace(selected.selected_regions[0], region_id="second-band")
     selected = build_analysis_plan_draft(
@@ -253,93 +225,52 @@ def test_independent_branch_validation_requires_assessed_mode_and_selected_regio
         preprocessing_provenance=selected.preprocessing_provenance,
     )
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    assert tuple(item.region.region_id for item in result.voltage_independent_results) == ("band", "second-band")
-    with pytest.raises(ValueError, match="order"):
-        replace(result, voltage_independent_results=result.voltage_independent_results[::-1])
-    with pytest.raises(ValueError, match="assessed"):
-        replace(result, draft=selected)
+    assert tuple(item.region_id for item in result.draft.recommendations) == ("band", "second-band")
+    assert not result.voltage_independent_results
+    reordered = replace(result.draft, selected_regions=result.draft.selected_regions[::-1])
+    with pytest.raises(ValueError, match="content_sha256"):
+        pipeline.run_analysis_on_records(records, config, reordered)
 
 
-def test_cancellation_at_independent_progress_boundary_does_not_fit_or_return_partial_results(controlled_fits, monkeypatch):
+def test_cancellation_at_assessment_progress_boundary_does_not_return_partial_results(controlled_fits):
     records, config, selected = _case(pool=1)
-    stopped = False
+    completed = False
 
-    def progress(stage, completed, total):
-        nonlocal stopped
-        if stage == "voltage_independent":
-            stopped = True
+    def progress(stage, _completed, _total):
+        nonlocal completed
+        if stage == "prepare":
+            completed = True
 
     def cancel_check():
-        if stopped:
-            raise CancelledError("cancel fallback")
+        if completed:
+            raise CancelledError("cancel assessment")
 
-    def unexpected_fit(*args, **kwargs):
-        raise AssertionError("Cancellation must be checked before starting an independent record")
-
-    monkeypatch.setattr(pipeline, "compare_voltage_independent_band", unexpected_fit)
-    with pytest.raises(CancelledError, match="cancel fallback"):
-        pipeline.run_analysis_on_records(
-            records, config, selected, assessment_only=True,
-            progress_callback=progress, cancel_check=cancel_check,
-        )
+    with pytest.raises(CancelledError, match="cancel assessment"):
+        pipeline.run_analysis_on_records(records, config, selected, assessment_only=True,
+                                         progress_callback=progress, cancel_check=cancel_check)
 
 
-def test_independent_finalization_preserves_diagnostic_uncertainty_and_global_rejection(controlled_fits, monkeypatch):
+def test_new_failed_analysis_cannot_finalize_independent_results(controlled_fits):
     records, config, selected = _case(pool=2, short_record=True)
-    assessed = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    fallback, = assessed.voltage_independent_results
-    fallback.records[0].status = "review_required"
-    fallback.records[0].notes = ("Independent diagnostic only; count remains unsupported.",)
-
-    def unexpected_fit(*args, **kwargs):
-        raise AssertionError("Finalization must reuse native fits without optimization")
-
-    monkeypatch.setattr(pipeline, "assess_region_models", unexpected_fit)
-    monkeypatch.setattr(pipeline, "compare_voltage_independent_band", unexpected_fit)
-    monkeypatch.setattr(cpa_band, "_fit_model", unexpected_fit)
-    final = pipeline.finalize_voltage_independent_analysis(assessed)
-
-    assert final.voltage_independent_finalized
-    assert not assessed.voltage_independent_finalized
-    assert final.draft is assessed.draft
-    assert final.plan is None and final.region_results == ()
-    assert all(not assessment.eligible for assessment in final.draft.recommendations[0].assessments)
-    assert final.draft.recommendations[0].recommendation is None
-    with pytest.raises(ValueError):
-        pipeline.resolve_analysis_plan(final.draft)
-    independent, = final.voltage_independent_results
-    assert independent.global_rejection_reasons == ("component_width_outside_limits", "possible_saturation")
-    assert independent.record_errors == fallback.record_errors
-    assert independent.records[0].status == "review_required"
-    assert independent.records[0].preferred_component_count is None
-    assert independent.records[0].notes == fallback.records[0].notes
-    for raw, working, record in zip(records, final.records, independent.records):
-        for fit in record.fits:
-            assert fit.center_standard_errors_cm1 == (None,) * fit.choice.component_count
-            assert fit.center_start_spans_cm1 == (float("inf"),) * fit.choice.component_count
-            assert not fit.eligible
-            mask = (raw.wavenumbers >= fit.bounds_cm1[0]) & (raw.wavenumbers <= fit.bounds_cm1[1])
-            np.testing.assert_array_equal(fit.raw_y, working.intensities[mask])
+    failed = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
+    assert failed.voltage_independent_results == ()
+    with pytest.raises(ValueError, match="precomputed"):
+        pipeline.finalize_voltage_independent_analysis(failed)
+    assert failed.draft.recommendations[0].status == "fit_failed"
+    assert failed.draft.recommendations[0].warning_codes == ()
 
 
 @pytest.mark.parametrize("mode", ["missing", "unassessed", "resolved", "error_only"])
-def test_finalizer_rejects_missing_fits_and_invalid_global_modes(controlled_fits, mode):
+def test_finalizer_refuses_new_runs_without_archived_evidence(controlled_fits, mode):
     records, config, selected = _case(pool=1)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    if mode == "missing":
-        result.voltage_independent_results = ()
-    elif mode == "unassessed":
+    assert not result.voltage_independent_results
+    if mode == "unassessed":
         result.draft = selected
     elif mode == "resolved":
-        # AnalysisResult is mutable: a caller must not be able to force a
-        # resolved-global mode onto retained independent results.
         result.plan = result.draft
-    else:
-        fallback, = result.voltage_independent_results
-        result.voltage_independent_results = (replace(
-            fallback, records=(),
-            record_errors=tuple((raw.filepath, "Native input unavailable.") for raw in records),
-        ),)
+    elif mode == "error_only":
+        result.voltage_independent_finalized = True
     with pytest.raises(ValueError):
         pipeline.finalize_voltage_independent_analysis(result)
 
@@ -354,7 +285,7 @@ def test_finalizer_rejects_untyped_results_and_non_boolean_final_state(controlle
 
 
 @pytest.mark.parametrize("change", ["native", "acquisition", "draft_hash", "rejection"])
-def test_finalization_rechecks_mutable_inputs_against_retained_evidence(controlled_fits, change):
+def test_cached_failed_assessment_rechecks_mutable_sources(controlled_fits, change):
     records, config, selected = _case(pool=1)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
     if change == "native":
@@ -364,22 +295,20 @@ def test_finalization_rechecks_mutable_inputs_against_retained_evidence(controll
     elif change == "draft_hash":
         result.draft = replace(result.draft, content_sha256="f" * 64)
     else:
-        fallback, = result.voltage_independent_results
-        result.voltage_independent_results = (replace(fallback, global_rejection_reasons=()),)
-    with pytest.raises(ValueError):
-        pipeline.finalize_voltage_independent_analysis(result)
+        result.draft = replace(result.draft, recommendations=(replace(result.draft.recommendations[0],
+                            assessment_input_sha256="e" * 64),))
+    with pytest.raises(ValueError, match="content|candidate|hash"):
+        pipeline.run_analysis_on_records(records, config, result.draft)
 
 
-def test_cached_reassessment_does_not_inherit_independent_final_status(controlled_fits):
+def test_cached_reassessment_never_inherits_independent_final_state(controlled_fits):
     records, config, selected = _case(pool=1)
     first = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    final = pipeline.finalize_voltage_independent_analysis(first)
-    cached = pipeline.run_analysis_on_records(records, config, final.draft, assessment_only=True)
-    assert not cached.voltage_independent_finalized
-    assert cached.draft == final.draft
+    cached = pipeline.run_analysis_on_records(records, config, first.draft, assessment_only=True)
+    assert not cached.voltage_independent_finalized and not cached.voltage_independent_results
     changed = [replace(raw, intensities=raw.intensities + 1) for raw in records]
     with pytest.raises(ValueError, match="candidate evidence"):
-        pipeline.run_analysis_on_records(changed, config, final.draft, assessment_only=True)
+        pipeline.run_analysis_on_records(changed, config, first.draft, assessment_only=True)
     fresh_selection = build_analysis_plan_draft(
         lifecycle="regions_selected", acquisition_profile=selected.acquisition_profile,
         candidates=replace(selected.candidates, record_digests=record_content_digests(changed)),
@@ -387,13 +316,13 @@ def test_cached_reassessment_does_not_inherit_independent_final_status(controlle
         preprocessing_provenance=selected.preprocessing_provenance,
     )
     refreshed = pipeline.run_analysis_on_records(changed, config, fresh_selection, assessment_only=True)
-    assert not refreshed.voltage_independent_finalized
-    assert refreshed.voltage_independent_results[0].records[0].input_sha256 != final.voltage_independent_results[0].records[0].input_sha256
+    assert not refreshed.voltage_independent_finalized and not refreshed.voltage_independent_results
+    assert refreshed.draft.content_sha256 != first.draft.content_sha256
 
 
 @pytest.mark.parametrize("normalization", ["none", "minmax", "background_match"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_fallback_consumes_single_configured_full_range_preprocessing(controlled_fits, normalization, enabled):
+def test_failed_fit_retains_one_configured_full_range_preprocessing(controlled_fits, normalization, enabled):
     records, config, selected = _case(pool=1)
     for record in records:
         record.intensities[60] += 800.0
@@ -407,43 +336,39 @@ def test_fallback_consumes_single_configured_full_range_preprocessing(controlled
         selected_regions=selected.selected_regions,
         preprocessing_provenance=pipeline._staged_preprocessing_provenance(config),
     )
-    expected = pipeline._prepare_staged_working_records(
-        records, config, config.acquisition_profile, cancel_check=None,
-    )
+    expected = pipeline._prepare_staged_working_records(records, config, config.acquisition_profile, cancel_check=None)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    for raw, original, working, prepared, fitted in zip(
-        records, originals, result.records, expected, result.voltage_independent_results[0].records,
-    ):
+    for raw, original, working, prepared in zip(records, originals, result.records, expected, strict=True):
         np.testing.assert_array_equal(raw.intensities, original)
         np.testing.assert_array_equal(working.intensities, prepared.intensities)
         assert set(working.metadata["despike"]["corrected_indices"]) == ({60, 190} if enabled else set())
-        assert fitted.input_sha256 == cpa_band.native_band_input_sha256(prepared.wavenumbers, prepared.intensities)
-        for fit in (*fitted.fits, *fitted.sensitivity_fits):
-            mask = (prepared.wavenumbers >= fit.bounds_cm1[0]) & (prepared.wavenumbers <= fit.bounds_cm1[1])
-            np.testing.assert_array_equal(fit.raw_y, prepared.intensities[mask])
+    assert result.voltage_independent_results == ()
 
 
 @pytest.mark.parametrize("tamper", ["working", "audit", "fit", "sensitivity", "coherent"])
-def test_fallback_rejects_changed_retained_preprocessing_and_fit_arrays(controlled_fits, tamper):
+def test_failed_fit_rejects_changed_retained_working_evidence(controlled_fits, tamper):
     records, config, selected = _case(pool=1)
     result = pipeline.run_analysis_on_records(records, config, selected, assessment_only=True)
-    altered = result
-    working = altered.records[0]
-    fitted = altered.voltage_independent_results[0].records[0]
-    if tamper in {"working", "coherent"}:
-        working.intensities += 3.0
-    if tamper == "audit":
-        working.metadata["endpoint_leveling"]["slope_intensity_per_cm1"] += 0.1
-    if tamper == "fit":
-        fitted.fits[0].raw_y += 2.0
-    if tamper == "sensitivity":
-        fitted.sensitivity_fits[0].raw_y += 2.0
-    if tamper == "coherent":
-        fitted.input_sha256 = cpa_band.native_band_input_sha256(working.wavenumbers, working.intensities)
-        for fit in (*fitted.fits, *fitted.sensitivity_fits):
-            fit.raw_y += 3.0
-    with pytest.raises(ValueError, match="Independent"):
-        replace(altered)
+    if tamper == "working":
+        result.records[0].intensities += 3.0
+    elif tamper == "audit":
+        result.records[0].metadata["endpoint_leveling"]["slope_intensity_per_cm1"] += 0.1
+    elif tamper == "fit":
+        result.draft = replace(result.draft, recommendations=(replace(result.draft.recommendations[0],
+                               assessment_input_sha256="e" * 64),))
+    elif tamper == "sensitivity":
+        result.draft = replace(result.draft, preprocessing_provenance=freeze_json_mapping({}))
+    else:
+        result.records[0].intensities += 3.0
+        result.draft = replace(result.draft, content_sha256="e" * 64)
+    if tamper in {"working", "audit"}:
+        replay = pipeline.run_analysis_on_records(records, config, result.draft, assessment_only=True)
+        fresh = pipeline._prepare_staged_working_records(records, config, config.acquisition_profile, cancel_check=None)
+        np.testing.assert_array_equal(replay.records[0].intensities, fresh[0].intensities)
+        assert replay.records[0].metadata["endpoint_leveling"] == fresh[0].metadata["endpoint_leveling"]
+    else:
+        with pytest.raises(ValueError, match="content|candidate|hash|provenance"):
+            pipeline.run_analysis_on_records(records, config, result.draft, assessment_only=True)
 
 
 def test_standalone_cpa_action_still_fits_supplied_raw_counts(controlled_fits):

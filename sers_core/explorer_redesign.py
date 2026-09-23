@@ -73,15 +73,12 @@ from .config import (
     candidate_region_bounds,
     built_in_acquisition_profile,
     can_accept_recommended_decisions,
-    can_widen_no_eligible_region,
-    iterative_refit_region,
     derive_acquisition_profile,
     replace_migration_baseline,
     resolve_analysis_plan,
     validate_acquisition_profile,
     validate_analysis_plan_draft,
     validate_resolved_analysis_plan,
-    widen_no_eligible_region,
 )
 from .candidate_discovery import BaselineMethodEvidence, decode_baseline_execution
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
@@ -256,6 +253,7 @@ class StagedAssessmentCard:
     assessments: tuple["ModelAssessment", ...]
     rationale: str
     sensitivity_reasons: tuple[str, ...]
+    warning_codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,7 +261,8 @@ class StagedDecisionCard:
     region_id: str
     status: str
     recommendation: "ModelChoice | None"
-    eligible_choices: tuple["ModelChoice", ...]
+    choices: tuple["ModelChoice", ...]
+    warning_codes: tuple[tuple[str, ...], ...]
     decision: "FinalRegionDecision | None"
     override_reason: str | None
     rationale: str
@@ -672,12 +671,6 @@ class StagedExplorerController:
             self.result = replace(assessment, draft=assessed)
         return assessed
 
-    def iterative_refit_region(self, region_id: str) -> "AnalysisPlanDraft":
-        return self._publish(iterative_refit_region(self.draft, region_id))
-
-    def widen_no_eligible_region(self, region_id: str) -> "AnalysisPlanDraft":
-        return self._publish(widen_no_eligible_region(self.draft, region_id))
-
     def decide(
         self,
         region_id: str,
@@ -698,10 +691,10 @@ class StagedExplorerController:
         if recommendation is None:
             raise ValueError(f"Unknown assessed region: {region_id!r}.")
         if not any(
-            assessment.choice == choice and assessment.eligible
+            assessment.choice == choice and (assessment.fit_status == "fit_success" or assessment.eligible)
             for assessment in recommendation.assessments
         ):
-            raise ValueError("A staged decision must select an eligible assessment.")
+            raise ValueError("A staged decision must select a fitted assessment.")
         is_accept = (
             recommendation.status == "recommended"
             and recommendation.recommendation == choice
@@ -1009,6 +1002,7 @@ def build_staged_assessment_cards(
                 assessments=recommendation.assessments,
                 rationale=recommendation.rationale,
                 sensitivity_reasons=sensitivity_reasons,
+                warning_codes=recommendation.warning_codes,
             )
         )
     return tuple(cards)
@@ -1027,10 +1021,13 @@ def build_staged_decision_cards(
             region_id=recommendation.region_id,
             status=recommendation.status,
             recommendation=recommendation.recommendation,
-            eligible_choices=tuple(
-                assessment.choice
-                for assessment in recommendation.assessments
-                if assessment.eligible
+            choices=tuple(
+                assessment.choice for assessment in recommendation.assessments
+                if assessment.fit_status == "fit_success" or assessment.eligible
+            ),
+            warning_codes=tuple(
+                assessment.warning_codes for assessment in recommendation.assessments
+                if assessment.fit_status == "fit_success" or assessment.eligible
             ),
             decision=decisions.get(recommendation.region_id),
             override_reason=(
@@ -1079,25 +1076,17 @@ def build_staged_assessment_table_html(
                 else float("inf")
             )
 
-        # The core recommends by AICc+BIC consensus with a margin of 2
-        # (fitters.recommend_region_model). Reduced chi-square is descriptive
-        # only. Mirror that here so the signal never contradicts the decision.
-        eligible = [item for item in card.assessments if item.eligible]
+        fitted = [item for item in card.assessments if item.fit_status == "fit_success" or item.eligible]
         recommended_assessment = next(
-            (item for item in eligible if item.choice == card.recommendation), None
+            (item for item in fitted if item.choice == card.recommendation), None
         )
         aicc_margin: float | None = None
-        bic_margin: float | None = None
-        if recommended_assessment is not None and len(eligible) > 1:
-            others = [item for item in eligible if item is not recommended_assessment]
+        if recommended_assessment is not None and len(fitted) > 1:
+            others = [item for item in fitted if item is not recommended_assessment]
             other_aicc = min(finite_metric(item.aicc) for item in others)
-            other_bic = min(finite_metric(item.bic) for item in others)
             winner_aicc = finite_metric(recommended_assessment.aicc)
-            winner_bic = finite_metric(recommended_assessment.bic)
             if isfinite(other_aicc) and isfinite(winner_aicc):
                 aicc_margin = other_aicc - winner_aicc
-            if isfinite(other_bic) and isfinite(winner_bic):
-                bic_margin = other_bic - winner_bic
 
         def metric_text(value: float | None) -> str:
             return (
@@ -1111,7 +1100,7 @@ def build_staged_assessment_table_html(
             if value is not None and isfinite(float(value)):
                 return f"{float(value):.6g}"
             if (
-                "aicc_undefined" in assessment.rejection_reasons
+                "aicc_undefined" in (*assessment.warning_codes, *assessment.rejection_reasons)
                 and assessment.n_points <= assessment.n_parameters + 1
             ):
                 return (
@@ -1140,7 +1129,7 @@ def build_staged_assessment_table_html(
         def rank_key(assessment: ModelAssessment) -> tuple[object, ...]:
             return (
                 assessment.choice != card.recommendation,
-                not assessment.eligible,
+                assessment not in fitted,
                 finite_metric(assessment.aicc),
                 finite_metric(assessment.bic),
                 assessment.choice.family,
@@ -1166,28 +1155,18 @@ def build_staged_assessment_table_html(
                 else flag
                 for flag in residual_flags
             ) or "none reported"
-            if assessment.eligible:
-                eligibility = '<span class="sers-assessment__eligible">Eligible</span>'
-                if recommended and len(eligible) == 1:
-                    signal = "Only eligible alternative"
-                elif recommended:
-                    signal = (
-                        "AICc/BIC consensus · "
-                        f"ΔAICc {margin_text(aicc_margin)} · "
-                        f"ΔBIC {margin_text(bic_margin)}"
-                    )
-                else:
-                    signal = "Eligible alternative"
+            if assessment in fitted:
+                eligibility = '<span class="sers-assessment__eligible">피팅 완료</span>'
+                signal = ("최소 유한 AICc · " f"ΔAICc {margin_text(aicc_margin)}"
+                          if recommended else "검토 가능한 피팅 모델")
             else:
-                reasons = (
-                    ", ".join(
-                        rejection_reason_text(assessment, reason)
-                        for reason in assessment.rejection_reasons
-                    )
-                    or "unspecified"
+                eligibility = '<span class="sers-assessment__excluded">피팅 실패</span>'
+                signal = "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요."
+            warnings = tuple(dict.fromkeys((*assessment.warning_codes, *assessment.rejection_reasons)))
+            if warnings:
+                signal += " · 경고: " + ", ".join(
+                    rejection_reason_text(assessment, reason) for reason in warnings
                 )
-                eligibility = '<span class="sers-assessment__excluded">Excluded</span>'
-                signal = f"Rejected: {reasons}"
             rows.append(
                 '<tr data-recommended="'
                 + ("true" if recommended else "false")
@@ -1232,18 +1211,21 @@ def build_staged_assessment_table_html(
             decision_summary = (
                 "<strong>Decision state:</strong> Awaiting analyst confirmation"
             )
-        sensitivity = ", ".join(card.sensitivity_reasons) or "none flagged"
+        sensitivity = ", ".join(
+            describe_rejection(code).label_ko for code in
+            (*card.sensitivity_reasons, *card.warning_codes)
+        ) or "none flagged"
         section_id = f"sers-assessment-{index}"
         sections.append(
             f'<section class="sers-assessment" aria-labelledby="{section_id}">'
             f'<div class="sers-assessment__heading"><div><p class="sers-assessment__eyebrow">Model evidence</p>'
             f'<h4 id="{section_id}">{html.escape(card.region_id)}</h4></div>'
-            f'<span class="sers-assessment__status">{html.escape(card.status)}</span></div>'
+            f'<span class="sers-assessment__status">{html.escape({"recommended": "AICc 권장", "review_required_no_finite_aicc": "AICc 없이 직접 검토", "fit_failed": "피팅 실패"}.get(card.status, card.status))}</span></div>'
             '<table aria-label="Ranked model evidence">'
             f'<caption>Ranked alternatives · sensitivity: {html.escape(sensitivity)}</caption>'
             '<thead><tr><th scope="col">Model</th><th scope="col">Reduced χ²</th>'
             '<th scope="col">AICc</th><th scope="col">BIC</th>'
-            '<th scope="col">Eligibility</th><th scope="col">Residual flags</th>'
+            '<th scope="col">피팅 상태</th><th scope="col">잔차 경고</th>'
             '<th scope="col">Decision signal</th></tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table>"
@@ -1737,18 +1719,10 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
     assess_button = widgets.Button(
         description="3  Build matrices & assess globally", button_style="warning"
     )
-    widen_button = widgets.Button(
-        description="Widen range & reassess",
-        disabled=True,
-        tooltip=(
-            "Expand both sides of the selected ineligible region by one step "
-            "and assess again."
-        ),
-    )
     decision_reason = widgets.Textarea(
         value="",
         description="Decision reason",
-        placeholder="Required for ambiguous recommendations or an override.",
+        placeholder="Reason for choosing a different fitted model.",
         layout=widgets.Layout(width="75%", height="70px"),
     )
     decide_button = widgets.Button(description="4  Save decision")
@@ -2206,10 +2180,6 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
         active = active_operation()
         preview_button.disabled = active
         assess_button.disabled = active
-        widen_button.disabled = active or not can_widen_no_eligible_region(
-            controller.draft,
-            str(region_select.value or ""),
-        )
         run_button.disabled = active or not final_analysis_ready()
         cpa_output.disabled = active
         cpa_button.disabled = active or modality.value == "uvvis"
@@ -2294,7 +2264,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
             else tuple(
                 assessment.choice
                 for assessment in recommendation.assessments
-                if assessment.eligible
+                if assessment.fit_status == "fit_success" or assessment.eligible
             )
         )
         region_changed = region_id != rendered_model_region_id
@@ -2328,7 +2298,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
                 "select the peaks to fit together, and reassess."
                 if recommendation is not None
                 and recommendation.assessment_operation == "unsupported_selection"
-                else "No eligible model. Use Widen range & reassess, or revise the region."
+                else "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요."
             )
             children.append(widgets.HTML(f"<em>{html.escape(help_text)}</em>"))
         for choice in choices:
@@ -2552,10 +2522,9 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
         preview_button.disabled = False
         select_button.disabled = False
         assess_button.disabled = False
-        widen_button.disabled = state.get("recommendation_status") != "no_eligible_model"
         decide_button.disabled = (
             not bool(state.get("assessment_generation_valid", False))
-            or state.get("recommendation_status") not in {"eligible", "ambiguous"}
+            or state.get("recommendation_status") not in {"eligible", "ambiguous", "recommended", "review_required_no_finite_aicc"}
         )
         run_button.disabled = not bool(state.get("final_ready", False))
         cpa_output.disabled = False
@@ -2583,7 +2552,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
         input_generation = int(manual_qa.get("_input_generation", 0))
         if action == "decide" and (
             manual_qa.get("assessment_generation_valid") is not True
-            or manual_qa.get("recommendation_status") not in {"eligible", "ambiguous"}
+            or manual_qa.get("recommendation_status") not in {"eligible", "ambiguous", "recommended", "review_required_no_finite_aicc"}
             or manual_qa.get("_assessment_generation") != input_generation
         ):
             update_manual_controls()
@@ -2857,7 +2826,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
         try:
             choice = checked_model_choice()
             if choice is None:
-                raise ValueError("Choose an eligible model before saving a decision.")
+                raise ValueError("Choose a fitted model before saving a decision.")
             controller.decide(
                 region_select.value,
                 choice,
@@ -3056,18 +3025,6 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
             render_draft()
         except BaseException as exc:
             show_error(exc)
-
-    def on_widen_and_reassess(_button) -> None:
-        output.clear_output()
-        try:
-            controller.widen_no_eligible_region(str(region_select.value or ""))
-            clear_results()
-            render_draft()
-        except BaseException as exc:
-            show_error(exc)
-            render_draft()
-            return
-        on_assess(_button)
 
     def on_cancel(_button) -> None:
         if handle_manual_action("cancel"):
@@ -3316,7 +3273,6 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
     merge_button.on_click(on_merge)
     assess_button.on_click(on_assess)
     legacy_controls["assess"].on_click(on_assess)
-    widen_button.on_click(on_widen_and_reassess)
     decide_button.on_click(on_decide)
     legacy_controls["decide"].on_click(on_decide)
     run_button.on_click(on_run)
@@ -3356,7 +3312,7 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
             select_button,
             widgets.HTML("<h4>Global matrix and model assessment</h4>"),
             assess_button,
-            widgets.HBox([region_select, widen_button]),
+            region_select,
             widgets.HTML("<h4>Decision gate</h4>"),
             choice_box,
             decision_reason,
@@ -3522,7 +3478,6 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
             preview_button,
             select_button,
             assess_button,
-            widen_button,
             decide_button,
             run_button,
             export_button,

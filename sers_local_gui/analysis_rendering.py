@@ -112,7 +112,8 @@ _STATUS_LABELS = {
     "stale_discarded": "Stale assessment discarded",
     "recommended": "Model recommended",
     "ambiguous": "Analyst review required",
-    "no_eligible_model": "No eligible model",
+    "fit_failed": "피팅 실패",
+    "review_required_no_finite_aicc": "AICc 확인 필요",
 }
 
 
@@ -216,17 +217,20 @@ def _evidence_items(
             status=(
                 "recommended"
                 if item.choice == recommendation.recommendation
-                else "eligible"
-                if item.eligible
-                else item.fit_status
-                if item.fit_status not in {None, "fit_success"}
-                else "ineligible"
+                else "fitted_warning"
+                if item.fit_status == "fit_success" and item.warning_codes
+                else "fitted"
+                if item.fit_status == "fit_success"
+                else "fit_failed"
             ),
             summary=f"{criterion} · {bic} · {adequacy}",
-            diagnostics=tuple(item.rejection_reasons),
+            diagnostics=tuple(
+                describe_rejection(code).label_ko
+                for code in item.warning_codes
+            ),
             values=(
                 ("rank", index),
-                ("eligible", item.eligible),
+                ("fitted", item.fit_status == "fit_success"),
                 ("aicc", aicc),
                 ("aicc_available", aicc_available),
                 ("delta_aicc", delta_aicc),
@@ -240,7 +244,7 @@ def _evidence_items(
 
 
 def _aicc_unavailable_detail(assessment: object) -> str:
-    reasons = tuple(getattr(assessment, "rejection_reasons", ()))
+    reasons = tuple(getattr(assessment, "warning_codes", ()))
     n_points = getattr(assessment, "n_points", None)
     n_parameters = getattr(assessment, "n_parameters", None)
     if (
@@ -258,7 +262,11 @@ def _aicc_unavailable_detail(assessment: object) -> str:
 
 def _assessment_summary(recommendation: ComponentRecommendation) -> str:
     choice = recommendation.recommendation
-    if recommendation.status == "no_eligible_model":
+    if recommendation.status == "fit_failed":
+        return "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요."
+    if recommendation.status == "review_required_no_finite_aicc":
+        return "피팅 해는 있지만 유한한 AICc가 없습니다. 피팅된 모델을 검토하고 선택하세요."
+    if recommendation.status == "no_eligible_model":  # archived v1 evidence only
         if not recommendation.assessments and recommendation.rationale:
             return f"No eligible model · {recommendation.rationale}"
         point_limited_aicc = tuple(
@@ -318,7 +326,11 @@ def _assessment_summary(recommendation: ComponentRecommendation) -> str:
         else f"χ²ν {assessment.reduced_chi2:.2f}, p {assessment.chi2_p_value:.3f}"
     )
     rationale = recommendation.rationale.strip().rstrip(".")
-    return f"{rationale}. {choice_text}: {adequacy}."
+    warnings = ", ".join(
+        describe_rejection(code).label_ko for code in recommendation.warning_codes
+    )
+    warning_text = f" 경고: {warnings}." if warnings else ""
+    return f"{rationale}. {choice_text}: {adequacy}.{warning_text}"
 
 
 def _assessment_axis_max(recommendation: ComponentRecommendation) -> float:
@@ -582,7 +594,7 @@ def render_voltage_independent(
                 continue
             for index, value in enumerate(getattr(candidate, attribute)):
                 label = candidate.component_labels[index] if index < len(candidate.component_labels) else ""
-                tracked = bool(label) and candidate.eligible and candidate.component_identity_status in {
+                tracked = bool(label) and candidate.success and candidate.component_identity_status in {
                     "tracked_post_fit", "effective_envelope",
                 }
                 label = label if tracked else "Unidentified / review only"

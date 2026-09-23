@@ -32,6 +32,7 @@ from .config import (
     build_analysis_plan_draft,
     candidate_region_bounds,
     built_in_acquisition_profile,
+    can_accept_recommended_decisions,
     derive_acquisition_profile,
     resolve_analysis_plan,
 )
@@ -3500,7 +3501,7 @@ class SessionWorkflow:
                                   merged_candidate_groups=(tuple(ids),) if merge else ())
         self._invalidate_result()
         self._invalidate_cpa_batch()
-        self._changed("Regions selected; assess the eligible models next.")
+        self._changed("Regions selected; fit the candidate models next.")
         return self.draft
 
     def _retained_regions(self) -> tuple[SelectedRegion, ...]:
@@ -3579,7 +3580,7 @@ class SessionWorkflow:
         )
         self._invalidate_result()
         self._invalidate_cpa_batch()
-        self._changed("Regions selected; assess the eligible models next.")
+        self._changed("Regions selected; fit the candidate models next.")
         return self.draft
 
     def add_candidate_regions(self, ids: tuple[str, ...], merge: bool = False):
@@ -3658,17 +3659,20 @@ class SessionWorkflow:
         self._invalidate_cpa_batch()
         self._invalidate_result()
         self._state.result = controller.result
-        self._changed("Assessment complete; confirm an eligible model for each region.")
+        if any(item.status == "fit_failed" for item in self.draft.recommendations):
+            self._changed("유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.")
+        elif any(item.status == "review_required_no_finite_aicc" for item in self.draft.recommendations):
+            self._changed("유한한 AICc 권장 모델이 없습니다. 피팅된 모델을 직접 확인하세요.")
+        else:
+            self._changed("Assessment complete; confirm a fitted model for each region.")
         return self.draft
 
     def decide(self, region_id: str, choice: ModelChoice):
         self._require_controller().decide(
             region_id, choice,
-            # Recorded on FinalRegionDecision and hashed with the plan, so this
-            # wording is provenance rather than prose.  Same caveat as the key
-            # above: renamed once to drop a retired surface's name.
+            # Recorded on FinalRegionDecision and hashed with the v2 plan.
             override_reason=(f"Analyst explicitly selected {choice.family}, "
-                             f"{choice.component_count} component(s), from the eligible model checklist."),
+                             f"{choice.component_count} component(s), from the fitted models."),
         )
         self._invalidate_result()
         self._invalidate_cpa_batch()
@@ -3676,31 +3680,16 @@ class SessionWorkflow:
         return self.draft
 
     def accept_recommendations(self):
-        self._require_controller().accept_recommendations()
+        controller = self._require_controller()
+        draft = controller.draft
+        if (can_accept_recommended_decisions(draft)
+                and len(draft.partial_decisions) == len(draft.selected_regions)):
+            return draft
+        controller.accept_recommendations()
         self._invalidate_result()
         self._invalidate_cpa_batch()
         self._changed("Recommended model decisions saved.")
         return self.draft
-
-    def refit_region(self, region_id: str):
-        controller = self._require_controller()
-        controller.iterative_refit_region(region_id)
-        self._invalidate_result()
-        self._invalidate_cpa_batch()
-        controller.assess((self._state.source,))
-        self._state.result = controller.result
-        provenance = dict(controller.draft.preprocessing_provenance)
-        requests = dict(dict(provenance["iterative_refit"])["regions"])[region_id]
-        latest = list(requests)[-1]
-        outcome = dict(list(dict(latest)["attempts"])[-1])["outcome"]
-        self._changed(f"Iterative refit complete: {outcome}.")
-        return self.draft
-
-    def widen_region(self, region_id: str):
-        self._require_controller().widen_no_eligible_region(region_id)
-        self._invalidate_result()
-        self._invalidate_cpa_batch()
-        return self.assess()
 
     def run_final(self):
         controller = self._require_controller()

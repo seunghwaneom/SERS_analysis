@@ -3,6 +3,7 @@ from __future__ import annotations
 
 
 from .config import build_analysis_plan_draft
+from .fitters import LEGACY_FIT_POLICY
 from .models import publication_quantities
 from .nir_publication_fitting_variants import (
     PUBLICATION_MODEL_CHOICES,
@@ -217,6 +218,7 @@ def fit_publication_region(
             warning_policy=request.warning_policy,
             cancel_check=cancel_check,
             baseline_specs=request.baseline_specs,
+            policy=LEGACY_FIT_POLICY,
         )
     )
     primary_recommendation = baseline_runs[0].recommendation

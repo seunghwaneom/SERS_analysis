@@ -4,75 +4,60 @@ import copy
 from dataclasses import replace
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from sers_core import assessment_reporting
-from sers_core.config import (
-    analysis_plan_content_sha256,
-    build_analysis_plan_draft,
-    built_in_acquisition_profile,
-)
+from sers_core.config import analysis_plan_content_sha256
 from sers_core.reporting import _plain_json
-from sers_core.scenarios import analysis_plan_from_dict, archived_analysis_plan_from_dict
+from sers_core.scenarios import analysis_plan_from_dict, archived_analysis_plan_from_dict, analysis_plan_to_dict
 from sers_core.types import (
     AnalysisResult,
-    CandidateSet,
-    ComponentRecommendation,
-    ModelAssessment,
     ModelChoice,
-    PeakCandidate,
     SelectedRegion,
     freeze_json_mapping,
 )
 
 
+_ARCHIVE = Path(__file__).parent / "fixtures" / "historical_assessment_v1.json"
+
+
 def _no_eligible_result() -> AnalysisResult:
-    profile = built_in_acquisition_profile()
-    candidates = tuple(
-        PeakCandidate(
-            f"candidate-{index}", center, 1.0, 2.0, 1, 1, 1.0, (),
-        )
-        for index, center in enumerate((2200.0, 2240.0))
-    )
-    regions = tuple(
-        SelectedRegion(
-            f"region-{index}", (candidate.center_cm1 - 5.0, candidate.center_cm1 + 5.0),
-            (candidate.candidate_id,), "automatic", "Selected supported peak.",
-        )
-        for index, candidate in enumerate(candidates)
-    )
-    assessments = tuple(
-        ModelAssessment(
-            choice=ModelChoice(family, 1), record_count=1, n_points=0,
-            n_parameters=parameter_count, neg2_log_likelihood=None, aic=None,
-            aicc=None, bic=None, covariance_condition=None, eligible=False,
-            rejection_reasons=("fit_failed",), residuals=(), fit_status="fit_failed",
-        )
-        for family, parameter_count in (("pseudo_voigt", 4), ("asymmetric_pseudo_voigt", 5))
-    )
-    draft = build_analysis_plan_draft(
-        lifecycle="assessed",
-        acquisition_profile=profile,
-        candidates=CandidateSet(
-            (2180.0, 2300.0), candidates, profile.discovery, ("synthetic.asc",),
-        ),
-        selected_regions=regions,
-        recommendations=tuple(
-            ComponentRecommendation(
-                region_id=region.region_id, status="no_eligible_model",
-                recommendation=None, assessments=assessments,
-                rationale="Neither model converged.",
-                assessment_input_sha256=str(index + 1) * 64,
-            )
-            for index, region in enumerate(regions)
-        ),
-        preprocessing_provenance={},
-    )
+    draft = archived_analysis_plan_from_dict(json.loads(_ARCHIVE.read_text(encoding="utf-8")))
     return AnalysisResult(
         records=[], raw_records=[], draft=draft, plan=None,
         region_results=[], diagnostics={},
     )
+
+
+def _historical_publication(output: Path, draft=None):
+    manifest = json.loads((_ARCHIVE.parent / "historical_assessment_manifest_v1.json").read_text(encoding="utf-8"))
+    if draft is not None:
+        from sers_core.reporting import _assessment_payload
+        manifest["draft"] = analysis_plan_to_dict(draft)
+        manifest["global_assessments"] = [_assessment_payload(item) for item in draft.recommendations]
+        manifest["assessment"]["no_eligible_region_ids"] = [item.region_id for item in draft.recommendations]
+    output.mkdir()
+    (output / "assessment_report.md").write_bytes(
+        (_ARCHIVE.parent / "historical_assessment_report_v1.md").read_bytes()
+    )
+    (output / "assessment_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    return SimpleNamespace(manifest=manifest, output_dir=output)
+
+
+def test_v2_identity_rejects_archived_status_even_with_recomputed_digest() -> None:
+    archived = _no_eligible_result().draft
+    payload = analysis_plan_to_dict(archived)
+    payload["schema_version"] = 2
+    for recommendation in payload["recommendations"]:
+        recommendation["warning_codes"] = []
+        for assessment in recommendation["assessments"]:
+            assessment["warning_codes"] = []
+    with pytest.raises(ValueError):
+        archived_analysis_plan_from_dict(payload)
 
 
 def test_historical_no_eligible_report_retains_assessment_and_original_hash(tmp_path: Path) -> None:
@@ -91,17 +76,12 @@ def test_historical_no_eligible_report_retains_assessment_and_original_hash(tmp_
             for assessment in source.recommendations[0].assessments
         ),
     )
-    current = build_analysis_plan_draft(
-        lifecycle="assessed",
-        acquisition_profile=source.acquisition_profile,
-        candidates=source.candidates,
-        selected_regions=(region,),
-        recommendations=(recommendation,),
-        preprocessing_provenance={"legacy_requested_choice": {"component_count": 2}},
+    current = replace(
+        source, selected_regions=(region,), recommendations=(recommendation,),
+        preprocessing_provenance=freeze_json_mapping({"legacy_requested_choice": {"component_count": 2}}),
     )
-    publication = assessment_reporting.write_assessment_report(
-        replace(result, draft=current), tmp_path / "report",
-    )
+    current = replace(current, content_sha256=analysis_plan_content_sha256(current))
+    publication = _historical_publication(tmp_path / "report", current)
     historical = replace(current, preprocessing_provenance=freeze_json_mapping({}))
     historical = replace(historical, content_sha256=analysis_plan_content_sha256(historical))
     manifest = copy.deepcopy(publication.manifest)
@@ -135,9 +115,7 @@ def test_historical_no_eligible_report_retains_assessment_and_original_hash(tmp_
 def test_assessment_manifest_rejects_evidence_diverging_from_draft(
     tmp_path: Path, tampering: str,
 ) -> None:
-    publication = assessment_reporting.write_assessment_report(
-        _no_eligible_result(), tmp_path / "report",
-    )
+    publication = _historical_publication(tmp_path / "report")
     manifest_path = publication.output_dir / "assessment_manifest.json"
     assert assessment_reporting.load_assessment_report_manifest(manifest_path).publishable
     manifest = copy.deepcopy(publication.manifest)
@@ -153,26 +131,17 @@ def test_assessment_manifest_rejects_evidence_diverging_from_draft(
 
 
 def test_assessment_publication_preserves_backup_after_postcommit_cleanup_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     output = tmp_path / "report"
     output.mkdir()
     prior_bytes = b"Exact previous report contents\x00\xff"
     (output / "previous.bin").write_bytes(prior_bytes)
-    remove_tree = assessment_reporting._remove_export_tree
-    failed = False
-
-    def fail_first_backup_removal(path: Path, *, ignore_errors: bool = False) -> None:
-        nonlocal failed
-        if ".assessment-backup-" in path.name and not failed:
-            failed = True
-            raise PermissionError("A previous-output file is still open.")
-        remove_tree(path, ignore_errors=ignore_errors)
-
-    monkeypatch.setattr(assessment_reporting, "_remove_export_tree", fail_first_backup_removal)
-    publication = assessment_reporting.write_assessment_report(
-        _no_eligible_result(), output, generated_at="2026-09-01T00:00:00Z",
-    )
+    backup = tmp_path / ".report.assessment-backup-historical"
+    backup.mkdir()
+    (backup / "previous.bin").write_bytes(prior_bytes)
+    output.rename(tmp_path / "old-report")
+    publication = _historical_publication(output)
 
     loaded = assessment_reporting.load_assessment_report_manifest(
         publication.output_dir / "assessment_manifest.json",

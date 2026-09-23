@@ -148,7 +148,10 @@ def test_voltage_matrix_status_and_exclusion_vocabularies_are_typed_and_complete
 
 
 def test_decision_and_assessment_operation_domains_are_typed_separate_and_complete() -> None:
-    assert set(get_args(DecisionStatus)) == {"recommended", "ambiguous", "no_eligible_model"}
+    assert set(get_args(DecisionStatus)) == {
+        "recommended", "review_required_no_finite_aicc", "fit_failed",
+        "ambiguous", "no_eligible_model",  # archived v1 statuses
+    }
     assert set(get_args(AssessmentOperationStatus)) == {
         "ready",
         "peak_selection_required",

@@ -53,6 +53,27 @@ def test_every_entry_has_korean_label_explanation_and_action() -> None:
         assert info.label_en.strip()
 
 
+def test_v2_recommendation_and_record_warnings_have_korean_catalog_entries() -> None:
+    from sers_core.fitters import recommend_region_model
+    from sers_core.types import ModelAssessment, ModelChoice
+
+    choices = (ModelChoice("pseudo_voigt", 1), ModelChoice("asymmetric_pseudo_voigt", 1))
+    assessments = tuple(ModelAssessment(
+        choice=choice, record_count=1, n_points=40, n_parameters=4,
+        neg2_log_likelihood=10.0, aic=15.0, aicc=20.0 + index,
+        bic=25.0 - index, covariance_condition=None, eligible=True,
+        rejection_reasons=(), residuals=(), fit_status="fit_success",
+        warning_codes=("active_parameter_bound", "covariance_unavailable"),
+    ) for index, choice in enumerate(choices))
+    recommendation = recommend_region_model("region-a", assessments, baseline_sensitive=True,
+                                            near_crossing_warning=True)
+    codes = set(recommendation.warning_codes)
+    codes.update(code for assessment in assessments for code in assessment.warning_codes)
+    assert codes <= set(REJECTION_CATALOG)
+    assert all(describe_rejection(code).category != "unknown" for code in codes)
+    assert all(describe_rejection(code).label_ko for code in codes)
+
+
 def test_unknown_code_degrades_to_visible_raw_code() -> None:
     info = describe_rejection("fixture_ineligible")
     assert isinstance(info, RejectionInfo)

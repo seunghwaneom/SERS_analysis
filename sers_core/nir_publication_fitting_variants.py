@@ -10,6 +10,7 @@ from .candidate_discovery import _challenger_spec
 from .config import AnalysisConfig
 from .fitters import (
     STAGED_MODEL_CHOICES,
+    LEGACY_FIT_POLICY,
     StagedRegionFitter,
     _alternative_evidence,
     _baseline_provenance_is_nonconverged,
@@ -63,6 +64,7 @@ class BaselineFitRequest:
     warning_policy: WarningPolicy
     cancel_check: CancelCheck | None
     baseline_specs: tuple[BaselineSpec, ...] | None = None
+    policy: str = LEGACY_FIT_POLICY
 
 
 def _baseline_specs(config: AnalysisConfig) -> tuple[BaselineSpec, ...]:
@@ -174,6 +176,7 @@ def _fit_baseline(
         fit_maxfev=request.config.fit_maxfev,
         fit_tolerance=request.config.assessment_fit_tolerance,
         random_seed=request.config.random_seed,
+        policy=request.policy,
     )
     choice_runs: list[ChoiceRun] = []
     assessments: list[ModelAssessment] = []
@@ -199,9 +202,10 @@ def _fit_baseline(
 
         try:
             assessment = assess_model_eligibility(
-                _alternative_evidence(inputs, choice, details),
+                _alternative_evidence(inputs, choice, details, policy=request.policy),
                 request.region,
                 profile,
+                policy=request.policy,
             )
             component_identity_ambiguous = (
                 component_identity_ambiguous
@@ -239,6 +243,7 @@ def _fit_baseline(
             ),
             component_identity_ambiguous=component_identity_ambiguous,
             warning_policy=request.warning_policy,
+            policy=request.policy,
         )
     else:
         recommendation = _failed_recommendation(

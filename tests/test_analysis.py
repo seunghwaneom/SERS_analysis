@@ -1014,19 +1014,14 @@ def _model_assessments(
             * choice.component_count,
             neg2_log_likelihood=100.0 + index,
             aic=110.0 + index,
-            aicc=112.0 + index,
+            aicc=112.0 + 10.0 * abs(choice.component_count - component_count) + (choice.family == "asymmetric_pseudo_voigt"),
             bic=114.0 + index,
             covariance_condition=10.0,
-            eligible=eligible and choice.component_count == component_count,
-            rejection_reasons=()
-            if eligible and choice.component_count == component_count
-            else ("test_ineligible",),
+            eligible=eligible,
+            rejection_reasons=(),
+            warning_codes=("below_minimum_prominence",) if choice.component_count != component_count else (),
             residuals=(diagnostics,),
-            fit_status=(
-                fit_status
-                if eligible and choice.component_count == component_count
-                else None
-            ),
+            fit_status=(fit_status or "fit_success") if eligible else "fit_failed",
         )
         for index, choice in enumerate(choices)
     )
@@ -1145,31 +1140,31 @@ def _resolved_recommendation(
         fit_maxfev=config.assessment_fit_maxfev,
     )
     choice = ModelChoice("pseudo_voigt", count)
-    choice_id = f"{choice.family}_{choice.component_count}"
-    matrix_provenance = tuple(
-        MatrixFitProvenance(
-            matrix_id=matrix.matrix_id,
-            matrix_input_sha256=matrix.matrix_input_sha256,
-            assessment_input_sha256=assessment_hash,
-            choice_id=choice_id,
-            fit_status="fit_success",
-            decision_status="recommended",
-            objective_row_ids=tuple(
-                row.identity
-                for row in matrix.rows
-                if row.row_status in ("included_global", "duplicate_replicate")
-            ),
-            center_covariance=None,
-            covariance_method=None,
-            covariance_source=None,
-            used_all_active_native_points=True,
+
+    def matrix_provenance_for(choice_id):
+        return tuple(
+            MatrixFitProvenance(
+                matrix_id=matrix.matrix_id,
+                matrix_input_sha256=matrix.matrix_input_sha256,
+                assessment_input_sha256=assessment_hash,
+                choice_id=choice_id,
+                fit_status="fit_success",
+                decision_status="recommended",
+                objective_row_ids=tuple(
+                    row.identity for row in matrix.rows
+                    if row.row_status in ("included_global", "duplicate_replicate")
+                ),
+                center_covariance=None,
+                covariance_method=None,
+                covariance_source=None,
+                used_all_active_native_points=True,
+            )
+            for matrix in eligible_matrices
         )
-        for matrix in eligible_matrices
-    )
     assessments = tuple(
-        replace(assessment, matrix_fit_provenance=matrix_provenance)
-        if assessment.choice == choice
-        else assessment
+        replace(assessment, matrix_fit_provenance=matrix_provenance_for(
+            f"{assessment.choice.family}_{assessment.choice.component_count}"
+        ))
         for assessment in _model_assessments(
             component_count=count,
             fit_status="fit_success",
@@ -1571,10 +1566,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             ),
         )
 
-        for status, expected_lifecycle in (
-            ("recommended", "assessed"),
-            ("ambiguous", "awaiting_decisions"),
-        ):
+        for status in ("recommended", "review_required_no_finite_aicc"):
             with self.subTest(status=status):
                 recommendation = replace(
                     _resolved_plan(
@@ -1585,6 +1577,12 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
                         records=records,
                     ).recommendations[0],
                     status=status,
+                    recommendation=ModelChoice("pseudo_voigt", 1) if status == "recommended" else None,
+                    assessments=tuple(replace(item, aicc=None) for item in _resolved_plan(
+                        profile, candidates, (region,), (1,), records=records,
+                    ).recommendations[0].assessments) if status != "recommended" else _resolved_plan(
+                        profile, candidates, (region,), (1,), records=records,
+                    ).recommendations[0].assessments,
                     rationale=f"{status} synthetic evidence.",
                 )
                 progress: list[tuple[str, int, int]] = []
@@ -1607,7 +1605,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
 
                 final_fits.assert_not_called()
                 self.assertIsNone(result.plan)
-                self.assertEqual(result.draft.lifecycle, expected_lifecycle)
+                self.assertEqual(result.draft.lifecycle, "assessed")
                 self.assertEqual(result.draft.partial_decisions, ())
                 self.assertEqual(len(result.draft.recommendations[0].assessments), 2)
                 self.assertEqual(result.region_results, ())
@@ -1646,7 +1644,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             )
             for region, status, rationale in (
                 (regions[0], "recommended", "Recommended synthetic evidence."),
-                (regions[1], "ambiguous", "Ambiguous synthetic evidence."),
+                (regions[1], "recommended", "Minimum AICc synthetic evidence."),
             )
         )
         partial = FinalRegionDecision(
@@ -1769,7 +1767,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             [(1, len(records)), (2, len(records))],
         )
 
-    def test_staged_ambiguity_no_eligible_and_hash_tampering_remain_non_executable(self) -> None:
+    def test_staged_no_finite_aicc_fit_failure_and_hash_tampering_remain_non_executable(self) -> None:
         from sers_core import pipeline
         from sers_core.config import (
             BaselineSpec,
@@ -1821,18 +1819,18 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             rationale,
         ) in (
             (
-                "ambiguous",
+                "review_required_no_finite_aicc",
                 "awaiting_decisions",
                 True,
-                ModelChoice("pseudo_voigt", 1),
-                "Synthetic ambiguity.",
+                None,
+                "No finite AICc.",
             ),
             (
-                "no_eligible_model",
-                "assessed",
+                "fit_failed",
+                "awaiting_decisions",
                 False,
                 None,
-                "Synthetic no-eligible evidence.",
+                "No finite fit.",
             ),
         ):
             def assess(_inputs, region, _profile, **_kwargs):
@@ -1855,12 +1853,8 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
                     status=expected_status,
                     recommendation=recommendation_choice,
                     assessments=tuple(
-                        assessment
-                        for assessment in _model_assessments(
-                            component_count=1,
-                            eligible=eligible,
-                            fit_status="fit_success" if eligible else None,
-                        )
+                        replace(assessment, aicc=None) if eligible else assessment
+                        for assessment in _model_assessments(component_count=1, eligible=eligible)
                         if assessment.choice.component_count == 1
                     ),
                     rationale=rationale,
@@ -1961,7 +1955,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             *,
             assessment=None,
             assessment_input_sha256=None,
-            decision_status="ambiguous",
+            decision_status="recommended",
             cancel_check=None,
         ):
             final_inputs.append(inputs)
@@ -2250,7 +2244,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
                 self.assertIsNotNone(result.draft)
                 self.assertEqual(result.draft.lifecycle, "discovered")
 
-    def test_migrated_fixed_region_and_requested_count_wait_for_eligible_assessment(
+    def test_migrated_fixed_region_and_requested_count_reassesses_full_pool(
         self,
     ) -> None:
         from sers_core import pipeline
@@ -2316,62 +2310,8 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
             )
 
         def assess(_inputs, region, _profile, **_kwargs):
-            from sers_core.fitters import build_region_assessment_scope
-
-            (
-                _matrices,
-                eligible_matrices,
-                assessment_hash,
-            ) = build_region_assessment_scope(
-                region,
-                _inputs,
-                _profile,
-                _kwargs["records_by_id"],
-                random_seed=_kwargs["random_seed"],
-                fit_attempts=_kwargs["fit_attempts"],
-                fit_tolerance=_kwargs["fit_tolerance"],
-                fit_maxfev=_kwargs["fit_maxfev"],
-            )
-            choice = ModelChoice("pseudo_voigt", 2)
-            choice_id = f"{choice.family}_{choice.component_count}"
-            matrix_provenance = tuple(
-                MatrixFitProvenance(
-                    matrix_id=matrix.matrix_id,
-                    matrix_input_sha256=matrix.matrix_input_sha256,
-                    assessment_input_sha256=assessment_hash,
-                    choice_id=choice_id,
-                    fit_status="fit_success",
-                    decision_status="recommended",
-                    objective_row_ids=tuple(
-                        row.identity
-                        for row in matrix.rows
-                        if row.row_status
-                        in ("included_global", "duplicate_replicate")
-                    ),
-                    center_covariance=None,
-                    covariance_method=None,
-                    covariance_source=None,
-                    used_all_active_native_points=True,
-                )
-                for matrix in eligible_matrices
-            )
-            assessments = tuple(
-                replace(assessment, matrix_fit_provenance=matrix_provenance)
-                if assessment.choice == choice
-                else assessment
-                for assessment in _model_assessments(
-                    component_count=2,
-                    fit_status="fit_success",
-                )
-                if assessment.choice.component_count == 2
-            )
-            return ComponentRecommendation(
-                region_id=region.region_id,
-                status="recommended",
-                recommendation=choice,
-                assessments=assessments,
-                rationale="The migrated dual alternative is eligible.",
-                assessment_input_sha256=assessment_hash,
+            return _resolved_recommendation(
+                region, 2, _profile, _inputs, _kwargs["records_by_id"], config,
             )
 
         with (
@@ -2408,7 +2348,7 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
         )
         assert result.plan.final_decisions[0].origin == "migrated"
 
-    def test_migrated_fixed_roi_with_zero_candidates_reaches_no_eligible_assessment(
+    def test_migrated_fixed_roi_with_zero_candidates_reports_fit_failure(
         self,
     ) -> None:
         from sers_core import pipeline
@@ -2463,13 +2403,11 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
         def assess(_inputs, region, _profile, **_kwargs):
             return ComponentRecommendation(
                 region_id=region.region_id,
-                status="no_eligible_model",
+                status="fit_failed",
                 recommendation=None,
-                assessments=_model_assessments(
-                    component_count=1,
-                    eligible=False,
-                ),
-                rationale="No eligible model is available for the migrated region.",
+                assessments=(),
+                rationale="No candidate available for the migrated region.",
+                assessment_operation="peak_selection_required",
             )
 
         with (
@@ -2502,4 +2440,5 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
         assert formal.draft.selected_regions[0].bounds_cm1 == (2210.0, 2250.0)
         assert formal.draft.selected_regions[0].candidate_ids == ()
         assert formal.draft.selected_regions[0].selection_origin == "migrated"
-        assert formal.draft.recommendations[0].status == "no_eligible_model"
+        assert formal.draft.recommendations[0].status == "fit_failed"
+        assert formal.draft.recommendations[0].assessment_operation == "peak_selection_required"

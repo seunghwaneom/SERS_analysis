@@ -1248,7 +1248,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--write-analysis-plan", default=None)
     parser.add_argument(
         "--report-output", default=None, metavar="DIRECTORY",
-        help="Write an independent fallback, all-regions-no-eligible, or resolved report.",
+        help="Write a resolved staged-analysis report to a new directory.",
     )
     parser.add_argument(
         "--publication-phase",
@@ -1267,7 +1267,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--decide", nargs=3, action="append", default=None,
         metavar=("REGION_ID", "FAMILY", "COMPONENT_COUNT"),
-        help="Select an eligible model from a saved assessment; repeat per region.",
+        help="Select a fitted model from a saved assessment; repeat per region.",
     )
     parser.add_argument("--decision-reason", default=None, metavar="TEXT")
     parser.add_argument("--decided-by", default=None, metavar="NAME")
@@ -1624,11 +1624,6 @@ def _staged_outcome_exit_code(
     if draft.lifecycle in {"needs_baseline_review", "awaiting_decisions"}:
         return 3
     if draft.lifecycle == "assessed":
-        if any(
-            recommendation.status == "no_eligible_model"
-            for recommendation in draft.recommendations
-        ):
-            return 4
         return 3
     if draft.lifecycle == "discovered":
         return 4
@@ -1710,11 +1705,13 @@ def _apply_staged_decisions(
         if (
             recommendation.assessment_operation != "ready"
             or recommendation.assessment_input_sha256 is None
-            or recommendation.status == "no_eligible_model"
-            or assessment is None or not assessment.eligible
+            or assessment is None
             or assessment.fit_status != "fit_success"
         ):
-            raise CLIUsageError(f"Choice is not eligible in authenticated assessment: {region_id} {family} {count_text}")
+            raise CLIUsageError(
+                "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요: "
+                f"{region_id} {family} {count_text}"
+            )
         existing = decisions.get(region_id)
         if existing is not None:
             if existing.choice != choice:
@@ -1917,6 +1914,30 @@ def _print_staged_summary(args: argparse.Namespace, outcome: CLIOutcome) -> None
     def emit(prefix: str, **fields: object) -> None:
         print(prefix + ": " + json.dumps(fields, ensure_ascii=False, sort_keys=True, allow_nan=False))
 
+    def warning_text(codes: Sequence[str]) -> str:
+        from sers_core.rejection_catalog import REJECTION_CATALOG
+
+        supplemental = {
+            "aicc_near_tie": "AICc 근소 차이",
+            "bic_disagreement": "BIC 판정 불일치",
+            "baseline_sensitive": "배경 보정 민감",
+            "near_crossing": "성분 교차 근접",
+            "chi_square_lack_of_fit": "χ² 적합도 경고",
+            "unresolved_residual_peak": "미해결 잔차 피크",
+            "residual_flags": "잔차 경고",
+            "covariance_unavailable": "불확도 없음",
+            "budget_limited_best_finite": "최적화 예산 제한의 최선 유한 해",
+        }
+        labels = []
+        for code in codes:
+            entry = REJECTION_CATALOG.get(code)
+            labels.append(
+                entry.label_ko
+                if entry is not None
+                else supplemental.get(code, f"알 수 없는 경고 ({code})")
+            )
+        return "; ".join(labels) if labels else "경고 없음"
+
     emit(
         "STAGED_SUMMARY", lifecycle=lifecycle, exit_code=outcome.exit_code,
         source_count=len(sources),
@@ -1939,11 +1960,28 @@ def _print_staged_summary(args: argparse.Namespace, outcome: CLIOutcome) -> None
             selected_component_count=getattr(choice, "component_count", None),
         )
         for assessment in getattr(recommendation, "assessments", ()):
-            if assessment.eligible:
+            if assessment.fit_status == "fit_success":
+                recommendation_codes = (
+                    tuple(getattr(recommendation, "warning_codes", ()))
+                    if assessment.choice == getattr(recommendation, "recommendation", None)
+                    else ()
+                )
+                warning_codes = tuple(
+                    dict.fromkeys(
+                        tuple(getattr(assessment, "warning_codes", ()))
+                        + recommendation_codes
+                    )
+                )
                 emit(
-                    "STAGED_REGION", row_kind="eligible_choice", region_id=region.region_id,
+                    "STAGED_REGION",
+                    row_kind="fitted_choice",
+                    region_id=region.region_id,
                     family=assessment.choice.family,
                     component_count=assessment.choice.component_count,
+                    fit_status=assessment.fit_status,
+                    aicc=assessment.aicc,
+                    warning_codes=",".join(warning_codes),
+                    warning_text=warning_text(warning_codes),
                 )
     profile = getattr(plan, "acquisition_profile", None)
     if profile is not None:
@@ -1962,13 +2000,22 @@ def _print_staged_summary(args: argparse.Namespace, outcome: CLIOutcome) -> None
             )
 
     def next_action(
-        action: str, reason: str, region_id: str | None = None,
+        action: str,
+        reason: str,
+        region_id: str | None = None,
         argv: Sequence[str] | None = None,
+        *,
+        reason_code: str | None = None,
     ) -> None:
         fields = dict(
-            action=action, region_id=region_id, plan_path=paths["plan_path"],
-            reason=reason, runnable=argv is not None,
+            action=action,
+            region_id=region_id,
+            plan_path=paths["plan_path"],
+            reason=reason,
+            runnable=argv is not None,
         )
+        if reason_code is not None:
+            fields["reason_code"] = reason_code
         if argv is not None:
             fields["command"] = "& " + " ".join(
                 "'" + str(value).replace("'", "''") + "'" for value in argv
@@ -1978,39 +2025,65 @@ def _print_staged_summary(args: argparse.Namespace, outcome: CLIOutcome) -> None
     invalidation = diagnostics.get("assessment_invalidation_reason")
     empty_reason = diagnostics.get("region_suggestion_empty_reason")
     if lifecycle == "resolved":
-        next_action("inspect_artifacts", "Final analysis completed.")
+        next_action("inspect_artifacts", "최종 분석이 완료되었습니다.")
     elif invalidation:
-        next_action("review_or_refit", invalidation)
+        next_action(
+            "refresh_assessment",
+            "평가 입력이 변경되었습니다. 현재 영역을 다시 평가하세요.",
+            reason_code=str(invalidation),
+        )
     elif empty_reason:
-        next_action("review_range", empty_reason)
+        next_action("review_range", "후보 검색 범위를 확인하세요.", reason_code=str(empty_reason))
     elif lifecycle in {"assessed", "awaiting_decisions"}:
         for region in shown:
             recommendation = recommendations.get(region.region_id)
             if recommendation is None or region.region_id in decisions:
                 continue
-            if recommendation.status == "no_eligible_model":
-                next_action("review_or_refit", recommendation.rationale, region.region_id)
+            if recommendation.status == "fit_failed":
+                next_action(
+                    "reselect_region",
+                    "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+                    region.region_id,
+                    reason_code="no_finite_solution",
+                )
                 continue
             if paths["plan_path"] is None:
                 next_action(
-                    "persist_assessment", "Rerun with --write-analysis-plan at a new path to retain this assessment.",
+                    "persist_assessment",
+                    "평가 결과를 유지하려면 새 --write-analysis-plan 경로로 다시 실행하세요.",
                     region.region_id,
                 )
                 continue
             argv = None
             choice = recommendation.recommendation
-            reason = "Select an eligible model; overrides require your --decision-reason."
-            if recommendation.status == "recommended" and choice is not None and len(sources) == 1:
+            reason = "피팅된 모델을 선택하세요. 권장 모델 외 선택에는 --decision-reason이 필요합니다."
+            if recommendation.status == "review_required_no_finite_aicc":
+                reason = "유한한 AICc가 없습니다. 피팅된 모델을 검토한 뒤 --decision-reason과 함께 선택하세요."
+            if (
+                recommendation.status == "recommended"
+                and choice is not None
+                and len(sources) == 1
+            ):
                 output = Path(paths["plan_path"])
                 output = output.with_name(output.stem + ".decided.json")
                 if not output.exists():
                     argv = [
-                        sys.executable, str(Path(__file__).resolve()), "--base-dir", sources[0],
-                        "--analysis-plan", paths["plan_path"], "--decide", region.region_id,
-                        choice.family, str(choice.component_count),
-                        "--write-analysis-plan", str(output), "--plot-scope", "none",
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "--base-dir",
+                        sources[0],
+                        "--analysis-plan",
+                        paths["plan_path"],
+                        "--decide",
+                        region.region_id,
+                        choice.family,
+                        str(choice.component_count),
+                        "--write-analysis-plan",
+                        str(output),
+                        "--plot-scope",
+                        "none",
                     ]
-                    reason = "Accept the eligible recommended model."
+                    reason = "권장 모델을 수락합니다."
             next_action("decide", reason, region.region_id, argv)
     elif lifecycle == "regions_selected":
         argv = None
@@ -2019,15 +2092,22 @@ def _print_staged_summary(args: argparse.Namespace, outcome: CLIOutcome) -> None
             output = output.with_name(output.stem + ".assessed.json")
             if not output.exists():
                 argv = [
-                    sys.executable, str(Path(__file__).resolve()), "--base-dir", sources[0],
-                    "--analysis-plan", paths["plan_path"], "--write-analysis-plan", str(output),
-                    "--plot-scope", "none",
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--base-dir",
+                    sources[0],
+                    "--analysis-plan",
+                    paths["plan_path"],
+                    "--write-analysis-plan",
+                    str(output),
+                    "--plot-scope",
+                    "none",
                 ]
-        next_action("run_assessment", "Assess the selected regions.", argv=argv)
+        next_action("run_assessment", "선택한 영역을 평가하세요.", argv=argv)
     elif lifecycle == "discovered":
-        next_action("review_range", "Review discovered candidates and select regions.")
+        next_action("review_range", "발견된 후보를 검토하고 영역을 지정하세요.")
     else:
-        next_action("review_or_refit", f"Review the {lifecycle} checkpoint.")
+        next_action("review_checkpoint", f"현재 {lifecycle} 점검 지점을 검토하세요.")
 
 
 def _complete_staged_outcome(
@@ -2052,58 +2132,23 @@ def _complete_staged_outcome(
         analysis_plan=analysis_plan,
     )
     destination = getattr(args, "report_output", None)
-    independent = getattr(result, "voltage_independent_results", ())
-    report_kind = None
-    if destination:
-        if result is None:
-            raise CLIUsageError("--report-output requires a completed assessment or final result.")
-        if independent:
-            report_kind = "independent"
-        elif result.plan is not None:
-            report_kind = "resolved"
-        else:
-            from sers_core.assessment_reporting import _require_no_eligible_result
-
-            try:
-                _require_no_eligible_result(result)
-            except ValueError as error:
-                raise CLIUsageError(
-                    "--report-output requires independent fallback results, no eligible global "
-                    "model in every region, or a resolved final result."
-                ) from error
-            report_kind = "no_eligible"
+    report_error = None
+    if destination and (
+        result is None
+        or getattr(result, "plan", None) is None
+        or getattr(result, "draft", None) is not None
+    ):
+        report_error = "--report-output requires a resolved final result."
 
     _preflight_staged_targets(args)
     _serialize_staged_outputs(args, outcome, cancel_check=cancel_check)
-    if independent:
-        print(
-            f"VOLTAGE_INDEPENDENT_ANALYSIS: completed | regions: {len(independent)} | "
-            f"spectrum fits: {sum(len(item.records) for item in independent)} | "
-            f"record errors: {sum(len(item.record_errors) for item in independent)} | "
-            "native per-spectrum models, not a joint/global fit; "
-            "global decision remains unresolved. Use --report-output DIRECTORY to inspect/export."
-        )
-        for item in independent:
-            print(
-                f"  {item.region.region_id}: {len(item.records)} spectrum fits, "
-                f"{len(item.record_errors)} record errors; global rejection: "
-                f"{', '.join(item.global_rejection_reasons)}"
-            )
-    if report_kind == "independent":
-        from sers_core.voltage_independent_reporting import write_voltage_independent_report
-
-        report_path = write_voltage_independent_report(result, destination, cancel_check=cancel_check)
-        print(f"VOLTAGE_INDEPENDENT_REPORT: {report_path} | global decision remains unresolved")
-    elif report_kind == "resolved":
+    if report_error is not None:
+        raise CLIUsageError(report_error)
+    if destination:
         from sers_core.reporting import write_report_manifest
 
         write_report_manifest(result, destination)
         print(f"RESOLVED_REPORT: {Path(destination) / 'summary_manifest.json'}")
-    elif report_kind == "no_eligible":
-        from sers_core.assessment_reporting import write_assessment_report
-
-        publication = write_assessment_report(result, destination, cancel_check=cancel_check)
-        print(f"ASSESSMENT_REPORT: {publication.output_dir}")
     _print_staged_summary(args, outcome)
     return outcome
 

@@ -183,7 +183,7 @@ def _peak_first_draft(
     assessment_hash: str | None = "a" * 64,
     fit_status: str | None = "fit_success",
     status: str = "recommended",
-    eligible_families: tuple[str, ...] = ("pseudo_voigt",),
+    fitted_families: tuple[str, ...] = ("pseudo_voigt", "asymmetric_pseudo_voigt"),
     override_reason: str | None = None,
 ) -> object:
     profile = built_in_acquisition_profile()
@@ -220,13 +220,14 @@ def _peak_first_draft(
             n_parameters=5 * choice.component_count,
             neg2_log_likelihood=10.0 + index,
             aic=20.0 + index,
-            aicc=21.0 + index,
+            aicc=21.0 + abs(choice.component_count - (selected_peak_count if recommended_count is None else recommended_count)) * 10.0 + (choice.family == "asymmetric_pseudo_voigt"),
             bic=22.0 + index,
             covariance_condition=10.0,
-            eligible=choice.family in eligible_families,
-            rejection_reasons=() if choice.family in eligible_families else ("global_ineligible",),
+            eligible=choice.family in fitted_families,
+            rejection_reasons=(),
+            warning_codes=("below_minimum_prominence",) if choice.family in fitted_families else (),
             residuals=(),
-            fit_status=fit_status,
+            fit_status=fit_status if choice.family in fitted_families else "fit_failed",
         )
         for index, choice in enumerate(choices)
     )
@@ -237,7 +238,7 @@ def _peak_first_draft(
     recommendation = ComponentRecommendation(
         region_id=region.region_id,
         status=status,
-        recommendation=recommended_choice if status != "no_eligible_model" else None,
+        recommendation=recommended_choice if status == "recommended" else None,
         assessments=assessments,
         rationale="Pooled global assessment fixture.",
         assessment_operation="ready",
@@ -269,7 +270,7 @@ def _peak_first_draft(
     )
 
 
-def test_saved_decision_requires_pool_bound_global_eligibility_and_assessment_hash() -> None:
+def test_saved_decision_requires_pool_bound_fitted_choice_and_assessment_hash() -> None:
     valid = resolve_analysis_plan(_peak_first_draft())
     payload = analysis_plan_to_dict(valid)
     restored = analysis_plan_from_dict(payload)
@@ -279,11 +280,11 @@ def test_saved_decision_requires_pool_bound_global_eligibility_and_assessment_ha
         _peak_first_draft(
             selected_peak_count=3, decision_choice=ModelChoice("pseudo_voigt", 4)
         )
-    with pytest.raises(ValueError, match="eligible"):
-        _peak_first_draft(eligible_families=())
+    with pytest.raises(ValueError, match="fitted"):
+        _peak_first_draft(fitted_families=(), status="fit_failed")
     with pytest.raises(ValueError, match="assessment hash"):
         _peak_first_draft(assessment_hash=None)
-    with pytest.raises(ValueError, match="fit_success"):
+    with pytest.raises(ValueError, match="warning-only"):
         _peak_first_draft(fit_status="fit_failed")
 
 
@@ -326,6 +327,17 @@ def test_lower_count_decision_retains_candidate_pool_and_rejects_stale_plan_hash
 def test_old_fixed_count_cache_is_authenticated_then_requires_reassessment(resolved: bool) -> None:
     draft = _peak_first_draft(selected_peak_count=3)
     current = resolve_analysis_plan(draft) if resolved else draft
+    current = replace(
+        current, schema_version=1,
+        recommendations=tuple(replace(item, assessments=tuple(
+            replace(assessment, eligible=assessment.choice.family == "pseudo_voigt",
+                    fit_status="fit_success" if assessment.choice.family == "pseudo_voigt" else "fit_failed",
+                    rejection_reasons=() if assessment.choice.family == "pseudo_voigt" else ("global_ineligible",),
+                    warning_codes=())
+            for assessment in item.assessments), warning_codes=())
+            for item in current.recommendations),
+    )
+    current = replace(current, content_sha256=analysis_plan_content_sha256(current))
     payload = analysis_plan_to_dict(current)
     recommendation = current.recommendations[0]
     historical = replace(

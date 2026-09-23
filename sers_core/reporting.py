@@ -39,6 +39,7 @@ from .types import (
     AcquisitionProfile,
     AdmissionLedgerSnapshot,
     AnalysisResult,
+    ComponentRecommendation,
     FrozenJsonMap,
     ModelChoice,
     NATIVE_CONTENT_METADATA_FIELDS,
@@ -148,6 +149,7 @@ _ASSESSMENT_OPERATION_STATUSES = frozenset({
     "stale_discarded",
 })
 _DECISION_STATUSES = frozenset({"recommended", "ambiguous", "no_eligible_model"})
+_V2_DECISION_STATUSES = frozenset({"recommended", "review_required_no_finite_aicc", "fit_failed"})
 _FIT_STATUSES = frozenset({"fit_success", "fit_failed"})
 _MODEL_CHOICE_HINTS = get_type_hints(ModelChoice)
 _SUPPORTED_MODEL_FAMILIES = frozenset(get_args(_MODEL_CHOICE_HINTS["family"]))
@@ -236,7 +238,8 @@ SERS_A_RESULT_PROJECTION_SCHEMA = "sers-a-result-projection/v1"
 SERS_A_EVIDENCE_PROJECTION_SCHEMA = "sers-a-evidence-projection/v1"
 SERS_A_RESULT_HASH_DOMAIN = "sers-reviewed-result/a/v1"
 SERS_A_EVIDENCE_HASH_DOMAIN = "sers-reviewed-evidence/v1"
-SERS_A_PRODUCER_POLICY_VERSION = "sers-a-producer-policy/v1"
+SERS_A_PRODUCER_POLICY_VERSION = "sers-a-producer-policy/v2"
+_LEGACY_A_PRODUCER_POLICY_VERSION = "sers-a-producer-policy/v1"
 
 
 def _a_frozen_object(value: object) -> bool:
@@ -376,6 +379,15 @@ def _sha256_identity(value: str) -> str:
 
 def _compatible_plan_payload(plan: ResolvedAnalysisPlan) -> dict[str, object]:
     return analysis_plan_to_dict(plan)
+
+
+def _report_recommendation_payload(recommendation: ComponentRecommendation) -> dict[str, object]:
+    """Keep the existing region-copy shape; the versioned plan owns v2 warnings."""
+    payload = _plain_json(recommendation)
+    payload.pop("warning_codes", None)
+    for assessment in payload["assessments"]:
+        assessment.pop("warning_codes", None)
+    return payload
 
 
 def _finite_or_none(value: object) -> int | float | None:
@@ -694,7 +706,9 @@ def _validate_covariance_payload(
     return data
 
 
-def _validate_assessment_payload(value: object, location: str) -> Mapping[str, object]:
+def _validate_assessment_payload(
+    value: object, location: str, *, decision_statuses: frozenset[str] = _DECISION_STATUSES,
+) -> Mapping[str, object]:
     assessment = _closed_object(
         value, location,
         {"assessment_operation", "decision_status", "selected_choice_id", "assessment_input_sha256", "choices"},
@@ -707,7 +721,7 @@ def _validate_assessment_payload(value: object, location: str) -> Mapping[str, o
         _ASSESSMENT_OPERATION_STATUSES,
     )
     _require_locked_status(
-        assessment["decision_status"], f"{location}.decision_status", _DECISION_STATUSES
+        assessment["decision_status"], f"{location}.decision_status", decision_statuses
     )
     choice_keys = {
         "choice_id", "family", "component_count", "record_count", "n", "k",
@@ -776,7 +790,7 @@ def _validate_assessment_payload(value: object, location: str) -> Mapping[str, o
             _require_locked_status(
                 fit_data["decision_status"],
                 f"{location}.choices[{choice_index}].matrix_fits[{fit_index}].decision_status",
-                _DECISION_STATUSES,
+                decision_statuses,
             )
             for key in ("matrix_id", "matrix_input_sha256", "assessment_input_sha256"):
                 _require_sha256(fit_data[key], f"{location}.choices[{choice_index}].matrix_fits[{fit_index}].{key}")
@@ -913,7 +927,8 @@ def _validate_interval_95(value: object, location: str) -> None:
 
 
 def _validate_global_region_payload(
-    region: Mapping[str, object], location: str, *, validate_decision_copies: bool = False
+    region: Mapping[str, object], location: str, *, validate_decision_copies: bool = False,
+    decision_statuses: frozenset[str] = _DECISION_STATUSES,
 ) -> None:
     matrix_keys = {
         "matrix_id", "matrix_input_sha256", "region_id", "region_bounds_cm1",
@@ -965,7 +980,8 @@ def _validate_global_region_payload(
                         _QC_CELL_STATUSES,
                     )
     assessment = _validate_assessment_payload(
-        region["global_assessment"], f"{location}.global_assessment"
+        region["global_assessment"], f"{location}.global_assessment",
+        decision_statuses=decision_statuses,
     )
     if validate_decision_copies:
         _validate_region_decision_copies(region, assessment, location)
@@ -982,7 +998,7 @@ def _validate_global_region_payload(
             **assessment,
             "assessment_input_sha256": final_digest,
             "choices": [{**selected, "matrix_fits": final_fits}],
-        }, f"{location}.final_matrix_fits")
+        }, f"{location}.final_matrix_fits", decision_statuses=decision_statuses)
         matrices_by_id = {matrix["matrix_id"]: matrix for matrix in region["voltage_matrices"]}
         seen_ids = set()
         for fit in final_fits:
@@ -1433,7 +1449,7 @@ def _validate_report_manifest_v2(
     }
     selected_regions = {item.region_id: _plain_json(item) for item in plan.selected_regions}
     final_decisions = {item.region_id: _plain_json(item) for item in plan.final_decisions}
-    recommendations = {item.region_id: _plain_json(item) for item in plan.recommendations}
+    recommendations = {item.region_id: _report_recommendation_payload(item) for item in plan.recommendations}
     seen_region_ids: set[str] = set()
     for region_index, region in enumerate(
         _closed_sequence(data["regions"], "report manifest regions")
@@ -1524,11 +1540,18 @@ def _validate_report_manifest_v2(
                 region_data,
                 f"report manifest regions[{region_index}]",
                 validate_decision_copies=True,
+                decision_statuses=(_V2_DECISION_STATUSES if plan.schema_version == 2 else _DECISION_STATUSES),
             )
         if _plain_json(region_data["final_decision"]) != final_decisions[region_id]:
             raise ValueError(f"{location}.final_decision is inconsistent with the plan.")
-        parsed_recommendation = _recommendation_from_dict(recommendation)
-        if _plain_json(parsed_recommendation) != recommendations[region_id]:
+        parsed_recommendation = _recommendation_from_dict(recommendation, 1)
+        expected_recommendation = recommendations[region_id]
+        if any(recommendation[key] != expected_recommendation[key]
+               for key in recommendation if key != "assessments") or any(
+            any(value != expected_recommendation["assessments"][index][key]
+                for key, value in assessment.items())
+            for index, assessment in enumerate(recommendation["assessments"])
+        ) or len(parsed_recommendation.assessments) != len(expected_recommendation["assessments"]):
             raise ValueError(f"{location}.recommendation is inconsistent with the plan.")
         if "global_assessment" in region_data:
             choice = final_decisions[region_id]["choice"]
@@ -2283,10 +2306,18 @@ def _a_validate_profile_context(
             raise ValueError(f"A projection producer context {key} differs from preprocessing.")
 
 
-def _a_validate_optimization_audit(value: object, location: str, stage: str) -> None:
+def _a_validate_optimization_audit(
+    value: object, location: str, stage: str, *, policy_version: str | None = None,
+) -> None:
     """Validate evidence envelopes while retaining producer-owned solver histories."""
     audit = _a_closed(value, location, frozenset({"schema", "stage", "regions"}))
-    if audit["schema"] != "sers-a-optimization-audit/v1" or audit["stage"] != stage:
+    expected_schema = {
+        _LEGACY_A_PRODUCER_POLICY_VERSION: "sers-a-optimization-audit/v1",
+        SERS_A_PRODUCER_POLICY_VERSION: "sers-a-optimization-audit/v2",
+    }.get(policy_version)
+    if audit["schema"] not in ({expected_schema} if expected_schema else {
+        "sers-a-optimization-audit/v1", "sers-a-optimization-audit/v2"
+    }) or audit["stage"] != stage:
         raise ValueError(f"{location} has an unsupported schema or stage.")
     regions = _closed_sequence(audit["regions"], f"{location}.regions")
     region_ids = []
@@ -2307,10 +2338,16 @@ def _a_validate_optimization_audit(value: object, location: str, stage: str) -> 
         choice_ids = []
         for choice in choices:
             if stage == "assessment":
-                choice = _a_closed(choice, f"{location}.choice", frozenset({
+                choice_fields = {
                     "choice_id", "eligible", "fit_status", "matrices",
                     "record_runs", "rejection_reasons", "scope",
-                }))
+                }
+                if audit["schema"] == "sers-a-optimization-audit/v2":
+                    choice_fields.add("warning_codes")
+                choice = _a_closed(choice, f"{location}.choice", frozenset(choice_fields))
+                if "warning_codes" in choice:
+                    for warning in _closed_sequence(choice["warning_codes"], location):
+                        _a_text(warning, f"{location}.warning_codes")
                 if type(choice["eligible"]) is not bool:
                     raise ValueError(f"{location}.eligible must be boolean.")
                 _a_text(choice["fit_status"], f"{location}.fit_status")
@@ -2351,7 +2388,7 @@ def _a_validate_optimization_audit(value: object, location: str, stage: str) -> 
                 )
                 run_fields |= {"matrix_input_sha256", "termination"} & run.keys()
                 run = _a_closed(run, f"{location}.run", frozenset(run_fields))
-                if run["schema"] != "sers-a-optimization-audit/v1":
+                if run["schema"] != audit["schema"]:
                     raise ValueError(f"{location}.run schema is unsupported.")
                 if run["region_id"] != row["region_id"] or run["choice_id"] != choice["choice_id"]:
                     raise ValueError(f"{location}.run identity differs from its region or choice.")
@@ -3038,7 +3075,8 @@ def _a_region_payload(region_result: object, location: str) -> dict[str, object]
             "decision_status": _require_locked_status(
                 region_result.recommendation.status,
                 f"{location}.model.decision_status",
-                _DECISION_STATUSES,
+                (_V2_DECISION_STATUSES if _a_plain(region_result.recommendation.status, location)
+                 in _V2_DECISION_STATUSES else _DECISION_STATUSES),
             ),
         },
         "fits": [
@@ -3099,7 +3137,9 @@ def _a_validate_context_payload(value: object, location: str) -> Mapping[str, ob
     }))
     if payload["schema"] != _A_PRODUCER_CONTEXT_SCHEMA:
         raise ValueError(f"{location}.schema is unsupported.")
-    if payload["producer_policy_version"] != SERS_A_PRODUCER_POLICY_VERSION:
+    if payload["producer_policy_version"] not in {
+        _LEGACY_A_PRODUCER_POLICY_VERSION, SERS_A_PRODUCER_POLICY_VERSION,
+    }:
         raise ValueError(f"{location}.producer_policy_version is unsupported.")
     if payload["native_content_schema"] != SPECTRAL_RECORD_CONTENT_SCHEMA:
         raise ValueError(f"{location}.native_content_schema is unsupported.")
@@ -3646,6 +3686,12 @@ def _a_evidence_projection(result: AnalysisResult, result_ref: AReference, audit
     assert plan is not None
     diagnostics = _a_plain(result.diagnostics, "diagnostics")
     _a_validate_diagnostics_payload(diagnostics, "diagnostics")
+    plan_payload = _a_plain(plan, "plan")
+    if plan.schema_version == 1:
+        for recommendation in plan_payload["recommendations"]:
+            recommendation.pop("warning_codes")
+            for assessment in recommendation["assessments"]:
+                assessment.pop("warning_codes")
     return {
         "schema": SERS_A_EVIDENCE_PROJECTION_SCHEMA,
         "result_ref_sha256": result_ref.sha256,
@@ -3662,7 +3708,7 @@ def _a_evidence_projection(result: AnalysisResult, result_ref: AReference, audit
             }
             for index, record in enumerate(sources)
         ],
-        "plan": _a_plain(plan, "plan"),
+        "plan": plan_payload,
         "preprocessing": _a_preprocessing_payload(plan.preprocessing_provenance),
         "diagnostics": diagnostics,
         "audit": _a_audit_payload(audit),
@@ -4252,7 +4298,8 @@ def _a_validate_result_projection(value: Mapping[str, object]) -> None:
         _require_locked_status(
             model["decision_status"],
             f"A result projection.regions[{index}].model.decision_status",
-            _DECISION_STATUSES,
+            (_V2_DECISION_STATUSES if context["producer_policy_version"] == SERS_A_PRODUCER_POLICY_VERSION
+             else _DECISION_STATUSES),
         )
         spot_slopes = _closed_sequence(
             region_data["spot_slopes"],
@@ -4528,6 +4575,18 @@ def _a_validate_evidence_projection(projection: Mapping[str, object]) -> None:
             "A evidence preprocessing differs from the archived plan preprocessing."
         )
     _a_validate_profile_context(profile, plan_preprocessing, evidence_context)
+    expected_audit = (
+        "sers-a-optimization-audit/v2"
+        if evidence_context["producer_policy_version"] == SERS_A_PRODUCER_POLICY_VERSION
+        else "sers-a-optimization-audit/v1"
+    )
+    for audit in (plan_preprocessing.get("optimization_audit"),
+                  data["diagnostics"].get("final_optimization_audit")
+                  if isinstance(data["diagnostics"], Mapping) else None):
+        if audit is not None and audit.get("schema") != expected_audit:
+            raise ValueError("A optimization audit differs from producer policy.")
+    if plan_data["schema_version"] != (2 if expected_audit.endswith("/v2") else 1):
+        raise ValueError("A plan version differs from producer policy.")
     archived_plan_payload = dict(plan_data)
     archived_plan_payload["artifact_type"] = "resolved_analysis_plan"
     archived_plan = archived_analysis_plan_from_dict(archived_plan_payload)
@@ -4960,7 +5019,7 @@ def write_report_manifest(
         regions = [
             {
                 "region": _plain_json(item.region),
-                "recommendation": _plain_json(item.recommendation),
+                "recommendation": _report_recommendation_payload(item.recommendation),
                 "final_decision": _plain_json(item.final_decision),
                 "fits": [_staged_fit_payload(fit) for fit in item.fits],
                 "summaries": _plain_json(item.summaries),

@@ -221,7 +221,7 @@ def test_profile_without_maximum_width_keeps_fits_finite(voltage_sets: bool) -> 
 
 
 @pytest.mark.parametrize("invalid_covariance", (np.inf, np.nan))
-def test_record_fit_rejects_unavailable_optimizer_covariance(invalid_covariance: float) -> None:
+def test_record_fit_keeps_finite_solution_without_optimizer_covariance(invalid_covariance: float) -> None:
     region, inputs, _ = _global_voltage_input()
     fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=1)
 
@@ -236,8 +236,68 @@ def test_record_fit_rejects_unavailable_optimizer_covariance(invalid_covariance:
         detail = fitter._fit_record(
             inputs, 0, ModelChoice("pseudo_voigt", 2), cancel_check=None,
         )
-    assert not detail.result.success
+    assert detail.result.success
     assert detail.result.covariance is None
+    assert "covariance_unavailable" in detail.result.warnings
+    assert all(not component.standard_errors for component in detail.result.components)
+
+
+@pytest.mark.parametrize("only_budget", (False, True))
+def test_independent_budget_limited_native_vector_is_retained_in_final_routing(only_budget: bool) -> None:
+    region, inputs, records = _global_voltage_input()
+    # Individual-only row in the final fit_voltage_sets routing.
+    for record in records.values():
+        record.metadata["is_voltage_applied"] = False
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=2)
+    calls = 0
+    converged_chi2 = {}
+
+    def budget_limited(model, x, y, **options):
+        nonlocal calls
+        calls += 1
+        candidate = np.asarray(options["p0"], dtype=float).copy()
+        if calls % 2 == 1 and not only_budget:
+            candidate[0] *= 0.5
+            prediction = model(x, *candidate)
+            converged_chi2[str(calls // 2)] = float(np.sum(((y - prediction) / options["sigma"]) ** 2))
+            return candidate, np.eye(candidate.size)
+        model(x, *candidate)
+        raise RuntimeError("maximum evaluations exceeded")
+
+    with patch("sers_core.fitters.curve_fit", budget_limited):
+        results = fitter.fit_voltage_sets(inputs, ModelChoice("pseudo_voigt", 2), records)
+    assert calls == len(inputs.record_ids) * 2
+    assert all(result.success and result.fit_strategy == "individual" for result in results)
+    assert all("budget_limited_best_finite" in result.warnings for result in results)
+    for result in results:
+        expected_chi2 = float(np.sum(((result.y_roi - result.fitted_y) / result.sigma) ** 2))
+        assert result.reduced_chi2 == pytest.approx(expected_chi2 / (result.y_roi.size - len(result.parameter_order)))
+        assert all(np.isfinite(component.center_cm1) for component in result.components)
+    if not only_budget:
+        assert all(float(np.sum(((item.y_roi - item.fitted_y) / item.sigma) ** 2)) <
+                   converged_chi2[str(index)] for index, item in enumerate(results))
+
+
+def test_no_finite_independent_attempt_fails_in_assessment_and_final_routing() -> None:
+    from sers_core.fitters import assess_region_models
+
+    region, inputs, records = _global_voltage_input()
+    for record in records.values():
+        record.metadata["is_voltage_applied"] = False
+
+    def no_iterate(*args, **kwargs):
+        raise RuntimeError("no finite iterate")
+
+    with patch("sers_core.fitters.curve_fit", no_iterate):
+        recommendation = assess_region_models(
+            inputs, region, built_in_acquisition_profile(), fit_attempts=2,
+        )
+        final = StagedRegionFitter(
+            region, built_in_acquisition_profile(), fit_attempts=2,
+        ).fit_voltage_sets(inputs, ModelChoice("pseudo_voigt", 2), records)
+    assert recommendation.status == "fit_failed"
+    assert recommendation.recommendation is None
+    assert all(not item.success and item.fit_strategy == "individual" for item in final)
 
 
 def test_unresolved_features_include_both_residual_polarities() -> None:
@@ -602,7 +662,7 @@ def _independent_assessment_digest(
 ) -> str:
     selected = list(region.candidate_ids)
     payload = {
-        "schema": "sers-region-assessment/v1",
+        "schema": "sers-region-assessment/v2",
         "region_id": region.region_id,
         "region_bounds_hex": [
             float(np.float64(value)).hex() for value in region.bounds_cm1
@@ -655,7 +715,7 @@ def _independent_assessment_digest(
             "jacobian_policy": "analytic_csr/v1",
             "same_grid_warm_reuse_policy": "finite_final_gradient/v1",
             "warm_start_continuation_policy": "finite_budget_limited_iterate/v1",
-            "assessment_reoptimization_policy": "scientific_gates_retained_independent_starts/v2",
+            "assessment_reoptimization_policy": "best_finite_native_chi2_aicc/v2",
             "assessment_max_rounds": 3,
             "round_total_start_count": "requested_attempt_count_times_round",
             "round_max_nfev": "requested_max_nfev_times_round",
@@ -674,7 +734,7 @@ def _independent_assessment_digest(
         ensure_ascii=False,
         allow_nan=False,
     ).encode("utf-8")
-    return hashlib.sha256(b"sers-region-assessment/v1\0" + canonical).hexdigest()
+    return hashlib.sha256(b"sers-region-assessment/v2\0" + canonical).hexdigest()
 
 
 def test_voltage_matrix_hashes_published_canonical_json_and_framed_binary_golden() -> None:
@@ -916,9 +976,78 @@ def test_voltage_matrix_requires_two_admitted_rows_and_two_distinct_applied_volt
     assert build_voltage_matrices(region, inputs, records)[0].status == "global_ineligible_insufficient_voltage"
 
 
+def test_matrix_reports_lower_finite_unconverged_native_vector_and_its_own_metrics_covariance() -> None:
+    region, inputs, records = _global_voltage_input(points=701)
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=2)
+    matrix = build_voltage_matrices(region, inputs, records)[0]
+    full_vectors = []
+    calls = 0
+    seed = None
+
+    def controlled(residuals, candidate, **kwargs):
+        nonlocal calls, seed
+        calls += 1
+        native = residuals(candidate).size == 2103
+        if seed is None:
+            seed = np.asarray(candidate, dtype=float).copy()
+        vector = seed.copy()
+        if not native or not full_vectors:
+            vector[1:12:2] += 3.0  # warm and converged solution are worse on the native grid
+        if native:
+            full_vectors.append(vector.copy())
+        prediction_error = residuals(vector)
+        return SimpleNamespace(
+            success=bool(native and len(full_vectors) == 1),
+            status=1 if native and len(full_vectors) == 1 else 0,
+            x=vector,
+            cost=float(prediction_error @ prediction_error) / 2.0,
+            jac=np.full((prediction_error.size, vector.size), np.nan),
+            message="budget" if not native or len(full_vectors) > 1 else "converged",
+        )
+
+    with patch("sers_core.fitters.least_squares", controlled):
+        fitted, provenance = fitter.fit_voltage_matrix(matrix, inputs, ModelChoice("pseudo_voigt", 2))
+    assert len(full_vectors) == 2 and calls == 4
+    objective = lambda vector: sum(
+        np.sum(((y - composite_pseudo_voigt(x, np.ravel([
+            *[vector[row * 4 + part] for part in (0, 1)], vector[12], vector[13],
+            *[vector[row * 4 + part] for part in (2, 3)], vector[14], vector[15]
+        ]), family="pseudo_voigt", component_count=2)) / sigma) ** 2)
+        for row, (x, y, sigma) in enumerate(zip(inputs.x_values, inputs.corrected_y_values, inputs.sigma_values, strict=True))
+    )
+    assert objective(full_vectors[1]) < objective(full_vectors[0])
+    assert all(item.success for item in fitted)
+    assert fitter._last_voltage_fit_diagnostics["winning_full_grid_chi2"] == pytest.approx(objective(full_vectors[1]))
+    assert sum(float(np.sum(((item.y_roi - item.fitted_y) / item.sigma) ** 2)) for item in fitted) == pytest.approx(objective(full_vectors[1]))
+    np.testing.assert_allclose(fitter._last_voltage_fit_diagnostics["parameters"], full_vectors[1])
+    assert provenance.center_covariance is not None  # not the poisoned solver Jacobian
+    from sers_core.fitters import _VoltageFitEvaluation
+    evaluation = _VoltageFitEvaluation(
+        list(inputs.x_values), list(inputs.corrected_y_values), list(inputs.sigma_values),
+        ModelChoice("pseudo_voigt", 2), analytic=True, cancel_check=None,
+    )
+    expected_covariance, _, _ = _global_voltage_center_covariance_values(
+        evaluation.jacobian(full_vectors[1]), (701,) * 3,
+        local_size=4, shared_size=4, component_count=2,
+    )
+    np.testing.assert_allclose(provenance.center_covariance.values, expected_covariance)
+    assert all("budget_limited_best_finite" in item.warnings for item in fitted)
+
+
+def test_matrix_without_any_finite_solver_iterate_reports_failure() -> None:
+    region, inputs, records = _global_voltage_input()
+    matrix = build_voltage_matrices(region, inputs, records)[0]
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=1)
+    with patch("sers_core.fitters.least_squares", side_effect=RuntimeError("no iterate")):
+        results, provenance = fitter.fit_voltage_matrix(matrix, inputs, ModelChoice("pseudo_voigt", 2))
+    assert provenance.fit_status == "fit_failed"
+    assert provenance.decision_status == "fit_failed"
+    assert all(not result.success and result.covariance is None for result in results)
+
+
 def test_voltage_set_keeps_best_unstable_basin_over_worse_stable_retries() -> None:
     region, inputs, records = _global_voltage_input(points=701)
-    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=2, random_seed=3)
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=2, random_seed=3, policy="legacy_eligibility_v1")
     calls = []
     full_solutions = []
     def fake(residuals, candidate, **kwargs):  # type: ignore[no-untyped-def]
@@ -947,7 +1076,7 @@ def test_voltage_set_keeps_best_unstable_basin_over_worse_stable_retries() -> No
 
 
 def test_center_covariance_dense_and_schur_paths_match_dense_reference_including_cross_rows() -> None:
-    rng = np.random.default_rng(42); residual_sizes = (10,) * 4; local_size = shared_size = 4
+    rng = np.random.default_rng(42); residual_sizes = (10,) * 4
     jac = np.zeros((40, 20))
     for row in range(4):
         jac[row*10:(row+1)*10, row*4:(row+1)*4] = rng.normal(size=(10,4))
@@ -985,7 +1114,7 @@ def test_dense_covariance_fails_closed_for_rank_deficient_or_ill_conditioned_jac
 
 def test_voltage_set_fitter_uses_601_point_warm_start_then_full_1601_point_refinement_for_winner_covariance_and_evidence() -> None:
     region, inputs, records = _global_voltage_input(points=1601)
-    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=1, random_seed=7)
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=1, random_seed=7, policy="legacy_eligibility_v1")
     sizes = []
     solutions = []
     jacobians = []
@@ -1256,7 +1385,7 @@ def test_voltage_matrix_rejects_duplicate_record_or_canonical_path_within_matrix
 @pytest.mark.parametrize("cross_one_row", (False, True))
 def test_global_multistart_aligns_equivalent_component_labels_and_rejects_crossing(cross_one_row):
     region, inputs, records = _global_voltage_input()
-    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=2, random_seed=7)
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=2, random_seed=7, policy="legacy_eligibility_v1")
     permuted = False
     canonical = None
     permutation = np.asarray([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
@@ -1310,7 +1439,7 @@ def test_common_basin_retains_competitive_minima_across_further_optimization(
     competing_chi2, expected_span
 ):
     region, inputs, records = _global_voltage_input()
-    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=3, random_seed=7)
+    fitter = StagedRegionFitter(region, built_in_acquisition_profile(), fit_attempts=3, random_seed=7, policy="legacy_eligibility_v1")
     canonical = None
 
     def competing_start(residuals, candidate, **kwargs):

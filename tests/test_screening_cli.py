@@ -43,3 +43,13 @@ def test_gui_importable_profile_matches_builtin_policy(runner):
     imported = runner["load_staged_acquisition_profile"](path)
 
     assert imported == built_in_acquisition_profile("nir-cn-stable-v2")
+
+
+def test_fallback_region_remains_an_explicit_geometry_override(runner):
+    args = runner["build_parser"]().parse_args([
+        "--base-dir", "synthetic", "--fallback-region", "2210", "2260",
+    ])
+
+    spec, _ = runner["resolve_staged_nir_request"](args, source_paths=("synthetic",))
+
+    assert spec.acquisition_profile.region_search.fallback_region_cm1 == (2210.0, 2260.0)

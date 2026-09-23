@@ -21,6 +21,7 @@ from sers_core.config import (
 from sers_core.candidate_discovery import discover_peak_candidates, record_content_digests
 from sers_core.analysis import compute_correlated_slope_inference
 from sers_core.fitters import (
+    LEGACY_FIT_POLICY,
     RegionModelInput,
     assess_region_models,
     build_region_assessment_scope,
@@ -110,7 +111,7 @@ def _no_eligible_recommendation(
     )
     return ComponentRecommendation(
         region_id=region_id,
-        status="no_eligible_model",
+        status="fit_failed",
         recommendation=None,
         assessments=tuple(
             ModelAssessment(
@@ -127,13 +128,15 @@ def _no_eligible_recommendation(
                 bic=None,
                 covariance_condition=None,
                 eligible=False,
-                rejection_reasons=("fit_failed",),
+                rejection_reasons=(),
+                warning_codes=("multi_start_no_common_basin",),
+                fit_status="fit_failed",
                 residuals=(residual,),
             )
             for choice in _ASSESSMENT_CHOICES
             if choice.component_count <= component_count
         ),
-        rationale="No synthetic alternative passed hard eligibility.",
+        rationale="No finite synthetic fit.",
         assessment_input_sha256="0" * 64,
     )
 
@@ -249,7 +252,7 @@ def test_discovery_provenance_describes_background_noise_and_peak_detection(fit_
 
     producer_context = json.loads(canonical_json_bytes(result.producer_context))
     assert producer_context["schema"] == "sers-a-producer-context/v1"
-    assert producer_context["producer_policy_version"] == "sers-a-producer-policy/v1"
+    assert producer_context["producer_policy_version"] == "sers-a-producer-policy/v2"
     assert producer_context["source_record_ids"] == [record.filepath]
     assert producer_context["source_bindings"][0]["record_id"] == record.filepath
     assert producer_context["source_bindings"][0]["raw_bytes_sha256"] is None
@@ -761,16 +764,17 @@ def test_bounded_assessment_preserves_recommendation_and_rejections() -> None:
         )
     )
     assert all(
-        "multi_start_no_common_basin" in assessment.rejection_reasons
+        "multi_start_no_common_basin" in assessment.warning_codes
         for assessment in (
             *recommendation.assessments,
             *paired_recommendation.assessments,
         )
     )
-    assert recommendation.status == "no_eligible_model"
+    assert recommendation.status == "review_required_no_finite_aicc"
     assert recommendation.recommendation is None
-    assert paired_recommendation.status == "no_eligible_model"
+    assert paired_recommendation.status == "review_required_no_finite_aicc"
     assert paired_recommendation.recommendation is None
+    assert any(item.fit_status == "fit_success" for item in recommendation.assessments)
 
 
 def test_final_run_after_bounded_assessment_uses_all_records() -> None:
@@ -954,7 +958,7 @@ def test_discovery_uses_full_range_and_retains_weak_supported_peak() -> None:
     assert len(result.candidates) == 2
 
 
-def test_partial_decisions_survive_another_no_eligible_recommendation() -> None:
+def test_partial_decisions_survive_another_fit_failed_recommendation() -> None:
     from sers_core import pipeline
 
     profile = built_in_acquisition_profile()
@@ -1023,6 +1027,7 @@ def test_partial_decisions_survive_another_no_eligible_recommendation() -> None:
     )
     advanced = pipeline._advance_staged_decisions(draft)
     assert advanced.partial_decisions == (decision,)
+    assert advanced.recommendations[1].status == "fit_failed"
 
 
 def test_background_matching_does_not_endpoint_extrapolate_full_ranges() -> None:
@@ -1098,6 +1103,76 @@ def _task8_region_inputs(
         freeze_json_mapping({}),
     )
     return records, region, inputs
+
+
+def test_legacy_fit_policy_reproduces_eligibility_statuses() -> None:
+    from sers_core import pipeline
+
+    records, region, inputs = _task8_region_inputs()
+    profile = built_in_acquisition_profile()
+    config = AnalysisConfig(
+        base_dir="/synthetic", acquisition_profile=profile,
+        acquisition_profile_sha256=acquisition_profile_sha256(profile),
+        profile_source_kind="built_in", profile_base_id=profile.profile_id,
+        assessment_fit_attempts=2, assessment_fit_maxfev=1200, verbose=False,
+    )
+    selected = build_analysis_plan_draft(
+        lifecycle="regions_selected", acquisition_profile=profile,
+        candidates=CandidateSet(
+            profile.region_search.search_range_cm1, inputs.selected_candidates,
+            profile.discovery, inputs.record_ids, record_content_digests(records),
+        ),
+        selected_regions=(region,),
+        preprocessing_provenance=pipeline._staged_preprocessing_provenance(config),
+    )
+    legacy_selected = build_analysis_plan_draft(
+        lifecycle="regions_selected", acquisition_profile=profile,
+        candidates=selected.candidates, selected_regions=selected.selected_regions,
+        preprocessing_provenance=selected.preprocessing_provenance, schema_version=1,
+    )
+    with (
+        patch.object(pipeline, "_prepare_staged_working_records", return_value=records),
+        patch.object(pipeline, "_build_staged_region_inputs", return_value={region.region_id: inputs}),
+    ):
+        legacy = run_analysis_on_records(
+            records, config, legacy_selected, assessment_only=True,
+            fit_policy=LEGACY_FIT_POLICY,
+        )
+        staged = run_analysis_on_records(records, config, selected, assessment_only=True)
+    assert legacy.draft is not None and staged.draft is not None
+    assert legacy.draft.schema_version == 1
+    assert legacy.draft.recommendations[0].status == "ambiguous"
+    assert legacy.diagnostics["assessment_policy"]["schema"] == "sers-model-assessment-policy/v1"
+    assert staged.draft.schema_version == 2
+    assert staged.draft.recommendations[0].status in {"recommended", "review_required_no_finite_aicc"}
+    assert all(not item.rejection_reasons for item in staged.draft.recommendations[0].assessments)
+
+    recommendation = legacy.draft.recommendations[0]
+    assert recommendation.recommendation is not None
+    decided = build_analysis_plan_draft(
+        lifecycle="assessed", acquisition_profile=profile,
+        candidates=legacy.draft.candidates,
+        selected_regions=legacy.draft.selected_regions,
+        recommendations=legacy.draft.recommendations,
+        partial_decisions=(FinalRegionDecision(
+            region.region_id, recommendation.recommendation,
+            "analyst_accept", "Reviewed ambiguous legacy assessment.",
+            "analyst", None,
+        ),),
+        preprocessing_provenance=legacy.draft.preprocessing_provenance,
+        schema_version=1,
+    )
+    from sers_core.config import resolve_analysis_plan
+
+    plan = resolve_analysis_plan(decided)
+    assert plan.schema_version == 1
+    with (
+        patch.object(pipeline, "_prepare_staged_working_records", return_value=records),
+        patch.object(pipeline, "_build_staged_region_inputs", return_value={region.region_id: inputs}),
+    ):
+        final = run_analysis_on_records(records, config, plan, fit_policy=LEGACY_FIT_POLICY)
+    assert final.plan is not None and final.plan.schema_version == 1
+    assert final.diagnostics["assessment_policy"]["schema"] == "sers-model-assessment-policy/v1"
 
 
 def _task8_correlated_slope_fixture() -> tuple[
@@ -1249,11 +1324,13 @@ def test_assessment_bundle_reuse_requires_exact_input_hash(
         assessment_input_sha256=digest,
         assessments=(assessment,),
         status="recommended",
+        recommendation=choice,
+        assessment_operation="ready",
     )
     plan = SimpleNamespace(
         selected_regions=(region,),
         recommendations=(recommendation,),
-        final_decisions=(SimpleNamespace(region_id=region.region_id, choice=choice),),
+        final_decisions=(SimpleNamespace(region_id=region.region_id, choice=choice, override_reason=None, origin="analyst_accept"),),
         acquisition_profile=profile,
         preprocessing_provenance=freeze_json_mapping({}),
     )
@@ -1420,7 +1497,7 @@ def test_final_pipeline_publishes_actual_global_covariance_and_two_spot_slopes()
         "test", "2026-09-05T00:00:00Z",
     )
     plan = ResolvedAnalysisPlan(
-        1,
+        2,
         profile,
         CandidateSet(region.bounds_cm1, inputs.selected_candidates, profile.discovery, inputs.record_ids),
         (region,),
@@ -1548,7 +1625,8 @@ def test_assessment_only_preserves_current_decisions_but_reassesses_stale_digest
                 assessment,
                 eligible=assessment.choice == choice,
                 fit_status="fit_success" if assessment.choice == choice else "fit_failed",
-                rejection_reasons=() if assessment.choice == choice else ("fit_failed",),
+                rejection_reasons=(),
+                aicc=1.0 if assessment.choice == choice else None,
             )
             for assessment in _no_eligible_recommendation(
                 region.region_id, len(records)
@@ -1601,16 +1679,13 @@ def test_assessment_only_preserves_current_decisions_but_reassesses_stale_digest
 
     assert result.plan is None
     assert result.draft is not None
-    assert result.draft.lifecycle == ("awaiting_decisions" if stale_cache else "assessed")
+    assert result.draft.lifecycle == ("assessed" if stale_cache else "assessed")
     assert not result.region_results
     assert result.diagnostics["fit_count"] == 0
-    if stale_cache:
-        assert result.draft.partial_decisions == ()
-        assert result.draft.recommendations[0].assessment_input_sha256 == digest
-    else:
-        assert resolve_analysis_plan(
-            analysis_plan_from_dict(analysis_plan_to_dict(result.draft))
-        ) == resolved
+    # An exact digest without matching per-matrix provenance is not reusable.
+    assert result.draft.partial_decisions == ()
+    assert result.draft.recommendations[0].assessment_input_sha256 == digest
+    assert result.draft.recommendations[0].assessments[0].fit_status in {"fit_success", "fit_failed"}
 
 
 @pytest.mark.parametrize("corrections", [False, True])

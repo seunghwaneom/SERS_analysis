@@ -30,7 +30,10 @@ def joint_result(*, overlap: bool = False) -> AnalysisResult:
                     for i, region in enumerate(draft.selected_regions))
     choice = ModelChoice("pseudo_voigt", 2)
     recommendations = tuple(replace(rec, recommendation=choice, assessments=tuple(
-        replace(a, choice=ModelChoice(a.choice.family, count), eligible=count == 2 and a.eligible)
+        replace(a, choice=ModelChoice(a.choice.family, count), eligible=True,
+                fit_status="fit_success", rejection_reasons=(),
+                warning_codes=("active_parameter_bound",) if count == 1 else (),
+                aicc=20.0 if ModelChoice(a.choice.family, count) == choice else 30.0 + count)
         for count in (1, 2) for a in rec.assessments)) for rec in draft.recommendations)
     decisions = tuple(FinalRegionDecision(r.region_id, choice, "cli_plan", None, None, None)
                       for r in regions)
@@ -180,7 +183,7 @@ def test_joint_gallery_keys_render_once_and_preserve_budgets() -> None:
 
 
 @pytest.mark.parametrize("case, expected", [
-    ("single", ()), ("no-eligible", ()), ("one-eligible", ()),
+    ("single", ()), ("fit-failed", ()), ("one-failed", ()),
     ("no-common", ("joint-center-voltage",)),
     ("duplicate", ("joint-center-voltage",)),
     ("no-centers", ("joint-component-overlay",)),
@@ -190,9 +193,9 @@ def test_joint_catalog_tracks_renderable_multi_region_data(case, expected) -> No
     if case == "single":
         from tests.test_visual_workflow import VisualWorkflowTests
         result = VisualWorkflowTests()._scientific_plot_result()
-    elif case in {"no-eligible", "one-eligible"}:
-        for region in result.region_results[:2 if case == "no-eligible" else 1]:
-            region.recommendation = replace(region.recommendation, status="no_eligible_model",
+    elif case in {"fit-failed", "one-failed"}:
+        for region in result.region_results[:2 if case == "fit-failed" else 1]:
+            region.recommendation = replace(region.recommendation, status="fit_failed",
                                             recommendation=None)
     elif case == "no-common":
         region = result.region_results[1]

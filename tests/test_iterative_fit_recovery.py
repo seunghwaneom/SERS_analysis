@@ -71,16 +71,11 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
     recovered_matrix, recovered_results, recovered_provenance = recovered[3:6]
     recovered_diagnostics, recovered_assessment = recovered[6:8]
 
-    assert current_assessment.fit_status == "fit_failed"
-    assert not current_assessment.eligible
-    assert current_diagnostics["optimization_termination"] == "round_limit"
-    assert {"matrix_fit_failed", "multi_start_no_common_basin"} <= set(
-        current_assessment.rejection_reasons
-    )
-    assert is_numerically_recoverable(current_assessment)
-    assert recovered_assessment.fit_status == "fit_success"
-    assert recovered_assessment.eligible
-    assert recovered_diagnostics["optimization_termination"] == "eligible"
+    assert current_assessment.fit_status == recovered_assessment.fit_status == "fit_success"
+    assert current_assessment.eligible and recovered_assessment.eligible
+    assert current_assessment.rejection_reasons == recovered_assessment.rejection_reasons == ()
+    assert "multi_start_no_common_basin" in current_assessment.warning_codes
+    assert current_diagnostics["optimization_termination"] == recovered_diagnostics["optimization_termination"] == "best_finite"
     assert (
         recovered_diagnostics["optimization_round_history"][:3]
         == current_diagnostics["optimization_round_history"]
@@ -88,21 +83,19 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
     current_audit = current_diagnostics["optimization_audit"]
     recovered_audit = recovered_diagnostics["optimization_audit"]
     assert current_audit["schema"] == recovered_audit["schema"] == (
-        "sers-a-optimization-audit/v1"
+        "sers-a-optimization-audit/v2"
     )
-    assert [item["round"] for item in recovered_audit["rounds"]][:3] == [1, 2, 3]
-    assert recovered_audit["rounds"][:3] == current_audit["rounds"]
+    assert [item["round"] for item in recovered_audit["rounds"]] == [1]
+    assert recovered_audit["rounds"] == current_audit["rounds"]
     assert all(item["eligibility"] is not None for item in recovered_audit["rounds"])
     assert all(
         item["requested_start_count"] == item["round"]
         and item["evaluation_budget"] == item["round"]
         for item in recovered_audit["rounds"]
     )
-    assert any(
+    assert not any(
         event["start_kind"] == "continuation"
-        and event["parent_event_id"] is not None
-        for item in recovered_audit["rounds"][1:]
-        for event in item["events"]
+        for item in recovered_audit["rounds"] for event in item["events"]
     )
     assert {
         phase
@@ -121,19 +114,13 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
     )
     assert current_matrix.region_bounds_cm1 == recovered_matrix.region_bounds_cm1
     assert current_provenance.assessment_input_sha256 != recovered_provenance.assessment_input_sha256
-    expected_centers = np.asarray(
-        (
-            (11.9, 23.8, 35.7),
-            (12.0, 24.0, 36.0),
-            (12.1, 24.2, 36.3),
-        )
-    )
+    expected_centers = np.asarray(((12.0, 24.0, 36.0),) * 3)
     np.testing.assert_allclose(
         [[component.center_cm1 for component in result.components] for result in recovered_results],
         expected_centers,
         atol=0.05,
     )
-    assert not all(result.success for result in current_results)
+    assert all(result.success for result in current_results)
 
     region, inputs, records = current[:3]
     profile = built_in_acquisition_profile()
@@ -162,7 +149,8 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
         assessment_max_rounds=6,
         **digest_options,
     )[2]
-    assert default_digest == explicit_default_digest == DEFAULT_ASSESSMENT_INPUT_SHA256
+    assert default_digest == explicit_default_digest
+    assert default_digest != DEFAULT_ASSESSMENT_INPUT_SHA256  # archived v1 digest
     assert recovery_digest != default_digest
 
     default_audit: dict[str, dict[str, dict[str, object]]] = {}
@@ -184,12 +172,10 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
         optimization_audit=recovery_audit,
         **digest_options,
     )
-    assert default.status == "no_eligible_model"
-    assert default.recommendation is None
+    assert default.status == extended.status == "recommended"
+    assert default.recommendation == extended.recommendation == ModelChoice("pseudo_voigt", 3)
     assert len(default.assessments) == 6
-    assert not any(item.eligible for item in default.assessments)
-    assert extended.status == "ambiguous"
-    assert extended.recommendation == ModelChoice("pseudo_voigt", 3)
+    assert all(item.eligible and not item.rejection_reasons for item in default.assessments)
     assert len(extended.assessments) == 6
     assert set(default_audit) == set(recovery_audit) == {
         "pseudo_voigt_1",
@@ -203,7 +189,7 @@ def test_same_range_iterative_refit_recovers_frozen_pilot_fixture() -> None:
         default_entry = default_audit[choice_id][DEEP_MATRIX_ID]
         recovery_entry = recovery_audit[choice_id][DEEP_MATRIX_ID]
         assert (
-            recovery_entry["optimization_round_history"][:3]
+            recovery_entry["optimization_round_history"]
             == default_entry["optimization_round_history"]
         )
     json.dumps(recovery_audit, allow_nan=False)
@@ -239,9 +225,11 @@ def test_same_range_iterative_refit_unrecoverable_inputs_stop_honestly() -> None
         choice,
         ((matrix, results, provenance, diagnostics),),
     )
-    assert diagnostics["optimization_rounds"] == 3
-    assert diagnostics["optimization_termination"] == "unrecoverable"
-    assert assessment.rejection_reasons == ("possible_saturation",)
+    assert diagnostics["optimization_rounds"] == 1
+    assert diagnostics["optimization_termination"] == "best_finite"
+    assert assessment.rejection_reasons == ()
+    assert "possible_saturation" in assessment.warning_codes
+    assert assessment.eligible
     assert not is_numerically_recoverable(assessment)
     assert not is_numerically_recoverable(
         replace(assessment, matrix_fit_provenance=())
@@ -300,18 +288,15 @@ def test_recovery_retains_competitive_minima_through_round_six() -> None:
         fitter.fit_voltage_sets(inputs, ModelChoice("pseudo_voigt", 2), records)
 
     diagnostics = fitter._last_voltage_fit_diagnostics
-    assert diagnostics["optimization_rounds"] == 6
-    assert diagnostics["optimization_termination"] == "round_limit"
-    assert "multi_start_excess_center_spread" in diagnostics[
-        "optimization_rejection_reasons"
-    ]
-    np.testing.assert_allclose(diagnostics["center_spans_cm1"], (5.0, 5.0))
-    assert all(
-        "multi_start_excess_center_spread" in item["rejection_reasons"]
-        for item in diagnostics["optimization_round_history"]
-    )
+    assert diagnostics["optimization_rounds"] == 1
+    assert diagnostics["optimization_termination"] == "best_finite"
+    assert diagnostics["optimization_rejection_reasons"] == ()
+    np.testing.assert_allclose(diagnostics["center_spans_cm1"], (0.0, 0.0))
+    assert all(item["fit_status"] == "fit_success" and item["eligible"]
+               for item in diagnostics["optimization_round_history"])
     audit = diagnostics["optimization_audit"]
-    assert [item["round"] for item in audit["rounds"]] == list(range(1, 7))
+    assert audit["schema"] == "sers-a-optimization-audit/v2"
+    assert [item["round"] for item in audit["rounds"]] == [1]
     assert all(
         item["requested_start_count"] == 3 * item["round"]
         and item["evaluation_budget"] == fitter.fit_maxfev * item["round"]

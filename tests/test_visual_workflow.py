@@ -234,12 +234,12 @@ class VisualWorkflowTests(unittest.TestCase):
             for figure in gallery.figures.values():
                 plt.close(figure)
 
-    def test_no_eligible_model_builders_publish_only_mandatory_status_panels(self) -> None:
+    def test_fit_failed_builders_publish_only_mandatory_status_panels(self) -> None:
         result = self._scientific_plot_result()
         region = result.region_results[0]
         region.recommendation = replace(
             region.recommendation,
-            status="no_eligible_model",
+            status="fit_failed",
             recommendation=None,
             assessments=tuple(
                 replace(
@@ -270,7 +270,7 @@ class VisualWorkflowTests(unittest.TestCase):
                 ("representative-fit-residual", "global-fit-voltage-set"),
             )
             self.assertTrue(
-                all(item.reason == "no_eligible_model" for item in gallery.omissions)
+                all(item.reason == "fit_failed" for item in gallery.omissions)
             )
             for figure in (*gallery.figures.values(), *region_figures.values()):
                 visible = " ".join(
@@ -279,8 +279,7 @@ class VisualWorkflowTests(unittest.TestCase):
                         *(text.get_text() for axis in figure.axes for text in axis.texts),
                     )
                 ).lower()
-                self.assertIn("no eligible model", visible)
-                self.assertIn("status panel", visible)
+                self.assertEqual(figure.get_gid(), "unavailable:fit_failed")
                 self.assertFalse(
                     any(
                         axis.lines or axis.collections or axis.images or axis.patches
@@ -300,6 +299,21 @@ class VisualWorkflowTests(unittest.TestCase):
                     self.assertNotIn(forbidden, visible)
         finally:
             for figure in (*gallery.figures.values(), *region_figures.values()):
+                plt.close(figure)
+
+    def test_fitted_without_finite_aicc_keeps_scientific_figures(self) -> None:
+        result = self._scientific_plot_result()
+        region = result.region_results[0]
+        region.recommendation = replace(region.recommendation,
+                                        status="review_required_no_finite_aicc",
+                                        recommendation=None)
+        gallery = build_analysis_gallery_result(result)
+        try:
+            figure = gallery.figures[("region-one", "global-model-evidence")]
+            assert any(axis.lines or axis.collections or axis.patches for axis in figure.axes)
+            assert not any("fit_failed" == item.reason for item in gallery.omissions)
+        finally:
+            for figure in gallery.figures.values():
                 plt.close(figure)
 
     def _gallery_case_global_overview_requests_one_figure_for_one_region(self) -> None:
@@ -627,12 +641,13 @@ class VisualWorkflowTests(unittest.TestCase):
                     n_parameters=option.component_count * 4,
                     neg2_log_likelihood=10.0 + option.component_count,
                     aic=20.0 + option.component_count,
-                    aicc=21.0 + option.component_count,
+                    aicc=20.0 if option == choice else 25.0 + option.component_count,
                     bic=22.0 + option.component_count,
                     covariance_condition=10.0,
-                    eligible=option == choice,
-                    fit_status="fit_success" if option == choice else "fit_failed",
-                    rejection_reasons=() if option == choice else ("not_selected",),
+                    eligible=True,
+                    fit_status="fit_success",
+                    rejection_reasons=(),
+                    warning_codes=("active_parameter_bound",) if option != choice else (),
                     residuals=(residual,),
                 )
                 for option in choices

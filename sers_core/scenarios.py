@@ -381,15 +381,20 @@ def analysis_plan_to_dict(
     plan: AnalysisPlanDraft | ResolvedAnalysisPlan,
 ) -> dict[str, object]:
     if isinstance(plan, AnalysisPlanDraft):
-        validate_analysis_plan_draft(plan)
+        validate_archived_analysis_plan(plan)
         artifact_type = "analysis_plan_draft"
     elif isinstance(plan, ResolvedAnalysisPlan):
-        validate_resolved_analysis_plan(plan)
+        validate_archived_analysis_plan(plan)
         artifact_type = "resolved_analysis_plan"
     else:
         raise TypeError("Expected AnalysisPlanDraft or ResolvedAnalysisPlan.")
     payload = _staged_plain(plan)
     assert isinstance(payload, dict)
+    if plan.schema_version == 1:
+        for recommendation in payload["recommendations"]:
+            recommendation.pop("warning_codes")
+            for assessment in recommendation["assessments"]:
+                assessment.pop("warning_codes")
     return {"artifact_type": artifact_type, **payload}
 
 
@@ -785,7 +790,7 @@ def _matrix_fit_provenance_from_dict(value: object) -> MatrixFitProvenance:
     )
 
 
-def _assessment_from_dict(value: object) -> ModelAssessment:
+def _assessment_from_dict(value: object, schema_version: int) -> ModelAssessment:
     optional = {
         "chi2",
         "chi2_dof",
@@ -801,6 +806,8 @@ def _assessment_from_dict(value: object) -> ModelAssessment:
         "reduced_chi2", "chi2_p_value",
         "fit_status", "matrix_fit_provenance",
     }
+    if schema_version == 2:
+        allowed.add("warning_codes")
     data = _mapping(value, "assessment")
     unknown = sorted(set(data) - allowed)
     if unknown:
@@ -859,15 +866,18 @@ def _assessment_from_dict(value: object) -> ModelAssessment:
             _residual_from_dict(item)
             for item in _sequence(_required(data, "residuals"), "assessment.residuals")
         ),
+        warning_codes=_strings(_required(data, "warning_codes"), "assessment.warning_codes") if schema_version == 2 else (),
     )
 
 
-def _recommendation_from_dict(value: object) -> ComponentRecommendation:
+def _recommendation_from_dict(value: object, schema_version: int) -> ComponentRecommendation:
     data = _mapping(value, "recommendation")
     allowed = {
         "region_id", "status", "recommendation", "assessments", "rationale",
         "assessment_operation", "assessment_input_sha256",
     }
+    if schema_version == 2:
+        allowed.add("warning_codes")
     unknown = sorted(set(data) - allowed)
     if unknown:
         raise ValueError(
@@ -890,7 +900,7 @@ def _recommendation_from_dict(value: object) -> ComponentRecommendation:
         status=_string(_required(data, "status"), "recommendation.status"),
         recommendation=None if choice is None else _choice_from_dict(choice),
         assessments=tuple(
-            _assessment_from_dict(item)
+            _assessment_from_dict(item, schema_version)
             for item in _sequence(_required(data, "assessments"), "recommendation.assessments")
         ),
         rationale=_string(_required(data, "rationale"), "recommendation.rationale"),
@@ -906,6 +916,7 @@ def _recommendation_from_dict(value: object) -> ComponentRecommendation:
                 "recommendation.assessment_input_sha256",
             )
         ),
+        warning_codes=_strings(_required(data, "warning_codes"), "recommendation.warning_codes") if schema_version == 2 else (),
     )
 
 
@@ -956,6 +967,9 @@ def _deserialize_analysis_plan(
     else:
         allowed_keys = common_keys | {"final_decisions"}
     data = _closed_mapping(data, "analysis_plan", allowed_keys)
+    schema_version = _integer(_required(data, "schema_version"), "schema_version")
+    if schema_version not in (1, 2):
+        raise ValueError("Unsupported analysis plan schema version.")
     profile = _profile_from_dict(_required(data, "acquisition_profile"))
     candidates_value = data.get("candidates")
     candidates = (
@@ -966,7 +980,7 @@ def _deserialize_analysis_plan(
         for item in _sequence(_required(data, "selected_regions"), "selected_regions")
     )
     recommendations = tuple(
-        _recommendation_from_dict(item)
+        _recommendation_from_dict(item, schema_version)
         for item in _sequence(_required(data, "recommendations"), "recommendations")
     )
     provenance = _required(data, "preprocessing_provenance")

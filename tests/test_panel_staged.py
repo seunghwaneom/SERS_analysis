@@ -1,8 +1,7 @@
-"""The staged NIR path, driven through the Panel sections without a browser.
+"""The staged NIR path, driven through Panel sections without a browser.
 
-Every gate asserted here is a contract the surface being replaced enforced.
-The sections are built against a real SessionWorkflow, so a gate that drifts
-from the core's own rules fails.
+The sections are built against a real SessionWorkflow, so fitted choices and
+review controls cannot drift from the core's published decisions.
 """
 from __future__ import annotations
 
@@ -75,7 +74,7 @@ def test_discovery_is_gated_until_a_cohort_is_applied(session, tmp_path):
 
 
 def test_submitting_loads_the_ledger_but_never_discovers(session, tmp_path):
-    """Workspace B relies on intake stopping short of candidate discovery."""
+    """Intake stops short of candidate discovery."""
     write_cohort(tmp_path)
     section = SourceSection(session)
     load_cohort(session, section, tmp_path)
@@ -309,6 +308,92 @@ def test_no_decision_rows_without_a_draft(session):
     assert section.decisions.objects == []
 
 
+def _assessed_model_section(session, tmp_path, *, status="recommended", two_regions=False):
+    from dataclasses import replace
+
+    from sers_core.config import build_analysis_plan_draft, derive_acquisition_profile
+    from tests.test_explorer_staged import _candidate_set, _recommendation
+
+    workflow = session.workflow
+    workflow.configure(str(tmp_path), 2200, 2280)
+    controller = workflow.controller
+    if two_regions:
+        profile = derive_acquisition_profile(
+            controller.draft.acquisition_profile,
+            region_search=replace(controller.draft.acquisition_profile.region_search,
+                                  suggested_region_width_cm1=8.0),
+        )
+        controller._publish(build_analysis_plan_draft(
+            lifecycle="needs_discovery", acquisition_profile=profile,
+            preprocessing_provenance=controller.draft.preprocessing_provenance,
+        ))
+    controller._discover_candidates = lambda _paths, profile: _candidate_set(profile)
+    controller.preview((str(tmp_path),))
+    workflow.select_candidates(("candidate-a", "candidate-c") if two_regions else ("candidate-a",))
+
+    def recommendations(_paths, draft):
+        items = tuple(_recommendation(region.region_id) for region in draft.selected_regions)
+        if status == "review_required_no_finite_aicc":
+            return tuple(replace(item, status=status, recommendation=None,
+                                 assessments=tuple(replace(assessment, aicc=None,
+                                                           warning_codes=("aicc_undefined",))
+                                                   for assessment in item.assessments)) for item in items)
+        if status == "fit_failed":
+            return tuple(replace(item, status=status, recommendation=None,
+                                 assessments=tuple(replace(assessment, eligible=False,
+                                                           fit_status="fit_failed", aicc=None)
+                                                   for assessment in item.assessments)) for item in items)
+        return items
+
+    workflow.controller._assess_regions = recommendations
+    workflow.assess()
+    return ModelSection(session)
+
+
+def test_model_section_allows_fitted_choices_without_finite_aicc(session, tmp_path):
+    from sers_core.explorer_redesign import build_staged_decision_cards
+
+    section = _assessed_model_section(session, tmp_path, status="review_required_no_finite_aicc")
+    card, = build_staged_decision_cards(session.workflow.draft)
+    assert len(card.choices) == 2
+    row, = section.decisions.objects
+    selector, confirm, explanation = row.objects
+    assert tuple(selector.options.values()) == card.choices
+    assert confirm.disabled is False
+    assert 'role="status"' in explanation.object
+    assert len(row.objects) == 3
+    selector.value = card.choices[-1]
+    confirm.clicks += 1
+    assert session.workflow.draft.partial_decisions[0].choice == card.choices[-1]
+
+
+def test_model_section_fit_failure_disables_confirmation_and_recovery(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path, status="fit_failed")
+    row, = section.decisions.objects
+    selector, confirm, explanation = row.objects
+    assert selector.options == {}
+    assert confirm.disabled is True
+    assert section.accept_button.disabled is True
+    assert 'role="status"' in explanation.object
+    assert len(row.objects) == 3
+    assert section.audit_download.disabled is True
+
+
+def test_bulk_button_accepts_remaining_after_explicit_decision(session, tmp_path):
+    from sers_core.explorer_redesign import build_staged_decision_cards
+
+    section = _assessed_model_section(session, tmp_path, two_regions=True)
+    first, second = build_staged_decision_cards(session.workflow.draft)
+    session.workflow.decide(first.region_id, first.choices[-1])
+    original = session.workflow.draft.partial_decisions[0]
+    session.refresh(force=True)
+    assert section.accept_button.disabled is False
+    assert section.accept_button.label == "남은 영역의 권장 모델 수락"
+    section.accept_button.clicks += 1
+    assert session.workflow.draft.partial_decisions[0] is original
+    assert session.workflow.draft.partial_decisions[1].choice == second.recommendation
+
+
 # -- stages 4 and 5: the final run and the export gate -----------------
 
 
@@ -395,7 +480,7 @@ def test_the_console_carries_every_stage(session):
     assert list(app.sections)[:4] == ["source", "candidates", "models", "results"]
 
 
-def test_stage_labels_match_the_surface_being_replaced(session):
+def test_stage_labels_follow_current_fitting_flow(session):
     app = build_app(session)
     labels = {
         app.sections["source"].discover_button.label,
@@ -406,7 +491,7 @@ def test_stage_labels_match_the_surface_being_replaced(session):
     assert labels == {
         "1 · 선택 코호트에서 후보 탐색",
         "2 · 선택 후보로 영역 지정",
-        "3 · 모델 적격성 평가",
+        "3 · 모델 피팅 평가",
         "4 · 최종 분석 실행",
     }
 

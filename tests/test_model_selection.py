@@ -174,7 +174,74 @@ def _assessment(
         chi2_dof=chi2_dof,
         reduced_chi2=reduced_chi2,
         chi2_p_value=None,
+        fit_status="fit_success" if eligible else "fit_failed",
     )
+
+
+def test_finite_aicc_wins_despite_near_tie_bic_disagreement_and_baseline() -> None:
+    winner = _assessment(ASSESSMENT_CHOICES[0], aicc=10.0, bic=20.0)
+    rival = _assessment(ASSESSMENT_CHOICES[1], aicc=11.9, bic=9.0)
+    recommendation = recommend_region_model(
+        "region-cn", (winner, rival), baseline_sensitive=True,
+        near_crossing_warning=True,
+    )
+    assert recommendation.status == "recommended"
+    assert recommendation.recommendation == winner.choice
+    assert {"aicc_near_tie", "bic_disagreement", "baseline_sensitive", "near_crossing"} <= set(recommendation.warning_codes)
+
+
+def test_finite_fit_without_finite_aicc_needs_manual_review_not_fitting_failure() -> None:
+    fitted = replace(_assessment(ASSESSMENT_CHOICES[0], aicc=10.0, bic=10.0), aicc=None)
+    recommendation = recommend_region_model("region-cn", (fitted,))
+    assert recommendation.status == "review_required_no_finite_aicc"
+    assert recommendation.recommendation is None
+    assert fitted.fit_status == "fit_success"
+
+
+def test_all_models_without_finite_solutions_report_fitting_failure() -> None:
+    failed = tuple(replace(_assessment(choice, aicc=10.0, bic=10.0, eligible=False), aicc=None)
+                   for choice in ASSESSMENT_CHOICES)
+    recommendation = recommend_region_model("region-cn", failed)
+    assert recommendation.status == "fit_failed"
+    assert recommendation.recommendation is None
+
+
+def test_frozen_publication_paths_reproduce_pre_v2_fixture() -> None:
+    from nir_publication_fitting_fixture import build_fitting_request
+    from sers_core.nir_publication_fitting import fit_publication_region
+    from sers_core.nir_publication_original import diagnose_original_cohort
+
+    request = build_fitting_request()
+    result = fit_publication_region(request)[0]
+    assert result.recommendation.status == "ambiguous"
+    assert result.recommendation.recommendation == ModelChoice("pseudo_voigt", 2)
+    assert [(variant.variant_id, variant.role, variant.assessment.eligible,
+             variant.assessment.rejection_reasons, variant.fit.success, variant.fit.aicc,
+             variant.fit.components[0].center_cm1)
+            for variant in result.variants] == [
+        (f"{baseline}-{family}-{count}-independent_first_difference_mad-{digest}",
+         "selected_candidate" if baseline == "arpls" and family == "pseudo_voigt" and count == 2 else "eligible_alternative",
+         True, (), True, aicc, center)
+        for baseline, digest, scores in (
+            ("arpls", "3907443f154f145b141deb1698fc11d8eaf61ad9dc3007af184ea57647543683",
+             ((34715.8328435096, 2230.0300619264053), (34096.09476182078, 2229.5533015989604),
+              (314.69567970627463, 2230.000800360746), (319.3456790724753, 2229.9984920703764))),
+            ("iarpls", "70eb225ecc4fb0f555b3d2461b97c56ae746d53f16e8fcc1abd80ff20f0d6ff8",
+             ((35003.079364612684, 2230.033455245154), (34328.27331673043, 2229.5364809407915),
+              (312.48490147326845, 2230.0007501714194), (317.15285506930604, 2229.9990623251933))),
+        )
+        for (family, count), (aicc, center) in zip(
+            (("pseudo_voigt", 1), ("asymmetric_pseudo_voigt", 1),
+             ("pseudo_voigt", 2), ("asymmetric_pseudo_voigt", 2)), scores, strict=True
+        )
+    ]
+    original = diagnose_original_cohort(list(request.records), request.config)
+    assert [(record.state, len(record.candidates),
+             [(fit["assessment"]["status"], fit["success"], fit["aicc"])
+              for fit in record.fits]) for record in original.records] == [
+        ("fit_evidence", 2, [("ambiguous", True, 43513.821946573255),
+                             ("ambiguous", True, 47063.921487080384)])
+    ]
 
 
 def test_clean_ranked_winner_is_not_vetoed_by_nonwinner_residual_warning() -> None:
@@ -193,7 +260,7 @@ def test_clean_ranked_winner_is_not_vetoed_by_nonwinner_residual_warning() -> No
     assert recommendation.assessments[1].residuals[0].unresolved_peak_count == 1
 
 
-def test_warning_on_ranked_winner_still_requires_review() -> None:
+def test_warning_on_ranked_winner_does_not_veto_recommendation() -> None:
     # Given: the clearly ranked winner has its own residual warning.
     winner = _assessment(
         ASSESSMENT_CHOICES[0], aicc=10.0, bic=10.0,
@@ -202,12 +269,13 @@ def test_warning_on_ranked_winner_still_requires_review() -> None:
     runner = _assessment(ASSESSMENT_CHOICES[1], aicc=20.0, bic=20.0)
     # When: the region recommendation is made.
     recommendation = recommend_region_model("region-cn", (winner, runner))
-    # Then: ranking is retained but does not become scientific approval.
-    assert recommendation.status == "ambiguous"
+    # Then: ranking is retained; the diagnostic is published as a warning.
+    assert recommendation.status == "recommended"
     assert recommendation.recommendation == winner.choice
+    assert "residual_flags" in recommendation.warning_codes
 
 
-def test_conflicting_rankings_with_nonwinner_warning_remain_ambiguous() -> None:
+def test_conflicting_rankings_keep_aicc_winner_and_bic_warning() -> None:
     # Given: AICc and BIC disagree.
     first = _assessment(ASSESSMENT_CHOICES[0], aicc=10.0, bic=10.0)
     second = _assessment(
@@ -216,9 +284,10 @@ def test_conflicting_rankings_with_nonwinner_warning_remain_ambiguous() -> None:
     )
     # When: the region recommendation is made.
     recommendation = recommend_region_model("region-cn", (first, second))
-    # Then: no unique recommended model is invented.
-    assert recommendation.status == "ambiguous"
-    assert recommendation.recommendation is None
+    # Then: AICc selects the model and BIC disagreement is advisory.
+    assert recommendation.status == "recommended"
+    assert recommendation.recommendation == first.choice
+    assert "bic_disagreement" in recommendation.warning_codes
     assert recommendation.assessments == (first, second)
 
 
@@ -232,6 +301,7 @@ def test_original_warning_policy_remains_available_for_frozen_comparison() -> No
     # When: that explicit policy is requested for a reference comparison.
     recommendation = recommend_region_model(
         "region-cn", (winner, runner), warning_policy="all_eligible",
+        policy="legacy_eligibility_v1",
     )
     # Then: the original classification and evidence are preserved.
     assert recommendation.status == "ambiguous"
@@ -456,7 +526,7 @@ def test_estimated_noise_chi_square_does_not_claim_calibrated_p_values() -> None
     assert undefined.chi2_dof is None
     assert undefined.reduced_chi2 is None
     assert undefined.chi2_p_value is None
-    assert "chi_square_undefined" in undefined.rejection_reasons
+    assert "chi_square_undefined" in undefined.warning_codes
 
 
 @pytest.mark.parametrize("n_points,n_parameters", [(3, 2), (3, 3)])
@@ -506,6 +576,35 @@ def test_comparability_rejects_any_nonidentical_region_input(changed_input: str)
 
     with pytest.raises(ValueError, match="comparable"):
         assert_comparable_region_inputs(reference, alternative)
+
+
+def test_single_record_assessment_compares_independent_finite_models_without_a_fallback() -> None:
+    x = np.linspace(2218.0, 2252.0, 81)
+    candidate = _candidate(0, 2230.0)
+    record = _record("single-record", x, pseudo_voigt(x, 80.0, 2230.0, 2.0, 0.4))
+    recommendation = assess_region_models(
+        _inputs((record,), (candidate,)), _region(candidate), built_in_acquisition_profile(),
+        records_by_id={record.filepath: record}, fit_attempts=2,
+    )
+    assert recommendation.status == "recommended"
+    assert recommendation.assessment_input_sha256 is not None
+    assert recommendation.recommendation in ASSESSMENT_CHOICES[:2]
+    assert all(item.eligible and item.rejection_reasons == () for item in recommendation.assessments)
+
+
+def test_finite_independent_fit_without_finite_aicc_is_reviewable() -> None:
+    x = np.linspace(2218.0, 2252.0, 5)
+    candidate = _candidate(0, 2230.0)
+    record = _record("short", x, pseudo_voigt(x, 80.0, 2230.0, 2.0, 0.4))
+    recommendation = assess_region_models(
+        _inputs((record,), (candidate,)), _region(candidate), built_in_acquisition_profile(),
+        fit_attempts=1, fit_maxfev=50,
+    )
+    assert recommendation.status == "review_required_no_finite_aicc"
+    assert recommendation.recommendation is None
+    fitted = [item for item in recommendation.assessments if item.fit_status == "fit_success"]
+    assert fitted and all(item.eligible and item.aicc is None for item in fitted)
+    assert all("aicc_undefined" in item.warning_codes for item in fitted)
 
 
 def test_assessment_returns_peak_compatible_family_choices_in_stable_order() -> None:
@@ -690,7 +789,8 @@ def test_resolved_narrow_doublet_preserves_advisory_residual_flags() -> None:
     assert assessment.eligible, assessment.rejection_reasons
     assert assessment.rejection_reasons == ()
     assert assessment.residuals[0].flags == ("residual_mean",)
-    assert recommendation.status == "ambiguous"
+    assert recommendation.status == "recommended"
+    assert "residual_flags" in recommendation.warning_codes
 
 
 @pytest.mark.parametrize("count", (2, 3))
@@ -716,8 +816,9 @@ def test_resolved_pair_exception_boundary_and_last_pair(
     assessment = assess_model_eligibility(evidence, _region(), built_in_acquisition_profile())
     flags = _component_separation_flags((result,), choice, 5.0)
     # Then: equality is admitted; the last pair below threshold still rejects.
-    assert assessment.eligible == (direction >= 0)
-    assert assessment.rejection_reasons == (() if direction >= 0 else ("insufficient_component_separation",))
+    assert assessment.eligible
+    assert assessment.rejection_reasons == ()
+    assert assessment.warning_codes == (() if direction >= 0 else ("insufficient_component_separation",))
     assert flags == ((True, False) if direction < 0 else (False, True))
 
 
@@ -737,7 +838,8 @@ def test_resolved_pair_keeps_old_threshold_when_width_is_invalid(width: float, i
     assessment = assess_model_eligibility(evidence, _region(), built_in_acquisition_profile())
     flags = _component_separation_flags((result,), choice, 5.0)
     # Then: width rejection and the original spacing gate both survive, in order.
-    assert assessment.rejection_reasons == ("width_out_of_bounds", "insufficient_component_separation")
+    assert assessment.eligible and assessment.rejection_reasons == ()
+    assert assessment.warning_codes == ("width_out_of_bounds", "insufficient_component_separation")
     assert flags == (True, False)
 
 
@@ -881,7 +983,7 @@ def test_resolved_asymmetric_doublet_exposes_asymmetric_family_evidence() -> Non
     assert recommendation.recommendation == ModelChoice("asymmetric_pseudo_voigt", 2)
 
 
-def test_single_maximum_with_curvature_shoulder_is_flagged_as_multipeak() -> None:
+def test_single_maximum_with_curvature_shoulder_carries_residual_warning() -> None:
     from scipy.signal import find_peaks
 
     x = np.linspace(2218.0, 2252.0, 501)
@@ -903,8 +1005,8 @@ def test_single_maximum_with_curvature_shoulder_is_flagged_as_multipeak() -> Non
 
     assert recommendation.recommendation is not None
     assert recommendation.recommendation.component_count == 1
-    assert recommendation.status == "ambiguous"
-    assert "residual" in recommendation.rationale.lower()
+    assert recommendation.status == "recommended"
+    assert "unresolved_residual_peak" in recommendation.warning_codes
     assert tuple(
         assessment.choice for assessment in recommendation.assessments
     ) == ASSESSMENT_CHOICES[:2]
@@ -919,7 +1021,7 @@ def test_noise_only_region_is_exactly_no_eligible_model() -> None:
         built_in_acquisition_profile(),
     )
 
-    assert recommendation.status == "no_eligible_model"
+    assert recommendation.status == "fit_failed"
     assert recommendation.recommendation is None
     assert not any(assessment.eligible for assessment in recommendation.assessments)
 
@@ -972,15 +1074,15 @@ def test_lower_count_individual_identity_tracks_fitted_center_not_pool_prominenc
         (dict(selected_candidate_flags=("possible_saturation",)), "possible_saturation"),
     ],
 )
-def test_hard_eligibility_gates_emit_their_rejection_reason(
+def test_former_eligibility_gates_emit_warnings_without_rejection(
     evidence_change: dict[str, object], expected_reason: str
 ) -> None:
     evidence = replace(_eligible_evidence(), **evidence_change)
 
     assessment = assess_model_eligibility(evidence, _region(), built_in_acquisition_profile())
 
-    assert not assessment.eligible
-    assert expected_reason in assessment.rejection_reasons
+    assert assessment.eligible and assessment.rejection_reasons == ()
+    assert expected_reason in assessment.warning_codes
 
 
 def test_component_prominence_uses_its_own_record_noise() -> None:
@@ -997,7 +1099,7 @@ def test_component_prominence_uses_its_own_record_noise() -> None:
     )
 
     assert assessment.eligible
-    assert "below_minimum_prominence" not in assessment.rejection_reasons
+    assert "below_minimum_prominence" not in assessment.warning_codes
 
 
 def test_model_eligibility_relaxes_component_signal_threshold_without_changing_discovery() -> None:
@@ -1025,12 +1127,12 @@ def test_model_eligibility_relaxes_component_signal_threshold_without_changing_d
 
     assert profile.discovery.minimum_prominence_noise_ratio == pytest.approx(3.0)
     assert at_threshold.eligible
-    assert "below_minimum_prominence" not in at_threshold.rejection_reasons
-    assert not below_threshold.eligible
-    assert "below_minimum_prominence" in below_threshold.rejection_reasons
+    assert "below_minimum_prominence" not in at_threshold.warning_codes
+    assert below_threshold.eligible and below_threshold.rejection_reasons == ()
+    assert "below_minimum_prominence" in below_threshold.warning_codes
 
 
-def test_multi_start_failures_are_ineligible() -> None:
+def test_multi_start_diagnostics_warn_without_vetoing_finite_solutions() -> None:
     profile = built_in_acquisition_profile()
     scenarios = (
         (replace(_eligible_evidence(), converged_start_count=0), "multi_start_no_common_basin"),
@@ -1043,8 +1145,9 @@ def test_multi_start_failures_are_ineligible() -> None:
 
     for evidence, expected_reason in scenarios:
         assessment = assess_model_eligibility(evidence, _region(), profile)
-        assert not assessment.eligible
-        assert expected_reason in assessment.rejection_reasons
+        assert assessment.eligible is evidence.all_values_finite
+        assert assessment.rejection_reasons == ()
+        assert expected_reason in assessment.warning_codes
 
 
 @pytest.mark.parametrize(
@@ -1076,8 +1179,8 @@ def test_multi_start_spread_accepts_relaxed_boundary_but_rejects_excess(
     )
 
     assert at_boundary.eligible
-    assert not beyond_boundary.eligible
-    assert beyond_boundary.rejection_reasons == (expected_reason,)
+    assert beyond_boundary.eligible and beyond_boundary.rejection_reasons == ()
+    assert beyond_boundary.warning_codes == (expected_reason,)
 
 
 @pytest.mark.parametrize("last_center", [2237.0, np.nextafter(2237.0, 0.0)])
@@ -1091,8 +1194,8 @@ def test_three_component_eligibility_checks_last_adjacent_pair(last_center: floa
     )
 
     expected_eligible = last_center - 2232.0 >= 5.0
-    assert assessment.eligible == expected_eligible
-    assert assessment.rejection_reasons == (
+    assert assessment.eligible and assessment.rejection_reasons == ()
+    assert assessment.warning_codes == (
         () if expected_eligible else ("insufficient_component_separation",)
     )
 
@@ -1160,7 +1263,7 @@ def test_standardized_residual_score_does_not_override_aicc_selection() -> None:
     assert recommendation.recommendation == pseudo_voigt.choice
 
 
-def test_unresolved_residual_peak_is_eligible_but_makes_recommendation_ambiguous() -> None:
+def test_unresolved_residual_peak_is_a_recommendation_warning() -> None:
     evidence = replace(
         _eligible_evidence(),
         residuals=(_residual(unresolved_peak_count=1),),
@@ -1188,14 +1291,12 @@ def test_unresolved_residual_peak_is_eligible_but_makes_recommendation_ambiguous
     assert assessment.residuals[0].unresolved_peak_count == 1
     assert "unresolved_residual_peak" not in assessment.rejection_reasons
     assert assessment.eligible
-    assert recommendation.status == "ambiguous"
+    assert recommendation.status == "recommended"
     assert recommendation.recommendation == assessment.choice
-    assert recommendation.rationale == (
-        "At least one eligible alternative has unresolved residual peaks."
-    )
+    assert "unresolved_residual_peak" in recommendation.warning_codes
 
 
-def test_residual_warning_baseline_sensitivity_and_identity_crossing_are_ambiguous() -> None:
+def test_residual_baseline_and_identity_warnings_keep_recommendation() -> None:
     winner = _assessment(ASSESSMENT_CHOICES[0], aicc=10.0, bic=10.0, residuals=(_residual(flags=("residual_mean",)),))
     runner = _assessment(ASSESSMENT_CHOICES[1], aicc=14.0, bic=14.0)
     ineligible = tuple(
@@ -1208,10 +1309,13 @@ def test_residual_warning_baseline_sensitivity_and_identity_crossing_are_ambiguo
     baseline_sensitive = recommend_region_model("region-cn", assessments[1:], baseline_sensitive=True)
     identity_crossing = recommend_region_model("region-cn", assessments[1:], component_identity_ambiguous=True)
 
-    assert residual_warning.status == "ambiguous"
+    assert residual_warning.status == "recommended"
     assert residual_warning.recommendation == winner.choice
-    assert baseline_sensitive.status == "ambiguous"
-    assert identity_crossing.status == "ambiguous"
+    assert "residual_flags" in residual_warning.warning_codes
+    assert baseline_sensitive.status == "recommended"
+    assert "baseline_sensitive" in baseline_sensitive.warning_codes
+    assert identity_crossing.status == "recommended"
+    assert "component_identity_ambiguous" in identity_crossing.warning_codes
 
 
 def test_aicc_selection_overrides_lower_reduced_chi_square() -> None:
@@ -1252,7 +1356,7 @@ def test_aicc_selection_overrides_lower_reduced_chi_square() -> None:
 
     assert recommendation.status == "recommended"
     assert recommendation.recommendation == information_criterion_winner.choice
-    assert "AICc" in recommendation.rationale
+    assert recommendation.status == "recommended"
 
 
 def test_aicc_selection_does_not_depend_on_reduced_chi_square_ties() -> None:
@@ -1290,10 +1394,10 @@ def test_aicc_selection_does_not_depend_on_reduced_chi_square_ties() -> None:
 
     assert recommendation.status == "recommended"
     assert recommendation.recommendation == ASSESSMENT_CHOICES[1]
-    assert "AICc" in recommendation.rationale
+    assert recommendation.status == "recommended"
 
 
-def test_aicc_bic_disagreement_and_small_margin_are_ambiguous() -> None:
+def test_aicc_bic_disagreement_and_small_margin_are_warnings() -> None:
     disagreement = recommend_region_model(
         "region-cn",
         (
@@ -1313,10 +1417,12 @@ def test_aicc_bic_disagreement_and_small_margin_are_ambiguous() -> None:
         ),
     )
 
-    assert disagreement.status == "ambiguous"
-    assert disagreement.recommendation is None
-    assert small_margin.status == "ambiguous"
+    assert disagreement.status == "recommended"
+    assert disagreement.recommendation == ASSESSMENT_CHOICES[0]
+    assert "bic_disagreement" in disagreement.warning_codes
+    assert small_margin.status == "recommended"
     assert small_margin.recommendation == ASSESSMENT_CHOICES[0]
+    assert "aicc_near_tie" in small_margin.warning_codes
 
 
 def test_nonconverged_baseline_provenance_requires_review() -> None:
@@ -1396,7 +1502,7 @@ def test_cancellation_before_assessment_or_fit_attempt_propagates_without_partia
         )
 
 
-def test_disagreement_ambiguity_with_no_choice_builds_an_assessed_draft() -> None:
+def test_disagreement_warning_with_aicc_winner_builds_an_assessed_draft() -> None:
     profile = built_in_acquisition_profile()
     candidate = _candidate(0, 2230.0)
     recommendation = recommend_region_model(
@@ -1429,8 +1535,9 @@ def test_disagreement_ambiguity_with_no_choice_builds_an_assessed_draft() -> Non
         preprocessing_provenance=freeze_json_mapping({"normalization": "minmax"}),
     )
 
-    assert recommendation.status == "ambiguous"
-    assert recommendation.recommendation is None
+    assert recommendation.status == "recommended"
+    assert recommendation.recommendation == ASSESSMENT_CHOICES[0]
+    assert "bic_disagreement" in recommendation.warning_codes
     assert draft.recommendations == (recommendation,)
 
 
@@ -1484,11 +1591,13 @@ def test_unresolved_residual_peak_detection_is_invariant_to_known_sigma() -> Non
     )
     assert low_sigma_assessment.eligible
     assert high_sigma_assessment.eligible
-    assert low_sigma_recommendation.status == "ambiguous"
-    assert high_sigma_recommendation.status == "ambiguous"
+    assert low_sigma_recommendation.status == "recommended"
+    assert high_sigma_recommendation.status == "recommended"
+    assert "unresolved_residual_peak" in low_sigma_recommendation.warning_codes
+    assert "unresolved_residual_peak" in high_sigma_recommendation.warning_codes
 
 
-def test_ineligible_nonfinite_covariance_and_undefined_aicc_are_canonicalizable() -> None:
+def test_finite_fit_without_covariance_or_aicc_is_canonicalizable() -> None:
     import json
 
     from sers_core.scenarios import analysis_plan_to_dict
@@ -1515,8 +1624,8 @@ def test_ineligible_nonfinite_covariance_and_undefined_aicc_are_canonicalizable(
         for choice in ASSESSMENT_CHOICES[:2]
     )
 
-    assert all(not assessment.eligible for assessment in assessments)
-    assert all("aicc_undefined" in assessment.rejection_reasons for assessment in assessments)
+    assert all(assessment.eligible and assessment.rejection_reasons == () for assessment in assessments)
+    assert all("aicc_undefined" in assessment.warning_codes for assessment in assessments)
     assert all(
         value is None or np.isfinite(value)
         for assessment in assessments
@@ -1541,10 +1650,10 @@ def test_ineligible_nonfinite_covariance_and_undefined_aicc_are_canonicalizable(
         recommendations=(
             ComponentRecommendation(
                 region_id=region.region_id,
-                status="no_eligible_model",
+                status="review_required_no_finite_aicc",
                 recommendation=None,
                 assessments=assessments,
-                rationale="Undefined AICc and nonfinite covariance are ineligible.",
+                rationale="Finite fit without comparable AICc.",
                 assessment_input_sha256=FIXTURE_ASSESSMENT_INPUT_SHA256,
             ),
         ),
@@ -1587,7 +1696,7 @@ def _pooled_assessment_fixture():
             order.append(CenterCovarianceOrderEntry(matrix.matrix_id, row.spot_id, row.voltage_hex, row.record_id, "candidate-0", "component-0-candidate-0"))
         covariance = CenterCovariance(np.eye(len(order)), tuple(order), "winning_full_native_grid_weighted_jacobian", "dense", 1.0)
         provenance = MatrixFitProvenance(
-            matrix.matrix_id, matrix.matrix_input_sha256, "a" * 64, "pseudo_voigt_1", "fit_success", "ambiguous",
+            matrix.matrix_id, matrix.matrix_input_sha256, "a" * 64, "pseudo_voigt_1", "fit_success", "recommended",
             tuple(row.identity for row in objective_rows), covariance, covariance.method, covariance.source, True, covariance.scalar_identity,
         )
         runs.append((matrix, tuple(results), provenance, {
@@ -1612,7 +1721,8 @@ def test_region_global_evidence_uses_exact_gaussian_neg2ll_with_fixed_candidate_
     changed_results[0] = replace(changed_results[0], sigma=np.full(12, 3.0))
     changed[0] = (matrix, tuple(changed_results), provenance, diagnostics)
     rejected, _ = _pooled_global_assessment(inputs, region, built_in_acquisition_profile(), choice, tuple(changed))
-    assert not rejected.eligible and "matrix_fit_failed" in rejected.rejection_reasons
+    assert rejected.fit_status == "fit_success" and rejected.aicc is None
+    assert "matrix_fit_failed" in rejected.warning_codes
 
 
 def test_region_global_evidence_sums_neg2ll_n_and_matrix_local_plus_shared_k() -> None:
@@ -1628,14 +1738,15 @@ def test_region_global_evidence_sums_neg2ll_n_and_matrix_local_plus_shared_k() -
     assert assessment.bic == pytest.approx(assessment.neg2_log_likelihood + expected_k * np.log(expected_n))
 
 
-def test_global_choice_rejects_partial_success_instead_of_ranking_subset() -> None:
+def test_global_choice_preserves_partial_fit_without_inventing_pooled_aicc() -> None:
     inputs, region, choice, runs = _pooled_assessment_fixture()
     changed = list(runs)
     matrix, results, provenance, diagnostics = changed[1]
     changed[1] = (matrix, results, replace(provenance, fit_status="fit_failed", used_all_active_native_points=False), diagnostics)
     assessment, _ = _pooled_global_assessment(inputs, region, built_in_acquisition_profile(), choice, tuple(changed))
-    assert not assessment.eligible and assessment.fit_status == "fit_failed"
-    assert "matrix_fit_failed" in assessment.rejection_reasons
+    assert assessment.eligible and assessment.fit_status == "fit_success"
+    assert assessment.aicc is None
+    assert "matrix_fit_failed" in assessment.warning_codes
     assert len(assessment.matrix_fit_provenance) == 2
 
 
@@ -1664,7 +1775,7 @@ def test_global_covariance_dense_and_schur_paths_publish_full_cross_row_center_c
         "",
     ],
 )
-def test_global_choice_rejects_active_non_mixture_parameter_bounds(
+def test_global_choice_warns_at_active_non_mixture_parameter_bounds(
     parameter_name: str,
 ) -> None:
     inputs, region, choice, runs = _pooled_assessment_fixture()
@@ -1672,7 +1783,8 @@ def test_global_choice_rejects_active_non_mixture_parameter_bounds(
     matrix, results, provenance, diagnostics = changed[0]
     changed[0] = (matrix, results, provenance, {**diagnostics, "active_bounds": ({"parameter_index": 0, "parameter_name": parameter_name},)})
     assessment, _ = _pooled_global_assessment(inputs, region, built_in_acquisition_profile(), choice, tuple(changed))
-    assert not assessment.eligible and "active_parameter_bound" in assessment.rejection_reasons
+    assert assessment.eligible and assessment.rejection_reasons == ()
+    assert "active_parameter_bound" in assessment.warning_codes
 
 
 @pytest.mark.parametrize(("side", "eta"), [("lower", 0.0), ("upper", 1.0)])
@@ -1709,7 +1821,7 @@ def test_global_choice_allows_pure_gaussian_and_lorentzian_mixture_endpoints(
     )
 
     assert assessment.eligible
-    assert "active_parameter_bound" not in assessment.rejection_reasons
+    assert "active_parameter_bound" not in assessment.warning_codes
 
 
 def test_component_assignment_rejects_near_equal_permutation_scores_without_lexical_rescue() -> None:
@@ -1778,19 +1890,21 @@ def test_three_component_separation_checks_last_pair_for_failure_and_near_crossi
     ) == expected_flags
 
 
-def test_global_aicc_bic_gate_covers_recommended_ambiguous_and_no_eligible() -> None:
+def test_global_aicc_bic_warnings_never_veto_finite_aicc_winner() -> None:
     first, second = ASSESSMENT_CHOICES[:2]
     recommended = recommend_region_model("region-cn", (_assessment(first, aicc=10.0, bic=10.0), _assessment(second, aicc=12.0, bic=12.0)))
     disagreement = recommend_region_model("region-cn", (_assessment(first, aicc=10.0, bic=20.0), _assessment(second, aicc=12.0, bic=10.0)))
     small_margin = recommend_region_model("region-cn", (_assessment(first, aicc=10.0, bic=10.0), _assessment(second, aicc=11.9, bic=12.0)))
     no_eligible = recommend_region_model("region-cn", (_assessment(first, aicc=10.0, bic=10.0, eligible=False), _assessment(second, aicc=12.0, bic=12.0, eligible=False)))
     assert recommended.status == "recommended" and recommended.recommendation == first
-    assert disagreement.status == "ambiguous" and disagreement.recommendation is None
-    assert small_margin.status == "ambiguous" and small_margin.recommendation == first
-    assert no_eligible.status == "no_eligible_model" and no_eligible.recommendation is None
+    assert disagreement.status == "recommended" and disagreement.recommendation == first
+    assert "bic_disagreement" in disagreement.warning_codes
+    assert small_margin.status == "recommended" and small_margin.recommendation == first
+    assert "aicc_near_tie" in small_margin.warning_codes
+    assert no_eligible.status == "fit_failed" and no_eligible.recommendation is None
 
 
-def test_global_eligibility_requires_two_starts_in_the_best_basin_for_every_matrix():
+def test_global_single_basin_warns_without_excluding_the_fitted_model():
     inputs, region, choice, runs = _pooled_assessment_fixture()
     baseline, _ = _pooled_global_assessment(inputs, region, built_in_acquisition_profile(), choice, runs)
     assert baseline.eligible
@@ -1802,5 +1916,5 @@ def test_global_eligibility_requires_two_starts_in_the_best_basin_for_every_matr
     assessment, _ = _pooled_global_assessment(
         inputs, region, built_in_acquisition_profile(), choice, tuple(changed),
     )
-    assert not assessment.eligible
-    assert "multi_start_no_common_basin" in assessment.rejection_reasons
+    assert assessment.eligible and assessment.rejection_reasons == ()
+    assert "multi_start_no_common_basin" in assessment.warning_codes

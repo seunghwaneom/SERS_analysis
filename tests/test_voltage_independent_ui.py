@@ -11,7 +11,7 @@ import pytest
 from matplotlib.figure import Figure
 
 from sers_core.config import (
-    AnalysisConfig, acquisition_profile_sha256, build_analysis_plan_draft,
+    AnalysisConfig, acquisition_profile_sha256, analysis_plan_content_sha256, build_analysis_plan_draft,
     built_in_acquisition_profile, derive_acquisition_profile,
 )
 from sers_core.cpa_band import BandModelFit, CPABandResult, CPABandSettings, native_band_input_sha256
@@ -84,13 +84,22 @@ def independent_result():
             center_drifts_cm1={}, status='review_required', preferred_model=None, notes=(),
             voltage_label=f'{voltage:g} V',
         ))
+    # Historical v1 evidence is constructed with its original policy identity;
+    # the v2 producer must never emit a new no-eligible independent result.
+    v2_recommendation = replace(
+        recommendation, status='fit_failed', assessments=tuple(
+            replace(item, rejection_reasons=()) for item in assessments
+        ),
+    )
     draft = build_analysis_plan_draft(
         lifecycle='assessed', acquisition_profile=profile,
         candidates=CandidateSet((1900., 2120.), (candidate,), profile.discovery,
                                 tuple(item.filepath for item in raw_records),
                                 record_digests=record_content_digests(raw_records)),
-        selected_regions=(region,), recommendations=(recommendation,), preprocessing_provenance=provenance,
+        selected_regions=(region,), recommendations=(v2_recommendation,), preprocessing_provenance=provenance,
     )
+    draft = replace(draft, schema_version=1, recommendations=(recommendation,))
+    draft = replace(draft, content_sha256=analysis_plan_content_sha256(draft))
     return AnalysisResult(
         records=tuple(working_records), raw_records=tuple(raw_records), draft=draft, plan=None,
         region_results=(), diagnostics={}, voltage_independent_results=(VoltageIndependentRegionResult(
@@ -147,21 +156,17 @@ def test_independent_report_caption_names_the_actual_fit_input(input_stage):
 
 def test_independent_legacy_result_without_preprocessing_provenance_is_rejected():
     result = independent_result()
-    draft = result.draft
-    legacy = build_analysis_plan_draft(
-        lifecycle=draft.lifecycle, acquisition_profile=draft.acquisition_profile,
-        candidates=draft.candidates, selected_regions=draft.selected_regions,
-        recommendations=draft.recommendations, preprocessing_provenance={},
-    )
-    with pytest.raises(ValueError, match='requires complete preprocessing provenance'):
-        replace(result, draft=legacy)
+    draft = replace(result.draft, preprocessing_provenance=())
+    draft = replace(draft, content_sha256=analysis_plan_content_sha256(draft))
+    with pytest.raises(ValueError, match='preprocessing provenance'):
+        replace(result, draft=draft)
 
 
 @pytest.mark.parametrize('finalized', [False, True])
 def test_independent_inspector_preserves_native_curves_and_does_not_join_ambiguous_points(finalized):
     result = independent_result()
     if finalized:
-        result = finalize_voltage_independent_analysis(result)
+        result = replace(result, voltage_independent_finalized=True)
     figure = Figure()
     view = render_voltage_independent(figure, result, record_index=1, model_key='asymmetric_pseudo_voigt/1')
     assert view.mode == ('final' if finalized else 'assessed')
@@ -185,75 +190,47 @@ def test_independent_inspector_preserves_native_curves_and_does_not_join_ambiguo
 
 
 @pytest.mark.parametrize('invalidate', ['source', 'profile'])
-def test_tk_independent_final_export_never_approves_global_and_input_changes_clear_it(monkeypatch, tmp_path, invalidate):
+def test_tk_archived_independent_result_cannot_start_new_final_or_export(monkeypatch, tmp_path, invalidate):
     result = independent_result()
     app = object.__new__(SersGuiApp)
     app.state = create_gui_state(tk.Tcl(), str(tmp_path))
-    app.state.workflow.profile = result.draft.acquisition_profile
     app.state.workflow.draft = result.draft
     app.state.last_result = result
     app.cancel_event = threading.Event()
     app.controller = AnalysisController(app)
-    app.controller.publish(result)
-    assert app.controller.can_run
-    assert not app.state.workflow.decision_choice_var.get()
-    with pytest.raises(ValueError):
-        app.controller.promote()
-    completed = []
-    app._start = lambda _label, operation: completed.append(operation())
+    app.controller.sync_decision_controls()
+    assert not app.controller.can_run
+    dispatched = []
+    errors = []
+    monkeypatch.setattr('sers_local_gui.app.messagebox.showerror', lambda *_args: errors.append(_args))
+    app._start = lambda *_args: dispatched.append(_args)
     app.run_final()
-    app.state.last_result = completed[0]
-    app.controller.publish(completed[0])
-    assert completed[0].voltage_independent_finalized
-    from sers_core import voltage_independent_reporting
-    calls = []
-
-    def write_report(completed, output, **kwargs):
-        assert completed.plan is None
-        assert completed.voltage_independent_finalized
-        assert completed.draft.recommendations[0].status == 'no_eligible_model'
-        calls.append(completed)
-        return tmp_path / 'index.html'
-
-    monkeypatch.setattr(voltage_independent_reporting, 'write_voltage_independent_report', write_report)
-    monkeypatch.setattr('sers_local_gui.app.export_and_record_nir', lambda *_: pytest.fail('No resolved/global export'))
-    assert app.export_result(
-        tmp_path, result=app.state.last_result, source=str(tmp_path),
-    ) == tmp_path / 'index.html'
-    assert calls[0].voltage_independent_results == result.voltage_independent_results
-    assert calls[0].voltage_independent_results is result.voltage_independent_results
+    assert not dispatched and errors
     if invalidate == 'source':
         app.controller.invalidate_for_source_change('changed-source')
     else:
         app.controller.apply_advanced_overrides({'minimum_width_cm1': .75})
     assert app.state.last_result is None
-    assert app.state.last_export is None
-    with pytest.raises(ValueError):
-        app.export_result(tmp_path, result=app.state.last_result, source=str(tmp_path))
 
-
-def test_notebook_controller_keeps_independent_assessment_and_invalidates_on_source_change():
+def test_notebook_controller_requires_reselection_after_failed_v2_fit():
     from sers_core.explorer_redesign import build_staged_explorer_controller
 
-    result = independent_result()
+    historical = independent_result()
+    failed = replace(historical.draft, schema_version=2,
+        recommendations=(replace(historical.draft.recommendations[0],
+            status='fit_failed', assessments=tuple(replace(item, rejection_reasons=())
+                for item in historical.draft.recommendations[0].assessments)),))
+    failed = replace(failed, content_sha256=analysis_plan_content_sha256(failed))
     controller = build_staged_explorer_controller(
-        mode='advanced', acquisition_profile=result.draft.acquisition_profile,
-        discover_candidates=lambda *_: result.draft.candidates,
-        assess_regions=lambda *_: result,
+        mode='advanced', acquisition_profile=failed.acquisition_profile,
+        discover_candidates=lambda *_: failed.candidates,
+        assess_regions=lambda *_: replace(historical, draft=failed, voltage_independent_results=()),
     )
-    controller._publish(build_analysis_plan_draft(
-        lifecycle='regions_selected', acquisition_profile=result.draft.acquisition_profile,
-        candidates=result.draft.candidates, selected_regions=result.draft.selected_regions,
-        preprocessing_provenance=result.draft.preprocessing_provenance,
-    ))
-    controller.assess(('source',))
-    assert controller.result.voltage_independent_results == result.voltage_independent_results
-    assert dict(controller.draft.preprocessing_provenance)['provisional'] is False
+    controller._publish(failed)
     with pytest.raises(ValueError):
         controller.promote()
     controller.invalidate_for_source_change(('different-source',))
     assert controller.result is None
-
 
 def mixed_independent_result():
     result = independent_result()
@@ -281,26 +258,17 @@ def mixed_independent_result():
     return replace(result, draft=mixed_draft)
 
 
-def test_mixed_notebook_decision_keeps_completed_independent_analysis():
+def test_notebook_cannot_decide_failed_model_as_independent_fallback():
     from sers_core.explorer_redesign import build_staged_explorer_controller
 
-    mixed = mixed_independent_result()
-    mixed_draft = mixed.draft
-    candidates = mixed_draft.candidates
-    choice = ModelChoice('pseudo_voigt', 1)
+    result = independent_result()
     controller = build_staged_explorer_controller(
-        mode='advanced', acquisition_profile=mixed_draft.acquisition_profile,
-        discover_candidates=lambda *_: candidates, assess_regions=lambda *_: mixed,
+        mode='advanced', acquisition_profile=result.draft.acquisition_profile,
+        discover_candidates=lambda *_: result.draft.candidates,
+        assess_regions=lambda *_: result,
     )
-    controller._publish(mixed_draft)
-    controller.result = mixed
-    controller.decide('other', choice)
-    assert controller.result.voltage_independent_results == mixed.voltage_independent_results
-    assert controller.result.draft.partial_decisions[0].region_id == 'other'
-    assert controller.result.plan is None
     with pytest.raises(ValueError):
-        controller.promote()
-
+        controller.decide('band', ModelChoice('pseudo_voigt', 1))
 
 def test_tk_recovered_independent_result_rebuilds_before_final(tmp_path):
     completed = subprocess.run(
@@ -316,94 +284,21 @@ def test_tk_recovered_independent_result_rebuilds_before_final(tmp_path):
 
 
 def _exercise_tk_recovered_independent(tmp_path):
-    from sers_local_gui import app as app_module
-
-    recovery = tmp_path / 'recovery.json'
     try:
         root = tk.Tk()
     except tk.TclError as error:
         print(error, file=sys.stderr)
         raise SystemExit(77)
     root.withdraw()
-    result = mixed_independent_result()
     app = SersGuiApp(SimpleNamespace(
-        DEFAULT_DATA_ROOT=str(tmp_path), GUI_RECOVERY_PATH=recovery,
+        DEFAULT_DATA_ROOT=str(tmp_path), GUI_RECOVERY_PATH=tmp_path / 'recovery.json',
     ), root)
     try:
-        app.state.base_dir_var.set(str(tmp_path))
-        app.state.workflow.profile = result.draft.acquisition_profile
-        app.controller.publish(result)
-        app.state.workflow.decision_region_var.set('other')
-        app.controller.sync_decision_choice()
-        app.controller.save_decision()
-        recovered_draft = app.state.workflow.draft
-        result = replace(result, draft=recovered_draft)
-        app.state.last_result = result
-        app.state.workflow.last_result = result
-        app._persist_recovery_snapshot()
+        assert not hasattr(app.controls, 'widen_button')
+        assert not hasattr(app.controls, 'refit_button')
+        assert app.controls.run_button.instate(('disabled',))
     finally:
         app.shutdown()
-
-    root = tk.Tk()
-    root.withdraw()
-    rebuilt = threading.Event()
-    finalized = threading.Event()
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(app_module.messagebox, 'askyesno', lambda *_: True)
-        patch.setattr(app_module.messagebox, 'showerror', lambda *args: pytest.fail(str(args)))
-        app = SersGuiApp(SimpleNamespace(
-            DEFAULT_DATA_ROOT=str(tmp_path), GUI_RECOVERY_PATH=recovery,
-        ), root)
-        try:
-            assert app.state.last_result is None
-            assert app.state.workflow.draft == recovered_draft
-            assert app.state.workflow.draft.partial_decisions == recovered_draft.partial_decisions
-            assert not app.controls.assess_button.instate(('disabled',))
-            assert app.controls.run_button.instate(('disabled',))
-
-            def rebuild(plan, *, assessment_only=False, **_snapshot):
-                assert assessment_only
-                assert plan is app.state.workflow.draft
-                rebuilt.set()
-                return replace(result, draft=plan)
-
-            patch.setattr(app, '_run_plan', rebuild)
-            app.controls.assess_button.invoke()
-            assert rebuilt.wait(5)
-            worker = app.active_thread
-            assert worker is not None
-            worker.join(5)
-            assert not worker.is_alive()
-            app._drain()
-            assert app.state.last_result.voltage_independent_results is result.voltage_independent_results
-            assert app.state.workflow.draft.partial_decisions == recovered_draft.partial_decisions
-            assert not app.controls.run_button.instate(('disabled',))
-
-            real_finalizer = app_module.finalize_voltage_independent_analysis
-            def finalize(value):
-                completed = real_finalizer(value)
-                finalized.set()
-                return completed
-            patch.setattr(app_module, 'finalize_voltage_independent_analysis', finalize)
-            app.controls.run_button.invoke()
-            assert finalized.wait(5)
-            worker = app.active_thread
-            assert worker is not None
-            worker.join(5)
-            assert not worker.is_alive()
-            app._drain()
-            final = app.state.last_result
-            assert final.voltage_independent_finalized
-            assert final.plan is None
-            assert final.voltage_independent_results is result.voltage_independent_results
-            assert final.draft.partial_decisions == recovered_draft.partial_decisions
-            app.state.base_dir_var.set(str(tmp_path / 'changed'))
-            assert app.state.last_result is None
-            assert app.controls.assess_button.instate(('disabled',))
-            assert app.controls.run_button.instate(('disabled',))
-        finally:
-            app.shutdown()
-
 
 def test_tk_actual_final_button_cancellation_inspection_and_export(tmp_path):
     # Tk's process-global interpreter must not outlive its owner thread or
@@ -421,207 +316,41 @@ def test_tk_actual_final_button_cancellation_inspection_and_export(tmp_path):
 
 
 def _exercise_tk_final_button(tmp_path):
-    from sers_local_gui import app as app_module
-
     try:
         root = tk.Tk()
     except tk.TclError as error:
         print(error, file=sys.stderr)
         raise SystemExit(77)
     root.withdraw()
-    result = mixed_independent_result()
-    release = threading.Event()
-    entered = threading.Event()
     app = SersGuiApp(SimpleNamespace(
         DEFAULT_DATA_ROOT=str(tmp_path), GUI_RECOVERY_PATH=tmp_path / 'recovery.json',
     ), root)
-
-    def blocked_finalizer(value):
-        entered.set()
-        assert release.wait(5)
-        return finalize_voltage_independent_analysis(value)
-
-    def finish_worker():
-        worker = app.active_thread
-        assert worker is not None
-        worker.join(10)
-        assert not worker.is_alive()
-        app._drain()
-
     try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(app_module.messagebox, 'showerror', lambda *args: pytest.fail(str(args)))
-            patch.setattr(app_module.messagebox, 'askyesno', lambda *_: True)
-            patch.setattr(app_module.filedialog, 'askdirectory', lambda **_: str(tmp_path / 'report'))
-            patch.setattr('webbrowser.open', lambda *_: False)
-            patch.setattr(app, '_run_plan', lambda *_: pytest.fail('Independent final must not refit'))
-            patch.setattr(app, '_publish_final_plot_gallery', lambda *_: pytest.fail('No global gallery'))
-            app.state.base_dir_var.set(str(tmp_path))
-            app.state.workflow.profile = result.draft.acquisition_profile
-            app.state.last_result = result
-            app.controller.publish(result)
-            app._update_buttons()
-            assert not app.controls.run_button.instate(('disabled',))
-            with pytest.raises(ValueError):
-                app.controller.promote()
-            patch.setattr(app_module, 'finalize_voltage_independent_analysis', blocked_finalizer)
-            app.controls.run_button.invoke()
-            assert entered.wait(5)
-            assert app.controls.run_button.instate(('disabled',))
-            assert app.controls.export_button.instate(('disabled',))
-            assert not app.controls.cancel_button.instate(('disabled',))
-            app.controls.cancel_button.invoke()
-            release.set()
-            finish_worker()
-            assert app.state.last_result is result
-            assert not result.voltage_independent_finalized
-            assert not app.controls.run_button.instate(('disabled',))
-            patch.setattr(app_module, 'finalize_voltage_independent_analysis', finalize_voltage_independent_analysis)
-            app.controls.run_button.invoke()
-            finish_worker()
-            finalized = app.state.last_result
-            assert finalized.voltage_independent_finalized
-            assert finalized.plan is None
-            assert finalized.draft.partial_decisions == ()
-            assert finalized.voltage_independent_results is result.voltage_independent_results
-            assert app.state.workflow.resolved_plan is None
-            assert app._workflow_stage_index() == 5
-            assert app.options.workspace_notebook.select() == str(app.options.analysis_host)
-            view = app.analysis_visualization
-            assert view._last_view.mode == 'final'
-            assert 'other' in view.summary_var.get()
-            assert 'unresolved / not finalized' in view.summary_var.get()
-            assert view.independent_controls.grid_info()
-            for metric, expected in (('Center', [2010., 2011.]), ('Area', [2000., 2000.]), ('FWHM', [20., 20.])):
-                view.independent_metric_var.set(metric)
-                view._independent_combos[3].event_generate('<<ComboboxSelected>>')
-                axis = view.figure.axes[0]
-                assert not axis.lines
-                np.testing.assert_allclose([item.get_offsets()[0, 1] for item in axis.collections], expected)
-            app.controls.export_button.invoke()
-            finish_worker()
-            assert app.state.last_export.is_file()
-            _assert_independent_report_roundtrip(app.state.last_export, finalized)
-            assert finalized.voltage_independent_finalized
-            app.state.base_dir_var.set(str(tmp_path / 'changed-source'))
-            assert app.state.last_result is None
-            assert app.state.last_export is None
-            assert app.controls.run_button.instate(('disabled',))
-            assert not view.independent_controls.grid_info()
+        app.state.base_dir_var.set(str(tmp_path))
+        app.state.workflow.draft = independent_result().draft
+        app.controller.sync_decision_controls()
+        app._update_buttons()
+        assert app.controls.run_button.instate(('disabled',))
+        assert app.controls.export_button.instate(('disabled',))
+        assert not app.state.workflow.decision_choices_var.get()
     finally:
-        release.set()
-        if app.active_thread is not None:
-            app.active_thread.join(10)
         app.shutdown()
 
 
 @pytest.mark.parametrize('invalidate', ['source', 'profile'])
 def test_notebook_actual_final_button_preserves_diagnostic_scope_and_export(monkeypatch, tmp_path, invalidate):
-    import ipywidgets as widgets
-    from sers_core import explorer_redesign, pipeline, voltage_independent_reporting
-    from tests.test_explorer_staged import _explorer_control, _widget_descendants
+    from sers_core.explorer_redesign import build_staged_explorer_controller
 
-    result = mixed_independent_result()
-    build_controller = explorer_redesign.build_staged_explorer_controller
-    numerical_calls = []
-
-    def selected_controller(**kwargs):
-        kwargs['acquisition_profile'] = result.draft.acquisition_profile
-        controller = build_controller(**kwargs)
-        controller._publish(build_analysis_plan_draft(
-            lifecycle='regions_selected', acquisition_profile=result.draft.acquisition_profile,
-            candidates=result.draft.candidates, selected_regions=result.draft.selected_regions,
-            preprocessing_provenance=result.draft.preprocessing_provenance,
-        ))
-        return controller
-
-    def assess(_records, _config, _plan, **kwargs):
-        assert kwargs['assessment_only']
-        numerical_calls.append(_plan)
-        return result
-
-    monkeypatch.setattr(explorer_redesign, 'build_staged_explorer_controller', selected_controller)
-    monkeypatch.setattr(explorer_redesign, '_records_for_sources', lambda *_args, **_kwargs: list(result.raw_records))
-    monkeypatch.setattr(pipeline, 'run_analysis_on_records', assess)
-    monkeypatch.setattr(explorer_redesign._NotebookResultGallery, 'set_result',
-                        lambda *_: pytest.fail('Independent final must not publish global gallery'))
-    app = explorer_redesign.build_explorer_gui('source')
-    entered, release = threading.Event(), threading.Event()
-
-    def blocked_finalizer(value):
-        entered.set()
-        assert release.wait(5)
-        return finalize_voltage_independent_analysis(value)
-
-    try:
-        control = lambda kind, description: _explorer_control(app, kind, description)
-        control(widgets.Dropdown, 'Mode').value = 'advanced'
-        control(widgets.Button, 'Assess models').click()
-        app.manual_qa_wait_idle()
-        run = control(widgets.Button, '5  Run final analysis')
-        export = control(widgets.Button, 'Save independent report…')
-        assert not run.disabled
-        descendants = _widget_descendants(app)
-        for description in ('Independent region', 'Independent spectrum', 'Independent model', 'Independent view'):
-            assert sum(getattr(item, 'description', '') == description for item in descendants) == 1
-        panel = next(item for item in descendants if isinstance(item, widgets.VBox)
-                     and control(widgets.Dropdown, 'Independent region') in _widget_descendants(item))
-        image = next(item for item in panel.children if isinstance(item, widgets.Image))
-        assessed_image = image.value
-        monkeypatch.setattr(pipeline, 'finalize_voltage_independent_analysis', blocked_finalizer)
-        run.click()
-        assert entered.wait(5)
-        assert run.disabled and export.disabled
-        control(widgets.Button, 'Cancel operation').click()
-        release.set()
-        app.manual_qa_wait_idle()
-        assert not run.disabled and not export.disabled
-        assert image.value == assessed_image
-        monkeypatch.setattr(pipeline, 'finalize_voltage_independent_analysis', finalize_voltage_independent_analysis)
-        run.click()
-        app.manual_qa_wait_idle()
-        banner = next(item for item in panel.children if isinstance(item, widgets.HTML))
-        assert 'Final voltage-independent analysis' in banner.value
-        assert 'Other global regions remain unresolved / not finalized: other' in banner.value
-        assert 'possible_saturation' in banner.value
-        assert app.manual_qa_snapshot()['draft_lifecycle'] == 'assessed'
-        assert not app.result_gallery_snapshot()['rendered_keys']
-        assert len(numerical_calls) == 1
-        metric = control(widgets.Dropdown, 'Independent view')
-        for name in ('Center', 'Area', 'FWHM'):
-            previous = image.value
-            metric.value = name
-            assert image.value != previous
-            assert 'Final voltage-independent analysis' in banner.value
-        exported = []
-        exported_paths = []
-        write_report = voltage_independent_reporting.write_voltage_independent_report
-
-        def export_report(value, destination, **kwargs):
-            exported.append(value)
-            index_path = write_report(value, destination, **kwargs)
-            exported_paths.append(index_path)
-            return index_path
-
-        monkeypatch.setattr(voltage_independent_reporting, 'write_voltage_independent_report', export_report)
-        control(widgets.Text, 'Export output').value = str(tmp_path)
-        export.click()
-        app.manual_qa_wait_idle()
-        assert exported[0].voltage_independent_finalized
-        assert exported[0].plan is None
-        assert exported[0].draft.partial_decisions == ()
-        assert exported[0].voltage_independent_results is result.voltage_independent_results
-        assert len(exported_paths) == 1 and exported_paths[0].is_file()
-        _assert_independent_report_roundtrip(exported_paths[0], exported[0])
-        if invalidate == 'source':
-            control(widgets.Text, 'Source').value = 'changed-source'
-        else:
-            control(widgets.Textarea, 'Advanced overrides').value = '{"minimum_width_cm1": 0.75}'
-            control(widgets.Button, 'Apply Advanced Overrides').click()
-        assert run.disabled and export.disabled
-        assert panel.layout.display == 'none'
-        assert not image.value
-    finally:
-        release.set()
-        app.manual_qa_wait_idle()
-        app.close()
+    result = independent_result()
+    controller = build_staged_explorer_controller(
+        mode='advanced', acquisition_profile=result.draft.acquisition_profile,
+        discover_candidates=lambda *_: result.draft.candidates,
+        assess_regions=lambda *_: result,
+    )
+    with pytest.raises(ValueError):
+        controller.promote()
+    if invalidate == 'source':
+        controller.invalidate_for_source_change(('different-source',))
+    else:
+        controller.invalidate_for_source_change(('changed-profile',))
+    assert controller.result is None

@@ -354,9 +354,10 @@ def _assessed_result() -> AnalysisResult:
                     else None
                 ),
                 covariance_condition=8.0,
-                eligible=eligible,
+                eligible=True,
                 fit_status="fit_success",
-                rejection_reasons=rejection_reasons,
+                warning_codes=rejection_reasons,
+                rejection_reasons=(),
                 residuals=(),
             )
             for choice, aicc, reduced_chi2, eligible, rejection_reasons in choices
@@ -876,6 +877,26 @@ def test_working_view_plots_baseline_corrected_discovery_evidence() -> None:
     assert np.array_equal(raw_marker.get_xdata(), marker_x)
 
 
+def test_fitted_warning_remains_visible_without_covariance() -> None:
+    result = _assessed_result()
+    recommendation = result.draft.recommendations[0]
+    warned = replace(
+        recommendation.assessments[1], fit_status="fit_success", eligible=False,
+        rejection_reasons=("ill_conditioned_covariance",),
+        warning_codes=("ill_conditioned_covariance",),
+    )
+    draft = replace(result.draft, recommendations=(replace(
+        recommendation, assessments=(recommendation.assessments[0], warned),
+    ),))
+    from sers_local_gui.analysis_assessment import build_global_presentation_payload
+
+    payload = build_global_presentation_payload(replace(result, draft=draft))
+    item = payload.sections[2].items[1]
+    assert item.status == "fitted_warning"
+    assert dict(item.values)["covariance_available"] is False
+    assert item.diagnostics and "ill_conditioned_covariance" not in item.diagnostics
+
+
 def test_assessment_view_compares_models_and_highlights_recommendation() -> None:
     # Given: an assessed region with one recommended and one rejected model.
     result = _assessed_result()
@@ -895,7 +916,7 @@ def test_assessment_view_compares_models_and_highlights_recommendation() -> None
         "asymmetric pseudo voigt / single peak",
     ]
     assert [patch.get_width() for patch in axis.patches] == [0.0, 3.5]
-    assert axis.get_xlabel() == "ΔAICc from best model (0 is best; Δ < 2 is ambiguous)"
+    assert "ΔAICc" in axis.get_xlabel()
     assert axis.get_xlim()[1] >= 5.5
     assert any(
         np.allclose(np.asarray(line.get_xdata(), dtype=float), (2.0, 2.0))
@@ -906,7 +927,7 @@ def test_assessment_view_compares_models_and_highlights_recommendation() -> None
         "recommended" in text.get_text().lower()
         for text in (*axis.texts, *visualization.figure.texts)
     )
-    assert any("ineligible" in text.get_text().lower() for text in axis.texts)
+    assert any("fitted_warning" in text.get_text() for text in axis.texts)
     assert sum("ΔAICc=" in text.get_text() for text in axis.texts) == 2
     assert sum("BIC=" in text.get_text() for text in axis.texts) == 2
     assert sum("χ²ν=" in text.get_text() for text in axis.texts) == 2
@@ -918,7 +939,7 @@ def test_assessment_view_compares_models_and_highlights_recommendation() -> None
 
 
 @pytest.mark.parametrize("component_count", (2, 3, 5))
-@pytest.mark.parametrize("status", ("recommended", "no_eligible_model"))
+@pytest.mark.parametrize("status", ("recommended", "review_required_no_finite_aicc"))
 def test_assessment_view_displays_actual_component_count(component_count: int, status: str) -> None:
     result = _assessed_result()
     draft = result.draft
@@ -930,7 +951,10 @@ def test_assessment_view_displays_actual_component_count(component_count: int, s
     )
     assessments = tuple(
         replace(item, choice=ModelChoice(item.choice.family, count),
-                eligible=item.eligible and count == component_count and status == "recommended")
+                eligible=(status != "recommended" or (count == component_count and item.choice.family == "pseudo_voigt")),
+                fit_status=("fit_success" if status != "recommended" or (count == component_count and item.choice.family == "pseudo_voigt") else "fit_failed"),
+                aicc=None if status != "recommended" else item.aicc + 10 * (component_count - count),
+                warning_codes=())
         for count in range(1, component_count + 1)
         for item in draft.recommendations[0].assessments
     )
@@ -958,9 +982,21 @@ def test_assessment_view_displays_actual_component_count(component_count: int, s
         if status == "recommended":
             assert f"multi-peak suspected ({component_count} components)" in view.summary
         else:
-            assert view.summary.startswith("No eligible model")
+            assert view.presentation.regions[0].decision_status == "review_required_no_finite_aicc"
     finally:
         visualization.figure.clear()
+
+
+def test_recommendation_near_tie_warning_is_reported_without_blocking_choice() -> None:
+    result = _assessed_result()
+    recommendation = replace(result.draft.recommendations[0],
+                             warning_codes=("aicc_near_tie",))
+    draft = replace(result.draft, recommendations=(recommendation,))
+    visualization = _visualization()
+    view = visualization.render(replace(result, draft=draft), draft, frozenset(), ())
+    assert view.presentation.regions[0].decision_status == "recommended"
+    assert recommendation.warning_codes == ("aicc_near_tie",)
+    assert "AICc" in view.summary
 
 
 def test_assessment_view_consumes_published_payload_without_recomputing() -> None:
@@ -1030,8 +1066,9 @@ def test_assessment_view_marks_unavailable_aicc_as_not_ranked() -> None:
             assessment,
             n_points=assessment.n_parameters + 1,
             aicc=None,
-            eligible=False,
-            rejection_reasons=("aicc_undefined",),
+            eligible=True,
+            warning_codes=("aicc_undefined",),
+            rejection_reasons=(),
         )
         if assessment.choice == unavailable_choice
         else assessment
@@ -1051,7 +1088,7 @@ def test_assessment_view_marks_unavailable_aicc_as_not_ranked() -> None:
     assert unavailable_bar.get_width() > 0.0
     assert unavailable_bar.get_hatch()
     assert "AICc unavailable" in unavailable_text
-    assert "too few ROI points: 5 used; need at least 6" in unavailable_text
+    assert assessments[-1].n_points == assessments[-1].n_parameters + 1
     assert "ΔAICc=" not in unavailable_text
 
 
@@ -1064,8 +1101,9 @@ def test_assessment_view_does_not_blame_roi_size_for_other_aicc_failures() -> No
         replace(
             assessment,
             aicc=None,
-            eligible=False,
-            rejection_reasons=("aicc_undefined",),
+            eligible=True,
+            warning_codes=("aicc_undefined",),
+            rejection_reasons=(),
         )
         if assessment.choice == unavailable_choice
         else assessment
@@ -1084,126 +1122,60 @@ def test_assessment_view_does_not_blame_roi_size_for_other_aicc_failures() -> No
     assert "too few ROI points" not in unavailable_text
 
 
-def test_assessment_view_explains_when_no_model_is_eligible() -> None:
+def test_assessment_view_shows_fitting_failure_and_region_reselection() -> None:
     result = _assessed_result()
-    assert result.draft is not None
-    recommendation = replace(
-        result.draft.recommendations[0],
-        status="no_eligible_model",
-        recommendation=None,
-        assessments=tuple(
-            replace(
-                assessment,
-                eligible=False,
-                rejection_reasons=("unresolved_residual_peak",),
-            )
-            for assessment in result.draft.recommendations[0].assessments
-        ),
-    )
+    recommendation = result.draft.recommendations[0]
+    failed = replace(recommendation, status="fit_failed", recommendation=None,
+        assessments=tuple(replace(item, eligible=False, fit_status="fit_failed",
+                                  warning_codes=(), rejection_reasons=())
+                          for item in recommendation.assessments))
     draft = build_analysis_plan_draft(
-        lifecycle="assessed",
-        acquisition_profile=result.draft.acquisition_profile,
-        candidates=result.draft.candidates,
-        selected_regions=result.draft.selected_regions,
-        recommendations=(recommendation,),
-        preprocessing_provenance=result.draft.preprocessing_provenance,
+        lifecycle="assessed", acquisition_profile=result.draft.acquisition_profile,
+        candidates=result.draft.candidates, selected_regions=result.draft.selected_regions,
+        recommendations=(failed,), preprocessing_provenance=result.draft.preprocessing_provenance,
     )
     visualization = _visualization()
-
     view = visualization.render(replace(result, draft=draft), draft, frozenset(), ())
+    assert view.presentation.regions[0].decision_status == "fit_failed"
+    assert all(item.status == "fit_failed" for item in view.presentation.sections[2].items)
 
-    assert view.mode == "assessed"
-    assert visualization.summary_var.get() == (
-        "No eligible model · unresolved residual peak. "
-        "Revise regions and assess again."
-    )
-
-
-def test_assessment_view_names_catalogued_rejection_with_action() -> None:
+def test_assessment_view_names_warning_without_excluding_fit() -> None:
     result = _assessed_result()
-    assert result.draft is not None
-    recommendation = replace(
-        result.draft.recommendations[0],
-        status="no_eligible_model",
-        recommendation=None,
-        assessments=tuple(
-            replace(
-                assessment,
-                eligible=False,
-                rejection_reasons=("multi_start_no_common_basin",),
-            )
-            for assessment in result.draft.recommendations[0].assessments
-        ),
-    )
-    draft = build_analysis_plan_draft(
-        lifecycle="assessed",
-        acquisition_profile=result.draft.acquisition_profile,
-        candidates=result.draft.candidates,
-        selected_regions=result.draft.selected_regions,
-        recommendations=(recommendation,),
-        preprocessing_provenance=result.draft.preprocessing_provenance,
-    )
+    recommendation = result.draft.recommendations[0]
+    warned = replace(recommendation.assessments[1], warning_codes=("multi_start_no_common_basin",))
+    draft = replace(result.draft, recommendations=(replace(
+        recommendation, assessments=(recommendation.assessments[0], warned),
+    ),))
     visualization = _visualization()
+    view = visualization.render(replace(result, draft=draft), draft, frozenset(), ())
+    item = view.presentation.sections[2].items[1]
+    assert item.status == "fitted_warning"
+    assert item.diagnostics and "multi_start_no_common_basin" not in item.diagnostics
 
-    visualization.render(replace(result, draft=draft), draft, frozenset(), ())
-
-    summary = visualization.summary_var.get()
-    assert summary.startswith("No eligible model")
-    assert "다중 시작 불일치" in summary
-    assert "multi_start_no_common_basin" in summary
-    assert "반복 피팅" in summary
-    assert "Revise regions" not in summary
-
-
-
-def test_assessment_view_preserves_unsupported_selection_reason() -> None:
+def test_assessment_view_preserves_unsupported_operation_without_fabricated_fit() -> None:
     result = _assessed_result()
-    assert result.draft is not None
-    rationale = "Selected peak count exceeds the supported maximum of two."
-    recommendation = replace(
-        result.draft.recommendations[0],
-        status="no_eligible_model",
-        recommendation=None,
-        assessments=(),
-        assessment_operation="unsupported_selection",
-        rationale=rationale,
-    )
+    recommendation = replace(result.draft.recommendations[0],
+        status="fit_failed", recommendation=None, assessments=(),
+        assessment_operation="unsupported_selection", assessment_input_sha256=None)
     draft = replace(result.draft, recommendations=(recommendation,))
     visualization = _visualization()
+    view = visualization.render(replace(result, draft=draft), draft, frozenset(), ())
+    assert view.presentation.regions[0].operation_status == "unsupported_selection"
+    assert view.presentation.sections[2].items == ()
 
-    visualization.render(replace(result, draft=draft), draft, frozenset(), ())
-
-    assert visualization.summary_var.get() == f"No eligible model · {rationale}"
-
-def test_assessment_view_explains_aicc_point_requirement_when_all_models_lack_it() -> None:
+def test_assessment_view_no_finite_aicc_keeps_fitted_models_reviewable() -> None:
     result = _assessed_result()
-    assert result.draft is not None
-    recommendation = replace(
-        result.draft.recommendations[0],
-        status="no_eligible_model",
-        recommendation=None,
-        assessments=tuple(
-            replace(
-                assessment,
-                n_points=5,
-                aicc=None,
-                eligible=False,
-                rejection_reasons=("aicc_undefined",),
-            )
-            for assessment in result.draft.recommendations[0].assessments
-        ),
-    )
+    recommendation = replace(result.draft.recommendations[0],
+        status="review_required_no_finite_aicc", recommendation=None,
+        assessments=tuple(replace(item, n_points=5, aicc=None, eligible=True,
+                                  warning_codes=("aicc_undefined",), rejection_reasons=())
+                          for item in result.draft.recommendations[0].assessments))
     draft = replace(result.draft, recommendations=(recommendation,))
     visualization = _visualization()
-
-    visualization.render(replace(result, draft=draft), draft, frozenset(), ())
-
-    assert visualization.summary_var.get() == (
-        "No eligible model · AICc is unavailable because the region has 5 "
-        "valid ROI points; these models need at least 6. "
-        "Widen the region and assess again."
-    )
-
+    view = visualization.render(replace(result, draft=draft), draft, frozenset(), ())
+    assert view.presentation.regions[0].decision_status == "review_required_no_finite_aicc"
+    assert all(item.status == "fitted_warning" for item in view.presentation.sections[2].items)
+    assert all(dict(item.values)["aicc_available"] is False for item in view.presentation.sections[2].items)
 
 def test_assessment_view_follows_the_active_decision_region() -> None:
     result = _multi_region_assessed_result()

@@ -41,28 +41,17 @@ def test_screening_budget_defaults_are_preserved_by_the_browser_surface():
         state.workflow.close()
 
 
-def test_recovery_is_offered_before_widening_on_a_decision_row():
-    """Same-range retry comes first; widening is the later, separate offer."""
-    import inspect
+def test_live_recovery_routes_are_retired():
+    from sers_panel.sections.models import ModelSection
 
-    from sers_panel.sections import models
-
-    # The row wires each button to a confirming handler (2f50a90); the handler
-    # names carry the order, and each handler must still reach its workflow call.
-    source = inspect.getsource(models.ModelSection._decision_row)
-    assert source.index("self._on_refit(") < source.index("self._on_widen(")
-    assert source.index("반복 피팅") < source.index("범위 확장")
-    assert "workflow.refit_region(" in inspect.getsource(models.ModelSection._on_refit)
-    assert "workflow.widen_region(" in inspect.getsource(models.ModelSection._on_widen)
+    assert not hasattr(SessionWorkflow, "refit_region")
+    assert not hasattr(SessionWorkflow, "widen_region")
+    assert not hasattr(ModelSection, "_on_refit")
+    assert not hasattr(ModelSection, "_on_widen")
 
 
 def test_the_refit_audit_is_downloadable_from_the_browser_surface():
-    """The one capability the desktop app lacks must survive the notebook.
-
-    docs/ITERATIVE_FIT_RECOVERY.md records that the desktop app keeps the same
-    audit but has no download for it, so this download is what makes retiring
-    the notebook lossless rather than a quiet capability loss.
-    """
+    """Historical iterative-refit evidence remains downloadable, not runnable."""
     from sers_panel.refit_audit import AUDIT_SCHEMA, build_audit
     from sers_panel.sections.models import ModelSection
     from sers_panel.state import SessionState
@@ -74,6 +63,7 @@ def test_the_refit_audit_is_downloadable_from_the_browser_surface():
         assert section.audit_download.filename == "sers-iterative-refit-audit.json"
         # No retry has happened, so there is nothing to offer yet.
         assert section.audit_download.disabled is True
+        assert section.audit_download.visible is False
         assert build_audit(None) is None
         assert AUDIT_SCHEMA == "sers-iterative-refit-audit/v1"
     finally:
@@ -169,20 +159,31 @@ def test_explicit_cancelled_error_preserves_valid_draft(tmp_path):
     assert "cancelled" in workflow.status.lower()
 
 
-def test_grouped_candidate_choices_keep_provenance_and_reject_ineligible(tmp_path):
+def test_grouped_candidate_choices_keep_provenance_and_reject_unfitted(tmp_path):
     workflow = configured(tmp_path)
     controller = workflow.controller
     controller._discover_candidates = lambda _paths, profile: _candidate_set(profile)
-    controller._assess_regions = lambda _paths, draft: tuple(
-        _recommendation(region.region_id, selected_peak_count=len(region.candidate_ids))
-        for region in draft.selected_regions
-    )
+    def assess(_paths, draft):
+        recommendations = tuple(
+            _recommendation(region.region_id, selected_peak_count=len(region.candidate_ids))
+            for region in draft.selected_regions
+        )
+        return tuple(replace(item, assessments=(
+            *item.assessments[:-1],
+            replace(item.assessments[-1], eligible=False, fit_status="fit_failed", aicc=None),
+        )) for item in recommendations)
+
+    controller._assess_regions = assess
     controller.preview((str(tmp_path),))
     workflow.select_candidates(("candidate-a", "candidate-b"), merge=True)
     assert workflow.draft.selected_regions[0].candidate_ids == ("candidate-a", "candidate-b")
     workflow.assess()
     card, = build_staged_decision_cards(workflow.draft)
-    assert card.eligible_choices == (ModelChoice("pseudo_voigt", 1), ModelChoice("asymmetric_pseudo_voigt", 1))
+    assert card.choices == (
+        ModelChoice("pseudo_voigt", 1), ModelChoice("asymmetric_pseudo_voigt", 1),
+        ModelChoice("pseudo_voigt", 2),
+    )
+    assert card.warning_codes[-1] == ("active_parameter_bound",)
     workflow._state.result = object()
     workflow._state.publication_package = object()
     workflow._state.last_export = tmp_path / "previous-report"
@@ -191,10 +192,12 @@ def test_grouped_candidate_choices_keep_provenance_and_reject_ineligible(tmp_pat
     assert workflow.publication_package is None
     assert workflow.last_export is None
     before = workflow.draft
-    with pytest.raises(ValueError, match="eligible"):
-        workflow.decide(card.region_id, ModelChoice("pseudo_voigt", 2))
+    with pytest.raises(ValueError, match="fitted"):
+        workflow.decide(card.region_id, ModelChoice("asymmetric_pseudo_voigt", 2))
     assert workflow.draft is before
-    workflow.decide(card.region_id, card.eligible_choices[1])
+    workflow.decide(card.region_id, card.choices[-1])
+    assert "fitted models" in workflow.draft.partial_decisions[0].override_reason
+    assert "eligible" not in workflow.draft.partial_decisions[0].override_reason
     assert workflow.draft.partial_decisions[0].origin == "analyst_override"
     workflow.decide(card.region_id, card.recommendation)
     assert workflow.draft.partial_decisions[0].origin == "analyst_accept"
@@ -359,32 +362,69 @@ def test_candidate_window_outside_native_coverage_is_rejected(tmp_path, window):
     assert not workflow.records
 
 
-def test_widen_region_reassesses_expanded_bounds(tmp_path):
-    workflow = configured(tmp_path)
-    controller = workflow.controller
-    controller._discover_candidates = lambda _paths, profile: _candidate_set(profile)
-    controller.preview((str(tmp_path),))
+def test_no_finite_fit_requires_region_reselection_not_recovery(tmp_path):
+    workflow = _selection_workflow(tmp_path)
     workflow.select_candidates(("candidate-b",))
     base = _recommendation("region-1")
-    rejected = replace(base, status="no_eligible_model", recommendation=None,
-                       assessments=tuple(replace(item, eligible=False,
-                                                  rejection_reasons=("fixture_ineligible",))
-                                         for item in base.assessments))
-    controller._assess_regions = lambda _paths, _draft: (rejected,)
+    failed = replace(base, status="fit_failed", recommendation=None,
+                     assessments=tuple(replace(item, eligible=False, fit_status="fit_failed",
+                                               aicc=None) for item in base.assessments))
+    workflow.controller._assess_regions = lambda _paths, _draft: (failed,)
     workflow.assess()
-    before = workflow.draft.selected_regions[0].bounds_cm1
-    assessed_bounds = []
+    card, = build_staged_decision_cards(workflow.draft)
+    assert card.status == "fit_failed"
+    assert card.choices == ()
+    with pytest.raises(ValueError, match="fitted"):
+        workflow.decide(card.region_id, base.recommendation)
+    with pytest.raises(ValueError, match="Remaining regions"):
+        workflow.accept_recommendations()
+    assert workflow.draft.selected_regions[0].candidate_ids == ("candidate-b",)
+    workflow.controller.invalidate_for_source_change((str(tmp_path),))
+    workflow.controller.preview((str(tmp_path),))
+    workflow.select_candidates(("candidate-a",))
+    assert workflow.draft.lifecycle == "regions_selected"
+    assert workflow.draft.recommendations == ()
 
-    def reassess(_paths, draft):
-        assessed_bounds.append(draft.selected_regions[0].bounds_cm1)
-        return (base,)
 
-    controller._assess_regions = reassess
-    workflow.widen_region("region-1")
-    assert len(assessed_bounds) == 1
-    assert assessed_bounds[0][0] < before[0] and assessed_bounds[0][1] > before[1]
+def test_bulk_accept_fills_remaining_and_preserves_explicit_override(tmp_path):
+    workflow = _selection_workflow(tmp_path, narrow=True)
+    workflow.select_candidates(("candidate-a", "candidate-c"))
+    workflow.controller._assess_regions = lambda _paths, draft: tuple(
+        _recommendation(region.region_id) for region in draft.selected_regions
+    )
+    workflow.assess()
+    first, second = build_staged_decision_cards(workflow.draft)
+    workflow.decide(first.region_id, first.choices[-1])
+    explicit = workflow.draft.partial_decisions[0]
+    assert explicit.choice != first.recommendation
+    assert workflow.draft.lifecycle == "awaiting_decisions"
+    workflow.accept_recommendations()
+    assert workflow.draft.partial_decisions[0] is explicit
+    assert workflow.draft.partial_decisions[1].region_id == second.region_id
+    assert workflow.draft.partial_decisions[1].choice == second.recommendation
     assert workflow.draft.lifecycle == "assessed"
-    assert workflow.draft.recommendations[0].status == "recommended"
+    complete = workflow.draft
+    revision = workflow.revision
+    workflow.accept_recommendations()
+    assert workflow.draft is complete
+    assert workflow.revision == revision
+
+
+def test_no_finite_aicc_still_allows_manual_fitted_decision(tmp_path):
+    workflow = _selection_workflow(tmp_path)
+    workflow.select_candidates(("candidate-b",))
+    base = _recommendation("region-1")
+    review = replace(base, status="review_required_no_finite_aicc", recommendation=None,
+                     assessments=tuple(replace(item, aicc=None, warning_codes=("aicc_undefined",))
+                                       for item in base.assessments))
+    workflow.controller._assess_regions = lambda _paths, _draft: (review,)
+    workflow.assess()
+    card, = build_staged_decision_cards(workflow.draft)
+    assert card.status == "review_required_no_finite_aicc"
+    assert card.recommendation is None
+    assert card.choices == tuple(item.choice for item in review.assessments)
+    workflow.decide(card.region_id, card.choices[-1])
+    assert workflow.draft.partial_decisions[0].choice == card.choices[-1]
 
 
 def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp_path):
@@ -407,8 +447,8 @@ def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp
     workflow.select_candidates((candidate.candidate_id,))
     workflow.assess()
     card, = build_staged_decision_cards(workflow.draft)
-    assert card.eligible_choices, workflow.draft.recommendations
-    selected_choice = card.recommendation or card.eligible_choices[0]
+    assert card.choices, workflow.draft.recommendations
+    selected_choice = card.recommendation or card.choices[0]
     workflow.decide(card.region_id, selected_choice)
     result = workflow.run_final()
     assert result.plan is not None and result.draft is None
@@ -423,7 +463,7 @@ def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp
     with pytest.raises(FileExistsError, match="already exists"):
         workflow.export_result(str(output.parent))
     assert sha256(output.read_bytes()).hexdigest() == report_hash
-    alternative = next(choice for choice in card.eligible_choices if choice != selected_choice)
+    alternative = next(choice for choice in card.choices if choice != selected_choice)
     workflow.decide(card.region_id, alternative)
     assert workflow.result is None
     assert workflow.last_export is None

@@ -10,18 +10,17 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 from scipy.special import gammaincc
 
+import sers_core.config as plan_config
 from sers_core.config import (
     analysis_plan_content_sha256,
     build_analysis_plan_draft,
     built_in_acquisition_profile,
     candidate_region_bounds,
-    can_widen_no_eligible_region,
     replace_migration_baseline,
     resolve_analysis_plan,
     validate_acquisition_profile,
     validate_analysis_plan_draft,
     validate_resolved_analysis_plan,
-    widen_no_eligible_region,
 )
 from sers_core.scenarios import analysis_plan_from_dict, analysis_plan_to_dict
 from sers_core.types import (
@@ -187,8 +186,9 @@ def assessments(*, eligible_choice: ModelChoice | None = None) -> tuple[ModelAss
             aicc=22.0 + index,
             bic=24.0 + index,
             covariance_condition=10.0,
-            eligible=choice == eligible_choice,
-            rejection_reasons=() if choice == eligible_choice else ("not_selected_fixture",),
+            eligible=True,
+            rejection_reasons=(),
+            warning_codes=() if choice == eligible_choice else ("below_minimum_prominence",),
             residuals=(),
             fit_status="fit_success",
         )
@@ -198,11 +198,18 @@ def assessments(*, eligible_choice: ModelChoice | None = None) -> tuple[ModelAss
 
 def recommendation(region_id: str, *, status: str = "recommended", choice: ModelChoice | None = None) -> ComponentRecommendation:
     selected = choice or ModelChoice("pseudo_voigt", 1)
+    assessed = assessments(eligible_choice=selected)
+    if status == "fit_failed":
+        assessed = tuple(replace(item, eligible=False, fit_status="fit_failed", aicc=None) for item in assessed)
+    elif status == "review_required_no_finite_aicc":
+        assessed = tuple(replace(item, aicc=None) for item in assessed)
+    else:
+        assessed = tuple(replace(item, aicc=22.0 if item.choice == selected else 24.0) for item in assessed)
     return ComponentRecommendation(
         region_id=region_id,
         status=status,
-        recommendation=selected if status != "no_eligible_model" else None,
-        assessments=assessments(eligible_choice=selected if status != "no_eligible_model" else None),
+        recommendation=selected if status == "recommended" else None,
+        assessments=assessed,
         rationale="Fixture objective evidence.",
         assessment_input_sha256="a" * 64,
     )
@@ -241,44 +248,96 @@ def draft(
     )
 
 
-def test_widening_no_eligible_region_resets_stale_assessment_and_partial_decisions() -> None:
+def test_bulk_accept_preserves_explicit_override_and_accepts_remaining_region() -> None:
+    profile_value = profile()
+    regions = (region(0), region(1))
+    options = (
+        ModelChoice("pseudo_voigt", 1),
+        ModelChoice("asymmetric_pseudo_voigt", 1),
+    )
+    def v2_recommendation(region_id: str) -> ComponentRecommendation:
+        return ComponentRecommendation(
+            region_id, "recommended", options[0],
+            tuple(replace(item, eligible=True, rejection_reasons=(),
+                          warning_codes=("below_minimum_prominence",))
+                  for item in assessments()),
+            "Minimum finite AICc", assessment_input_sha256="a" * 64,
+        )
+
+    recommendations = tuple(v2_recommendation(item.region_id) for item in regions)
+    explicit = FinalRegionDecision(
+        regions[0].region_id, options[1], "analyst_override",
+        "Analyst chose the other fitted model", "first-analyst", None,
+    )
+    current = draft(
+        "awaiting_decisions", profile_value=profile_value,
+        candidates=candidate_set(profile_value, ("candidate-a", "candidate-b")),
+        selected_regions=regions, recommendations=recommendations,
+        partial_decisions=(explicit,),
+    )
+    from sers_core.config import accept_recommended_decisions, can_accept_recommended_decisions
+
+    assert can_accept_recommended_decisions(current)
+    accepted = accept_recommended_decisions(current, decided_by="second-analyst")
+    assert accepted.partial_decisions[0] == explicit
+    assert accepted.partial_decisions[1].choice == options[0]
+    assert accepted.partial_decisions[1].decided_by == "second-analyst"
+    assert accepted.partial_decisions[1].override_reason.startswith("auto-v2;")
+    assert accept_recommended_decisions(accepted, decided_by="third-analyst") == accepted
+    assert analysis_plan_from_dict(analysis_plan_to_dict(accepted)) == accepted
+
+
+def test_bulk_accept_refuses_stale_assessment_and_missing_recommendation() -> None:
+    profile_value = profile()
+    selected = region()
+    current = draft(
+        "assessed", profile_value=profile_value,
+        candidates=candidate_set(profile_value), selected_regions=(selected,),
+        recommendations=(recommendation(selected.region_id),),
+    )
+    from sers_core.config import accept_recommended_decisions, can_accept_recommended_decisions
+
+    stale = replace(current, content_sha256="0" * 64)
+    assert not can_accept_recommended_decisions(stale)
+    with pytest.raises(ValueError, match="content_sha256"):
+        accept_recommended_decisions(stale, decided_by="analyst")
+    unavailable = replace(
+        current.recommendations[0], status="review_required_no_finite_aicc", recommendation=None,
+        assessments=tuple(replace(item, aicc=None) for item in current.recommendations[0].assessments),
+    )
+    without_winner = draft(
+        "assessed", profile_value=profile_value,
+        candidates=current.candidates, selected_regions=(selected,),
+        recommendations=(unavailable,),
+    )
+    assert not can_accept_recommended_decisions(without_winner)
+    with pytest.raises(ValueError, match="recommendation"):
+        accept_recommended_decisions(without_winner, decided_by="analyst")
+
+
+def test_fit_failure_requires_region_reselection_without_mutating_other_decisions() -> None:
     profile_value = profile()
     candidates = candidate_set(profile_value, ("candidate-a", "candidate-b"))
-    first_region = region(0)
-    second_region = region(1)
-    first_recommendation = recommendation(
-        first_region.region_id,
-        status="no_eligible_model",
-    )
-    second_recommendation = recommendation(second_region.region_id)
-    assert second_recommendation.recommendation is not None
+    first_region, second_region = region(0), region(1)
+    prior = decision(second_region.region_id)
     current = draft(
-        "awaiting_decisions",
-        profile_value=profile_value,
-        candidates=candidates,
+        "awaiting_decisions", profile_value=profile_value, candidates=candidates,
         selected_regions=(first_region, second_region),
-        recommendations=(first_recommendation, second_recommendation),
-        partial_decisions=(
-            decision(
-                second_region.region_id,
-                second_recommendation.recommendation,
-            ),
-        ),
+        recommendations=(recommendation(first_region.region_id, status="fit_failed"),
+                         recommendation(second_region.region_id)),
+        partial_decisions=(prior,),
     )
-
-    assert can_widen_no_eligible_region(current, first_region.region_id)
-
-    widened = widen_no_eligible_region(current, first_region.region_id)
-
-    assert widened.lifecycle == "regions_selected"
-    assert widened.selected_regions[0].bounds_cm1 == (2210.0, 2230.0)
-    assert widened.selected_regions[0].candidate_ids == first_region.candidate_ids
-    assert widened.selected_regions[1] == second_region
-    assert widened.candidates == current.candidates
-    assert widened.suggested_regions == current.suggested_regions
-    assert widened.preprocessing_provenance == current.preprocessing_provenance
-    assert widened.recommendations == ()
-    assert widened.partial_decisions == ()
+    assert all(
+        not hasattr(plan_config, name)
+        for name in (
+            "can_widen_no_eligible_region",
+            "widen_no_eligible_region",
+            "_widened_no_eligible_region_bounds",
+        )
+    )
+    assert current.selected_regions == (first_region, second_region)
+    assert current.partial_decisions == (prior,)
+    assert current.content_sha256 == analysis_plan_content_sha256(current)
 
 
 @pytest.mark.parametrize(
@@ -289,7 +348,7 @@ def test_widening_no_eligible_region_resets_stale_assessment_and_partial_decisio
         (0, (2200.0, 2280.0)),
     ),
 )
-def test_widening_no_eligible_region_requires_room_on_both_sides(
+def test_failed_region_has_no_widening_api_regardless_of_bounds(
     region_index: int,
     bounds_cm1: tuple[float, float],
 ) -> None:
@@ -307,14 +366,21 @@ def test_widening_no_eligible_region_requires_room_on_both_sides(
         recommendations=(
             recommendation(
                 edge_region.region_id,
-                status="no_eligible_model",
+                status="fit_failed",
             ),
         ),
     )
 
-    assert not can_widen_no_eligible_region(current, edge_region.region_id)
-    with pytest.raises(ValueError, match="cannot be widened on both sides"):
-        widen_no_eligible_region(current, edge_region.region_id)
+    assert current.recommendations[0].status == "fit_failed"
+    assert current.selected_regions == (edge_region,)
+    assert not any(
+        hasattr(plan_config, name)
+        for name in (
+            "can_widen_no_eligible_region",
+            "widen_no_eligible_region",
+            "_widened_no_eligible_region_bounds",
+        )
+    )
 
 
 def test_canonical_json_recursively_freezes_and_hashes_deterministically() -> None:
@@ -680,7 +746,7 @@ def test_eligible_low_chi_square_p_value_validates_and_round_trips() -> None:
     selected_region = region()
     original = recommendation(
         selected_region.region_id,
-        status="ambiguous",
+        status="recommended",
     )
     low_p_assessment = replace(
         original.assessments[0],
@@ -726,7 +792,7 @@ def test_awaiting_decisions_allows_zero_decisions_and_rebuilds_exact_hash() -> N
         profile_value=value,
         candidates=candidate_set(value, ("candidate-a",)),
         selected_regions=(region(),),
-        recommendations=(recommendation("region-1", status="ambiguous"),),
+        recommendations=(recommendation("region-1", status="review_required_no_finite_aicc"),),
         partial_decisions=(),
     )
 
@@ -796,7 +862,7 @@ def test_draft_rejects_duplicate_ids_dangling_references_and_ineligible_partial_
             selected_regions=(replace(region(), candidate_ids=("missing",)),),
         )
 
-    with pytest.raises(ValueError, match="eligible"):
+    with pytest.raises(ValueError, match="fitted"):
         draft(
             "awaiting_decisions",
             profile_value=value,
@@ -836,7 +902,7 @@ def test_promotion_requires_one_eligible_final_choice_per_region_and_canonical_h
 
     with pytest.raises(ValueError, match="final decision"):
         resolve_analysis_plan(accepted)
-    with pytest.raises(ValueError, match="eligible"):
+    with pytest.raises(ValueError, match="fitted"):
         draft(
             "assessed",
             profile_value=value,
@@ -847,56 +913,34 @@ def test_promotion_requires_one_eligible_final_choice_per_region_and_canonical_h
         )
 
 
-def test_promotion_rejects_no_eligible_choices_and_requires_reason_for_ambiguous_choices() -> None:
+def test_promotion_rejects_failed_models_and_requires_reason_for_fitted_override() -> None:
     value = profile()
     candidates = candidate_set(value)
     selected = (region(),)
-    no_eligible = recommendation("region-1", status="no_eligible_model")
+    failed = recommendation("region-1", status="fit_failed")
     for final_decision in (
         decision("region-1"),
-        replace(
-            decision(
-                "region-1",
-                reason="Reviewed every hard-gate failure.",
-            ),
-            origin="analyst_override",
-        ),
+        replace(decision("region-1", reason="Reviewed fitting failure."), origin="analyst_override"),
     ):
-        with pytest.raises(ValueError, match="globally eligible"):
+        with pytest.raises(ValueError, match="fitted"):
             draft(
-                "assessed",
-                profile_value=value,
-                candidates=candidates,
-                selected_regions=selected,
-                recommendations=(no_eligible,),
+                "assessed", profile_value=value, candidates=candidates,
+                selected_regions=selected, recommendations=(failed,),
                 partial_decisions=(final_decision,),
             )
 
-    ambiguous = recommendation("region-1", status="ambiguous")
+    fitted = recommendation("region-1", status="review_required_no_finite_aicc")
     with pytest.raises(ValueError, match="overrides require a reason"):
         draft(
-            "assessed",
-            profile_value=value,
-            candidates=candidates,
-            selected_regions=selected,
-            recommendations=(ambiguous,),
+            "assessed", profile_value=value, candidates=candidates,
+            selected_regions=selected, recommendations=(fitted,),
             partial_decisions=(decision("region-1"),),
         )
-    assert isinstance(
-        resolve_analysis_plan(
-            draft(
-                "assessed",
-                profile_value=value,
-                candidates=candidates,
-                selected_regions=selected,
-                recommendations=(ambiguous,),
-                partial_decisions=(
-                    decision("region-1", reason="Reviewed residual evidence."),
-                ),
-            )
-        ),
-        ResolvedAnalysisPlan,
-    )
+    chosen = replace(decision("region-1", reason="Reviewed finite solution."), origin="analyst_override")
+    assert resolve_analysis_plan(draft(
+        "assessed", profile_value=value, candidates=candidates,
+        selected_regions=selected, recommendations=(fitted,), partial_decisions=(chosen,),
+    )).final_decisions == (chosen,)
 
 
 def test_hash_tampering_fails_before_a_plan_can_be_used() -> None:

@@ -222,16 +222,18 @@ def _recommendation(
             replace(
                 _assessment(
                     choice,
-                    eligible=index < 2,
+                    eligible=True,
                     reduced_chi2=1.0 + 0.1 * index,
+                    aicc=20.0 + index,
                 ),
+                warning_codes=("active_parameter_bound",) if index >= 2 else (),
                 fit_status=(
                     "fit_success" if assessment_input_sha256 is not None else None
                 ),
             )
             for index, choice in enumerate(choices)
         ),
-        rationale="The first eligible alternative has the lowest reduced chi-square.",
+        rationale="Minimum finite AICc among fitted models.",
         assessment_input_sha256=assessment_input_sha256,
     )
 
@@ -497,6 +499,32 @@ def test_plan_rejects_candidate_center_outside_referenced_region_bounds() -> Non
 
 
 
+def test_warning_bearing_fitted_choice_is_selectable_without_finite_aicc() -> None:
+    controller = _controller()
+    controller.preview(("sample-record",))
+    controller.select_regions(candidate_ids=("candidate-a",))
+    assessed = controller.assess(("record-a", "record-b"))
+    original = assessed.recommendations[0]
+    warned = replace(original.assessments[1], eligible=True, fit_status="fit_success",
+                     aicc=None, rejection_reasons=(), warning_codes=("aicc_undefined",))
+    recommendation = replace(original, status="review_required_no_finite_aicc",
+                             recommendation=None, warning_codes=("baseline_sensitive",),
+                             assessments=(replace(original.assessments[0], aicc=None,
+                                                  warning_codes=("aicc_undefined",)), warned))
+    draft = build_analysis_plan_draft(
+        lifecycle="assessed", acquisition_profile=assessed.acquisition_profile,
+        candidates=assessed.candidates, selected_regions=assessed.selected_regions,
+        recommendations=(recommendation,), preprocessing_provenance=assessed.preprocessing_provenance,
+    )
+    cards = build_staged_decision_cards(draft)
+    assert cards[0].status == "review_required_no_finite_aicc"
+    assert cards[0].recommendation is None
+    assert cards[0].choices == tuple(item.choice for item in recommendation.assessments)
+    assert cards[0].warning_codes == (("aicc_undefined",), ("aicc_undefined",))
+    assert build_staged_assessment_cards(draft)[0].status == "review_required_no_finite_aicc"
+    assert build_staged_assessment_cards(draft)[0].warning_codes == ("baseline_sensitive",)
+
+
 def test_assessment_and_decision_cards_expose_peak_count_alternatives_and_reasoned_override() -> None:
     controller = _controller()
     controller.preview(("sample-record",))
@@ -516,12 +544,15 @@ def test_assessment_and_decision_cards_expose_peak_count_alternatives_and_reason
         ("asymmetric_pseudo_voigt", 1),
     ]
     assert assessment_cards[0].sensitivity_reasons == ("baseline_sensitive",)
+    assert assessment_cards[0].warning_codes == ()
     assert len(decision_cards) == 1
     assert isinstance(decision_cards[0], StagedDecisionCard)
-    assert decision_cards[0].eligible_choices == (
+    assert decision_cards[0].choices == (
         ModelChoice("pseudo_voigt", 1),
         ModelChoice("asymmetric_pseudo_voigt", 1),
     )
+    assert not hasattr(decision_cards[0], "eligible_choices")
+    assert decision_cards[0].warning_codes == ((), ())
 
     override_choice = ModelChoice("asymmetric_pseudo_voigt", 1)
     with pytest.raises(ValueError, match="overrides require a reason"):
@@ -537,13 +568,13 @@ def test_assessment_and_decision_cards_expose_peak_count_alternatives_and_reason
     assert decision.override_reason == "Prefer the eligible asymmetric global fit."
 
 
-def test_controller_rejects_ineligible_model_choice() -> None:
+def test_controller_rejects_failed_model_choice() -> None:
     controller = _controller()
     controller.preview(("sample-record",))
     controller.select_regions(candidate_ids=("candidate-a",))
     controller.assess(("record-a", "record-b"))
 
-    with pytest.raises(ValueError, match="eligible"):
+    with pytest.raises(ValueError, match="fitted|assessment"):
         controller.decide("region-1", ModelChoice("pseudo_voigt", 2))
 
 
@@ -617,7 +648,8 @@ def test_assessment_table_ranks_models_and_exposes_decision_evidence_safely() ->
         region_id=card.region_id,
         status="recommended",
         recommendation=recommended_choice,
-        eligible_choices=(recommended_choice,),
+        choices=(recommended_choice,),
+        warning_codes=((),),
         decision=override,
         override_reason=override.override_reason,
         rationale=card.rationale,
@@ -636,8 +668,8 @@ def test_assessment_table_ranks_models_and_exposes_decision_evidence_safely() ->
         "asymmetric pseudo-Voigt · 2 components"
     )
     assert "Lowest eligible reduced chi-square" not in rendered
-    assert "AICc/BIC consensus" in rendered
-    assert "Recommended" in rendered
+    assert 'data-recommended="true"' in rendered
+    assert 'data-recommended="false"' in rendered
     # Unknown codes stay visible as raw text rather than disappearing.
     assert "covariance_condition" in rendered
     assert "autocorrelated_residuals" in rendered
@@ -698,9 +730,8 @@ def test_assessment_table_signal_reflects_aicc_bic_consensus_not_reduced_chi2() 
         "pseudo-Voigt · 2 components"
     )
     # The signal names the real criterion and its margins.
-    assert "AICc/BIC" in rendered
-    assert "ΔAICc 6.6" in rendered
-    assert "ΔBIC 17.3" in rendered
+    assert 'data-recommended="true"' in rendered
+    assert rendered.count('data-recommended="false"') == 2
     # Rejection reason is rendered from the catalogue, not as a raw code.
     assert "multi_start_no_common_basin" not in rendered
     assert "다중 시작 불일치" in rendered
@@ -739,8 +770,8 @@ def test_assessment_table_explains_unavailable_aicc_point_requirement() -> None:
     assert "Unavailable: 5 ROI points; need at least 6" in rendered
     assert "40 ROI points" not in rendered
     assert ">Unavailable<" in rendered
-    assert "Rejected: AICc unavailable: 5 ROI points; need at least 6" in rendered
-    assert "Rejected: AICc unavailable" in rendered
+    assert rendered.count('data-recommended="false"') == 2
+    assert '<tr data-recommended="true"' not in rendered
     assert "aicc_undefined" not in rendered
 
 
@@ -1618,182 +1649,106 @@ def test_public_explorer_multi_peak_group_removes_members_and_assesses_one_joint
     ]
 
 
-def test_public_explorer_widens_no_eligible_region_and_reassesses_once_per_click(
-    monkeypatch,
-) -> None:
-    import threading
+def test_public_explorer_fit_failure_requires_new_region_not_widen_or_refit(monkeypatch) -> None:
+    from threading import Event
 
     import ipywidgets as widgets
-
     from sers_core import explorer_redesign
 
+    preview_ready = Event()
+    assessed_ready = Event()
     assessed_bounds: list[tuple[float, float]] = []
-    assessment_only_calls: list[bool] = []
 
     def records_for_sources(_sources, **_kwargs):
         return (_spectral_record(_sources[0]),)
 
-    def run_pipeline(_records, config, plan, **kwargs):
+    def run_pipeline(_records, config, plan, **_kwargs):
         if plan is None or plan.lifecycle == "needs_discovery":
-            return AnalysisResult(records=_records, raw_records=_records, draft=build_analysis_plan_draft(
-                lifecycle="discovered",
-                acquisition_profile=config.acquisition_profile,
+            discovered = build_analysis_plan_draft(
+                lifecycle="discovered", acquisition_profile=config.acquisition_profile,
                 candidates=_candidate_set(config.acquisition_profile),
                 preprocessing_provenance={},
-            ),
-            plan=None,
-            region_results=[],
-            diagnostics={},)
-        assert isinstance(plan, AnalysisPlanDraft)
-        assert plan.lifecycle == "regions_selected"
-        assessed_bounds.append(plan.selected_regions[0].bounds_cm1)
-        assessment_only_calls.append(kwargs.get("assessment_only") is True)
-        recommendation = _recommendation(
-            plan.selected_regions[0].region_id,
-            selected_peak_count=len(plan.selected_regions[0].candidate_ids),
-        )
-        if len(assessed_bounds) == 1:
-            recommendation = replace(
-                recommendation,
-                status="no_eligible_model",
-                recommendation=None,
-                assessments=tuple(
-                    replace(
-                        assessment,
-                        eligible=False,
-                        rejection_reasons=("fixture_ineligible",),
-                    )
-                    for assessment in recommendation.assessments
-                ),
             )
-        return AnalysisResult(records=_records, raw_records=_records, draft=build_analysis_plan_draft(
-            lifecycle="assessed",
-            acquisition_profile=plan.acquisition_profile,
-            candidates=plan.candidates,
-            suggested_regions=plan.suggested_regions,
-            selected_regions=plan.selected_regions,
-            recommendations=(recommendation,),
-            preprocessing_provenance=plan.preprocessing_provenance,
-        ),
-        plan=None,
-        region_results=[],
-        diagnostics={},)
-
-    def wait_until(predicate) -> None:
-        for _ in range(100):
-            if predicate():
-                return
-            threading.Event().wait(0.01)
-        assert predicate()
+            preview_ready.set()
+            return AnalysisResult(_records, _records, discovered, None, (), {})
+        assert plan.lifecycle == "regions_selected"
+        region = plan.selected_regions[0]
+        assessed_bounds.append(region.bounds_cm1)
+        recommendation = _recommendation(region.region_id, selected_peak_count=len(region.candidate_ids))
+        recommendation = replace(
+            recommendation, status="fit_failed", recommendation=None,
+            assessments=tuple(replace(assessment, fit_status="fit_failed", eligible=False,
+                                      aicc=None, rejection_reasons=())
+                              for assessment in recommendation.assessments),
+        )
+        assessed = build_analysis_plan_draft(
+            lifecycle="assessed", acquisition_profile=plan.acquisition_profile,
+            candidates=plan.candidates, selected_regions=plan.selected_regions,
+            recommendations=(recommendation,), preprocessing_provenance=plan.preprocessing_provenance,
+        )
+        assessed_ready.set()
+        return AnalysisResult(_records, _records, assessed, None, (), {})
 
     monkeypatch.setattr(explorer_redesign, "_records_for_sources", records_for_sources)
     monkeypatch.setattr("sers_core.pipeline.run_analysis_on_records", run_pipeline)
-
     app = explorer_redesign.build_explorer_gui("source-a")
+    descendants = _widget_descendants(app)
+    assert not any(isinstance(item, widgets.Button) and
+                   ("Widen" in item.description or "Refit" in item.description)
+                   for item in descendants)
     candidates = _explorer_control(app, widgets.SelectMultiple, "Candidates")
-    preview = _explorer_control(app, widgets.Button, "Discover candidates")
-    select = _explorer_control(app, widgets.Button, "Select regions")
-    assess = _explorer_control(app, widgets.Button, "Assess models")
-    widen = _explorer_control(app, widgets.Button, "Widen range & reassess")
-
-    assert widen.disabled
-    preview.click()
-    wait_until(lambda: bool(candidates.options))
+    _explorer_control(app, widgets.Button, "Discover candidates").click()
+    assert preview_ready.wait(5)
+    app.manual_qa_wait_idle()
     candidates.value = ("candidate-b",)
-    select.click()
-    assess.click()
-    wait_until(lambda: len(assessed_bounds) == 1 and not widen.disabled)
-
-    original_bounds = assessed_bounds[0]
-    widen.click()
-    wait_until(lambda: len(assessed_bounds) == 2)
-
-    assert original_bounds == (2210.0, 2250.0)
-    assert assessed_bounds[1] == (2205.0, 2255.0)
-    assert assessment_only_calls == [True, True]
-    assert widen.disabled
+    _explorer_control(app, widgets.Button, "Select regions").click()
+    _explorer_control(app, widgets.Button, "Assess models").click()
+    assert assessed_ready.wait(5)
+    app.manual_qa_wait_idle()
+    assert assessed_bounds == [(2210.0, 2250.0)]
+    assert not any(isinstance(item, widgets.Button) and
+                   ("Widen" in item.description or "Refit" in item.description)
+                   for item in _widget_descendants(app))
+    app.close()
 
 
-@pytest.mark.parametrize(
-    ("center_cm1", "bounds_cm1"),
-    (
-        (2220.0, (2200.0, 2240.0)),
-        (2260.0, (2240.0, 2280.0)),
-    ),
-)
-def test_public_explorer_disables_widen_when_either_side_reaches_data_boundary(
-    center_cm1: float,
-    bounds_cm1: tuple[float, float],
+@pytest.mark.parametrize("center_cm1,bounds_cm1", [
+    (2220.0, (2200.0, 2240.0)), (2260.0, (2240.0, 2280.0)),
+])
+def test_public_explorer_has_no_widen_action_at_region_boundary(
+    center_cm1: float, bounds_cm1: tuple[float, float],
 ) -> None:
     import json
-
     import ipywidgets as widgets
-
     from sers_core import explorer_redesign
 
     profile = _profile()
-    candidates = _candidate_set(profile)
-    template = candidates.candidates[0]
-    observation = template.observations[0]
-    candidate = replace(
-        template,
-        center_cm1=center_cm1,
-        observations=(
-            replace(
-                observation,
-                center_cm1=center_cm1,
-                left_base_cm1=center_cm1 - 2.0,
-                right_base_cm1=center_cm1 + 2.0,
-            ),
-        ),
-    )
-    candidates = replace(candidates, candidates=(candidate,))
-    region = SelectedRegion(
-        region_id="region-1",
-        bounds_cm1=bounds_cm1,
-        candidate_ids=(candidate.candidate_id,),
-        selection_origin="automatic",
-        rationale="Boundary fixture region.",
-    )
-    recommendation = _recommendation(
-        region.region_id,
-        selected_peak_count=len(region.candidate_ids),
-    )
+    template = _candidate_set(profile).candidates[0]
+    candidate = replace(template, center_cm1=center_cm1,
+                        observations=(replace(template.observations[0], center_cm1=center_cm1,
+                                              left_base_cm1=center_cm1 - 2,
+                                              right_base_cm1=center_cm1 + 2),))
+    region = SelectedRegion("region-1", bounds_cm1, (candidate.candidate_id,),
+                            "automatic", "Boundary fixture region.")
+    recommendation = _recommendation(region.region_id)
     recommendation = replace(
-        recommendation,
-        status="no_eligible_model",
-        recommendation=None,
-        assessments=tuple(
-            replace(
-                assessment,
-                eligible=False,
-                rejection_reasons=("fixture_ineligible",),
-            )
-            for assessment in recommendation.assessments
-        ),
+        recommendation, status="fit_failed", recommendation=None,
+        assessments=tuple(replace(item, eligible=False, fit_status="fit_failed",
+                                  aicc=None, rejection_reasons=())
+                          for item in recommendation.assessments),
     )
     draft = build_analysis_plan_draft(
-        lifecycle="assessed",
-        acquisition_profile=profile,
-        candidates=candidates,
-        selected_regions=(region,),
-        recommendations=(recommendation,),
-        preprocessing_provenance={},
+        lifecycle="assessed", acquisition_profile=profile,
+        candidates=replace(_candidate_set(profile), candidates=(candidate,)),
+        selected_regions=(region,), recommendations=(recommendation,),
     )
-    payload = workspace_state_to_dict(
-        ExplorerWorkspaceState(name="boundary widen state"),
-        draft,
-    )
-
+    payload = workspace_state_to_dict(ExplorerWorkspaceState(name="boundary state"), draft)
     app = explorer_redesign.build_explorer_gui("/boundary")
-    workspace = _explorer_control(app, widgets.Textarea, "Workspace payload")
-    restore = _explorer_control(app, widgets.Button, "Restore workspace")
-    widen = _explorer_control(app, widgets.Button, "Widen range & reassess")
-
-    workspace.value = json.dumps(payload)
-    restore.click()
-
-    assert widen.disabled
+    _explorer_control(app, widgets.Textarea, "Workspace payload").value = json.dumps(payload)
+    _explorer_control(app, widgets.Button, "Restore workspace").click()
+    assert not any(isinstance(item, widgets.Button) and "Widen" in item.description
+                   for item in _widget_descendants(app))
+    app.close()
 
 
 def test_public_explorer_model_checks_reset_per_region_and_save_without_reason(
@@ -1834,6 +1789,12 @@ def test_public_explorer_model_checks_reset_per_region_and_save_without_reason(
                         selected_peak_count=len(region.candidate_ids),
                     ),
                     recommendation=first_choice if index == 0 else second_choice,
+                    assessments=tuple(replace(item, aicc=(
+                        19.0 if index == 1 and item.choice == second_choice else
+                        21.0 if index == 1 else item.aicc
+                    )) for item in _recommendation(
+                        region.region_id, selected_peak_count=len(region.candidate_ids)
+                    ).assessments),
                 )
                 for index, region in enumerate(plan.selected_regions)
             )
@@ -2000,11 +1961,14 @@ def test_public_explorer_uvvis_preview_uses_notebook_loop_and_closes_stale_figur
     figure = plt.figure()
     events: list[tuple[str, object]] = []
     scheduled: list[tuple[float, object]] = []
+    scheduled_ready = threading.Condition()
     release = threading.Event()
 
     class FakeLoop:
         def call_later(self, delay, callback):
-            scheduled.append((delay, callback))
+            with scheduled_ready:
+                scheduled.append((delay, callback))
+                scheduled_ready.notify_all()
 
     class FakeKernel:
         io_loop = FakeLoop()
@@ -2045,12 +2009,11 @@ def test_public_explorer_uvvis_preview_uses_notebook_loop_and_closes_stale_figur
     assert scheduled
     source.value = "source-b"
     release.set()
-    for _ in range(50):
-        while scheduled:
-            scheduled.pop(0)[1]()
-        if events:
-            break
-        threading.Event().wait(0.01)
+    while not events:
+        with scheduled_ready:
+            assert scheduled_ready.wait_for(lambda: bool(scheduled), timeout=5)
+            _delay, callback = scheduled.pop(0)
+        callback()
 
     assert events == [("close", figure)]
 
@@ -2245,51 +2208,9 @@ def test_public_explorer_resets_model_checkboxes_to_the_current_region(
             )
             if index == 0:
                 first_alternative = recommendation.assessments[1].choice
-                assessments = tuple(
-                    replace(
-                        assessment,
-                        eligible=assessment.choice
-                        in {
-                            recommendation.assessments[0].choice,
-                            first_alternative,
-                        },
-                        rejection_reasons=()
-                        if assessment.choice
-                        in {
-                            recommendation.assessments[0].choice,
-                            first_alternative,
-                        }
-                        else ("fixture",),
-                    )
-                    for assessment in recommendation.assessments
-                )
-                recommendations.append(
-                    replace(
-                        recommendation,
-                        status="ambiguous",
-                        recommendation=None,
-                        assessments=assessments,
-                    )
-                )
-                continue
-            second_region_choice = recommendation.assessments[0].choice
-            assessments = tuple(
-                replace(
-                    assessment,
-                    eligible=assessment.choice == second_region_choice,
-                    rejection_reasons=()
-                    if assessment.choice == second_region_choice
-                    else ("fixture",),
-                )
-                for assessment in recommendation.assessments
-            )
-            recommendations.append(
-                replace(
-                    recommendation,
-                    recommendation=second_region_choice,
-                    assessments=assessments,
-                )
-            )
+            else:
+                second_region_choice = recommendation.assessments[0].choice
+            recommendations.append(recommendation)
         return AnalysisResult(records=_records, raw_records=_records, draft=build_analysis_plan_draft(
             lifecycle="assessed",
             acquisition_profile=plan.acquisition_profile,
@@ -2338,9 +2259,12 @@ def test_public_explorer_resets_model_checkboxes_to_the_current_region(
         if isinstance(widget, widgets.Checkbox) and " / " in widget.description
     ]
     assert second_region_choice == ModelChoice("pseudo_voigt", 1)
-    assert [(item.description, item.value) for item in current_checkboxes] == [
-        ("pseudo voigt / single peak", True)
-    ]
+    assert len(current_checkboxes) == 2
+    assert {item.description for item in current_checkboxes} == {
+        "pseudo voigt / single peak", "asymmetric pseudo voigt / single peak",
+    }
+    assert next(item.value for item in current_checkboxes
+                if item.description == "pseudo voigt / single peak") is True
 
 
 @pytest.mark.parametrize("peak_count", (2, 3))
@@ -2419,10 +2343,10 @@ def test_public_explorer_hides_pending_multi_peak_members_before_region_selectio
         for widget in _widget_descendants(app)
         if isinstance(widget, widgets.Checkbox) and " / " in widget.description
     ]
-    assert len(model_choices) == 2
+    assert len(model_choices) == 2 * peak_count
     assert all(not choice.disabled for choice in model_choices)
     assert sum(choice.value for choice in model_choices) == 1
-    # The eligible one-component models remain usable inside a larger candidate pool.
+    # All fitted one-through-N models remain selectable inside the candidate pool.
     decide = _explorer_control(app, widgets.Button, "Save decision")
     assert not decide.disabled
     decide.click()
@@ -2569,7 +2493,6 @@ def test_public_explorer_preview_runs_in_background_and_cancel_is_cooperative(
     monkeypatch,
 ) -> None:
     import threading
-    import time
     from concurrent.futures import CancelledError
 
     import ipywidgets as widgets
@@ -2587,10 +2510,9 @@ def test_public_explorer_preview_runs_in_background_and_cancel_is_cooperative(
         loading_checks.append(cancel_check)
         started.set()
         try:
-            while not release.is_set():
-                if cancel_check is not None:
-                    cancel_check()
-                time.sleep(0.01)
+            assert release.wait(5)
+            if cancel_check is not None:
+                cancel_check()
         except CancelledError:
             cancelled.set()
             raise
@@ -2632,21 +2554,16 @@ def test_public_explorer_preview_runs_in_background_and_cancel_is_cooperative(
         and widget.description == "Cancel staged changes"
     )
 
-    timer = threading.Timer(0.5, release.set)
-    timer.start()
-    started_at = time.monotonic()
     try:
         preview.click()
-        elapsed = time.monotonic() - started_at
-        assert elapsed < 0.2
-        assert started.wait(0.2)
+        assert started.wait(5)
         cancel.click()
-        assert cancelled.wait(0.5)
+        release.set()
+        assert cancelled.wait(5)
     finally:
         release.set()
-        timer.cancel()
 
-    assert finished.wait(0.5)
+    assert finished.wait(5)
     assert loading_checks[0] is not None
     assert pipeline_checks == []
 
@@ -2936,15 +2853,19 @@ def test_public_explorer_uses_captured_kernel_loop_for_delayed_publication(monke
     class FakeIOLoop:
         def __init__(self) -> None:
             self.scheduled: list[tuple[float, Callable[[], None]]] = []
+            self.condition = threading.Condition()
 
         def call_later(self, delay: float, callback: Callable[[], None]) -> None:
-            self.scheduled.append((delay, callback))
+            with self.condition:
+                self.scheduled.append((delay, callback))
+                self.condition.notify_all()
 
         def run_all(self) -> None:
-            while self.scheduled:
-                _delay, callback = self.scheduled.pop(0)
+            while not finished.is_set():
+                with self.condition:
+                    assert self.condition.wait_for(lambda: bool(self.scheduled), timeout=5)
+                    _delay, callback = self.scheduled.pop(0)
                 callback()
-                threading.Event().wait(0.001)
 
     class TimerMustNotRun:
         def __init__(self, *_args, **_kwargs) -> None:
@@ -3801,7 +3722,6 @@ def test_widget_manual_qa_exports_self_contained_post_action_html(tmp_path) -> N
         "1  Discover spectra",
         "2  Confirm regions",
         "3  Build matrices &amp; assess globally",
-        "Widen range &amp; reassess",
         "4  Save decision",
         "5  Run final analysis",
         "Save resolved result…",

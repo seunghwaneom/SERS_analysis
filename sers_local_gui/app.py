@@ -36,13 +36,8 @@ from sers_core.config import (
     build_analysis_plan_draft,
     build_decision_reason,
     candidate_region_bounds,
-    can_iterative_refit_region,
-    can_widen_no_eligible_region,
     derive_acquisition_profile,
-    iterative_refit_region,
-    iterative_refit_request,
     resolve_analysis_plan,
-    widen_no_eligible_region,
 )
 from sers_core.fitters import GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS
 from sers_core.general_sers_publication import build_general_sers_publication_evidence
@@ -60,9 +55,8 @@ from sers_core.general_sers_validation import (
 )
 from sers_core.io import AdmissionResult, load_spectral_data
 from sers_core.nir_publication_conditions import parse_acquisition_settings
-from sers_core.cpa_band import supports_voltage_independent_bounds
 from sers_core.rejection_catalog import describe_rejection
-from sers_core.pipeline import finalize_voltage_independent_analysis, run_analysis_on_records
+from sers_core.pipeline import run_analysis_on_records
 from sers_core.potential_response_workflow import (
     PotentialJSONFileBinding,
     attach_potential_response_ancillary_bindings,
@@ -74,7 +68,6 @@ from sers_core.potential_response_workflow import (
 )
 from sers_core.nir_publication_result import PublicationQuantificationResult
 from sers_core.plotting import (
-    _draw_no_eligible_status_panel,
     _draw_manual_qa_fixture_family,
     build_analysis_gallery_figures,
     build_analysis_gallery_result,
@@ -180,23 +173,19 @@ _MANUAL_QA_FIGURE_KEYS = (
 )
 _MANUAL_QA_SNAPSHOTS: Mapping[str, Mapping[str, object]] = {
     "manual_happy_one_peak_global_fit": {
-        "selected_peak_count": 1, "recommendation_status": "eligible",
+        "selected_peak_count": 1, "recommendation_status": "recommended",
         "final_status": "complete", "draft_lifecycle": "resolved",
         "final_ready": True, "assessment_generation_valid": True,
     },
     "manual_happy_two_peak_global_fit": {
-        "selected_peak_count": 2, "recommendation_status": "eligible",
+        "selected_peak_count": 2, "recommendation_status": "recommended",
         "final_status": "complete", "draft_lifecycle": "resolved",
         "final_ready": True, "assessment_generation_valid": True,
     },
     "manual_ambiguous_recommendation": {
-        "recommendation_status": "ambiguous", "decision_provenance": "analyst_override",
+        "recommendation_status": "recommended", "warning_codes": ("aicc_near_tie",),
+        "decision_provenance": "analyst_override",
         "draft_lifecycle": "resolved", "final_ready": True,
-        "assessment_generation_valid": True,
-    },
-    "manual_no_eligible_status_panels": {
-        "recommendation_status": "no_eligible_model", "mandatory_status_panels": 4,
-        "draft_lifecycle": "assessed", "final_ready": False,
         "assessment_generation_valid": True,
     },
     "manual_less_than_two_global_voltages": {
@@ -243,7 +232,6 @@ _MANUAL_QA_FIGURES: Mapping[str, tuple[str, ...]] = {
     "manual_happy_one_peak_global_fit": _MANUAL_QA_FIGURE_KEYS,
     "manual_happy_two_peak_global_fit": _MANUAL_QA_FIGURE_KEYS,
     "manual_ambiguous_recommendation": _MANUAL_QA_FIGURE_KEYS[:2],
-    "manual_no_eligible_status_panels": _MANUAL_QA_FIGURE_KEYS[:4],
     "manual_less_than_two_global_voltages": _MANUAL_QA_FIGURE_KEYS[:2],
     "manual_less_than_three_slope_voltages": _MANUAL_QA_FIGURE_KEYS,
     "manual_replicate_and_missing_voltage_status": _MANUAL_QA_FIGURE_KEYS,
@@ -257,7 +245,6 @@ _MANUAL_QA_ENABLED: Mapping[str, frozenset[str]] = {
     "manual_happy_one_peak_global_fit": frozenset(("discover", "select", "assess", "decide", "run", "export")),
     "manual_happy_two_peak_global_fit": frozenset(("discover", "select", "assess", "decide", "run", "export")),
     "manual_ambiguous_recommendation": frozenset(("discover", "select", "assess", "decide", "run")),
-    "manual_no_eligible_status_panels": frozenset(("discover", "select", "assess", "widen")),
     "manual_less_than_two_global_voltages": frozenset(("discover", "select", "assess")),
     "manual_less_than_three_slope_voltages": frozenset(("discover", "select", "assess", "decide", "run", "export")),
     "manual_replicate_and_missing_voltage_status": frozenset(("discover", "select", "assess", "decide", "run", "export")),
@@ -280,31 +267,24 @@ class _ManualQASurfaceSpec(NamedTuple):
 _MANUAL_QA_SURFACES: Mapping[str, _ManualQASurfaceSpec] = {
     "manual_happy_one_peak_global_fit": _ManualQASurfaceSpec(
         "Global fit complete · 1 selected region",
-        "Fixture QA / not scientific dataset · ELIGIBLE decision saved · COMPLETE final gallery",
-        ("ELIGIBLE · pseudo-Voigt · analyst decision saved", "COMPLETE · shared gallery published"),
+        "Fixture QA / not scientific dataset · 권장 모델 결정 저장 · COMPLETE final gallery",
+        ("권장 모델 · pseudo-Voigt · analyst decision saved", "COMPLETE · shared gallery published"),
         5,
         "QA · COMPLETE",
     ),
     "manual_happy_two_peak_global_fit": _ManualQASurfaceSpec(
         "Global fit complete · 2 selected peaks",
-        "Fixture QA / not scientific dataset · ELIGIBLE grouped decision · COMPLETE final gallery",
-        ("ELIGIBLE · grouped multi-peak region", "COMPLETE · shared gallery published"),
+        "Fixture QA / not scientific dataset · 권장 모델 결정 저장 · COMPLETE final gallery",
+        ("권장 모델 · grouped multi-peak region", "COMPLETE · shared gallery published"),
         5,
         "QA · COMPLETE",
     ),
     "manual_ambiguous_recommendation": _ManualQASurfaceSpec(
-        "Ambiguous recommendation resolved",
-        "Fixture QA / not scientific dataset · AMBIGUOUS evidence required an explicit saved reason",
-        ("AMBIGUOUS · two eligible model choices", "SAVED · analyst override reason recorded"),
+        "Near-tie recommendation reviewed",
+        "Fixture QA / not scientific dataset · AICc near-tie warning; analyst decision saved",
+        ("NEAR TIE · both fitted choices selectable", "SAVED · analyst override reason recorded"),
         5,
-        "QA · AMBIGUOUS RESOLVED",
-    ),
-    "manual_no_eligible_status_panels": _ManualQASurfaceSpec(
-        "No eligible global model",
-        "Fixture QA / not scientific dataset · NO ELIGIBLE model · final analysis remains blocked",
-        ("NO ELIGIBLE · mandatory status panels published", "NEXT · widen range and reassess"),
-        3,
-        "QA · NO ELIGIBLE",
+        "QA · REVIEWED",
     ),
     "manual_less_than_two_global_voltages": _ManualQASurfaceSpec(
         "Insufficient global voltage sets",
@@ -422,11 +402,8 @@ def _draw_manual_qa_canvas(
     for axis in axes[len(keys):]:
         axis.set_visible(False)
     for axis, key in zip(axes, keys, strict=False):
-        if spec.status == "QA · NO ELIGIBLE":
-            _draw_no_eligible_status_panel(axis)
-        else:
-            axis.set_title(key, fontsize=7, pad=2)
-            _draw_manual_qa_fixture_family(axis, key)
+        axis.set_title(key, fontsize=7, pad=2)
+        _draw_manual_qa_fixture_family(axis, key)
     figure.text(
         0.02,
         0.025,
@@ -806,16 +783,6 @@ def _workflow_focus_order(
         controls.discover_button,
         controls.select_button,
         controls.assess_button,
-        *(
-            (controls.refit_button,)
-            if hasattr(controls, "refit_button")
-            else ()
-        ),
-        *(
-            (controls.widen_button,)
-            if hasattr(controls, "widen_button")
-            else ()
-        ),
         controls.decide_button,
         controls.run_button,
         *(
@@ -837,9 +804,6 @@ def _can_accept_remaining_assessed_choices(draft: AnalysisPlanDraft) -> bool:
     for region in draft.selected_regions:
         if region.region_id in decisions:
             continue
-        request = iterative_refit_request(draft, region.region_id)
-        if isinstance(request, Mapping) and request.get("attempts"):
-            return False
         recommendation = recommendations.get(region.region_id)
         if (
             recommendation is None
@@ -849,40 +813,18 @@ def _can_accept_remaining_assessed_choices(draft: AnalysisPlanDraft) -> bool:
             return False
         if not any(
             assessment.choice == recommendation.recommendation
-            and assessment.eligible
+            and assessment.fit_status == "fit_success"
             for assessment in recommendation.assessments
         ):
             return False
     return bool(draft.selected_regions)
 
 
-def _independent_rebuild_ready(
-    draft: AnalysisPlanDraft,
-    result: object | None,
-) -> bool:
-    if result is not None or draft.lifecycle not in {"assessed", "awaiting_decisions"}:
-        return False
-    recommendations = {item.region_id: item for item in draft.recommendations}
-    return any(
-        (recommendation := recommendations.get(region.region_id)) is not None
-        and recommendation.status == "no_eligible_model"
-        and recommendation.assessment_operation == "ready"
-        and recommendation.assessment_input_sha256 is not None
-        and bool(region.candidate_ids)
-        and supports_voltage_independent_bounds(region.bounds_cm1)
-        for region in draft.selected_regions
-    )
-
-
 def _final_analysis_ready(
     draft: AnalysisPlanDraft, resolved_plan: ResolvedAnalysisPlan | None,
     result: AnalysisResult | None = None,
 ) -> bool:
-    return resolved_plan is not None or bool(
-        result is not None
-        and any(item.records for item in result.voltage_independent_results)
-        and draft.lifecycle in {"assessed", "awaiting_decisions"}
-    )
+    return resolved_plan is not None
 
 
 def _final_fit_counts(
@@ -916,9 +858,6 @@ class AnalysisController:
 
     @property
     def can_run(self) -> bool:
-        result = self.app.state.last_result
-        if isinstance(result, AnalysisResult) and result.voltage_independent_results:
-            return _final_analysis_ready(self.workflow.draft, None, result)
         return (
             _final_analysis_ready(self.workflow.draft, self.workflow.resolved_plan)
             and self.workflow.resolved_generation == self.workflow.generation
@@ -950,16 +889,16 @@ class AnalysisController:
             ),
             None,
         )
-        eligible = (
+        fitted = (
             ()
             if recommendation is None
             else tuple(
                 assessment.choice
                 for assessment in recommendation.assessments
-                if assessment.eligible
+                if assessment.fit_status == "fit_success"
             )
         )
-        choices = eligible
+        choices = fitted
         values = tuple(
             f"{choice.family}/{choice.component_count}" for choice in choices
         )
@@ -1001,7 +940,7 @@ class AnalysisController:
                 None,
             )
         if recommendation is None or assessment is None:
-            if recommendation is not None and recommendation.status == "no_eligible_model":
+            if recommendation is not None and recommendation.status == "fit_failed":
                 reasons = tuple(dict.fromkeys(
                     reason
                     for item in recommendation.assessments
@@ -1019,7 +958,7 @@ class AnalysisController:
                     for info in infos
                     if info.category != "unknown"
                 ))
-                text = "No eligible model · " + (
+                text = "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요. " + (
                     "\n".join(lines) or recommendation.rationale
                 )
                 if actions:
@@ -1031,9 +970,9 @@ class AnalysisController:
             )
             return
         status = (
-            "recommended"
+            "권장 모델"
             if assessment.choice == recommendation.recommendation
-            else "eligible"
+            else "피팅된 모델"
         )
         aicc = _aicc_display_text(assessment)
         bic = "unavailable" if assessment.bic is None else f"{assessment.bic:.2f}"
@@ -1043,7 +982,7 @@ class AnalysisController:
             else f"{assessment.reduced_chi2:.2f}"
         )
         reason = ""
-        if assessment.eligible:
+        if assessment.fit_status == "fit_success":
             differs = (
                 recommendation.recommendation != assessment.choice
                 or recommendation.status == "ambiguous"
@@ -1053,17 +992,18 @@ class AnalysisController:
                 f"{assessment.choice.family}_{assessment.choice.component_count}",
                 "analyst_override" if differs else "analyst_accept",
             )
+        warnings = tuple(describe_rejection(code).label_ko for code in assessment.warning_codes)
+        warning_text = " · 경고: " + ", ".join(warnings) if warnings else ""
+        covariance_text = " · 불확도 없음" if not any(
+            matrix.center_covariance is not None for matrix in assessment.matrix_fit_provenance
+        ) else ""
         self.workflow.decision_evidence_var.set(
-            f"{status} · AICc {aicc} · BIC {bic} · χ²ν {reduced_chi2}{reason}"
+            f"{status} · AICc {aicc} · BIC {bic} · χ²ν {reduced_chi2}"
+            f"{warning_text}{covariance_text}{reason}"
         )
 
     def publish(self, value: AnalysisResult) -> None:
         if value.draft is not None:
-            pending_refits = tuple(
-                region.region_id for region in self.workflow.draft.selected_regions
-                if (request := iterative_refit_request(self.workflow.draft, region.region_id))
-                and not request.get("attempts")
-            )
             if value.draft.lifecycle == "discovered":
                 self.workflow.selected_candidate_ids.clear()
                 self.workflow.merged_candidate_groups.clear()
@@ -1079,8 +1019,6 @@ class AnalysisController:
                 )
             else:
                 self.workflow.draft_status_var.set(f"Draft: {value.draft.lifecycle}")
-            if len(pending_refits) == 1:
-                self.workflow.decision_region_var.set(pending_refits[0])
             self.sync_decision_controls()
         else:
             assert value.plan is not None
@@ -1097,42 +1035,6 @@ class AnalysisController:
         if draft is not None and draft.recommendations:
             regions = []
             for recommendation in draft.recommendations:
-                request = iterative_refit_request(draft, recommendation.region_id)
-                attempts = (
-                    request.get("attempts")
-                    if isinstance(request, Mapping)
-                    else None
-                )
-                if isinstance(attempts, list) and attempts:
-                    attempt = attempts[-1]
-                    alternatives = attempt.get("alternatives", [])
-                    alternatives = alternatives if isinstance(alternatives, list) else []
-                    eligible_count = sum(
-                        bool(item.get("eligible"))
-                        for item in alternatives
-                        if isinstance(item, Mapping)
-                    )
-                    rounds = [
-                        matrix.get("optimization_rounds")
-                        for item in alternatives
-                        if isinstance(item, Mapping)
-                        for matrix in item.get("matrices", [])
-                        if isinstance(matrix, Mapping)
-                        and matrix.get("optimization_rounds") is not None
-                    ]
-                    reasons = tuple(dict.fromkeys(
-                        reason
-                        for item in alternatives
-                        if isinstance(item, Mapping) and not item.get("eligible")
-                        for reason in item.get("rejection_reasons", [])
-                    ))
-                    regions.append(
-                        f"{recommendation.region_id}: iterative refit "
-                        f"{attempt.get('outcome', 'unknown')}; "
-                        f"{len(alternatives)} alternatives, {eligible_count} eligible; "
-                        f"optimization rounds {','.join(map(str, rounds)) or 'unavailable'}; "
-                        f"rejected: {', '.join(reasons) or 'none'}"
-                    )
                 assessments = " | ".join(
                     (
                         f"{assessment.choice.family}/{assessment.choice.component_count}: "
@@ -1154,11 +1056,13 @@ class AnalysisController:
                             )
                         )
                         + "; "
-                        f"{'eligible' if assessment.eligible else 'ineligible'}"
+                        f"{'피팅됨' if assessment.fit_status == 'fit_success' else '피팅 실패'}"
                         + (
-                            "; rejected: " + ", ".join(assessment.rejection_reasons)
-                            if assessment.rejection_reasons
-                            else ""
+                            "; 경고: " + ", ".join(
+                                describe_rejection(code).label_ko
+                                for code in assessment.warning_codes
+                            )
+                            if assessment.warning_codes else ""
                         )
                     )
                     for assessment in recommendation.assessments
@@ -1349,70 +1253,6 @@ class AnalysisController:
         output = getattr(self.app, "output", None)
         if output is not None:
             output.clear_output()
-
-    def widen_active_region(self) -> AnalysisPlanDraft:
-        region_id = self.workflow.decision_region_var.get().strip()
-        if not region_id:
-            raise ValueError("Choose a region with no eligible model before widening it.")
-        previous = next(
-            item
-            for item in self.workflow.draft.selected_regions
-            if item.region_id == region_id
-        )
-        replacement = widen_no_eligible_region(self.workflow.draft, region_id)
-        widened = next(
-            item for item in replacement.selected_regions if item.region_id == region_id
-        )
-        self.workflow.draft = replacement
-        self.workflow.last_valid_draft = replacement
-        self.workflow.resolved_plan = None
-        self.workflow.resolved_generation = None
-        self.workflow.resolved_draft_sha256 = None
-        self.workflow.generation += 1
-        self.workflow.decision_regions_var.set(())
-        self.workflow.decision_region_var.set("")
-        self.workflow.decision_choices_var.set(())
-        self.workflow.decision_choice_var.set("")
-        self.workflow.draft_status_var.set("Draft: regions selected")
-        self.workflow.evidence_var.set(
-            f"{region_id}: range widened from "
-            f"{previous.bounds_cm1[0]:.2f}–{previous.bounds_cm1[1]:.2f} to "
-            f"{widened.bounds_cm1[0]:.2f}–{widened.bounds_cm1[1]:.2f} cm⁻¹; "
-            "reassessment pending."
-        )
-        self._clear_app_outputs()
-        return replacement
-
-    def refit_active_region(self) -> AnalysisPlanDraft:
-        region_id = self.workflow.decision_region_var.get().strip()
-        if not region_id:
-            raise ValueError(
-                "Choose a region with a numerical rejection before iterative refit."
-            )
-        region = next(
-            item
-            for item in self.workflow.draft.selected_regions
-            if item.region_id == region_id
-        )
-        replacement = iterative_refit_region(self.workflow.draft, region_id)
-        self.workflow.draft = replacement
-        self.workflow.last_valid_draft = replacement
-        self.workflow.resolved_plan = None
-        self.workflow.resolved_generation = None
-        self.workflow.resolved_draft_sha256 = None
-        self.workflow.generation += 1
-        self.workflow.decision_regions_var.set(())
-        self.workflow.decision_region_var.set("")
-        self.workflow.decision_choices_var.set(())
-        self.workflow.decision_choice_var.set("")
-        self.workflow.draft_status_var.set("Draft: regions selected")
-        self.workflow.evidence_var.set(
-            f"{region_id}: iterative refit requested (same range "
-            f"{region.bounds_cm1[0]:.2f}–{region.bounds_cm1[1]:.2f} cm⁻¹, "
-            "rounds 4–6); reassessment pending."
-        )
-        self._clear_app_outputs()
-        return replacement
 
     def invalidate_for_source_change(self, source: str) -> AnalysisPlanDraft:
         del source
@@ -1739,7 +1579,7 @@ class AnalysisController:
         region_id = self.workflow.decision_region_var.get().strip()
         choice_text = self.workflow.decision_choice_var.get().strip()
         if not region_id or "/" not in choice_text:
-            raise ValueError("Choose an unresolved region and an eligible model.")
+            raise ValueError("미결정 영역과 피팅된 모델을 선택하세요.")
         family, count_text = choice_text.split("/", 1)
         choice = ModelChoice(family, int(count_text))
         recommendation = next((item for item in draft.recommendations if item.region_id == region_id), None)
@@ -1755,8 +1595,8 @@ class AnalysisController:
         )
         if assessment is None:
             raise ValueError("The selected alternative was not assessed.")
-        if not assessment.eligible:
-            raise ValueError("Choose an eligible model.")
+        if assessment.fit_status != "fit_success":
+            raise ValueError("피팅된 모델을 선택하세요.")
         differs = (
             recommendation.recommendation != choice
             or recommendation.status == "ambiguous"
@@ -1819,7 +1659,7 @@ class AnalysisController:
         draft = self.workflow.draft
         if not _can_accept_remaining_assessed_choices(draft):
             raise ValueError(
-                "Every unresolved region needs an eligible assessed choice."
+                "남은 영역에 권장 피팅 모델이 필요합니다."
             )
         decisions = {item.region_id: item for item in draft.partial_decisions}
         for recommendation in draft.recommendations:
@@ -3423,8 +3263,7 @@ class SersGuiApp:
                 controls.candidate_frame.grid_remove()
                 controls.action_hint_label.grid_remove()
                 for widget in (
-                    controls.assess_button, controls.refit_button,
-                    controls.widen_button, controls.decide_button,
+                    controls.assess_button, controls.decide_button,
                 ):
                     widget.grid_remove()
                 for column, widget in enumerate((
@@ -3452,8 +3291,8 @@ class SersGuiApp:
                     text="Review raw records and explicitly confirm each role before fitting; observed calibration stays uncalibrated."
                 )
                 for widget in (
-                    controls.select_button, controls.assess_button, controls.refit_button,
-                    controls.widen_button, controls.decide_button,
+                    controls.select_button, controls.assess_button,
+                    controls.decide_button,
                 ):
                     widget.grid_remove()
                 for column, widget in enumerate((
@@ -3856,7 +3695,7 @@ class SersGuiApp:
                 "select the peaks to fit together, and reassess."
                 if recommendation is not None
                 and recommendation.assessment_operation == "unsupported_selection"
-                else self._refit_outcome_hint() or "No eligible model. Use Widen range & reassess when available, or revise the region."
+                else "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요."
             )
             label = ttk.Label(
                 frame,
@@ -3929,8 +3768,6 @@ class SersGuiApp:
         if self.state.workflow.resolved_plan is not None:
             return 4
         draft = self.state.workflow.draft
-        if _independent_rebuild_ready(draft, self.state.last_result):
-            return 2
         if draft.lifecycle in {"needs_discovery", "needs_baseline_review"}:
             return 0
         if draft.lifecycle == "discovered":
@@ -3940,30 +3777,6 @@ class SersGuiApp:
         if draft.lifecycle in {"assessed", "awaiting_decisions"}:
             return 4 if self.controller.can_run else 3
         return 0
-
-    def _refit_outcome_hint(self) -> str:
-        draft = self.state.workflow.draft
-        region_id = self.state.workflow.decision_region_var.get().strip()
-        request = iterative_refit_request(draft, region_id)
-        attempts = request.get("attempts", []) if request else []
-        if not attempts or attempts[-1].get("outcome") != "exhausted":
-            return ""
-        rounds = max(
-            (matrix.get("optimization_rounds", 0)
-             for alternative in attempts[-1].get("alternatives", [])
-             for matrix in alternative.get("matrices", [])),
-            default=0,
-        )
-        detail = f" (up to {rounds} rounds)" if rounds else ""
-        next_action = (
-            "Widen range & reassess is available."
-            if can_widen_no_eligible_region(draft, region_id)
-            else "Review the rejection reasons in the Decision record."
-        )
-        return (
-            f"{region_id}: iterative refit completed{detail}; no eligible model remains. "
-            f"Repeating this refit is disabled. {next_action}"
-        )
 
     def _workflow_hint(self, stage_index: int) -> str:
         if self._is_busy():
@@ -4002,29 +3815,6 @@ class SersGuiApp:
                     "Confirm regions."
                 )
             return self.cc_readiness_var.get()
-        refit_hint = self._refit_outcome_hint()
-        if refit_hint:
-            return refit_hint
-        result = self.state.last_result
-        if _independent_rebuild_ready(self.state.workflow.draft, result):
-            return (
-                "Recovered global assessment is valid, but its independent fit records "
-                "were not persisted. Rebuild independent fits before running final analysis."
-            )
-        if isinstance(result, AnalysisResult) and any(
-            item.records for item in result.voltage_independent_results
-        ):
-            if result.voltage_independent_finalized:
-                from .analysis_rendering import voltage_independent_summary
-
-                return voltage_independent_summary(
-                    replace(result, draft=self.state.workflow.draft)
-                )
-            return (
-                "Independent native fits are ready. Run final analysis to finalize their "
-                "diagnostic results without rerunning fits. Global rejection remains; "
-                "other global regions are not finalized."
-            )
         if stage_index == 5:
             counts = _final_fit_counts(self.state.last_result)
             if counts is not None and counts[0] == 0:
@@ -4054,28 +3844,8 @@ class SersGuiApp:
                     f"{unsupported} region(s) need a new grouping assessment. "
                     "Discover spectra again, select the peaks to fit together, and reassess."
                 )
-            no_eligible = sum(
-                item.status == "no_eligible_model"
-                for item in self.state.workflow.draft.recommendations
-            )
-            if no_eligible:
-                region_id = self.state.workflow.decision_region_var.get().strip()
-                if can_iterative_refit_region(self.state.workflow.draft, region_id):
-                    return (
-                        f"{no_eligible} region(s) have no eligible model. Select one; "
-                        "rejection is numerical: use Iterative refit (same range)."
-                    )
-                if can_widen_no_eligible_region(self.state.workflow.draft, region_id):
-                    return (
-                        f"{no_eligible} region(s) have no eligible model. Select one; "
-                        "rejection is structural: Widen range & reassess."
-                    )
-                return (
-                    f"{no_eligible} region(s) have no eligible model. Select one; "
-                    "neither recovery applies; review the reasons."
-                )
             return (
-                f"{unresolved} unresolved region(s). Eligible models only are shown; "
+                f"{unresolved} unresolved region(s). All fitted models are available; "
                 "check one model, then continue until Run unlocks."
             )
         candidates = self.state.workflow.draft.candidates
@@ -4091,7 +3861,7 @@ class SersGuiApp:
         hints = (
             "Choose a spectra folder, then discover candidate regions.",
             "Include defensible candidates marked [IN], then confirm regions.",
-            "Regions are fixed for this draft. Assess every eligible model family next.",
+            "영역이 지정되었습니다. 모든 모델을 피팅하세요.",
             "Check one model choice for each unresolved region.",
             "The plan is ready. Run the final analysis when the evidence is satisfactory.",
         )
@@ -4215,11 +3985,6 @@ class SersGuiApp:
             text=(
                 "3  Roles assigned above"
                 if cc_mode or potential_mode
-                else "Rebuild independent fits"
-                if _independent_rebuild_ready(
-                    self.state.workflow.draft,
-                    self.state.last_result,
-                )
                 else "3  Assess global models"
             )
         )
@@ -4858,9 +4623,9 @@ class SersGuiApp:
                         and preset.refinement_iterations == refinement), "custom")
         effort_var.set(matched)
         draft = self.state.workflow.draft
-        eligible = sum(assessment.eligible for recommendation in draft.recommendations
-                       for assessment in recommendation.assessments)
-        models = (f"{eligible} eligible model/count choices · see Decision record"
+        fitted = sum(assessment.fit_status == "fit_success" for recommendation in draft.recommendations
+                     for assessment in recommendation.assessments)
+        models = (f"{fitted} fitted model/count choices · see Decision record"
                   if draft.recommendations else
                   "Pseudo-Voigt + asymmetric pseudo-Voigt · counts assessed after region selection")
         baseline = self.state.workflow.profile.discovery.baseline.method
@@ -5738,48 +5503,13 @@ class SersGuiApp:
         self._update_buttons()
 
     def assess(self) -> None:
-        rebuilding = _independent_rebuild_ready(
-            self.state.workflow.draft,
-            self.state.last_result,
-        )
         self._start(
             (
-                "Rebuilding independent fits from validated assessment"
-                if rebuilding
-                else "Comparing global peak counts & shapes "
+                "Comparing fitted models "
                 f"(up to {GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS} optimization rounds)"
             ),
             self._plan_operation(self.state.workflow.draft, assessment_only=True),
         )
-
-    def refit_and_reassess(self) -> None:
-        try:
-            draft = self.controller.refit_active_region()
-            self.state.status_var.set("Iterative refit requested; reassessing models")
-            self._refresh_workflow_controls()
-            self._update_buttons()
-        except (StopIteration, ValueError) as exc:
-            messagebox.showerror("Iterative refit", str(exc))
-            self._refresh_workflow_controls()
-            self._update_buttons()
-            return
-        self._start(
-            "Iterative refit (same range, up to 6 optimization rounds)",
-            self._plan_operation(draft, assessment_only=True),
-        )
-
-    def widen_and_reassess(self) -> None:
-        try:
-            self.controller.widen_active_region()
-            self.state.status_var.set("Range widened; reassessing models")
-            self._refresh_workflow_controls()
-            self._update_buttons()
-        except (StopIteration, ValueError) as exc:
-            messagebox.showerror("Range reassessment", str(exc))
-            self._refresh_workflow_controls()
-            self._update_buttons()
-            return
-        self.assess()
 
     def save_decision(self) -> None:
         try:
@@ -5808,20 +5538,6 @@ class SersGuiApp:
             return
         if self._is_cc_mode():
             self.run_cc_comparison()
-            return
-        result = self.state.last_result
-        if isinstance(result, AnalysisResult) and any(
-            item.records for item in result.voltage_independent_results
-        ):
-            independent_result = replace(result, draft=self.state.workflow.draft)
-
-            def finalize_independent() -> AnalysisResult:
-                self._cancel_check()
-                finalized = finalize_voltage_independent_analysis(independent_result)
-                self._cancel_check()
-                return finalized
-
-            self._start("Finalizing voltage-independent analysis", finalize_independent)
             return
         draft = self.state.workflow.draft
         plan = self.state.workflow.resolved_plan
@@ -6027,7 +5743,7 @@ class SersGuiApp:
     ) -> object:
         if not isinstance(result, AnalysisResult):
             raise ValueError("A completed analysis result is required for export.")
-        if result.voltage_independent_results:
+        if result.voltage_independent_results and result.draft is not None and result.draft.schema_version == 1:
             from sers_core.voltage_independent_reporting import write_voltage_independent_report
 
             exported = write_voltage_independent_report(result, output_dir, cancel_check=self._cancel_check)
@@ -6129,10 +5845,6 @@ class SersGuiApp:
                     "normal"
                     if (
                         draft.lifecycle == "regions_selected"
-                        or _independent_rebuild_ready(
-                            draft,
-                            self.state.last_result,
-                        )
                     )
                     else "disabled"
                 ),
@@ -6206,35 +5918,6 @@ class SersGuiApp:
                 and self.state.last_result.plan is not None
                 else "disabled"
             ))
-        refit_button = getattr(self.controls, "refit_button", None)
-        if refit_button is not None:
-            region_id = self.state.workflow.decision_region_var.get().strip()
-            refit_button.configure(
-                state=(
-                    "normal"
-                    if not busy
-                    and not is_uvvis
-                    and not cc_mode
-                    and self.state.workflow.resolved_plan is None
-                    and can_iterative_refit_region(draft, region_id)
-                    else "disabled"
-                )
-            )
-        widen_button = getattr(self.controls, "widen_button", None)
-        if widen_button is not None:
-            region_id = self.state.workflow.decision_region_var.get().strip()
-            widen_button.configure(
-                state=(
-                    "normal"
-                    if not busy
-                    and not is_uvvis
-                    and not cc_mode
-                    and self.state.workflow.resolved_plan is None
-                    and can_widen_no_eligible_region(draft, region_id)
-                    else "disabled"
-                )
-            )
-
         candidates = draft.candidates
         candidate_count = 0 if candidates is None else len(candidates.candidates)
         merged_count = len(self.state.workflow.merged_candidate_groups)
@@ -6422,7 +6105,7 @@ class SersGuiApp:
             recommendation.assessment_operation == "ready"
             and recommendation.assessment_input_sha256 is not None
             and any(
-                item.choice == choice and item.eligible and item.fit_status == "fit_success"
+                item.choice == choice and item.fit_status == "fit_success"
                 for item in recommendation.assessments
             )
         )
@@ -6460,8 +6143,7 @@ class SersGuiApp:
             text=spec.summary
         )
         for name in (
-            "discover_button", "select_button", "assess_button", "refit_button",
-            "widen_button",
+            "discover_button", "select_button", "assess_button",
             "decide_button", "run_button", "export_button", "cancel_button",
             "merge_candidate_button",
         ):
@@ -6562,8 +6244,6 @@ class SersGuiApp:
             "discover": self.controls.discover_button,
             "select": self.controls.select_button,
             "assess": self.controls.assess_button,
-            "refit": getattr(self.controls, "refit_button", None),
-            "widen": self.controls.widen_button,
             "decide": self.controls.decide_button,
             "run": self.controls.run_button,
             "export": self.controls.export_button,

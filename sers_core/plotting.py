@@ -2345,7 +2345,7 @@ def _select_representative_rows(rows, *, spot_id=None, voltage=None, mode="defau
 
 def _gallery_representative_fit(region_result: RegionAnalysisResult) -> tuple[FitResult | None, str | None]:
     fit = _select_representative_rows(_gallery_representative_rows(region_result))
-    return fit, None if fit is not None else "no_eligible_representative_fit"
+    return fit, None if fit is not None else "no_fitted_representative_fit"
 
 
 
@@ -2362,7 +2362,7 @@ def _display_representative_rows(region: RegionAnalysisResult):
 def representative_fit(result: AnalysisResult, *, region_id: str | None = None,
                        spot_id: str | None = None, voltage: float | None = None,
                        mode: str = "default") -> FitResult | None:
-    """Share final-fit eligibility and explicit legacy individual-fit selection across UIs."""
+    """Share authenticated final fits and explicit legacy individual-fit selection across UIs."""
     for region in _gallery_region_results(result):
         if region_id is not None and region.region.region_id != region_id:
             continue
@@ -2385,7 +2385,7 @@ def _joint_eligible_fits(result: AnalysisResult) -> Mapping[str, tuple[FitResult
     """Use existing provenance gates, including the explicit legacy fallback."""
     return {
         region.region.region_id: tuple(row[-1] for row in _display_representative_rows(region))
-        if region.recommendation.status != "no_eligible_model" else ()
+        if region.recommendation.status not in {"no_eligible_model", "fit_failed"} else ()
         for region in _gallery_region_results(result)
     }
 
@@ -2510,29 +2510,32 @@ def _close_gallery_figures(*collections: dict[object, Figure]) -> None:
                 closed.add(id(figure))
 
 
-def _draw_no_eligible_status_panel(axis: Axes) -> None:
-    axis.set_axis_off()
-    axis.set_title("No eligible model")
-    axis.text(
-        0.5,
-        0.5,
-        "STATUS PANEL\nRevise peak boundaries and assess again.",
-        transform=axis.transAxes,
-        ha="center",
-        va="center",
-        color="#334155",
-    )
-
-
-def _build_no_eligible_status_figure() -> Figure:
+def _build_fit_status_figure(status: str) -> Figure:
     figure, axis = _subplots(figsize=(7.2, 3.6))
     try:
-        _draw_no_eligible_status_panel(axis)
+        figure.set_gid(f"unavailable:{status}")
+        axis.set_axis_off()
+        axis.set_title("피팅 실패" if status == "fit_failed" else "보관된 모델 판정")
+        axis.text(0.5, 0.5, "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+                  transform=axis.transAxes, ha="center", va="center", color="#334155")
         figure.subplots_adjust(left=0.06, right=0.94, top=0.82, bottom=0.16)
         return figure
     except BaseException:
         plt.close(figure)
         raise
+
+
+def _draw_no_eligible_status_panel(axis: Axes) -> None:
+    """Historical manual-QA fixture only; new-run figures use fit_failed."""
+    axis.set_axis_off()
+    axis.set_title("No eligible model")
+    axis.text(0.5, 0.5, "STATUS PANEL\nRevise peak boundaries and assess again.",
+              transform=axis.transAxes, ha="center", va="center", color="#334155")
+
+
+def _build_no_eligible_status_figure() -> Figure:
+    """Archived v1 gallery status; never emitted for a new v2 fit."""
+    return _build_fit_status_figure("no_eligible_model")
 
 
 def _build_empty_gallery_status_figure(figure_name: str) -> Figure:
@@ -2619,8 +2622,8 @@ def build_analysis_gallery_result(
             ):
                 _cancel(cancel_check)
                 mandatory[(region.region.region_id, figure_name)] = (
-                    _build_no_eligible_status_figure()
-                    if region.recommendation.status == "no_eligible_model"
+                    _build_fit_status_figure(region.recommendation.status)
+                    if region.recommendation.status in {"fit_failed", "no_eligible_model"}
                     else builder(region)
                 )
                 _cancel(cancel_check)
@@ -2631,12 +2634,12 @@ def build_analysis_gallery_result(
         representative_omissions: dict[str, str] = {}
         voltage_groups = group_voltage_fits(result, global_only=True, cancel_check=cancel_check)
         for region in regions:
-            if region.recommendation.status == "no_eligible_model":
-                representative_omissions[region.region.region_id] = "no_eligible_model"
+            if region.recommendation.status in {"fit_failed", "no_eligible_model"}:
+                representative_omissions[region.region.region_id] = region.recommendation.status
                 continue
             fit, reason = _gallery_representative_fit(region)
             if fit is None:
-                representative_omissions[region.region.region_id] = reason or "no_eligible_representative_fit"
+                representative_omissions[region.region.region_id] = reason or "no_fitted_representative_fit"
                 continue
             if remaining is not None and remaining <= 0:
                 representative_omissions[region.region.region_id] = "gallery_figure_budget_exhausted"
@@ -2653,7 +2656,7 @@ def build_analysis_gallery_result(
                 remaining -= 1
 
         for region in regions:
-            if region.recommendation.status == "no_eligible_model":
+            if region.recommendation.status in {"fit_failed", "no_eligible_model"}:
                 continue
             if remaining is not None and remaining <= 0:
                 break
@@ -2684,11 +2687,11 @@ def build_analysis_gallery_result(
             region_id = region.region.region_id
             if region_id not in overviews:
                 overview_omissions[region_id] = (
-                    "no_eligible_model"
-                    if region.recommendation.status == "no_eligible_model"
+                    region.recommendation.status
+                    if region.recommendation.status in {"fit_failed", "no_eligible_model"}
                     else "gallery_figure_budget_exhausted"
                     if remaining is not None and remaining <= 0
-                    else "no_eligible_global_fit_voltage_set"
+                    else "no_fitted_global_fit_voltage_set"
                 )
 
         for region in regions:
@@ -2775,7 +2778,7 @@ def iter_analysis_gallery_figures(
             yield key, selected_figure(key, lambda: _build_empty_gallery_status_figure(name))
     for region in regions:
         region_id = region.region.region_id
-        no_eligible = region.recommendation.status == "no_eligible_model"
+        fit_failed = region.recommendation.status in {"fit_failed", "no_eligible_model"}
         for name, builder in (
             ("voltage-matrix-qc", build_voltage_matrix_qc_figure),
             ("global-model-evidence", build_global_model_evidence_figure),
@@ -2784,17 +2787,17 @@ def iter_analysis_gallery_figures(
         ):
             key = (region_id, name)
             yield key, selected_figure(key, lambda: (
-                _build_no_eligible_status_figure() if no_eligible else builder(region)))
+                _build_fit_status_figure(region.recommendation.status) if fit_failed else builder(region)))
         representative, _reason = _gallery_representative_fit(region)
         representative_key = (region_id, "representative-fit-residual")
-        if representative_key in existing or representative is not None and not no_eligible:
+        if representative_key in existing or representative is not None and not fit_failed:
             yield representative_key, selected_figure(representative_key, lambda: (
                 build_representative_fit_residual_figure(
                     region, representative, intensity_units=_result_intensity_units(result))))
         overview_key = (region_id, "global-fit-voltage-set")
         if overview_key in existing:
             yield overview_key, selected_figure(overview_key, lambda: None)
-        elif representative is not None and not no_eligible:
+        elif representative is not None and not fit_failed:
             _cancel(cancel_check)
             with MATPLOTLIB_LOCK, headless_figures():
                 overview = build_staged_global_fit_voltage_figures(
@@ -2843,8 +2846,8 @@ def build_region_scientific_figures(
         for figure_name, builder in builders:
             _cancel(cancel_check)
             figure = (
-                _build_no_eligible_status_figure()
-                if region_result.recommendation.status == "no_eligible_model"
+                _build_fit_status_figure(region_result.recommendation.status)
+                if region_result.recommendation.status in {"fit_failed", "no_eligible_model"}
                 else builder(region_result, style=style)
             )
             figures[(region_id, figure_name)] = figure

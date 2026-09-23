@@ -19,6 +19,7 @@ from .config import (
     resolve_analysis_plan,
     validate_acquisition_profile,
 )
+from .fitters import LEGACY_FIT_POLICY
 from .general_sers_corpus import generate_general_sers_corpus
 from .general_sers_corpus_types import (
     GeneralSersCase,
@@ -320,7 +321,9 @@ def _run_case_cohort(
     plan_preprocessing_sha256: str | None = None
     if admission.records:
         try:
-            discovered = pipeline.run_analysis_on_records(list(admission.records), config)
+            discovered = pipeline.run_analysis_on_records(
+                list(admission.records), config, fit_policy=LEGACY_FIT_POLICY,
+            )
             stages.append("discovery")
             if discovered.draft is None or discovered.draft.candidates is None:
                 raise RuntimeError("Production discovery did not return a candidate draft.")
@@ -365,12 +368,14 @@ def _run_case_cohort(
                     suggested_regions=suggestions,
                     selected_regions=suggestions,
                     preprocessing_provenance=discovered.draft.preprocessing_provenance,
+                    schema_version=1,
                 )
                 assessed = pipeline.run_analysis_on_records(
                     list(admission.records),
                     config,
                     selected,
                     assessment_only=True,
+                    fit_policy=LEGACY_FIT_POLICY,
                 )
                 stages.append("assessment")
                 if assessed.draft is None:
@@ -423,9 +428,11 @@ def _run_case_cohort(
                         recommendations=assessed.draft.recommendations,
                         partial_decisions=tuple(decisions),
                         preprocessing_provenance=assessed.draft.preprocessing_provenance,
+                        schema_version=1,
                     )
                     final = pipeline.run_analysis_on_records(
-                        list(admission.records), config, resolve_analysis_plan(decided)
+                        list(admission.records), config, resolve_analysis_plan(decided),
+                        fit_policy=LEGACY_FIT_POLICY,
                     )
                     if final.plan is None:
                         raise RuntimeError(

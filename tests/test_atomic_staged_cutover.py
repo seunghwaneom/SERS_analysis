@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import fields
+from dataclasses import fields, replace
 import importlib
 import importlib.util
 import inspect
@@ -296,27 +296,28 @@ def test_compatible_saved_peak_first_plan_reaches_final_ready_without_rewrite() 
         used_all_active_native_points=True,
         center_covariance_axis_ids=(covariance_order.identity,),
     )
-    assessment = lambda choice, eligible: ModelAssessment(
+    assessment = lambda choice, warned: ModelAssessment(
         choice=choice,
         record_count=1,
         n_points=40,
         n_parameters=5,
         neg2_log_likelihood=10.0,
         aic=20.0,
-        aicc=21.0,
+        aicc=21.0 + (1.0 if warned else 0.0),
         bic=22.0,
         covariance_condition=10.0,
-        eligible=eligible,
-        rejection_reasons=() if eligible else ("global_ineligible",),
+        eligible=True,
+        rejection_reasons=(),
+        warning_codes=("below_minimum_prominence",) if warned else (),
         residuals=(),
         fit_status="fit_success",
-        matrix_fit_provenance=(provenance,) if eligible else (),
+        matrix_fit_provenance=(replace(provenance, choice_id=f"{choice.family}_{choice.component_count}"),),
     )
     recommendation = ComponentRecommendation(
         region_id=region.region_id,
         status="recommended",
         recommendation=choices[0],
-        assessments=(assessment(choices[0], True), assessment(choices[1], False)),
+        assessments=(assessment(choices[0], False), assessment(choices[1], True)),
         rationale="Saved pooled global assessment.",
         assessment_operation="ready",
         assessment_input_sha256="a" * 64,
@@ -382,7 +383,9 @@ def test_local_tk_default_is_the_staged_workflow_without_peak_mode_selector() ->
     state_source = (ROOT / "sers_local_gui" / "state.py").read_text(encoding="utf-8")
     combined = "\n".join((app_source, frames_source, state_source))
 
-    assert "peak_mode" not in combined
+    # The separate CC comparison navigation still has a peak-return button.
+    assert "peak_mode" not in combined.replace("peak_mode_button", "")
+    assert combined.count("peak_mode_button") == 3
     assert "Peak mode" not in combined
     assert "StagedTkController" not in combined
     assert "build_staged_workflow_frame" not in combined

@@ -12,17 +12,16 @@ import numpy as np
 import pytest
 
 from sers_core.candidate_discovery import record_content_digests
-from sers_core.config import AnalysisConfig, acquisition_profile_sha256, build_analysis_plan_draft, built_in_acquisition_profile
+from sers_core.config import AnalysisConfig, acquisition_profile_sha256, analysis_plan_content_sha256, built_in_acquisition_profile
 from sers_core.cpa_band import (
     BandModelFit, CPABandResult, CPABandSettings, _record_identity,
     native_band_input_sha256, voltage_independent_models,
 )
 from sers_core.cpa_band_reporting import _asset_descriptor, save_cpa_band_report
-from sers_core.pipeline import _prepare_staged_working_records, _staged_preprocessing_provenance, _validate_staged_working_evidence, finalize_voltage_independent_analysis
+from sers_core.pipeline import _prepare_staged_working_records, _validate_staged_working_evidence
+from sers_core.scenarios import archived_analysis_plan_from_dict
 from sers_core.types import (
-    AnalysisResult, CandidateSet, ComponentRecommendation, ModelAssessment,
-    ModelChoice, PeakCandidate, SelectedRegion, SpectralRecord,
-    VoltageIndependentRegionResult,
+    AnalysisResult, ModelChoice, SpectralRecord, VoltageIndependentRegionResult,
 )
 from sers_core.voltage_independent_reporting import (
     load_voltage_independent_report_manifest, write_voltage_independent_report,
@@ -120,32 +119,16 @@ def _result(*, normalization="none", preprocessing=True):
             notes=("Review uncertainty separately from empirical components.",),
             voltage_label=record.metadata["voltage_label"], is_voltage_applied=record.metadata["is_voltage_applied"],
         ))
-    profile = built_in_acquisition_profile()
-    discovery_records = tuple(record for record in records if np.isfinite(record.voltage))
-    candidates = tuple(PeakCandidate(
-        f"peak-{index}", center, 20.0, 20.0,
-        len(discovery_records), len(discovery_records), 1.0, (),
-    ) for index, center in enumerate((1960.0, 1980.0, 2000.0, 2020.0)))
-    region = SelectedRegion("band/unsafe<id>", (1930.0, 2100.0), tuple(item.candidate_id for item in candidates), "manual", "Explicit native band ROI.")
-    assessments = tuple(ModelAssessment(
-        choice=ModelChoice(family, count), record_count=8, n_points=0, n_parameters=20,
-        neg2_log_likelihood=None, aic=None, aicc=None, bic=None, covariance_condition=None,
-        eligible=False, rejection_reasons=("width_out_of_bounds", "possible_saturation"),
-        residuals=(), fit_status="fit_failed",
-    ) for count in range(1, 5) for family in ("pseudo_voigt", "asymmetric_pseudo_voigt"))
-    recommendation = ComponentRecommendation(
-        region_id=region.region_id, status="no_eligible_model", recommendation=None,
-        assessments=assessments, rationale="Global width/saturation gates rejected the pool.",
-        assessment_input_sha256="a" * 64,
+    variant = (
+        "historical_voltage_independent_v1.json" if normalization == "none" and preprocessing
+        else f"historical_voltage_independent_{normalization}_{'preprocessed' if preprocessing else 'raw'}_v1.json"
     )
-    draft = build_analysis_plan_draft(
-        lifecycle="assessed", acquisition_profile=profile,
-        candidates=CandidateSet(
-            (1900.0, 2120.0), candidates, profile.discovery,
-            tuple(record.filepath for record in discovery_records),
-            record_digests=record_content_digests(discovery_records),
-        ),
-        selected_regions=(region,), recommendations=(recommendation,), preprocessing_provenance=_staged_preprocessing_provenance(config),
+    archive = Path(__file__).parent / "fixtures" / variant
+    draft = archived_analysis_plan_from_dict(json.loads(archive.read_text(encoding="utf-8")))
+    region, = draft.selected_regions
+    recommendation, = draft.recommendations
+    assert draft.candidates.record_digests == record_content_digests(
+        tuple(record for record in records if np.isfinite(record.voltage))
     )
     fallback = VoltageIndependentRegionResult(
         region=region, global_assessment_input_sha256=recommendation.assessment_input_sha256,
@@ -165,7 +148,7 @@ def _rehash_manifest(payload):
 def test_report_consumer_reloads_curves_tracks_and_complete_native_error_ledger(tmp_path, finalized):
     result = _result()
     if finalized:
-        result = finalize_voltage_independent_analysis(result)
+        result = replace(result, voltage_independent_finalized=True)
     index = write_voltage_independent_report(result, tmp_path / "report")
     before = index.read_bytes()
     view = load_voltage_independent_report_manifest(index)
@@ -299,23 +282,20 @@ def test_final_report_keeps_error_only_and_other_global_regions_unresolved(tmp_p
     error_region = replace(fallback.region, region_id="error-only")
     other_region = replace(fallback.region, region_id="other-global", bounds_cm1=(1950.0, 2100.0))
     recommendation, = result.draft.recommendations
-    draft = build_analysis_plan_draft(
-        lifecycle=result.draft.lifecycle,
-        acquisition_profile=result.draft.acquisition_profile,
-        candidates=result.draft.candidates,
-        selected_regions=(fallback.region, error_region, other_region),
+    draft = replace(
+        result.draft, selected_regions=(fallback.region, error_region, other_region),
         recommendations=(
             recommendation, replace(recommendation, region_id=error_region.region_id),
             replace(recommendation, region_id=other_region.region_id),
         ),
-        preprocessing_provenance=result.draft.preprocessing_provenance,
     )
+    draft = replace(draft, content_sha256=analysis_plan_content_sha256(draft))
     error_only = replace(
         fallback, region=error_region, records=(),
         record_errors=tuple((raw.filepath, "No native fit available.") for raw in result.raw_records),
     )
     assessed = replace(result, draft=draft, voltage_independent_results=(fallback, error_only))
-    final = finalize_voltage_independent_analysis(assessed)
+    final = replace(assessed, voltage_independent_finalized=True)
     index = write_voltage_independent_report(final, tmp_path / "report")
     view = load_voltage_independent_report_manifest(index)
     assert view["voltage_independent_finalized"] is True

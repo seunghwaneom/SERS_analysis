@@ -42,7 +42,7 @@ def render_assessment(
         COLORS["signal"]
         if item.status == "recommended"
         else COLORS["accent"]
-        if item.status == "eligible"
+        if item.status in {"fitted", "fitted_warning"}
         else COLORS["disabled"]
         for item in items
     ]
@@ -55,7 +55,7 @@ def render_assessment(
     axis.axvline(2.0, color=COLORS["muted"], linestyle=":", linewidth=1.0)
     axis.set_yticks(range(len(labels)), labels)
     axis.invert_yaxis()
-    axis.set_xlabel("ΔAICc from best model (0 is best; Δ < 2 is ambiguous)")
+    axis.set_xlabel("ΔAICc (2 미만은 근접 차이 경고; 모델 선택 가능)")
     axis.grid(axis="x", color=COLORS["border"], alpha=0.55, linewidth=0.7)
     for spine in axis.spines.values():
         spine.set_color(COLORS["border"])

@@ -308,17 +308,18 @@ def _stale_assessment_case(
     choice = ModelChoice("pseudo_voigt", 1)
     assessment = ModelAssessment(
         choice, len(records), 100, 5, 10.0, 20.0, 21.0, 22.0, 10.0,
-        recommended, () if recommended else ("component_width_outside_limits",), (),
-        fit_status="fit_success",
+        recommended, (), (),
+        fit_status="fit_success" if recommended else "fit_failed",
+        warning_codes=("component_width_outside_limits",),
     )
     recommendation = ComponentRecommendation(
-        region.region_id, "recommended" if recommended else "no_eligible_model",
+        region.region_id, "recommended" if recommended else "fit_failed",
         choice if recommended else None,
         (
             assessment,
             replace(
                 assessment, choice=ModelChoice("asymmetric_pseudo_voigt", 1),
-                eligible=False, rejection_reasons=("component_width_outside_limits",),
+                eligible=False, fit_status="fit_failed", rejection_reasons=(),
             ),
         ),
         "Cached assessment.",
@@ -344,7 +345,7 @@ def _stale_assessment_case(
     return records, config, draft
 
 
-@pytest.mark.parametrize("recommended", (False, True), ids=("independent_fallback", "final_fit"))
+@pytest.mark.parametrize("recommended", (False, True), ids=("fitting_failure", "final_fit"))
 def test_stale_assessment_input_returns_authoritative_reason(
     monkeypatch: pytest.MonkeyPatch, recommended: bool,
 ) -> None:
@@ -354,7 +355,6 @@ def test_stale_assessment_input_returns_authoritative_reason(
         pytest.fail("A stale assessment must return before any model fitting.")
 
     monkeypatch.setattr(pipeline, "_run_staged_final_fits", unexpected_fit)
-    monkeypatch.setattr(pipeline, "compare_voltage_independent_band", unexpected_fit)
     plan = resolve_analysis_plan(draft) if recommended else draft
     result = pipeline.run_analysis_on_records(records, config, plan)
 

@@ -15,20 +15,15 @@ from .config import (
     acquisition_profile_sha256,
     build_analysis_plan_draft,
     candidate_region_bounds,
-    iterative_refit_max_rounds,
+    validate_archived_analysis_plan,
     resolve_analysis_plan,
     validate_analysis_plan_draft,
     validate_resolved_analysis_plan,
 )
-from .cpa_band import (
-    CPABandSettings,
-    _assign_component_identities,
-    _raw_arrays,
-    compare_voltage_independent_band,
-    supports_voltage_independent_bounds,
-)
 from .fitters import (
     GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+    LEGACY_FIT_POLICY,
+    STAGED_FIT_POLICY,
     RegionModelInput,
     StagedRegionFitter,
     assessment_policy_for_selected_peaks,
@@ -69,7 +64,6 @@ from .types import (
     SelectedRegion,
     SpectralRecord,
     SPECTRAL_RECORD_CONTENT_SCHEMA,
-    VoltageIndependentRegionResult,
     VoltageSetMatrix,
     canonical_sha256,
     freeze_json_mapping,
@@ -165,7 +159,7 @@ def _check_staged_cancel(cancel_check: CancelCheck | None) -> None:
 
 
 _A_PRODUCER_CONTEXT_SCHEMA = "sers-a-producer-context/v1"
-_A_PRODUCER_POLICY_VERSION = "sers-a-producer-policy/v1"
+_A_PRODUCER_POLICY_VERSION = "sers-a-producer-policy/v2"
 
 
 def _admission_ledger_snapshot(
@@ -203,6 +197,7 @@ def _admission_ledger_snapshot(
 def _a_producer_context(
     records: tuple[SpectralRecord, ...],
     config: AnalysisConfig,
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> FrozenJsonMap:
     """Capture producer identity before staged work can derive virtual records."""
     bindings: list[dict[str, object]] = []
@@ -225,7 +220,10 @@ def _a_producer_context(
         })
     return freeze_json_mapping({
         "schema": _A_PRODUCER_CONTEXT_SCHEMA,
-        "producer_policy_version": _A_PRODUCER_POLICY_VERSION,
+        "producer_policy_version": (
+            "sers-a-producer-policy/v1" if fit_policy == LEGACY_FIT_POLICY
+            else _A_PRODUCER_POLICY_VERSION
+        ),
         "native_content_schema": SPECTRAL_RECORD_CONTENT_SCHEMA,
         "source_record_ids": [record.filepath for record in records],
         "source_bindings": bindings,
@@ -850,8 +848,13 @@ def _assessment_optimization_audit(
     region: SelectedRegion,
     recommendation: ComponentRecommendation,
     raw_audit: Mapping[str, object],
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> dict[str, object]:
     """Normalize fitter-owned matrix histories into one evidence-only leaf."""
+    audit_schema = (
+        "sers-a-optimization-audit/v1" if fit_policy == LEGACY_FIT_POLICY
+        else "sers-a-optimization-audit/v2"
+    )
     choices: list[dict[str, object]] = []
     for assessment in recommendation.assessments:
         choice_id = f"{assessment.choice.family}_{assessment.choice.component_count}"
@@ -865,7 +868,7 @@ def _assessment_optimization_audit(
             optimization = entry.get("optimization_audit")
             if not isinstance(optimization, Mapping):
                 optimization = {
-                    "schema": "sers-a-optimization-audit/v1",
+                    "schema": audit_schema,
                     "scope": "matrix",
                     "matrix_id": matrix_id,
                     "matrix_input_sha256": None,
@@ -904,6 +907,8 @@ def _assessment_optimization_audit(
             "fit_status": assessment.fit_status,
             "eligible": bool(assessment.eligible),
             "rejection_reasons": list(assessment.rejection_reasons),
+            **({"warning_codes": list(assessment.warning_codes)}
+               if fit_policy == STAGED_FIT_POLICY else {}),
             "scope": "pooled_matrix" if matrices else "independent_record",
             "matrices": matrices,
             "record_runs": (
@@ -913,7 +918,7 @@ def _assessment_optimization_audit(
             ),
         })
     return {
-        "schema": "sers-a-optimization-audit/v1",
+        "schema": audit_schema,
         "stage": "assessment",
         "regions": [{
             "region_id": region.region_id,
@@ -931,7 +936,7 @@ def _merge_assessment_optimization_audit(
     existing = provenance.get("optimization_audit")
     if not isinstance(existing, dict):
         existing = {
-            "schema": "sers-a-optimization-audit/v1",
+            "schema": leaf["schema"],
             "stage": "assessment",
             "regions": [],
         }
@@ -960,6 +965,7 @@ def _final_optimization_audit(
     decision: FinalRegionDecision,
     raw_audit: Mapping[str, object],
     record_audit: tuple[dict[str, object], ...] = (),
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> dict[str, object]:
     matrices: list[dict[str, object]] = []
     for matrix_id, value in raw_audit.items():
@@ -967,7 +973,10 @@ def _final_optimization_audit(
             continue
         matrices.append(dict(value))
     return {
-        "schema": "sers-a-optimization-audit/v1",
+        "schema": (
+            "sers-a-optimization-audit/v1" if fit_policy == LEGACY_FIT_POLICY
+            else "sers-a-optimization-audit/v2"
+        ),
         "stage": "final",
         "regions": [{
             "region_id": region.region_id,
@@ -978,70 +987,6 @@ def _final_optimization_audit(
             "record_runs": [dict(item) for item in record_audit],
         }],
     }
-
-
-def _append_iterative_refit_attempt(
-    provenance: dict[str, object],
-    region: SelectedRegion,
-    recommendation: ComponentRecommendation,
-    audit: dict[str, dict[str, dict[str, object]]],
-) -> None:
-    iterative = provenance.get("iterative_refit")
-    regions = iterative.get("regions") if isinstance(iterative, dict) else None
-    requests = regions.get(region.region_id) if isinstance(regions, dict) else None
-    if not isinstance(requests, list):
-        return
-    matching = next((
-        request for request in reversed(requests)
-        if isinstance(request, dict)
-        and request.get("bounds_cm1") == list(region.bounds_cm1)
-        and request.get("candidate_ids") == list(region.candidate_ids)
-    ), None)
-    if matching is None:
-        return
-    attempts = matching.get("attempts")
-    if not isinstance(attempts, list) or attempts:
-        return
-    assessments = {
-        f"{item.choice.family}_{item.choice.component_count}": item
-        for item in recommendation.assessments
-    }
-    alternatives = []
-    for choice_id, assessment in assessments.items():
-        matrices = []
-        for matrix_id, item in audit.get(choice_id, {}).items():
-            matrices.append({
-                "matrix_id": matrix_id,
-                "optimization_rounds": item.get("optimization_rounds"),
-                "optimization_termination": item.get("optimization_termination"),
-                "round_history": item.get("optimization_round_history", []),
-            })
-        alternatives.append({
-            "choice_id": choice_id,
-            "fit_status": assessment.fit_status,
-            "eligible": assessment.eligible,
-            "rejection_reasons": assessment.rejection_reasons,
-            "matrices": matrices,
-        })
-    terminations = [
-        matrix["optimization_termination"]
-        for alternative in alternatives
-        for matrix in alternative["matrices"]
-    ]
-    outcome = (
-        "recovered" if recommendation.status != "no_eligible_model"
-        else "unrecoverable" if terminations and all(
-            item == "unrecoverable" for item in terminations
-        )
-        else "exhausted"
-    )
-    attempts.append({
-        "attempt": len(attempts) + 1,
-        "assessment_input_sha256": recommendation.assessment_input_sha256,
-        "status": recommendation.status,
-        "outcome": outcome,
-        "alternatives": alternatives,
-    })
 
 
 def _validate_staged_record_identity(
@@ -1250,19 +1195,22 @@ def _build_staged_region_inputs(
     return inputs
 
 
+def _policy_draft(fit_policy: str, **kwargs) -> AnalysisPlanDraft:
+    return build_analysis_plan_draft(
+        **kwargs, schema_version=1 if fit_policy == LEGACY_FIT_POLICY else 2,
+    )
+
+
 def _advance_staged_decisions(
     draft: AnalysisPlanDraft,
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> AnalysisPlanDraft | ResolvedAnalysisPlan:
     decisions = {item.region_id: item for item in draft.partial_decisions}
     recommendations = {item.region_id: item for item in draft.recommendations}
-    has_no_eligible_region = any(
-        item.status == "no_eligible_model"
-        for item in draft.recommendations
-    )
-    if (
-        not has_no_eligible_region
-        and draft.acquisition_profile.region_search.selection_policy == "automatic"
-    ):
+    if (draft.acquisition_profile.region_search.selection_policy == "automatic"
+        and not (fit_policy == LEGACY_FIT_POLICY and any(
+            item.status == "no_eligible_model" for item in draft.recommendations
+        ))):
         for region in draft.selected_regions:
             if region.region_id in decisions:
                 continue
@@ -1286,8 +1234,8 @@ def _advance_staged_decisions(
         if region.region_id in decisions
     )
     if len(ordered_decisions) == len(draft.selected_regions):
-        promotable = build_analysis_plan_draft(
-            lifecycle="assessed",
+        promotable = _policy_draft(
+            fit_policy, lifecycle="assessed",
             acquisition_profile=draft.acquisition_profile,
             candidates=draft.candidates,
             suggested_regions=draft.suggested_regions,
@@ -1298,12 +1246,12 @@ def _advance_staged_decisions(
         )
         return resolve_analysis_plan(promotable)
     lifecycle = (
-        "assessed"
-        if has_no_eligible_region
-        else "awaiting_decisions"
+        "assessed" if fit_policy == LEGACY_FIT_POLICY and any(
+            item.status == "no_eligible_model" for item in draft.recommendations
+        ) else "awaiting_decisions"
     )
-    return build_analysis_plan_draft(
-        lifecycle=lifecycle,
+    return _policy_draft(
+        fit_policy, lifecycle=lifecycle,
         acquisition_profile=draft.acquisition_profile,
         candidates=draft.candidates,
         suggested_regions=draft.suggested_regions,
@@ -1349,6 +1297,7 @@ def _run_staged_final_fits(
     *,
     progress_callback: Callable[[str, int, int], None] | None,
     cancel_check: CancelCheck | None,
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> AnalysisResult:
     recommendation_by_id = {
         item.region_id: item
@@ -1376,10 +1325,11 @@ def _run_staged_final_fits(
             fit_maxfev=config.fit_maxfev,
             fit_tolerance=1e-12,
             random_seed=config.random_seed,
+            **({"policy": fit_policy} if fit_policy == LEGACY_FIT_POLICY else {}),
         )
         if recommendation.assessment_input_sha256 is not None:
             if not _assessment_bundle_matches_current_inputs(
-                plan, region_inputs, working_records, config
+                plan, region_inputs, working_records, config, fit_policy=fit_policy
             ):
                 raise ValueError("assessment reuse mismatch: screening inputs changed")
         fitted_by_region[region.region_id] = [
@@ -1398,6 +1348,7 @@ def _run_staged_final_fits(
                 decision,
                 fitter.last_voltage_audit,
                 fitter.last_record_audit,
+                fit_policy=fit_policy,
             )["regions"][0]
         )
         matrices_by_region[region.region_id] = fitter.last_voltage_matrices
@@ -1478,7 +1429,10 @@ def _run_staged_final_fits(
             "assessment_digest_reused": False,
         },
         "final_optimization_audit": {
-            "schema": "sers-a-optimization-audit/v1",
+            "schema": (
+                "sers-a-optimization-audit/v1" if fit_policy == LEGACY_FIT_POLICY
+                else "sers-a-optimization-audit/v2"
+            ),
             "stage": "final",
             "regions": final_audit_regions,
         },
@@ -1487,6 +1441,7 @@ def _run_staged_final_fits(
             plan.selected_regions,
             plan.recommendations,
             region_inputs,
+            fit_policy=fit_policy,
         ),
     }
     _check_staged_cancel(cancel_check)
@@ -1500,12 +1455,71 @@ def _run_staged_final_fits(
     )
 
 
+def _assessment_evidence_matches_current_inputs(
+    plan: AnalysisPlanDraft | ResolvedAnalysisPlan,
+    region_inputs: dict[str, RegionModelInput],
+    working_records: list[SpectralRecord],
+    config: AnalysisConfig,
+    fit_policy: str = STAGED_FIT_POLICY,
+) -> bool:
+    recommendations = {item.region_id: item for item in plan.recommendations}
+    records_by_id = {record.filepath: record for record in working_records}
+    for region in plan.selected_regions:
+        recommendation = recommendations[region.region_id]
+        if recommendation.assessment_operation != "ready" or recommendation.assessment_input_sha256 is None:
+            return False
+        try:
+            matrices, eligible_matrices, digest = build_region_assessment_scope(
+                region, region_inputs[region.region_id], plan.acquisition_profile, records_by_id,
+                random_seed=config.random_seed, fit_attempts=config.assessment_fit_attempts,
+                fit_tolerance=config.assessment_fit_tolerance,
+                fit_maxfev=config.assessment_fit_maxfev,
+                assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+                policy=fit_policy,
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+        if digest != recommendation.assessment_input_sha256 or any(
+            matrix.status == "input_integrity_error" for matrix in matrices
+        ):
+            return False
+        expected = {matrix.matrix_id: matrix for matrix in eligible_matrices}
+        for assessment in recommendation.assessments:
+            provenance_by_id = {item.matrix_id: item for item in assessment.matrix_fit_provenance}
+            if len(provenance_by_id) != len(assessment.matrix_fit_provenance) or set(provenance_by_id) != set(expected):
+                return False
+            choice_id = f"{assessment.choice.family}_{assessment.choice.component_count}"
+            for matrix_id, matrix in expected.items():
+                provenance = provenance_by_id[matrix_id]
+                if (
+                    provenance.matrix_input_sha256 != matrix.matrix_input_sha256
+                    or provenance.assessment_input_sha256 != digest
+                    or provenance.choice_id != choice_id
+                    or provenance.objective_row_ids != tuple(
+                        row.identity for row in matrix.rows
+                        if row.row_status in ("included_global", "duplicate_replicate")
+                    )
+                    or provenance.fit_status not in {"fit_success", "fit_failed"}
+                ):
+                    return False
+            if fit_policy == STAGED_FIT_POLICY and expected and assessment.eligible != any(
+                item.fit_status == "fit_success" for item in provenance_by_id.values()
+            ):
+                return False
+    return True
+
+
 def _assessment_bundle_matches_current_inputs(
     plan: ResolvedAnalysisPlan,
     region_inputs: dict[str, RegionModelInput],
     working_records: list[SpectralRecord],
     config: AnalysisConfig,
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> bool:
+    if not _assessment_evidence_matches_current_inputs(
+        plan, region_inputs, working_records, config, fit_policy=fit_policy,
+    ):
+        return False
     recommendations = {item.region_id: item for item in plan.recommendations}
     decisions = {item.region_id: item for item in plan.final_decisions}
     records_by_id = {record.filepath: record for record in working_records}
@@ -1535,18 +1549,15 @@ def _assessment_bundle_matches_current_inputs(
             or selected_assessment.fit_status != "fit_success"
         ):
             return False
-        decision_reason = getattr(decision, "override_reason", None)
-        if recommendation.status == "ambiguous" and not (
-            decision_reason or ""
-        ).strip():
-            return False
-        if recommendation.status == "recommended":
-            if decision.choice != getattr(recommendation, "recommendation", decision.choice) and not (
-                getattr(decision, "origin", None) == "analyst_override"
-                and (decision_reason or "").strip()
-            ):
+        decision_reason = decision.override_reason
+        if fit_policy == LEGACY_FIT_POLICY:
+            if recommendation.status == "ambiguous" and not (decision_reason or "").strip():
                 return False
-        elif recommendation.status != "ambiguous":
+            if recommendation.status not in {"recommended", "ambiguous"}:
+                return False
+        elif decision.choice != recommendation.recommendation and not (
+            decision.origin == "analyst_override" and (decision_reason or "").strip()
+        ):
             return False
         try:
             matrices, eligible_matrices, current_digest = build_region_assessment_scope(
@@ -1558,9 +1569,8 @@ def _assessment_bundle_matches_current_inputs(
                 fit_attempts=config.assessment_fit_attempts,
                 fit_tolerance=config.assessment_fit_tolerance,
                 fit_maxfev=config.assessment_fit_maxfev,
-                assessment_max_rounds=iterative_refit_max_rounds(
-                    plan.preprocessing_provenance, region,
-                ),
+                assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+                policy=fit_policy,
             )
         except (KeyError, TypeError, ValueError):
             logging.getLogger(__name__).warning(
@@ -1599,7 +1609,7 @@ def _assessment_bundle_matches_current_inputs(
             if (
                 provenance.assessment_input_sha256 != current_digest
                 or provenance.choice_id != choice_id
-                or provenance.fit_status != "fit_success"
+                or provenance.fit_status not in {"fit_success", "fit_failed"}
                 or provenance.objective_row_ids != objective_row_ids
             ):
                 return False
@@ -1655,6 +1665,7 @@ def _assessment_policy_diagnostics(
     regions: tuple[SelectedRegion, ...],
     recommendations: tuple[ComponentRecommendation, ...],
     region_inputs: dict[str, RegionModelInput],
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> dict[str, object]:
     ordered_ids = tuple(
         region_inputs[region.region_id].record_ids
@@ -1683,7 +1694,10 @@ def _assessment_policy_diagnostics(
         )
     )
     return {
-        "schema": "sers-model-assessment-policy/v1",
+        "schema": (
+            "sers-model-assessment-policy/v1" if fit_policy == LEGACY_FIT_POLICY
+            else "sers-model-assessment-policy/v2"
+        ),
         "strategy": "full_cohort_bounded_global_search",
         "optimization_max_rounds": GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
         "record_ids": record_ids,
@@ -1779,6 +1793,7 @@ def _migrated_region_from_candidates(
 
 def _apply_migrated_choice(
     assessed: AnalysisPlanDraft,
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> tuple[bool, AnalysisPlanDraft | ResolvedAnalysisPlan]:
     provenance = _thaw_staged_json(assessed.preprocessing_provenance)
     if not isinstance(provenance, dict):
@@ -1816,16 +1831,17 @@ def _apply_migrated_choice(
         mismatched_recommendations.append(
             replace(
                 recommendation,
-                status="no_eligible_model",
+                status=("no_eligible_model" if fit_policy == LEGACY_FIT_POLICY else "fit_failed"),
                 recommendation=None,
                 assessments=(),
                 rationale=rationale,
                 assessment_operation=operation,
+                assessment_input_sha256=None,
             )
         )
     if has_conflict:
-        return True, build_analysis_plan_draft(
-            lifecycle="assessed",
+        return True, _policy_draft(
+            fit_policy, lifecycle="assessed",
             acquisition_profile=assessed.acquisition_profile,
             candidates=assessed.candidates,
             suggested_regions=assessed.suggested_regions,
@@ -1839,7 +1855,8 @@ def _apply_migrated_choice(
         eligible = tuple(
             assessment.choice
             for assessment in recommendation.assessments
-            if assessment.eligible
+            if (assessment.eligible if fit_policy == LEGACY_FIT_POLICY
+                else assessment.fit_status == "fit_success")
             and assessment.choice.component_count == component_count
             and (family is None or assessment.choice.family == family)
         )
@@ -1853,12 +1870,10 @@ def _apply_migrated_choice(
             choice = eligible[0]
         if choice is None:
             lifecycle = (
-                "assessed"
-                if recommendation.status == "no_eligible_model"
-                else "awaiting_decisions"
+                "awaiting_decisions"
             )
-            unresolved = build_analysis_plan_draft(
-                lifecycle=lifecycle,
+            unresolved = _policy_draft(
+                fit_policy, lifecycle=lifecycle,
                 acquisition_profile=assessed.acquisition_profile,
                 candidates=assessed.candidates,
                 suggested_regions=assessed.suggested_regions,
@@ -1868,8 +1883,7 @@ def _apply_migrated_choice(
             )
             return True, unresolved
         differs = (
-            recommendation.status == "ambiguous"
-            or recommendation.recommendation != choice
+            recommendation.recommendation != choice
         )
         decisions.append(
             FinalRegionDecision(
@@ -1877,7 +1891,7 @@ def _apply_migrated_choice(
                 choice=choice,
                 origin="migrated",
                 override_reason=(
-                    "Eligible legacy requested model retained after assessment."
+                    "Fitted requested model retained after assessment."
                     if differs
                     else None
                 ),
@@ -1886,8 +1900,8 @@ def _apply_migrated_choice(
             )
         )
 
-    decided = build_analysis_plan_draft(
-        lifecycle="assessed",
+    decided = _policy_draft(
+        fit_policy, lifecycle="assessed",
         acquisition_profile=assessed.acquisition_profile,
         candidates=assessed.candidates,
         suggested_regions=assessed.suggested_regions,
@@ -1926,6 +1940,7 @@ def run_analysis_on_records(
     progress_callback: Callable[[str, int, int], None] | None = None,
     cancel_check: CancelCheck | None = None,
     input_admission: AdmissionResult | None = None,
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> AnalysisResult:
     """Run staged analysis and optionally retain the complete intake ledger.
 
@@ -1934,10 +1949,12 @@ def run_analysis_on_records(
     the result for reviewed reference construction.  Omitted ledgers preserve
     ordinary direct-call behavior but cannot acquire reviewed references.
     """
+    if fit_policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
+        raise ValueError("Unknown staged fit policy.")
     stage_timings: dict[str, float] = {}
     started = perf_counter()
     sources = tuple(records)
-    producer_context = _a_producer_context(sources, config)
+    producer_context = _a_producer_context(sources, config, fit_policy)
     admission_snapshot = (
         None
         if input_admission is None
@@ -1960,8 +1977,8 @@ def run_analysis_on_records(
             if plan is not None and (not isinstance(plan, AnalysisPlanDraft) or plan.lifecycle != "needs_discovery"):
                 raise ValueError("Spot combination requires a needs_discovery plan.")
             provenance["spot_combination"] = combination.model_dump(mode="json")
-            active_plan = build_analysis_plan_draft(
-                lifecycle="needs_discovery", acquisition_profile=config.acquisition_profile,
+            active_plan = _policy_draft(
+                fit_policy, lifecycle="needs_discovery", acquisition_profile=config.acquisition_profile,
                 preprocessing_provenance=provenance,
             )
         inputs = list(combine_spot_records(records, combination.spot_ids, mode=combination.mode))
@@ -1973,13 +1990,8 @@ def run_analysis_on_records(
         progress_callback=progress_callback,
         cancel_check=cancel_check,
         stage_timings=stage_timings,
+        fit_policy=fit_policy,
     )
-    fallback_started = perf_counter()
-    result = _attach_voltage_independent_fallback(
-        result, config, progress_callback=progress_callback, cancel_check=cancel_check,
-    )
-    if result.voltage_independent_results:
-        stage_timings["voltage_independent_fitting"] = perf_counter() - fallback_started
     stage_timings["total"] = perf_counter() - started
     if combination is not None:
         result = replace(result, source_records=sources)
@@ -1987,113 +1999,6 @@ def run_analysis_on_records(
         **result.diagnostics,
         "execution_timing_seconds": stage_timings,
     }, producer_context=producer_context, input_admission=admission_snapshot)
-
-
-def _attach_voltage_independent_fallback(
-    result: AnalysisResult,
-    config: AnalysisConfig,
-    *,
-    progress_callback: Callable[[str, int, int], None] | None,
-    cancel_check: CancelCheck | None,
-) -> AnalysisResult:
-    draft = result.draft
-    if draft is None or draft.lifecycle not in {"assessed", "awaiting_decisions"}:
-        return result
-    recommendations = {item.region_id: item for item in draft.recommendations}
-    regions = tuple(
-        region for region in draft.selected_regions
-        if region.region_id in recommendations
-        and recommendations[region.region_id].status == "no_eligible_model"
-        and recommendations[region.region_id].assessment_operation == "ready"
-        and recommendations[region.region_id].assessment_input_sha256 is not None
-        and region.candidate_ids
-        and supports_voltage_independent_bounds(region.bounds_cm1)
-    )
-    if not regions:
-        return result
-    _check_staged_cancel(cancel_check)
-    raw_records = list(result.raw_records)
-    _validate_staged_record_identity(raw_records, draft)
-    # An explicit Assess action already prepared these arrays; a cached default
-    # public/CLI call can return before preparation. In either case verify the
-    # current global scope without repeating any global model optimization.
-    working = list(result.records) if result.records else _prepare_staged_working_records(
-        raw_records, config, draft.acquisition_profile, cancel_check=cancel_check,
-    )
-    records_by_id = {record.filepath: record for record in working}
-    provider = ProjectBaselineProvider(
-        maximum_spacing_ratio=draft.acquisition_profile.discovery.maximum_spacing_ratio
-    )
-    for region in regions:
-        inputs = _build_staged_region_input(
-            working, region, draft, provider, cancel_check=cancel_check,
-        )
-        digest = build_region_assessment_scope(
-            region, inputs, draft.acquisition_profile, records_by_id,
-            random_seed=config.random_seed,
-            fit_attempts=config.assessment_fit_attempts,
-            fit_tolerance=config.assessment_fit_tolerance,
-            fit_maxfev=config.assessment_fit_maxfev,
-            assessment_max_rounds=iterative_refit_max_rounds(
-                draft.preprocessing_provenance, region,
-            ),
-        )[2]
-        if digest != recommendations[region.region_id].assessment_input_sha256:
-            reassessment = build_analysis_plan_draft(
-                lifecycle="regions_selected",
-                acquisition_profile=draft.acquisition_profile,
-                candidates=draft.candidates,
-                suggested_regions=draft.suggested_regions,
-                selected_regions=draft.selected_regions,
-                preprocessing_provenance=draft.preprocessing_provenance,
-            )
-            stale_result = _staged_draft_result(
-                raw_records, reassessment, working_records=working,
-            )
-            return replace(stale_result, diagnostics={
-                **stale_result.diagnostics,
-                "assessment_invalidation_reason": "assessment_input_mismatch",
-            })
-    completed = 0
-    total = len(regions) * len(raw_records)
-    fallbacks = []
-    for region in regions:
-        settings = CPABandSettings(bounds_cm1=region.bounds_cm1)
-        fitted_records = []
-        errors = []
-        for record in working:
-            _emit_staged_progress(progress_callback, "voltage_independent", completed, total, cancel_check)
-            # Catch only unsupported native inputs. Optimization cancellation
-            # and unexpected programming failures must propagate to the caller.
-            try:
-                _raw_arrays(record, settings)
-            except ValueError as exc:
-                errors.append((record.filepath, str(exc)))
-            else:
-                fitted_records.append(compare_voltage_independent_band(
-                    record, settings, len(region.candidate_ids), cancel_check=cancel_check,
-                ))
-            completed += 1
-            _emit_staged_progress(progress_callback, "voltage_independent", completed, total, cancel_check)
-        _assign_component_identities(
-            fitted_records, source_records=raw_records, cancel_check=cancel_check,
-        )
-        recommendation = recommendations[region.region_id]
-        fallbacks.append(VoltageIndependentRegionResult(
-            region=region,
-            global_assessment_input_sha256=recommendation.assessment_input_sha256,
-            global_rejection_reasons=tuple(sorted({
-                reason for assessment in recommendation.assessments
-                for reason in assessment.rejection_reasons
-            })),
-            records=tuple(fitted_records),
-            record_errors=tuple(errors),
-        ))
-    _check_staged_cancel(cancel_check)
-    return replace(
-        result, records=working, voltage_independent_results=tuple(fallbacks),
-        voltage_independent_finalized=False,
-    )
 
 
 def _run_analysis_on_records(
@@ -2105,15 +2010,23 @@ def _run_analysis_on_records(
     progress_callback: Callable[[str, int, int], None] | None = None,
     cancel_check: CancelCheck | None = None,
     stage_timings: dict[str, float],
+    fit_policy: str = STAGED_FIT_POLICY,
 ) -> AnalysisResult:
     _validate_input_records(records)
     if plan is not None:
         if isinstance(plan, (AnalysisPlanDraft, ResolvedAnalysisPlan)):
-            plan = _reset_outdated_assessment_policy(plan)
+            if fit_policy == LEGACY_FIT_POLICY:
+                validate_archived_analysis_plan(plan)
+                if plan.schema_version != 1:
+                    raise ValueError("Legacy fit policy requires a v1 plan.")
+            else:
+                plan = _reset_outdated_assessment_policy(plan)
         if isinstance(plan, AnalysisPlanDraft):
-            validate_analysis_plan_draft(plan)
+            if fit_policy == STAGED_FIT_POLICY:
+                validate_analysis_plan_draft(plan)
         elif isinstance(plan, ResolvedAnalysisPlan):
-            validate_resolved_analysis_plan(plan)
+            if fit_policy == STAGED_FIT_POLICY:
+                validate_resolved_analysis_plan(plan)
         else:
             raise TypeError("Analysis plan has an unsupported type.")
     if config.acquisition_profile_sha256 != acquisition_profile_sha256(
@@ -2134,8 +2047,8 @@ def _run_analysis_on_records(
 
     if plan is None:
         active: AnalysisPlanDraft | ResolvedAnalysisPlan = (
-            build_analysis_plan_draft(
-                lifecycle="needs_discovery",
+            _policy_draft(
+                fit_policy, lifecycle="needs_discovery",
                 acquisition_profile=config.acquisition_profile,
                 preprocessing_provenance=_staged_preprocessing_provenance(config),
             )
@@ -2155,8 +2068,8 @@ def _run_analysis_on_records(
             active.candidates,
         )
         if migrated_region is not None:
-            selected = build_analysis_plan_draft(
-                lifecycle="regions_selected",
+            selected = _policy_draft(
+                fit_policy, lifecycle="regions_selected",
                 acquisition_profile=active.acquisition_profile,
                 candidates=active.candidates,
                 suggested_regions=active.suggested_regions,
@@ -2170,8 +2083,8 @@ def _run_analysis_on_records(
         )
         if suggestions == active.suggested_regions:
             return _staged_draft_result(records, active)
-        discovered = build_analysis_plan_draft(
-            lifecycle="discovered",
+        discovered = _policy_draft(
+            fit_policy, lifecycle="discovered",
             acquisition_profile=active.acquisition_profile,
             candidates=active.candidates,
             suggested_regions=suggestions,
@@ -2265,8 +2178,8 @@ def _run_analysis_on_records(
                 1,
                 cancel_check,
             )
-            selected = build_analysis_plan_draft(
-                lifecycle="regions_selected",
+            selected = _policy_draft(
+                fit_policy, lifecycle="regions_selected",
                 acquisition_profile=active.acquisition_profile,
                 candidates=candidates,
                 suggested_regions=suggestions,
@@ -2287,8 +2200,8 @@ def _run_analysis_on_records(
                 len(suggestions),
                 cancel_check,
             )
-        discovered = build_analysis_plan_draft(
-            lifecycle="discovered",
+        discovered = _policy_draft(
+            fit_policy, lifecycle="discovered",
             acquisition_profile=active.acquisition_profile,
             candidates=candidates,
             suggested_regions=suggestions,
@@ -2302,8 +2215,8 @@ def _run_analysis_on_records(
         )
 
     if isinstance(active, ResolvedAnalysisPlan) and assessment_only:
-        active = build_analysis_plan_draft(
-            lifecycle="assessed",
+        active = _policy_draft(
+            fit_policy, lifecycle="assessed",
             acquisition_profile=active.acquisition_profile,
             candidates=active.candidates,
             selected_regions=active.selected_regions,
@@ -2311,21 +2224,6 @@ def _run_analysis_on_records(
             partial_decisions=active.final_decisions,
             preprocessing_provenance=active.preprocessing_provenance,
         )
-
-    if not assessment_only and isinstance(active, AnalysisPlanDraft) and active.lifecycle in {
-        "assessed",
-        "awaiting_decisions",
-    }:
-        handled, migrated = _apply_migrated_choice(active)
-        if handled:
-            if isinstance(migrated, AnalysisPlanDraft):
-                return _staged_draft_result(records, migrated)
-            active = validate_resolved_analysis_plan(migrated)
-        else:
-            advanced = _advance_staged_decisions(active)
-            if isinstance(advanced, AnalysisPlanDraft):
-                return _staged_draft_result(records, advanced)
-            active = validate_resolved_analysis_plan(advanced)
 
     started = perf_counter()
     working = _prepare_staged_working_records(
@@ -2351,42 +2249,38 @@ def _run_analysis_on_records(
         len(records),
         cancel_check,
     )
-    if assessment_only and isinstance(active, AnalysisPlanDraft) and active.lifecycle in {
-        "assessed",
-        "awaiting_decisions",
+    if isinstance(active, AnalysisPlanDraft) and active.lifecycle in {
+        "assessed", "awaiting_decisions",
     }:
-        regions_by_id = {region.region_id: region for region in active.selected_regions}
-        records_by_id = {record.filepath: record for record in working}
-        current_assessment = all(
-            recommendation.assessment_input_sha256 is not None
-            and recommendation.assessment_input_sha256
-            == build_region_assessment_scope(
-                regions_by_id[recommendation.region_id],
-                region_inputs[recommendation.region_id],
-                active.acquisition_profile,
-                records_by_id,
-                random_seed=config.random_seed,
-                fit_attempts=config.assessment_fit_attempts,
-                fit_tolerance=config.assessment_fit_tolerance,
-                fit_maxfev=config.assessment_fit_maxfev,
-                assessment_max_rounds=iterative_refit_max_rounds(
-                    active.preprocessing_provenance,
-                    regions_by_id[recommendation.region_id],
-                ),
-            )[2]
-            for recommendation in active.recommendations
+        current_assessment = _assessment_evidence_matches_current_inputs(
+            active, region_inputs, working, config, fit_policy=fit_policy,
         )
         if current_assessment:
-            return _staged_draft_result(records, active, working_records=working)
-        active = build_analysis_plan_draft(
-            lifecycle="regions_selected",
-            acquisition_profile=active.acquisition_profile,
-            candidates=active.candidates,
-            suggested_regions=active.suggested_regions,
-            selected_regions=active.selected_regions,
-            preprocessing_provenance=active.preprocessing_provenance,
-        )
-
+            if assessment_only:
+                return _staged_draft_result(records, active, working_records=working)
+            handled, migrated = _apply_migrated_choice(active, fit_policy)
+            if handled:
+                if isinstance(migrated, AnalysisPlanDraft):
+                    return _staged_draft_result(records, migrated, working_records=working)
+                active = validate_archived_analysis_plan(migrated) if fit_policy == LEGACY_FIT_POLICY else validate_resolved_analysis_plan(migrated)
+            else:
+                advanced = _advance_staged_decisions(active, fit_policy)
+                if isinstance(advanced, AnalysisPlanDraft):
+                    return _staged_draft_result(records, advanced, working_records=working)
+                active = validate_archived_analysis_plan(advanced) if fit_policy == LEGACY_FIT_POLICY else validate_resolved_analysis_plan(advanced)
+        else:
+            reassessment = _policy_draft(
+                fit_policy, lifecycle="regions_selected", acquisition_profile=active.acquisition_profile,
+                candidates=active.candidates, suggested_regions=active.suggested_regions,
+                selected_regions=active.selected_regions,
+                preprocessing_provenance=active.preprocessing_provenance,
+            )
+            stale = _staged_draft_result(records, reassessment, working_records=working)
+            if not assessment_only:
+                return replace(stale, diagnostics={
+                    **stale.diagnostics, "assessment_invalidation_reason": "assessment_input_mismatch",
+                })
+            active = reassessment
 
     if isinstance(active, AnalysisPlanDraft):
         if active.lifecycle != "regions_selected":
@@ -2398,24 +2292,16 @@ def _run_analysis_on_records(
         started = perf_counter()
         recommendations: list[ComponentRecommendation] = []
         staged_provenance = _thaw_staged_json(active.preprocessing_provenance)
-        requested_component_count = (
-            staged_provenance.get("legacy_requested_choice", {}).get(
-                "component_count"
-            )
-            if isinstance(staged_provenance, dict)
-            and isinstance(staged_provenance.get("legacy_requested_choice"), dict)
-            else None
-        )
-        if isinstance(requested_component_count, bool) or not isinstance(
-            requested_component_count, int
-        ):
-            requested_component_count = None
+        requested_count = None
+        if fit_policy == LEGACY_FIT_POLICY and isinstance(staged_provenance, dict):
+            requested = staged_provenance.get("legacy_requested_choice")
+            if isinstance(requested, dict) and type(requested.get("component_count")) is int:
+                requested_count = requested["component_count"]
         region_work_units = tuple(
             len(region_inputs[region.region_id].record_ids)
             * len(
                 assessment_policy_for_selected_peaks(
-                    region,
-                    legacy_component_count=requested_component_count,
+                    region, legacy_component_count=requested_count,
                 )[1]
             )
             for region in active.selected_regions
@@ -2460,16 +2346,15 @@ def _run_analysis_on_records(
                 fit_maxfev=config.assessment_fit_maxfev,
                 fit_tolerance=config.assessment_fit_tolerance,
                 random_seed=config.random_seed,
-                legacy_component_count=requested_component_count,
+                legacy_component_count=requested_count,
                 records_by_id={
                     record.filepath: record for record in working
                 },
                 cancel_check=cancel_check,
                 progress_callback=publish_assessment_progress,
-                assessment_max_rounds=iterative_refit_max_rounds(
-                    active.preprocessing_provenance, region,
-                ),
+                assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
                 optimization_audit=optimization_audit,
+                **({"policy": fit_policy} if fit_policy == LEGACY_FIT_POLICY else {}),
             )
             recommendations.append(recommendation)
             _merge_assessment_optimization_audit(
@@ -2478,10 +2363,8 @@ def _run_analysis_on_records(
                     region,
                     recommendation,
                     optimization_audit,
+                    fit_policy=fit_policy,
                 ),
-            )
-            _append_iterative_refit_attempt(
-                staged_provenance, region, recommendation, optimization_audit,
             )
             completed_work_units += work_units
             if reported_work_units < completed_work_units:
@@ -2495,8 +2378,8 @@ def _run_analysis_on_records(
                 )
             _check_staged_cancel(cancel_check)
         stage_timings["candidate_assessment"] = perf_counter() - started
-        assessed = build_analysis_plan_draft(
-            lifecycle="assessed",
+        assessed = _policy_draft(
+            fit_policy, lifecycle="assessed",
             acquisition_profile=active.acquisition_profile,
             candidates=active.candidates,
             suggested_regions=active.suggested_regions,
@@ -2505,21 +2388,14 @@ def _run_analysis_on_records(
             preprocessing_provenance=staged_provenance,
         )
         if assessment_only:
-            has_no_eligible = any(
-                recommendation.status == "no_eligible_model"
-                for recommendation in recommendations
-            )
-            has_ambiguity = any(
-                recommendation.status == "ambiguous"
-                for recommendation in recommendations
-            )
             lifecycle = (
-                "awaiting_decisions"
-                if has_ambiguity and not has_no_eligible
+                "awaiting_decisions" if fit_policy == LEGACY_FIT_POLICY
+                and not any(item.status == "no_eligible_model" for item in recommendations)
+                and any(item.status == "ambiguous" for item in recommendations)
                 else "assessed"
             )
-            assessment_draft = build_analysis_plan_draft(
-                lifecycle=lifecycle,
+            assessment_draft = _policy_draft(
+                fit_policy, lifecycle=lifecycle,
                 acquisition_profile=assessed.acquisition_profile,
                 candidates=assessed.candidates,
                 suggested_regions=assessed.suggested_regions,
@@ -2537,9 +2413,10 @@ def _run_analysis_on_records(
                     assessment_draft.selected_regions,
                     assessment_draft.recommendations,
                     region_inputs,
+                    fit_policy=fit_policy,
                 ),
             )
-        handled, migrated = _apply_migrated_choice(assessed)
+        handled, migrated = _apply_migrated_choice(assessed, fit_policy)
         if handled:
             if isinstance(migrated, AnalysisPlanDraft):
                 return _staged_draft_result(
@@ -2547,25 +2424,26 @@ def _run_analysis_on_records(
                     migrated,
                     working_records=working,
                 )
-            active = validate_resolved_analysis_plan(migrated)
+            active = validate_archived_analysis_plan(migrated) if fit_policy == LEGACY_FIT_POLICY else validate_resolved_analysis_plan(migrated)
         else:
-            advanced = _advance_staged_decisions(assessed)
+            advanced = _advance_staged_decisions(assessed, fit_policy)
             if isinstance(advanced, AnalysisPlanDraft):
                 return _staged_draft_result(
                     records,
                     advanced,
                     working_records=working,
                 )
-            active = validate_resolved_analysis_plan(advanced)
+            active = validate_archived_analysis_plan(advanced) if fit_policy == LEGACY_FIT_POLICY else validate_resolved_analysis_plan(advanced)
 
     if not _assessment_bundle_matches_current_inputs(
         active,
         region_inputs,
         working,
         config,
+        fit_policy=fit_policy,
     ):
-        reassessment_draft = build_analysis_plan_draft(
-            lifecycle="regions_selected",
+        reassessment_draft = _policy_draft(
+            fit_policy, lifecycle="regions_selected",
             acquisition_profile=active.acquisition_profile,
             candidates=active.candidates,
             suggested_regions=(),
@@ -2591,6 +2469,7 @@ def _run_analysis_on_records(
         region_inputs=region_inputs,
         progress_callback=progress_callback,
         cancel_check=cancel_check,
+        fit_policy=fit_policy,
     )
     stage_timings["final_fitting"] = perf_counter() - started
     return result

@@ -1,25 +1,8 @@
-"""Human-readable descriptions of model-assessment rejection codes.
+"""Korean labels and explanations for staged fitting warnings.
 
-Every string that ``sers_core.fitters`` can put into
-``ModelAssessment.rejection_reasons`` or ``ResidualDiagnostics.flags`` has one
-entry here. Surfaces (Tk, Panel, HTML reports) render from this table instead
-of showing the raw code, so a user sees the same label, explanation and
-suggested action everywhere.
-
-Categories follow the recovery policy in :mod:`sers_core.types`:
-
-- ``numerical``: exactly :data:`~sers_core.types.NUMERICAL_RECOVERY_REASONS`;
-  more unchanged optimizer rounds may resolve it (iterative refit).
-- ``quality``: a fitted-parameter gate; retrying does not waive it, but it does
-  not veto a numerical retry either.
-- ``downstream``: a metric that is undefined because the fit itself failed.
-- ``structural``: the region definition (bounds, point count) blocks the fit.
-- ``data``: the measurement itself blocks the fit.
-- ``residual``: a residual-diagnostic warning; it does not block eligibility
-  but makes the recommendation ambiguous.
-- ``unknown``: a code with no catalogue entry; rendered as the raw code.
-
-This module describes decisions; it does not make them. No threshold lives here.
+Historical rejection codes retain their names for archived artifacts, but in
+v2 none of these warnings excludes a finite fit. The numerical rule lives in
+fitters; this module only describes its published codes.
 """
 
 from __future__ import annotations
@@ -49,13 +32,11 @@ class RejectionInfo:
     suggested_action_ko: str
 
 
-_ACTION_REFIT = "반복 피팅(같은 범위)을 시도하세요. 판정 기준은 바뀌지 않습니다."
-_ACTION_WIDEN = "범위를 넓히거나 수동 범위를 지정한 뒤 다시 평가하세요."
+_ACTION_REFIT = "최소 χ² 피팅 해와 시작점별 차이를 검토하세요."
+_ACTION_WIDEN = "영역 경계를 확인하고 피팅된 모델을 직접 검토하세요."
 _ACTION_REVIEW = "스펙트럼과 후보 선택을 다시 확인하세요."
-_ACTION_FOLLOWS_FIT = "피팅 실패가 해결되면 함께 해소됩니다."
-_ACTION_RESIDUAL = (
-    "적격은 유지되지만 추천은 보류됩니다. 잔차 그림을 보고 모델을 직접 확정하세요."
-)
+_ACTION_FOLLOWS_FIT = "피팅 결과와 정보 기준의 계산 가능 여부를 확인하세요."
+_ACTION_RESIDUAL = "잔차 그림을 보고 피팅된 모델을 직접 검토하세요."
 
 _ENTRIES: tuple[RejectionInfo, ...] = (
     # numerical — exactly NUMERICAL_RECOVERY_REASONS
@@ -207,7 +188,7 @@ _ENTRIES: tuple[RejectionInfo, ...] = (
         "data",
         "해당 전위 스펙트럼을 제외하거나 다른 측정을 사용하세요.",
     ),
-    # residual — warnings, not eligibility blockers
+    # residual diagnostics
     RejectionInfo(
         "residual_mean",
         "잔차 평균 치우침",
@@ -242,6 +223,21 @@ _ENTRIES: tuple[RejectionInfo, ...] = (
         "residual",
         _ACTION_RESIDUAL,
     ),
+    *(
+        RejectionInfo(code, label, code.replace("_", " "), explanation, category, action)
+        for code, label, explanation, category, action in (
+            ("aicc_near_tie", "AICc 근접", "두 모델의 AICc 차이가 2 미만입니다.", "quality", _ACTION_REVIEW),
+            ("bic_disagreement", "BIC 순위 차이", "BIC가 AICc와 다른 모델을 가리킵니다.", "quality", _ACTION_REVIEW),
+            ("baseline_sensitive", "배경 민감", "배경 제거 방식에 따라 결과가 달라집니다.", "data", _ACTION_REVIEW),
+            ("near_crossing", "성분 교차 근접", "성분 중심이 전위에 따라 교차에 가까워집니다.", "quality", _ACTION_REVIEW),
+            ("chi_square_lack_of_fit", "χ² 적합 부족", "잔차의 χ² 진단을 확인하세요.", "residual", _ACTION_RESIDUAL),
+            ("unresolved_residual_peak", "남은 잔차 피크", "피팅 후에도 피크 형태의 잔차가 남았습니다.", "residual", _ACTION_RESIDUAL),
+            ("residual_flags", "잔차 진단", "잔차에 경고 신호가 있습니다.", "residual", _ACTION_RESIDUAL),
+            ("covariance_unavailable", "불확도 없음", "공분산을 구할 수 없어 표준오차를 제공하지 않습니다.", "quality", _ACTION_REVIEW),
+            ("budget_limited_best_finite", "반복 한도 도달", "최소 χ² 유한 해가 계산 예산 한도에서 종료되었습니다.", "quality", _ACTION_REVIEW),
+            ("matrix_input_integrity_error", "행렬 입력 불일치", "행렬 입력의 원본 연결을 확인할 수 없습니다.", "data", _ACTION_REVIEW),
+        )
+    ),
 )
 
 REJECTION_CATALOG: Mapping[str, RejectionInfo] = MappingProxyType(
@@ -262,7 +258,7 @@ CATEGORY_LABEL_KO: Mapping[RejectionCategory, str] = MappingProxyType(
 
 
 def describe_rejection(code: str) -> RejectionInfo:
-    """Return the catalogue entry, or a visible fallback for an unknown code."""
+    """Return the warning description, or a visible fallback for an unknown code."""
     entry = REJECTION_CATALOG.get(code)
     if entry is not None:
         return entry

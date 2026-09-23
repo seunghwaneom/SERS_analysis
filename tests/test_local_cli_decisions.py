@@ -22,9 +22,12 @@ def assessed(status="recommended", eligible=(True, True)):
     candidates = replace(_candidate_set(profile), candidates=(
         PeakCandidate("peak-1", 2240.0, 20.0, 3.0, 1, 1, 1.0, ()),
     ))
-    recommendation = _peak_first_recommendation(status=status, eligible=eligible)
-    if status == "ambiguous":
-        recommendation = replace(recommendation, recommendation=None)
+    recommendation = _peak_first_recommendation(
+        status=status,
+        eligible=eligible,
+        finite_aicc=status != "review_required_no_finite_aicc",
+        warning_codes=("active_parameter_bound",) if all(eligible) else (),
+    )
     return build_analysis_plan_draft(
         lifecycle="assessed", acquisition_profile=profile, candidates=candidates,
         selected_regions=(SelectedRegion("peak-first-region", (2230.0, 2250.0),
@@ -58,7 +61,7 @@ def test_decision_accept_override_and_identical_audit(runner):
     decision = accepted.partial_decisions[0]
     assert decision.origin == "analyst_accept"
     assert decision.decided_by == "analyst" and decision.decided_at is None
-    assert decision.override_reason.startswith("auto-v1;")
+    assert decision.override_reason.startswith("auto-v2;")
     assert runner._apply_staged_decisions(args, accepted) is accepted
     override_args = parse(runner, "--decide", "peak-first-region", "asymmetric_pseudo_voigt", "1",
                           "--decision-reason", "  physical justification  ")
@@ -91,7 +94,7 @@ def test_invalid_decisions_are_atomic(runner, argv):
     assert original.partial_decisions == ()
 
 
-def test_ineligible_and_unauthenticated_decisions_fail_before_load(runner, tmp_path):
+def test_failed_and_unauthenticated_decisions_fail_before_load(runner, tmp_path):
     plan = assessed(eligible=(True, False))
     path = tmp_path / "assessed.json"
     _write_plan(path, plan)
@@ -120,8 +123,8 @@ def test_public_output_collision_prevents_all_companion_writes(runner, tmp_path,
     assert all(not path.exists() for key, path in targets.items() if key != existing)
 
 
-def test_summary_has_all_choices_without_nested_payloads(runner, capsys):
-    plan = assessed("ambiguous")
+def test_summary_has_all_fitted_choices_and_warning_payloads_without_nested_values(runner, capsys):
+    plan = assessed()
     result = SimpleNamespace(draft=plan, plan=None, diagnostics={"large_array": list(range(10000))},
                              region_results=[])
     spec = SimpleNamespace(source_paths=("source",))
@@ -130,9 +133,11 @@ def test_summary_has_all_choices_without_nested_payloads(runner, capsys):
     lines = capsys.readouterr().out.splitlines()
     rows = [(line.split(": ", 1)[0], json.loads(line.split(": ", 1)[1])) for line in lines]
     assert all(not isinstance(value, (dict, list)) for _, row in rows for value in row.values())
-    choices = [row for key, row in rows if key == "STAGED_REGION" and row["row_kind"] == "eligible_choice"]
+    choices = [row for key, row in rows if key == "STAGED_REGION" and row["row_kind"] == "fitted_choice"]
     assert {(row["family"], row["component_count"]) for row in choices} == {
         ("pseudo_voigt", 1), ("asymmetric_pseudo_voigt", 1)}
+    assert {row["warning_codes"] for row in choices} == {"active_parameter_bound"}
+    assert all(row["warning_text"] for row in choices)
     assert any(row["action"] == "persist_assessment" for key, row in rows if key == "STAGED_NEXT_ACTION")
     assert "large_array" not in str(rows)
 
@@ -151,12 +156,20 @@ def test_report_requested_projection_preserves_endpoint_and_order(endpoint):
 
 def two_regions():
     original = assessed()
-    second = replace(original.selected_regions[0], region_id="region-2")
-    rec = replace(original.recommendations[0], region_id=second.region_id,
-                  status="ambiguous", recommendation=None)
+    second = SelectedRegion(
+        "region-2", (2250.0, 2270.0), ("peak-2",), "manual", "Second fixture"
+    )
+    candidates = replace(
+        original.candidates,
+        candidates=(
+            *original.candidates.candidates,
+            PeakCandidate("peak-2", 2260.0, 20.0, 3.0, 1, 1, 1.0, ()),
+        ),
+    )
+    rec = replace(original.recommendations[0], region_id=second.region_id)
     return build_analysis_plan_draft(
         lifecycle="assessed", acquisition_profile=original.acquisition_profile,
-        candidates=original.candidates, selected_regions=(*original.selected_regions, second),
+        candidates=candidates, selected_regions=(*original.selected_regions, second),
         recommendations=(*original.recommendations, rec),
         preprocessing_provenance=original.preprocessing_provenance,
     )
@@ -201,15 +214,15 @@ def test_decisions_apply_after_both_effective_request_resolutions(runner, tmp_pa
 
 
 def test_summary_stale_reason_and_saved_override_are_not_runnable(runner, tmp_path, capsys):
-    original = assessed("ambiguous")
+    original = assessed()
     args = parse(runner, "--write-analysis-plan", str(tmp_path / "assessment.json"))
     result = SimpleNamespace(draft=original, plan=None, diagnostics={}, region_results=[])
     outcome = runner.CLIOutcome(3, result, None, SimpleNamespace(source_paths=("source",)), original)
     runner._print_staged_summary(args, outcome)
     lines = capsys.readouterr().out.splitlines()
     actions = [json.loads(line.split(": ", 1)[1]) for line in lines if line.startswith("STAGED_NEXT_ACTION:")]
-    assert actions[0]["action"] == "decide" and not actions[0]["runnable"]
-    assert "command" not in actions[0]
+    assert actions[0]["action"] == "decide" and actions[0]["runnable"]
+    assert "--decide" in actions[0]["command"]
     stale = build_analysis_plan_draft(
         lifecycle="regions_selected", acquisition_profile=original.acquisition_profile,
         candidates=original.candidates, selected_regions=original.selected_regions,
@@ -219,8 +232,8 @@ def test_summary_stale_reason_and_saved_override_are_not_runnable(runner, tmp_pa
     runner._print_staged_summary(args, runner.CLIOutcome(3, result, None, None, stale))
     lines = capsys.readouterr().out.splitlines()
     actions = [json.loads(line.split(": ", 1)[1]) for line in lines if line.startswith("STAGED_NEXT_ACTION:")]
-    assert actions[0]["action"] == "review_or_refit"
-    assert actions[0]["reason"] == "assessment_input_mismatch"
+    assert actions[0]["action"] == "refresh_assessment"
+    assert actions[0]["reason_code"] == "assessment_input_mismatch"
     assert not actions[0]["runnable"]
 
 

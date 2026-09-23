@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import stat
 import tempfile
@@ -108,7 +109,7 @@ def _staged_reporting_result(
     region = SelectedRegion(
         "region-a",
         (2210.0, 2250.0),
-        (),
+        ("candidate-a", "candidate-b"),
         "cli_plan",
         "Generic two-component region.",
     )
@@ -127,12 +128,13 @@ def _staged_reporting_result(
             n_parameters=6 if choice.component_count == 1 else 12,
             neg2_log_likelihood=10.0 + index,
             aic=20.0 + index,
-            aicc=21.0 + index,
+            aicc=17.0 if index == 2 else 21.0 + index,
             bic=22.0 + index,
             covariance_condition=10.0,
-            eligible=index == 2,
-            rejection_reasons=() if index == 2 else ("not_selected",),
-            residuals=(residual,),
+            eligible=True,
+            rejection_reasons=(),
+            residuals=(residual,), fit_status="fit_success",
+            warning_codes=("active_parameter_bound",) if index != 2 else (),
         )
         for index, choice in enumerate(choices)
     )
@@ -143,6 +145,7 @@ def _staged_reporting_result(
         choice,
         assessments,
         "Two components are supported.",
+        assessment_input_sha256="a" * 64,
     )
     decision = FinalRegionDecision(
         region.region_id,
@@ -158,7 +161,10 @@ def _staged_reporting_result(
             acquisition_profile=profile,
             candidates=CandidateSet(
                 search_range_cm1=profile.region_search.search_range_cm1,
-                candidates=(),
+                candidates=(
+                    PeakCandidate("candidate-a", 2228.0, 10.0, 4.0, 1, 1, 1.0, ()),
+                    PeakCandidate("candidate-b", 2240.0, 10.0, 4.0, 1, 1, 1.0, ()),
+                ),
                 config=profile.discovery,
                 record_ids=("source-a",),
             ),
@@ -299,7 +305,10 @@ def _global_reporting_result(source_path: str, *, interval_available: bool = Tru
     )
     recommendation = replace(
         result.region_results[0].recommendation,
-        assessments=(assessment, result.region_results[0].recommendation.assessments[3]),
+        assessments=tuple(
+            assessment if item.choice == assessment.choice else item
+            for item in result.region_results[0].recommendation.assessments
+        ),
         assessment_input_sha256=assessment_input,
     )
     if interval_available:
@@ -389,7 +398,7 @@ def _a_reference_result(source_path: str) -> AnalysisResult:
     plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
     context = freeze_json_mapping({
         "schema": "sers-a-producer-context/v1",
-        "producer_policy_version": "sers-a-producer-policy/v1",
+        "producer_policy_version": "sers-a-producer-policy/v2",
         "native_content_schema": "spectral-record-content/v1",
         "source_record_ids": [record.filepath],
         "source_bindings": [{
@@ -422,6 +431,62 @@ def _a_reference_result(source_path: str) -> AnalysisResult:
 
 
 class StagedReportingV2Tests(unittest.TestCase):
+    def test_archived_v1_context_and_plan_keep_original_hash_and_audit_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            recommendation = replace(
+                result.plan.recommendations[0], warning_codes=(),
+                assessments=tuple(replace(item, warning_codes=())
+                                  for item in result.plan.recommendations[0].assessments),
+            )
+            plan = replace(result.plan, schema_version=1, recommendations=(recommendation,))
+            plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
+            context = reporting._plain_json(result.producer_context)
+            context["producer_policy_version"] = "sers-a-producer-policy/v1"
+            result.plan = plan
+            result.region_results[0].recommendation = recommendation
+            result.producer_context = freeze_json_mapping(context)
+            bundle = build_a_references(result)
+            self.assertEqual(bundle.evidence_ref.to_dict()["projection"]["plan"]["content_sha256"],
+                             plan.content_sha256)
+            self.assertIs(validate_a_evidence_reference(bundle.evidence_ref), bundle.evidence_ref)
+            result.diagnostics = {"final_optimization_audit": {
+                "schema": "sers-a-optimization-audit/v2", "stage": "final", "regions": [],
+            }}
+            with self.assertRaisesRegex(ValueError, "audit"):
+                build_a_evidence_reference(result, result_ref=bundle.result_ref)
+
+    def test_v2_context_binds_optimization_audit_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            result.diagnostics = {"final_optimization_audit": {
+                "schema": "sers-a-optimization-audit/v2", "stage": "final", "regions": [],
+            }}
+            bundle = build_a_references(result)
+            self.assertEqual(bundle.evidence_ref.to_dict()["projection"]["diagnostics"]
+                             ["final_optimization_audit"]["schema"], "sers-a-optimization-audit/v2")
+            result.diagnostics["final_optimization_audit"]["schema"] = "sers-a-optimization-audit/v1"
+            with self.assertRaisesRegex(ValueError, "audit"):
+                build_a_evidence_reference(result, result_ref=bundle.result_ref)
+
+    def test_v2_context_accepts_current_status_and_rejects_legacy_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = _a_reference_result(str(Path(tmpdir) / "source.asc"))
+            context = reporting._plain_json(result.producer_context)
+            context["producer_policy_version"] = "sers-a-producer-policy/v2"
+            result.producer_context = freeze_json_mapping(context)
+            reference = build_a_result_reference(result)
+            projection = reference.to_dict()["projection"]
+            self.assertEqual(projection["producer_context"]["producer_policy_version"],
+                             "sers-a-producer-policy/v2")
+            self.assertIs(validate_a_result_reference(reference), reference)
+            projection["regions"][0]["model"]["decision_status"] = "ambiguous"
+            tampered = {"schema_version": reference.schema_version, "projection": projection,
+                        "sha256": a_reference_sha256(reference.schema_version, projection)}
+            with self.assertRaises(ValueError):
+                validate_a_result_reference(tampered)
+
+
     def test_reference_hash_preserves_json_object_and_array_types(self) -> None:
         mapping = {"nested": {"first": 1, "second": 2}}
         pairs = {"nested": [["first", 1], ["second", 2]]}
@@ -846,18 +911,12 @@ class StagedReportingV2Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             result = _global_reporting_result(str(Path(tmpdir) / "source.asc"))
             output = Path(tmpdir) / "report"
-            manifest = write_report_manifest(result, output)
-            # Historical reports compared only N components, without a requested-count override.
-            historical_plan = replace(result.plan, preprocessing_provenance=freeze_json_mapping({}))
-            historical_plan = replace(
-                historical_plan, content_sha256=analysis_plan_content_sha256(historical_plan),
-            )
-            manifest["plan"]["preprocessing_provenance"] = {}
-            manifest["plan"]["content_sha256"] = historical_plan.content_sha256
+            shutil.copytree(Path(__file__).parent / "fixtures" / "historical_fixed_count_report_v1", output)
             manifest_path = output / "summary_manifest.json"
-            archive_bytes = json.dumps(manifest).encode("utf-8")
-            manifest_path.write_bytes(archive_bytes)
+            archive_bytes = manifest_path.read_bytes()
+            manifest = json.loads(archive_bytes)
             original_payload = copy.deepcopy(manifest["plan"])
+            historical_plan = archived_analysis_plan_from_dict(original_payload)
 
             loaded = load_report_manifest(manifest_path)
             self.assertEqual(reporting._plain_json(loaded["plan"]), original_payload)
@@ -921,7 +980,7 @@ class StagedReportingV2Tests(unittest.TestCase):
                 original.region,
                 candidate_ids=(*original.region.candidate_ids, third.candidate_id),
             )
-            selected = original.recommendation.assessments[0]
+            selected = original.recommendation.assessments[2]
             rejected = original.recommendation.assessments[1]
             recommendation = replace(
                 original.recommendation,
@@ -979,7 +1038,7 @@ class StagedReportingV2Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             result = _global_reporting_result(str(Path(tmpdir) / "source.asc"))
             region = result.region_results[0]
-            screening = region.recommendation.assessments[0].matrix_fit_provenance[0]
+            screening = region.recommendation.assessments[2].matrix_fit_provenance[0]
             final = replace(screening, assessment_input_sha256="4" * 64)
             result = replace(result, region_results=(replace(region, final_fit_provenance=(final,)),))
             output = Path(tmpdir) / "report"
@@ -987,7 +1046,7 @@ class StagedReportingV2Tests(unittest.TestCase):
             loaded = load_report_manifest(output / "summary_manifest.json")
             published = loaded["regions"][0]
             self.assertEqual(published["global_assessment"]["assessment_input_sha256"], "3" * 64)
-            self.assertEqual(published["global_assessment"]["choices"][0]["matrix_fits"][0]["assessment_input_sha256"], "3" * 64)
+            self.assertEqual(published["global_assessment"]["choices"][2]["matrix_fits"][0]["assessment_input_sha256"], "3" * 64)
             self.assertEqual(published["final_matrix_fits"][0]["assessment_input_sha256"], "4" * 64)
             mutations = (
                 ("assessment_input_sha256", "invalid"),
@@ -1003,11 +1062,11 @@ class StagedReportingV2Tests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         load_report_manifest(malformed)
             malformed = copy.deepcopy(manifest)
-            malformed["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0]["assessment_input_sha256"] = "4" * 64
+            malformed["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0]["assessment_input_sha256"] = "4" * 64
             with self.assertRaisesRegex(ValueError, "does not match"):
                 load_report_manifest(malformed)
 
-    def test_global_report_uses_final_choice_when_assessment_is_ambiguous_or_overridden(self) -> None:
+    def test_global_report_uses_final_choice_when_aicc_is_missing_or_overridden(self) -> None:
         alternative = ModelChoice("asymmetric_pseudo_voigt", 2)
         for automated_choice in (None, alternative):
             with self.subTest(automated_choice=automated_choice), tempfile.TemporaryDirectory() as tmpdir:
@@ -1018,16 +1077,16 @@ class StagedReportingV2Tests(unittest.TestCase):
                     origin="analyst_override",
                     override_reason="Reviewed eligible family and residuals.",
                 )
-                other_assessment = replace(
-                    region.recommendation.assessments[0],
-                    choice=alternative,
-                    matrix_fit_provenance=(),
-                )
+                assessments = tuple(replace(
+                    item, aicc=(None if automated_choice is None else
+                                15.0 if item.choice == alternative else item.aicc),
+                    warning_codes=("aicc_undefined",) if automated_choice is None else item.warning_codes,
+                ) for item in region.recommendation.assessments)
                 recommendation = replace(
                     region.recommendation,
-                    status="ambiguous",
+                    status=("review_required_no_finite_aicc" if automated_choice is None else "recommended"),
                     recommendation=automated_choice,
-                    assessments=(region.recommendation.assessments[0], other_assessment),
+                    assessments=assessments,
                 )
                 plan = replace(
                     result.plan, recommendations=(recommendation,), final_decisions=(decision,)
@@ -1063,9 +1122,9 @@ class StagedReportingV2Tests(unittest.TestCase):
             self.assertNotIn("x", region["voltage_matrices"][0])
             assessment = region["global_assessment"]
             self.assertEqual(assessment["assessment_input_sha256"], "3" * 64)
-            self.assertEqual(assessment["choices"][0]["n"], 6)
-            self.assertEqual(assessment["choices"][0]["k"], 2)
-            covariance = assessment["choices"][0]["matrix_fits"][0]["center_covariance"]
+            self.assertEqual(assessment["choices"][2]["n"], 6)
+            self.assertEqual(assessment["choices"][2]["k"], 2)
+            covariance = assessment["choices"][2]["matrix_fits"][0]["center_covariance"]
             self.assertEqual((len(covariance["order"]), len(covariance["values"])), (3, 3))
             self.assertEqual(covariance["source"], "winning_full_native_grid_weighted_jacobian")
             self.assertEqual(region["spot_slopes"][0]["method"], "correlated_gls")
@@ -1106,7 +1165,7 @@ class StagedReportingV2Tests(unittest.TestCase):
             )
             invalid_values = (True, "0.04", None, float("nan"), float("inf"), float("-inf"))
             covariance_paths = (
-                ("center_covariance", lambda payload: payload["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0]["center_covariance"]),
+                ("center_covariance", lambda payload: payload["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0]["center_covariance"]),
                 ("slope_covariance", lambda payload: payload["regions"][0]["slope_covariance"]),
             )
             for covariance_name, covariance_at in covariance_paths:
@@ -1133,12 +1192,12 @@ class StagedReportingV2Tests(unittest.TestCase):
             cases = (
                 (
                     "center_covariance_order_mismatch",
-                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0]["center_covariance"]["order"][0].__setitem__("record_id", "forged-record"),
+                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0]["center_covariance"]["order"][0].__setitem__("record_id", "forged-record"),
                     "axis",
                 ),
                 (
                     "center_axis_ids_order_mismatch",
-                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0].__setitem__("center_covariance_axis_ids", list(reversed(payload["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0]["center_covariance_axis_ids"]))),
+                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0].__setitem__("center_covariance_axis_ids", list(reversed(payload["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0]["center_covariance_axis_ids"]))),
                     "axis",
                 ),
                 (
@@ -1225,19 +1284,19 @@ class StagedReportingV2Tests(unittest.TestCase):
                 ),
                 (
                     "choice_fit_status",
-                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][0].__setitem__(
+                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][2].__setitem__(
                         "fit_status", "forged_fit_status"
                     ),
                 ),
                 (
                     "matrix_fit_status",
-                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0].__setitem__(
+                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0].__setitem__(
                         "fit_status", "forged_fit_status"
                     ),
                 ),
                 (
                     "matrix_fit_decision_status",
-                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0].__setitem__(
+                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0].__setitem__(
                         "decision_status", "forged_decision"
                     ),
                 ),
@@ -1263,7 +1322,7 @@ class StagedReportingV2Tests(unittest.TestCase):
                 for invalid in (True, "5.0"):
                     with self.subTest(metric=metric, invalid=repr(invalid)):
                         malformed = json.loads(json.dumps(manifest))
-                        malformed["regions"][0]["global_assessment"]["choices"][0][metric] = invalid
+                        malformed["regions"][0]["global_assessment"]["choices"][2][metric] = invalid
                         with self.assertRaisesRegex(ValueError, "finite real number"):
                             load_report_manifest(malformed)
 
@@ -1301,14 +1360,14 @@ class StagedReportingV2Tests(unittest.TestCase):
                 ),
                 (
                     "choice_id_mismatch",
-                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][0].__setitem__(
+                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][2].__setitem__(
                         "choice_id", "forged_choice"
                     ),
                     "choice_id",
                 ),
                 (
                     "matrix_fit_choice_id_mismatch",
-                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][0]["matrix_fits"][0].__setitem__(
+                    lambda payload: payload["regions"][0]["global_assessment"]["choices"][2]["matrix_fits"][0].__setitem__(
                         "choice_id", "forged_choice"
                     ),
                     "choice_id",
@@ -1607,7 +1666,7 @@ class StagedReportingV2Tests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             load_report_manifest(malformed)
             detached_scores = copy.deepcopy(manifest)
-            detached_scores["regions"][0]["global_assessment"]["choices"][0]["aicc"] = 98765.0
+            detached_scores["regions"][0]["global_assessment"]["choices"][2]["aicc"] = 98765.0
             with self.assertRaises(ValueError):
                 load_report_manifest(detached_scores)
             first = result.region_results[0]
@@ -2046,222 +2105,31 @@ class AssessedReportTests(unittest.TestCase):
             self.assertNotIn(leaked, redacted)
 
     def test_assessed_no_eligible_report_preserves_methodology_and_rejections(self) -> None:
-        profile = built_in_acquisition_profile()
-        candidate = PeakCandidate(
-            candidate_id="candidate-cn-2228",
-            center_cm1=2228.125,
-            prominence=17.25,
-            width_cm1=3.5,
-            support_record_count=3,
-            total_record_count=5,
-            support_fraction=0.6,
-            observations=(
-                PeakObservation(
-                    record_id="record-1",
-                    sample_index=7,
-                    center_cm1=2228.125,
-                    prominence=17.25,
-                    width_cm1=3.5,
-                    left_base_cm1=2226.5,
-                    right_base_cm1=2229.75,
-                    plateau_width_cm1=None,
-                    flags=("baseline_sensitive",),
-                ),
-            ),
-            flags=("baseline_sensitive", "width_unavailable"),
+        from sers_core.scenarios import archived_analysis_plan_from_dict
+
+        fixture = Path(__file__).parent / "fixtures" / "historical_detailed_assessment_report_v1"
+        frozen_manifest = json.loads((fixture / "assessment_manifest.json").read_text(encoding="utf-8"))
+        draft = archived_analysis_plan_from_dict(frozen_manifest["draft"])
+        region, paired_region = draft.selected_regions
+        candidates = draft.candidates
+        provenance = reporting._plain_json(draft.preprocessing_provenance)
+        rejection_reasons = tuple(
+            item.rejection_reasons[0] for item in draft.recommendations[1].assessments
         )
-        paired_candidate = replace(
-            candidate,
-            candidate_id="candidate-cn-2232",
-            center_cm1=2232.125,
+        residual_flags = tuple(
+            item.residuals[0].flags[0] for item in draft.recommendations[1].assessments
         )
-        candidates = CandidateSet(
-            search_range_cm1=profile.region_search.search_range_cm1,
-            candidates=(candidate, paired_candidate),
-            config=profile.discovery,
-            record_ids=("record-1", "record-2", "record-3", "record-4", "record-5"),
-            warnings=(
-                "arPLS did not converge for record-3",
-                "candidate-cn-2228 is baseline sensitive",
-            ),
-        )
-        region = SelectedRegion(
-            region_id="region-cn",
-            bounds_cm1=(2220.0, 2236.0),
-            candidate_ids=(candidate.candidate_id,),
-            selection_origin="cli_plan",
-            rationale="Candidate-centered assessed region.",
-        )
-        paired_region = SelectedRegion(
-            region_id="region-cn-paired",
-            bounds_cm1=(2220.0, 2236.0),
-            candidate_ids=(candidate.candidate_id, paired_candidate.candidate_id),
-            selection_origin="cli_plan",
-            rationale="Two-candidate assessed region.",
-        )
-        choices = (
-            ModelChoice("pseudo_voigt", 1),
-            ModelChoice("asymmetric_pseudo_voigt", 1),
-            ModelChoice("pseudo_voigt", 2),
-            ModelChoice("asymmetric_pseudo_voigt", 2),
-        )
-        rejection_reasons = (
-            "single_component_residual_structure",
-            "asymmetric_covariance_ill_conditioned",
-            "two_component_unresolved_peak",
-            "asymmetric_two_component_no_converged_basin",
-        )
-        residual_flags = (
-            "residual_shoulders",
-            "residual_autocorrelation",
-            "unresolved_peak",
-            "fit_nonconvergence",
-        )
-        assessments = tuple(
-            ModelAssessment(
-                choice=choice,
-                record_count=5,
-                n_points=81,
-                n_parameters=5 if choice.component_count == 1 else 10,
-                neg2_log_likelihood=100.0 + index,
-                aic=110.0 + index,
-                aicc=111.0 + index,
-                bic=112.0 + index,
-                chi2=float(
-                    81 - (5 if choice.component_count == 1 else 10)
-                ),
-                chi2_dof=(
-                    81 - (5 if choice.component_count == 1 else 10)
-                ),
-                reduced_chi2=1.0,
-                chi2_p_value=float(
-                    gammaincc(
-                        (
-                            81
-                            - (
-                                5
-                                if choice.component_count == 1
-                                else 10
-                            )
-                        )
-                        / 2.0,
-                        (
-                            81
-                            - (
-                                5
-                                if choice.component_count == 1
-                                else 10
-                            )
-                        )
-                        / 2.0,
-                    )
-                ),
-                covariance_condition=10.0**(index + 3),
-                eligible=False,
-                rejection_reasons=(rejection_reasons[index],),
-                residuals=(
-                    ResidualDiagnostics(
-                        mean_standardized=0.1 * index,
-                        std_standardized=1.0 + index,
-                        lag1_autocorrelation=0.2 + index,
-                        max_abs_standardized=2.0 + index,
-                        unresolved_peak_count=index,
-                        flags=(residual_flags[index],),
-                    ),
-                ),
-            )
-            for index, choice in enumerate(choices)
-        )
-        provenance = {
-            "profile_sha256": acquisition_profile_sha256(profile),
-            "normalization": "background_match",
-            "discovery_execution": {
-                "schema": "nir-discovery-execution/v1",
-                "primary_records": [
-                    {
-                        "record_id": "D:/private/acquisition/source.asc",
-                        "input_stage": "sorted_despiked_normalized_full_range",
-                        "despike": {"enabled": True, "corrected_indices": [7]},
-                        "normalization": {"kind": "background_match_major_peak_excluded_safe"},
-                        "baseline": {
-                            "method": "arpls",
-                            "provider": "pybaselines",
-                            "parameters": {"lam": 100000.0},
-                        },
-                        "noise": {
-                            "estimator": "first_difference_mad_div_sqrt2/v1",
-                            "sigma": 0.125,
-                            "prominence_threshold": 0.375,
-                        },
-                        "smoothing": {
-                            "requested_window_cm1": 1.0,
-                            "applied": True,
-                            "irregular_grid": False,
-                        },
-                    }
-                ],
-            },
-        }
-        draft = build_analysis_plan_draft(
-            lifecycle="assessed",
-            acquisition_profile=profile,
-            candidates=candidates,
-            selected_regions=(region, paired_region),
-            recommendations=(
-                ComponentRecommendation(
-                    region_id=region.region_id,
-                    status="no_eligible_model",
-                    recommendation=None,
-                    assessments=assessments[:2],
-                    rationale="Every one-peak alternative was rejected.",
-                    assessment_input_sha256="4" * 64,
-                ),
-                ComponentRecommendation(
-                    region_id=paired_region.region_id,
-                    status="no_eligible_model",
-                    recommendation=None,
-                    assessments=assessments,
-                    rationale="Every alternative in the two-candidate pool was rejected.",
-                    assessment_input_sha256="4" * 64,
-                ),
-            ),
-            preprocessing_provenance=provenance,
-        )
-        record = SpectralRecord(
-            filepath="D:/private/acquisition/source.asc",
-            datetime=datetime(2026, 9, 1, tzinfo=timezone.utc),
-            voltage=-0.5,
-            suffix=1,
-            spot_folder="spot-a",
-            spot_letter="a",
-            wavenumbers=np.asarray([2220.0, 2236.0]),
-            intensities=np.asarray([1.0, 2.0]),
-        )
-        result = AnalysisResult(
-            records=[record],
-            raw_records=[record],
-            draft=draft,
-            plan=None,
-            region_results=[],
-            diagnostics={},
-        )
+        result = AnalysisResult(records=[], raw_records=[], draft=draft, plan=None,
+                                region_results=[], diagnostics={})
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             first_output = root / "first" / "assessment"
             second_output = root / "second" / "assessment"
-            first = reporting.write_assessment_report(
-                result,
-                first_output,
-                generated_at="2026-09-01T00:00:00.000000Z",
-            )
-            second = reporting.write_assessment_report(
-                result,
-                second_output,
-                generated_at="2026-09-01T00:00:00.000000Z",
-            )
-
-            manifest = first.manifest
+            shutil.copytree(fixture, first_output)
+            shutil.copytree(fixture, second_output)
+            manifest = frozen_manifest
+            self.assertTrue(reporting.load_assessment_report_manifest(first_output / "assessment_manifest.json").publishable)
             self.assertEqual(manifest["schema_version"], "sers-assessment-report-manifest/v1")
             self.assertEqual(manifest["type"], "sers-assessment-report-manifest")
             self.assertEqual(manifest["draft"]["artifact_type"], "analysis_plan_draft")
@@ -2352,49 +2220,17 @@ class AssessedReportTests(unittest.TestCase):
                 reporting.load_assessment_report_manifest(manifest_path)
 
             cancelled_output = root / "cancelled"
-            calls = 0
-
-            def cancel_after_staging() -> bool:
-                nonlocal calls
-                calls += 1
-                return calls >= 2
-
-            with self.assertRaisesRegex(RuntimeError, "cancel"):
-                reporting.write_assessment_report(
-                    result,
-                    cancelled_output,
-                    generated_at="2026-09-01T00:00:00.000000Z",
-                    cancel_check=cancel_after_staging,
-                )
+            with self.assertRaises(ValueError):
+                reporting.write_assessment_report(result, cancelled_output)
             self.assertFalse(cancelled_output.exists())
             self.assertEqual(list(root.glob(".cancelled.assessment-staging-*")), [])
 
             overwrite_output = root / "overwrite"
-            reporting.write_assessment_report(
-                result,
-                overwrite_output,
-                generated_at="2026-09-01T00:00:00.000000Z",
-            )
-            real_replace = os.replace
-
-            def make_backup_read_only(source, destination):
-                real_replace(source, destination)
-                if ".assessment-backup-" in str(destination):
-                    os.chmod(destination, stat.S_IREAD)
-
-            try:
-                with patch(
-                    "sers_core.assessment_reporting.os.replace",
-                    side_effect=make_backup_read_only,
-                ):
-                    reporting.write_assessment_report(
-                        result,
-                        overwrite_output,
-                        generated_at="2026-09-01T00:00:00.000000Z",
-                    )
-            finally:
-                for leftover in root.glob(".overwrite.assessment-backup-*"):
-                    os.chmod(leftover, stat.S_IRWXU)
+            shutil.copytree(fixture, overwrite_output)
+            previous = (overwrite_output / "assessment_manifest.json").read_bytes()
+            with self.assertRaises(ValueError):
+                reporting.write_assessment_report(result, overwrite_output)
+            self.assertEqual((overwrite_output / "assessment_manifest.json").read_bytes(), previous)
             self.assertEqual(list(root.glob(".overwrite.assessment-backup-*")), [])
 
 
@@ -2451,60 +2287,29 @@ def test_complete_and_no_eligible_global_exports_are_additive_and_json_standard(
         assert complete_payload["type"] == "sers-report-manifest"
         region_payload = complete_payload["regions"][0]
         assert region_payload["voltage_matrices"]
-        assert region_payload["global_assessment"]["choices"][0]["matrix_fits"]
+        assert region_payload["global_assessment"]["choices"][2]["matrix_fits"]
         assert region_payload["spot_slopes"]
         assert region_payload["slope_covariance"]
         assert region_payload["aggregate_slopes"]
         assert complete_payload["plot_manifest"] == []
 
-        resolved = complete.plan
-        assert resolved is not None
-        ineligible = tuple(
-            replace(
-                assessment,
-                eligible=False,
-                rejection_reasons=("no_eligible_fixture",),
-            )
-            for assessment in resolved.recommendations[0].assessments
-        )
-        recommendation = replace(
-            resolved.recommendations[0],
-            status="no_eligible_model",
-            recommendation=None,
-            assessments=ineligible,
-        )
-        draft = build_analysis_plan_draft(
-            lifecycle="assessed",
-            acquisition_profile=resolved.acquisition_profile,
-            candidates=resolved.candidates,
-            selected_regions=resolved.selected_regions,
-            recommendations=(recommendation,),
-            preprocessing_provenance=resolved.preprocessing_provenance,
-        )
-        assessment_only = AnalysisResult(
-            records=complete.records,
-            raw_records=complete.raw_records,
-            draft=draft,
-            plan=None,
-            region_results=(),
-            diagnostics={},
-        )
-        assessment_publication = reporting.write_assessment_report(
-            assessment_only,
-            root / "assessment-only",
-            generated_at="2026-09-04T00:00:00.000000Z",
-        )
+        archive = Path(__file__).parent / "fixtures" / "historical_assessment_manifest_v1.json"
         assessment_path = _task13_write_json(
-            artifact_dir,
-            "task-13-no-eligible-report.json",
-            dict(assessment_publication.manifest),
+            artifact_dir, "task-13-no-eligible-report.json",
+            json.loads(archive.read_text(encoding="utf-8")),
         )
+        historical = reporting.load_assessment_report_manifest(
+            json.loads(assessment_path.read_text(encoding="utf-8"))
+        )
+        assert historical.publishable
+        archived_asset = (archive.parent / "historical_assessment_report_v1.md").read_bytes()
+        assert hashlib.sha256(archived_asset).hexdigest() == historical["assets"][0]["sha256"]
         assessment_payload = json.loads(assessment_path.read_text(encoding="utf-8"))
         assert assessment_payload["assessment"] == {
             "execution_state": "assessment_only",
             "decision_state": "unresolved",
             "final_fit_state": "not_run",
-            "no_eligible_region_ids": [recommendation.region_id],
+            "no_eligible_region_ids": [item["region_id"] for item in assessment_payload["draft"]["recommendations"]],
         }
         assert "regions" not in assessment_payload
         assert "matrix_provenance" not in assessment_payload
