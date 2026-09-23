@@ -1,0 +1,357 @@
+"""Typed uncertainty projection in reviewed A and C outputs (SPEC-UPDATE-001).
+
+The characterization literals were computed once at commit 9b7427b (the v1
+writers) and are pasted here; they pin the v1 behavior that v2 must preserve.
+PDF bytes embed a creation timestamp and are therefore never pinned; PNG,
+CSV, and reference digests are deterministic.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+from hashlib import sha256
+
+import pytest
+
+from sers_core import reviewed_a_publication as api
+from sers_core.potential_response_reporting import (
+    PotentialFigureSelection,
+    PotentialFigureSpec,
+    build_c_references,
+    prepare_potential_response_figure,
+    prepare_potential_response_figure_data,
+)
+from sers_core.potential_response_types import PotentialResponseResult
+from sers_core.publication_export import FixedPageSpec
+from sers_core.reporting import build_a_references
+from sers_core.types import canonical_sha256
+import tests.test_potential_response_reporting as c_fixtures
+from tests.test_reporting import _a_reference_result
+
+# ---------------------------------------------------------------------------
+# Frozen v1 contracts (literal on purpose: a later writer change must not
+# redefine what v1 meant).
+# ---------------------------------------------------------------------------
+
+C_V1_COLUMNS = (
+    "source_id",
+    "spot_id",
+    "group_id",
+    "model_id",
+    "observable",
+    "unit",
+    "status",
+    "reason",
+    "uncertainty_method",
+    "uncertainty_kind",
+    "uncertainty_scope",
+    "confidence_level",
+    "scale_factor",
+    "uncertainty_value",
+    "lower",
+    "upper",
+    "observable_value",
+    "axis_x_cm1",
+    "voltage_V",
+    "role_id",
+    "candidate_id",
+    "ratio_numerator",
+    "ratio_denominator",
+    "feature",
+    "binding_kind",
+    "scope_binding",
+)
+C_V1_UNCERTAINTY_COLUMNS = (
+    "uncertainty_method",
+    "uncertainty_kind",
+    "uncertainty_scope",
+    "confidence_level",
+    "scale_factor",
+    "uncertainty_value",
+    "lower",
+    "upper",
+)
+A_V1_COLUMNS = (
+    "series",
+    "region_id",
+    "record_id",
+    "model_id",
+    "component_index",
+    "potential_v",
+    "x",
+    "y",
+    "standard_error",
+    "uncertainty_status",
+    "unavailable_reason",
+    "status",
+    "track_id",
+)
+
+# Computed at 9b7427b with the fixtures below.  ``prepared_sha256`` uses the
+# placeholder assets of ``_prepared_data_fixture`` so that it is reproducible.
+C_V1 = {
+    "native_fit_residual": {
+        "result_sha256": "662fcae9e51f552e9d87293ffead3daf59a58eb4faeb182c660091b6e6337a06",
+        "evidence_sha256": "e30e75aa1199c8c7d2830ae599a5b1a353bcd157fa13fe355fb0e76603a1d9a0",
+        "prepared_sha256": "29e9164b9e806bcc1a4b18734186655baf16870cbf2baa7e3bd9a63ac993cf79",
+        "csv_sha256": "277f4b4e2c8079d6818ed9892a680c5e3812070bef8e2770952c8908889277cb",
+        "row_count": 48,
+        "png_sha256": "76a92e34f8efaca291721e5dea52c752188f3d88a99661202fd1a8e1265f91c6",
+    },
+    "voltage_trajectories": {
+        "result_sha256": "f1460debcee8e6d8f256fc853b09836940f80d85a8218d407135cb0ae0845131",
+        "evidence_sha256": "17196b16278b103efe86b4cdacb0746b3b97f944558483b611130f8dbbeeef2d",
+        "prepared_sha256": "0cdd2f2588ec0be0d4f0cd140502efb96888b1d0d9a457e98a7bdf82820fae2e",
+        "csv_sha256": "2a423a918c7364ebf24b3dda24e7e6f402c3822212b4cb4f1bd1ae373925432f",
+        "row_count": 6,
+        "png_sha256": "f0aac333b06cd9eb3d43831e4c6900cd9bf1d76c8ee83a80d8e9abc51fcf5741",
+    },
+    "area_component": {
+        "result_sha256": "d8159f25ff9d4b240285d755ca150c322138294f800a643cb336c8ee37232f0e",
+        "evidence_sha256": "304624bcfbef9178e3566b9f2ac4833afd471d0916842e86a4f638b3b0b9c6de",
+        "prepared_sha256": "fe39f5bac991a0874213352dae9849cf24d661bbd344344b69ca75dd44f1d3e3",
+        "csv_sha256": "4137d6d0ea5f1e109a625b614a4ea64ef6b235c7afa47fa093893b73459638fd",
+        "row_count": 2,
+        "png_sha256": "21de8f7c859a90c7b6d9b83e82d9b79d81cdcb2eb9a69cda0485eda395af5850",
+    },
+    "area_ratio": {
+        "result_sha256": "d8159f25ff9d4b240285d755ca150c322138294f800a643cb336c8ee37232f0e",
+        "evidence_sha256": "304624bcfbef9178e3566b9f2ac4833afd471d0916842e86a4f638b3b0b9c6de",
+        "prepared_sha256": "3363a1c357a1f25b9972a5bada974141136c2158efc00fabbaf0f5e27925cefe",
+        "csv_sha256": "99d56963ee67f181a273a1b0d4413db8a335cac47d557a8dee387fdee55df7da",
+        "row_count": 2,
+        "png_sha256": "ca277839f79598af7a4c48b416518453b486ab973631a75acdea328b19e3a122",
+    },
+    "counterfactual_shapley": {
+        "result_sha256": "a905b0ec717bcab673eab7499ad800a6521d848c0aa133a398fb1987e6d6c726",
+        "evidence_sha256": "430719cdae598734730c75c07cfff9acdf8dfa6f79bea1b51d6039d3a21ecdb8",
+        "prepared_sha256": "26a28f0e585d5091a7593de2c321cc7337e327bfbe7009a8033cb9a2db9556b5",
+        "csv_sha256": "7b0d9cb583eae23606c53a3589087ac2c527a20990d0e5da72300976e7a7b6cc",
+        "row_count": 9,
+        "png_sha256": "887d442510625778fdb83b22cadbd62ff2f24563b5c5695b80eae59f03ceb6ca",
+    },
+}
+A_RESULT_SHA256 = "756886efb417266757feed341081a95da3e212637ef278c516bc95ba905c6b4b"
+A_EVIDENCE_SHA256 = "c405c8f7a03474a1995a8f435206fb380dc824f6a881b05cf0824d1d92b6e13a"
+A_V1 = {
+    "native_fit_residual": {
+        "prepared_sha256": "5416f0903c599b0fc42d2405e6fc08953e4fcd0f153db4f7bae4f966f0752c4f",
+        "csv_sha256": "1c5f765cc0bfe7aeb8392c7f7b9604fce47d7de0aa8b3b0901c60ba8c413f34c",
+        "row_count": 405,
+        "png_sha256": "ebaf292cf64f06fd7e2105e58d8289a643a54275a497995e7c46c2e9420a2e77",
+    },
+    "potential_position_intensity": {
+        "prepared_sha256": "4d8f3247ac2f1e2c09d5d8bf2080c521971cdaf11b21d718eb277f69adbc1591",
+        "csv_sha256": "e5e11edd998f5d9b3596aa3a49f0b6b808798f8ecffca6ee77e418ceb26f6c6e",
+        "row_count": 4,
+        "png_sha256": "97f696ebc5deaca635e65361b9e9e9413bb5dc0ffe55ca3dda92d85ee2a3f63c",
+    },
+    "area_fwhm": {
+        "prepared_sha256": "298e5af148b0159f196c06383abbcc54d1af584f7da7b002f5aeb0739b2c2bb5",
+        "csv_sha256": "45f728fc864ccfb1af87a0af49200448846bd83f5a44cb0d0c27fe4b5dbb7701",
+        "row_count": 4,
+        "png_sha256": "8c56ae53c542f64b84e2f58f743a34e475dae08ed294fb7452623a93da5144a1",
+    },
+}
+A_FIXTURE_PATH = "characterization/source.asc"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and v1 views
+# ---------------------------------------------------------------------------
+
+
+def _area_spec() -> PotentialFigureSpec:
+    return PotentialFigureSpec.for_figure(
+        "area_widths",
+        page=FixedPageSpec(85.0, 100.0, formats=("pdf", "png")),
+    )
+
+
+C_CASES = {
+    "native_fit_residual": (
+        c_fixtures._prepared_reviewed_payload,
+        PotentialFigureSelection("native_fit_residual", "group-0", "R", "synthetic-1"),
+        lambda: c_fixtures._figure_spec(85.0, 100.0),
+    ),
+    "voltage_trajectories": (
+        c_fixtures._voltage_trajectories_reviewed_payload,
+        c_fixtures._voltage_trajectory_selection(),
+        c_fixtures._voltage_trajectory_figure_spec,
+    ),
+    "area_component": (
+        c_fixtures._area_width_reviewed_payload,
+        PotentialFigureSelection(
+            "area_widths",
+            "area-group",
+            "RS",
+            "area-target",
+            component_role="CC_low",
+            component_candidate_id="candidate-cc-low",
+        ),
+        _area_spec,
+    ),
+    "area_ratio": (
+        c_fixtures._area_width_reviewed_payload,
+        PotentialFigureSelection(
+            "area_widths",
+            "area-group",
+            "RS",
+            "area-target",
+            ratio_numerator="CC_low",
+            ratio_denominator="CC_mid",
+        ),
+        _area_spec,
+    ),
+    "counterfactual_shapley": (
+        c_fixtures._selected_counterfactual_reviewed_payload,
+        PotentialFigureSelection(
+            "counterfactual_shapley", "group-1", "RS", "synthetic-target"
+        ),
+        c_fixtures._counterfactual_figure_spec,
+    ),
+}
+
+
+def c_v1_view(csv_bytes: bytes) -> bytes:
+    """Project C reviewed CSV bytes of any version onto the frozen v1 contract.
+
+    SPOT-summary rows are v2 additions and are dropped; the v2 uncertainty
+    columns are dropped; the eight v1 uncertainty columns are null by the v1
+    contract.  Applied to v1 bytes this is the identity.
+    """
+    rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(C_V1_COLUMNS)
+    for row in rows:
+        if row["binding_kind"] == "spot_summary":
+            continue
+        writer.writerow(
+            [
+                "" if name in C_V1_UNCERTAINTY_COLUMNS else row[name]
+                for name in C_V1_COLUMNS
+            ]
+        )
+    return stream.getvalue().encode("utf-8")
+
+
+def a_v1_view(csv_bytes: bytes) -> bytes:
+    """Project A reviewed CSV bytes of any version onto the v1 columns."""
+    rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(A_V1_COLUMNS)
+    for row in rows:
+        writer.writerow([row[name] for name in A_V1_COLUMNS])
+    return stream.getvalue().encode("utf-8")
+
+
+def a_v1_prepared_sha256(prepared: api.PreparedAFigure) -> str:
+    """Recompute the A prepared descriptor digest over the v1 row fields only."""
+    return canonical_sha256(
+        {
+            "selection": prepared.selection.to_dict(),
+            "spec": api._spec_dict(prepared.spec),
+            "result_sha256": prepared.result_ref.sha256,
+            "evidence_sha256": prepared.evidence_ref.sha256,
+            "rows": [
+                {name: getattr(row, name) for name in A_V1_COLUMNS}
+                for row in prepared.rows
+            ],
+            "assets": [asset.to_dict() for asset in prepared.assets],
+        }
+    )
+
+
+def _c_placeholder_prepared(case: str):
+    factory, selection, _spec = C_CASES[case]
+    return c_fixtures._prepared_data_fixture(factory(), selection)
+
+
+def _a_result():
+    return _a_reference_result(A_FIXTURE_PATH)
+
+
+def _a_selection(result, family: str) -> api.AFigureSelection:
+    return api.AFigureSelection(
+        figure_id=family,
+        region_id="region-a",
+        model_id="pseudo_voigt/2",
+        record_ids=(result.raw_records[0].filepath,),
+        component_indices=(0, 1),
+    )
+
+
+def _a_placeholder_prepared(family: str) -> api.PreparedAFigure:
+    result = _a_result()
+    references = build_a_references(result)
+    selection = _a_selection(result, family)
+    return api.PreparedAFigure(
+        selection,
+        FixedPageSpec(180, 180),
+        references.result_ref,
+        references.evidence_ref,
+        api._resolved_rows(result, selection),
+        (
+            api.PreparedAFigureAsset("pdf", b"prepared-pdf"),
+            api.PreparedAFigureAsset("png", b"prepared-png"),
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# PRESERVE: characterization of the v1 behavior (TASK-001 / TASK-002)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", sorted(C_CASES))
+def test_characterize_c_refs_prepared_and_v1_csv_view(case: str) -> None:
+    expected = C_V1[case]
+    prepared = _c_placeholder_prepared(case)
+    data = prepare_potential_response_figure_data(prepared)
+
+    assert prepared.result_sha256 == expected["result_sha256"]
+    assert prepared.evidence_sha256 == expected["evidence_sha256"]
+    # C prepared_sha256 does not cover the CSV, so v2 leaves it unchanged.
+    assert prepared.prepared_sha256 == expected["prepared_sha256"]
+    view = c_v1_view(data.csv_bytes)
+    assert sha256(view).hexdigest() == expected["csv_sha256"]
+    assert view.decode("utf-8").count("\r\n") - 1 == expected["row_count"]
+
+
+@pytest.mark.parametrize("case", sorted(C_CASES))
+def test_characterize_c_figure_png_bytes_are_unchanged(case: str) -> None:
+    factory, selection, spec = C_CASES[case]
+    references = build_c_references(PotentialResponseResult(factory()))
+    prepared = prepare_potential_response_figure(references, selection, spec())
+
+    assert references.result_ref.sha256 == C_V1[case]["result_sha256"]
+    assert references.evidence_ref.sha256 == C_V1[case]["evidence_sha256"]
+    png = next(asset for asset in prepared.assets if asset.format == "png")
+    assert sha256(png.data).hexdigest() == C_V1[case]["png_sha256"]
+
+
+@pytest.mark.parametrize("family", sorted(A_V1))
+def test_characterize_a_refs_rows_and_v1_csv_view(family: str) -> None:
+    expected = A_V1[family]
+    prepared = _a_placeholder_prepared(family)
+    data = api.prepare_a_figure_data(prepared)
+
+    assert prepared.result_ref.sha256 == A_RESULT_SHA256
+    assert prepared.evidence_ref.sha256 == A_EVIDENCE_SHA256
+    assert len(prepared.rows) == expected["row_count"]
+    assert a_v1_prepared_sha256(prepared) == expected["prepared_sha256"]
+    assert sha256(a_v1_view(data.csv_bytes)).hexdigest() == expected["csv_sha256"]
+
+
+@pytest.mark.parametrize("family", sorted(A_V1))
+def test_characterize_a_figure_png_bytes_are_unchanged(family: str) -> None:
+    result = _a_result()
+    references = build_a_references(result)
+    prepared = api.prepare_a_figure(
+        result, references, _a_selection(result, family), FixedPageSpec(180, 180)
+    )
+    assert prepared.result_ref.sha256 == A_RESULT_SHA256
+    assert sha256(prepared.asset("png")).hexdigest() == A_V1[family]["png_sha256"]
