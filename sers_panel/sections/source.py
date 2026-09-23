@@ -95,6 +95,11 @@ class SourceSection:
         self.browse_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         # FileSelector silently reverts a path outside its root; say why instead.
         self.browser._directory.param.watch(self._on_browse_path, "value")
+        # FileSelector can only select list entries, never the folder it shows.
+        self.use_folder_button = pn.widgets.Button(
+            label="이 폴더 사용", color="primary", stylesheets=css,
+            description="파일 브라우저의 Directory 칸에 보이는 폴더를 자료 경로로 지정합니다.")
+        self.use_folder_button.on_click(self._on_use_folder)
         self._render_browse_notice()
         self.form = SubmitForm(
             {
@@ -767,14 +772,30 @@ class SourceSection:
             return
         self._render_browse_notice()
 
-    def _render_browse_notice(self, reason: str | None = None) -> None:
+    def _on_use_folder(self, _event: Any) -> None:
+        path = os.path.abspath(os.path.expanduser(str(self.browser.directory or "")))
+        if not os.path.isdir(path):
+            self._render_browse_notice(f"폴더가 없어 자료 경로로 지정하지 않았습니다: {path}")
+            return
+        # The typed field is the visible source, so the chosen folder goes there.
+        self.form.widgets["source"].value = path
+        self._render_browse_notice(chosen=path)
+
+    def _render_browse_notice(self, reason: str | None = None,
+                              chosen: str | None = None) -> None:
         root = self.browser.root_directory
         text = (
-            f'<p class="sers-muted-note">현재 탐색 루트: {escape(root)}. 다른 폴더·드라이브는 '
-            "아래 Directory 칸에 경로를 적고 Enter를 누르면 그 폴더로 이동합니다. 자주 쓰는 "
-            "위치는 SERS_BROWSE_ROOTS 환경변수(경로를 "
+            f'<p class="sers-muted-note">현재 탐색 루트: {escape(root)}. 폴더 안으로 '
+            "들어간 뒤(두 번 클릭) '이 폴더 사용'을 누르면 그 폴더가 자료 경로가 됩니다. "
+            "다른 폴더·드라이브는 아래 Directory 칸에 경로를 적고 Enter를 누르면 그 폴더로 "
+            "이동합니다. 자주 쓰는 위치는 SERS_BROWSE_ROOTS 환경변수(경로를 "
             f"{escape(os.pathsep)}로 구분)에 넣으면 위 루트 목록에 미리 나타납니다.</p>"
         )
+        if chosen:
+            text = (
+                f'<p class="sers-evidence">자료 경로로 지정한 폴더: {escape(chosen)} · '
+                "'설정 적용 · 자료 불러오기'를 누르면 불러옵니다.</p>" + text
+            )
         if reason:
             text = f'<div class="sers-error" role="alert">{escape(reason)}</div>' + text
         self.browse_notice.object = text
@@ -792,6 +813,7 @@ class SourceSection:
             widgets["source"],
             pn.Accordion(("서버 로컬 파일 브라우저", pn.Column(
                 self.browse_root_select, self.browse_notice, widgets["browse"],
+                self.use_folder_button,
                 sizing_mode="stretch_width", stylesheets=css,
             )), stylesheets=css, sizing_mode="stretch_width"),
             pn.Row(widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css),
