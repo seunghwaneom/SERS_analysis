@@ -41,6 +41,7 @@ from ._reviewed_package_io import (
     require_package_root,
     require_sha256,
     require_text,
+    verify_csv_header,
     verify_inventory,
 )
 from .nir_publication_quantities import publication_quantities
@@ -1268,6 +1269,9 @@ def load_reviewed_a_package(path: str | Path) -> ReviewedAPackageView:
     if (listed.sha256, listed.byte_length) != (data["sha256"], data["byte_length"]):
         raise ValueError(f"Reviewed package {_A_PACKAGE_DATA_NAME} differs from data.")
     verify_inventory(root, assets, error=ValueError)
+    verify_csv_header(
+        root, _A_PACKAGE_DATA_NAME, data["columns"], data["sha256"], error=ValueError,
+    )
     return ReviewedAPackageView(
         schema_version=schema,
         domain="A",

@@ -263,6 +263,20 @@ def test_writer_data_descriptor_is_the_current_reader_literal(published):
     assert api.load_reviewed_a_package(published[0].parent).data_sha256 == published[2].csv_sha256
 
 
+def test_data_descriptor_columns_must_match_the_csv_header(package):
+    # A v1 descriptor paired with v2 bytes keeps every digest binding intact;
+    # only the header check can reject it.
+    version = "sers-reviewed-a-data/v1"
+    rewrite_manifest(
+        package,
+        lambda m: m["data"].update(
+            schema_version=version,
+            columns=list(api._A_PACKAGE_DATA_DESCRIPTORS[version][1]),
+        ),
+    )
+    _reject(package, "header differs from data.columns")
+
+
 def test_v1_data_package_remains_accepted(package):
     # Rebuild the package as a v1 writer would have emitted it: v1 CSV bytes,
     # v1 descriptor, and every digest that binds the CSV.

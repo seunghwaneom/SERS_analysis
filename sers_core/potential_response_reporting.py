@@ -52,6 +52,7 @@ from ._reviewed_package_io import (
     require_package_root,
     require_sha256,
     require_text,
+    verify_csv_header,
     verify_inventory,
 )
 from .plotting import MATPLOTLIB_LOCK
@@ -9220,6 +9221,9 @@ def load_reviewed_potential_response_package(
     if (listed.sha256, listed.byte_length) != (data["sha256"], data["byte_length"]):
         raise error(f"Reviewed package {_C_PACKAGE_DATA_NAME} differs from data.")
     verify_inventory(root, assets, error=error)
+    verify_csv_header(
+        root, _C_PACKAGE_DATA_NAME, data["columns"], data["sha256"], error=error,
+    )
     return ReviewedPotentialPackageView(
         schema_version=schema,
         domain="C",
