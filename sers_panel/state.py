@@ -120,12 +120,12 @@ class SessionState:
         if not lanes:
             return None
         lane_names = {
-            self._A_RESULT_LANE: "A 최종 결과",
-            self._JOINT_FIT_C_RESULT_LANE: "A에 연결된 joint-fit C 결과",
+            self._A_RESULT_LANE: "4단계 최종 결과",
+            self._JOINT_FIT_C_RESULT_LANE: "4단계에 연결된 5단계 추가 피팅 결과",
         }
         retirement_names = {
-            self._A_RESULT_LANE: "A 최종 결과·모델 결정·피팅 영역",
-            self._JOINT_FIT_C_RESULT_LANE: "joint-fit C 결과·검토·그림·저장 승인",
+            self._A_RESULT_LANE: "4단계 최종 결과·모델 결정·피팅 영역",
+            self._JOINT_FIT_C_RESULT_LANE: "5단계 추가 피팅 결과·검토·그림·저장 승인",
         }
         return (
             f"저장하지 않은 {'와 '.join(lane_names[lane] for lane in lanes)}가 있습니다. "

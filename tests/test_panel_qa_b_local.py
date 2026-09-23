@@ -84,6 +84,9 @@ def test_corrected_views_exist_before_discovery_and_gain_markers(session, tmp_pa
     assert session.workflow.draft.candidates is None
     assert section.display_select.value == "baseline"
     assert section.record_select.options
+    assert all("/" not in label and "\\" not in label
+               for label in section.record_select.options)
+    assert "<details>" in section.record_details.object
     assert "data:image/png;base64," in section.record_preview.object
     assert "data:image/png;base64," in section.figure.object
     assert section._summary.provenance["display_mode"] == "baseline_corrected"
@@ -145,7 +148,8 @@ def test_nonconverged_record_remains_visible_and_missing_trace_is_unavailable(se
     assert "data:image/png;base64," in section.record_preview.object
     assert section._summary is not None
     assert first.record_id in section._summary.provenance["contributor_record_ids"]
-    assert 'role="alert"' in section.evidence.object
+    assert 'role="alert"' not in section.evidence.object
+    assert 'class="sers-muted-note"' in section.evidence.object
     assert section.record_status.object
 
     session.workflow._state.background = replace(

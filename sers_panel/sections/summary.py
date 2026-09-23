@@ -45,6 +45,7 @@ class SummarySection:
         self.record_select.param.watch(lambda _event: self._render_record(), "value")
         self.record_preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.record_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.record_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         self.table = pn.widgets.Tabulator(
             pd.DataFrame(columns=SPOT_COLUMNS),
@@ -209,9 +210,14 @@ class SummarySection:
             self._render_summary()
         background = workflow.background
         options = {
-            f"{index + 1} · {Path(trace.filepath).name} · {trace.spot_id}": index
+            f"{index + 1} · {Path(trace.filepath).name} · {Path(trace.spot_id).name}": index
             for index, trace in enumerate(background.traces if background is not None else ())
         }
+        self.record_details.object = (
+            '<details><summary>상세 · 보정 기록 경로</summary><pre>'
+            + escape(repr([(trace.filepath, trace.spot_id)
+                           for trace in background.traces])) + '</pre></details>'
+            if background is not None else "")
         if options != self.record_select.options:
             self.record_select.options = options
             if self.record_select.value not in options.values():
@@ -317,7 +323,7 @@ class SummarySection:
             f'제외 SPOT {status["excluded_spots"]} · 포함 기록 '
             f'{status["included_records"] or len(summary.provenance.get("contributor_record_ids", ()))}/'
             f'{status["cohort_records"] or len(self.state.workflow.records)} · '
-            f'표시 {escape(status["display_mode"])} · '
+            f'표시 {escape({"baseline_corrected": "배경 제거 후 평균", "raw": "원 강도", "endpoint": "끝점 표시 보정"}.get(status["display_mode"], status["display_mode"]))} · '
             f'보정 방식 {escape(str(summary.provenance.get("baseline_method", "해당 없음")))} · '
             f'강도 단위 {escape(status["units"])}'
             + (f" · 관측 범위 {coverage[0]:g}–{coverage[1]:g} cm⁻¹" if coverage else "")
@@ -325,16 +331,16 @@ class SummarySection:
         ]
         if not status["sd_available"]:
             parts.append(
-                '<div class="sers-error" role="alert">SPOT이 하나뿐이라 SPOT 간 SD는 '
-                "계산할 수 없습니다(unavailable). 0이 아닙니다.</div>"
+                '<p class="sers-muted-note">SPOT이 하나뿐이라 SPOT 간 SD는 '
+                "계산할 수 없습니다. 0이 아닙니다.</p>"
             )
         parts.append(
             '<p class="sers-muted-note">미확인 측정 메타데이터: '
             f'{escape(", ".join(status["unverified"]) or "없음")}</p>'
         )
         if summary.provenance.get("warnings"):
-            parts.append('<div class="sers-error" role="alert">수렴하지 않은 기록이 '
-                         '보정 평균에 포함되었습니다.</div>')
+            parts.append('<p class="sers-muted-note">수렴하지 않은 기록이 '
+                         '보정 평균에 포함되었습니다.</p>')
         self.evidence.object = "".join(parts)
         self._sync_button()
 
@@ -352,15 +358,8 @@ class SummarySection:
             self.record_select,
             self.record_preview,
             self.record_status,
+            self.record_details,
             self.table,
-            self.display_select,
-            pn.Accordion(("끝점 표시 정규화 (표시 전용)", pn.Column(
-                self.low_target, self.high_target, self.edge_width,
-                pn.pane.HTML(
-                    '<p class="sers-muted-note">파수축(cm⁻¹)은 바꾸지 않습니다. 양 끝을 '
-                    '하나의 양의 배율로 맞출 수 없으면 중단합니다.</p>', stylesheets=css),
-                stylesheets=css,
-            )), stylesheets=css, sizing_mode="stretch_width"),
             self.build_button,
             self.build_error,
             self.figure,

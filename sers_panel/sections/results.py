@@ -20,6 +20,10 @@ import panel as pn
 from .. import theme
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
+from sers_core.workspace_ux import (
+    format_number_ko, format_path_notice_ko, format_rejection_ko,
+    format_review_binding_ko, format_status_ko, format_warning_ko,
+)
 
 
 def default_export_dir() -> str:
@@ -51,12 +55,15 @@ class ResultSection:
         self.per_record_table = pn.widgets.Tabulator(
             pd.DataFrame(columns=["영역", "기록", "SPOT", "전위 (V)", "모델", "성분",
                                   "중심 (cm⁻¹)", "높이", "면적", "FWHM (cm⁻¹)",
-                                  "축소 χ²", "경고"]),
+                                  "축소 χ²", "경고", "중심 불확도", "높이 불확도",
+                                  "면적 불확도", "FWHM 불확도", "상세"]),
+            formatters={"상세": {"type": "html"}},
             disabled=True, show_index=False, selectable=False, page_size=12,
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.failed_fit_ledger = pn.widgets.Tabulator(
-            pd.DataFrame(columns=["영역", "기록", "SPOT", "전위 (V)", "모델", "사유", "경고"]),
+            pd.DataFrame(columns=["영역", "기록", "SPOT", "전위 (V)", "모델", "사유", "경고", "상세"]),
+            formatters={"상세": {"type": "html"}},
             disabled=True, show_index=False, selectable=False, page_size=12,
             sizing_mode="stretch_width", stylesheets=css,
         )
@@ -107,39 +114,39 @@ class ResultSection:
     def _build_reviewed_controls(self, css: list[str]) -> None:
         workflow = self.state.workflow
         self.prepare_result_review_button = pn.widgets.Button(
-            label="A 결과 검토 reference 준비 (no refit)", stylesheets=css)
+            label="결과 검토 근거 준비 (재피팅 없음)", stylesheets=css)
         self.prepare_result_review_button.on_click(lambda _event: self.state.execute(
-            workflow.prepare_a_result_review, "A 결과·근거 준비"))
+            workflow.prepare_a_result_review, "결과·근거 준비"))
         self.approve_result_review_button = pn.widgets.Button(
-            label="현재 A 결과·근거 검토 승인", color="success", stylesheets=css)
+            label="현재 결과·근거 검토 승인", color="success", stylesheets=css)
         self.approve_result_review_button.on_click(lambda _event: self.state.execute(
-            workflow.approve_a_result_review, "A 결과 검토 승인", background=False))
+            workflow.approve_a_result_review, "결과 검토 승인", background=False))
         self.result_review_evidence = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css)
         self.reference_download = pn.widgets.FileDownload(
-            label="A 결과·근거 JSON 확인", filename="a-result-evidence.json",
+            label="결과·근거 JSON 확인", filename="a-result-evidence.json",
             callback=self._reference_bytes, disabled=True, stylesheets=css)
         self.figure_type_select = pn.widgets.Select(
-            label="A 준비할 그림", options={
+            label="준비할 그림", options={
                 "선택 · 그림 종류": None,
-                "Native fit / residual": "native_fit_residual",
+                "원자료 피팅과 잔차": "native_fit_residual",
                 "전위별 위치·높이": "potential_position_intensity",
                 "전위별 ROI 면적·FWHM": "area_fwhm",
             }, stylesheets=css)
         self.figure_region_select = pn.widgets.Select(
-            label="A 그림 영역", options={"선택 · 영역": None}, stylesheets=css)
+            label="그림 영역", options={"선택 · 영역": None}, stylesheets=css)
         self.figure_record_select = pn.widgets.Select(
-            label="A native record", options={"선택 · record": None},
+            label="원자료 기록", options={"선택 · 기록": None},
             sizing_mode="stretch_width", stylesheets=css)
         self.figure_records_select = pn.widgets.MultiChoice(
-            label="A 전위별 records (개별 ID)", options={}, value=[],
+            label="전위별 기록 (개별 선택)", options={}, value=[],
             sizing_mode="stretch_width", stylesheets=css)
         self.figure_components_select = pn.widgets.MultiChoice(
-            label="A 성분", options={}, value=[], stylesheets=css)
+            label="성분", options={}, value=[], stylesheets=css)
         self.figure_width_input = pn.widgets.FloatInput(
-            label="A 그림 폭 (mm)", value=None, start=0, stylesheets=css)
+            label="그림 폭 (mm)", value=None, start=0, stylesheets=css)
         self.figure_height_input = pn.widgets.FloatInput(
-            label="A 그림 높이 (mm)", value=None, start=0, stylesheets=css)
+            label="그림 높이 (mm)", value=None, start=0, stylesheets=css)
         self.figure_svg_checkbox = AccessibleCheckbox(
             label="SVG 추가 (PDF·600 dpi PNG 필수)", value=False, stylesheets=css)
         self.figure_form = SubmitForm(
@@ -150,16 +157,16 @@ class ResultSection:
                 "width": self.figure_width_input, "height": self.figure_height_input,
                 "svg": self.figure_svg_checkbox,
             },
-            submit_label="A 선택 그림·CSV 준비 (no refit)",
+            submit_label="선택 그림·CSV 준비 (재피팅 없음)",
             on_submit=self._on_prepare_reviewed_figure, stylesheets=css)
         self.prepare_figure_button = self.figure_form.submit_button
         self.figure_approval_form = SubmitForm(
             {"destination": self.export_path},
-            submit_label="A 그림·CSV·새 폴더 최종 승인",
+            submit_label="그림·CSV·새 폴더 최종 승인",
             on_submit=self._on_approve_reviewed_figure, stylesheets=css)
         self.approve_figure_button = self.figure_approval_form.submit_button
         self.reviewed_export_button = pn.widgets.Button(
-            label="승인한 A PDF·PNG·CSV 패키지 저장", color="success",
+            label="승인한 PDF·PNG·CSV 패키지 저장", color="success",
             disabled=True, stylesheets=css)
         self.reviewed_export_button.on_click(self._on_save_reviewed)
         self.reviewed_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -175,7 +182,7 @@ class ResultSection:
     def _reference_bytes(self) -> io.BytesIO:
         references = self.state.workflow.a_result_references
         if references is None:
-            raise ValueError("현재 A 결과 reference를 먼저 준비하세요.")
+            raise ValueError("현재 결과 검토 근거를 먼저 준비하세요.")
         return io.BytesIO(json.dumps({
             "result": references.result_ref.to_dict(),
             "evidence": references.evidence_ref.to_dict(),
@@ -211,10 +218,11 @@ class ResultSection:
                 for index, fit in enumerate(region.fits, start=1):
                     label = (
                         f"{index} · {fit.spot_folder}/{Path(fit.filepath).name} · "
-                        f"{fit.voltage_label} · {'fit_success' if fit.success else 'fit_failed'}"
+                        f"{format_number_ko(fit.voltage, 'voltage') if fit.is_voltage_applied else '개방회로 전위'} · "
+                        f"{format_status_ko('fit', 'fit_success' if fit.success else 'fit_failed')}"
                     )
                     records[label] = fit.filepath
-            self.figure_record_select.options = {"선택 · record": None, **records}
+            self.figure_record_select.options = {"선택 · 기록": None, **records}
             if self.figure_record_select.value not in records.values():
                 self.figure_record_select.value = None
             self.figure_records_select.options = records
@@ -229,7 +237,7 @@ class ResultSection:
                 )
                 count = decision.choice.component_count
             self.figure_components_select.options = {
-                f"component {index + 1}": index for index in range(count)
+                f"성분 {index + 1}": index for index in range(count)
             }
             self.figure_components_select.value = [
                 index for index in self.figure_components_select.value if index < count
@@ -246,7 +254,7 @@ class ResultSection:
 
         result = self.state.workflow.result
         if result is None or result.plan is None or result.draft is not None:
-            raise ValueError("일반 A 최종 결과가 필요합니다.")
+            raise ValueError("4단계 최종 분석 결과가 필요합니다.")
         decisions = [
             item for item in result.plan.final_decisions
             if item.region_id == values["region"]
@@ -297,7 +305,7 @@ class ResultSection:
         self.figure_approval_form.invalidate()
         self.state.execute(
             lambda: self.state.workflow.prepare_a_figure(selection, spec),
-            "A 선택 그림·CSV 준비")
+            "선택 그림·CSV 준비")
 
     def _prepared_matches_submission(self) -> bool:
         prepared = self.state.workflow.a_prepared_figure
@@ -318,7 +326,7 @@ class ResultSection:
         destination = str(values["destination"])
         self.state.execute(
             lambda: self.state.workflow.approve_a_figure_review(destination),
-            "A 그림·데이터·목적지 최종 승인", background=False)
+            "그림·데이터·목적지 최종 승인", background=False)
 
     def _on_save_reviewed(self, _event: Any) -> None:
         receipt = self.state.workflow.a_figure_review
@@ -332,7 +340,7 @@ class ResultSection:
         destination = receipt.destination
         self.state.execute(
             lambda: self.state.workflow.export_reviewed_a_package(destination),
-            "승인한 A 패키지 저장")
+            "승인한 결과 패키지 저장")
 
     def _render_reviewed(self) -> None:
         workflow = self.state.workflow
@@ -343,13 +351,17 @@ class ResultSection:
         self.prepare_result_review_button.disabled = self._export_blocked()
         self.approve_result_review_button.disabled = workflow.busy or references is None
         self.reference_download.disabled = workflow.busy or references is None
-        self.result_review_evidence.object = '<pre class="sers-evidence">' + escape(
-            json.dumps({
-                "result_sha256": references.result_ref.sha256 if references else None,
-                "evidence_sha256": references.evidence_ref.sha256 if references else None,
-                "result_review": result_review.to_dict() if result_review else None,
-            }, ensure_ascii=False, indent=2)
-        ) + "</pre>"
+        binding = {
+            "result_sha256": references.result_ref.sha256 if references else None,
+            "evidence_sha256": references.evidence_ref.sha256 if references else None,
+            "result_review": result_review.to_dict() if result_review else None,
+        }
+        conclusion = format_review_binding_ko(binding)["conclusion_ko"]
+        self.result_review_evidence.object = (
+            f'<p class="sers-evidence">{escape(conclusion)}</p>'
+            '<details><summary>상세 · 결과·근거 연결</summary><pre class="sers-evidence">'
+            + escape(json.dumps(binding, ensure_ascii=False, indent=2)) + '</pre></details>'
+        )
         for widget in self.figure_form.widgets.values():
             widget.disabled = workflow.busy or result_review is None
         self.prepare_figure_button.disabled = workflow.busy or result_review is None
@@ -369,15 +381,15 @@ class ResultSection:
             encoded = base64.b64encode(prepared.asset("png")).decode("ascii")
             metadata = {"prepared": prepared.to_dict(), "data": data.to_dict() if data else None}
             self.prepared_figure_pane.object = (
-                f'<img src="data:image/png;base64,{encoded}" alt="준비된 A 출판 그림" '
+                f'<img src="data:image/png;base64,{encoded}" alt="준비된 출판 그림" '
                 'style="width:100%;height:auto;">'
-                '<details><summary>그림·수치 데이터 binding</summary><pre class="sers-evidence">'
+                '<details><summary>상세 · 그림·수치 데이터 연결 정보</summary><pre class="sers-evidence">'
                 + escape(json.dumps(metadata, ensure_ascii=False, indent=2)) + "</pre></details>"
             )
             self._prepared_key = prepared.prepared_sha256
         reason = (
-            "현재 A 결과·근거를 먼저 검토·승인하세요." if result_review is None else
-            "그림 종류·영역·record·성분·물리 크기를 정하고 준비하세요." if not current else
+            "4단계 결과·근거를 먼저 검토·승인하세요." if result_review is None else
+            "그림 종류·영역·기록·성분·물리 크기를 정하고 준비하세요." if not current else
             "그림과 정확한 CSV를 확인한 뒤 새 저장 폴더를 최종 승인하세요."
             if workflow.a_figure_review is None else
             "승인된 바이트만 저장합니다. 재피팅·재렌더링·덮어쓰기는 없습니다."
@@ -418,8 +430,12 @@ class ResultSection:
         if workflow.a_reviewed_export:
             paths.append(str(workflow.a_reviewed_export))
         self.export_paths.object = (
-            "".join(f'<p class="sers-evidence">{escape(path)}</p>' for path in paths)
-            if paths else ""
+            "".join(
+                f'<p class="sers-evidence">{escape(format_path_notice_ko(path))}</p>'
+                '<details><summary>상세 · 저장 경로</summary>'
+                f'<pre class="sers-evidence">{escape(path)}</pre></details>'
+                for path in paths
+            ) if paths else ""
         )
         self._render_reviewed()
 
@@ -459,28 +475,72 @@ class ResultSection:
         resolved = result is not None and result.plan is not None and result.draft is None
         rows = workflow.staged_result_rows if resolved else ()
         failures = workflow.staged_result_failures if resolved else ()
-        self.per_record_table.value = pd.DataFrame(({
-            "영역": row.region_label,
-            "기록": row.filepath,
-            "SPOT": row.spot,
-            "전위 (V)": row.potential_v,
-            "모델": f"{row.model_family}/{row.component_count}",
-            "성분": row.component_id,
-            "중심 (cm⁻¹)": row.center_cm1,
-            "높이": row.height,
-            "면적": row.area,
-            "FWHM (cm⁻¹)": row.fwhm_cm1,
-            "축소 χ²": row.reduced_chi2,
-            "경고": ", ".join(row.warnings),
-        } for row in rows), columns=self.per_record_table.value.columns)
+
+        def warning_labels(codes: tuple[str, ...]) -> str:
+            labels = []
+            for code in codes:
+                rejection = format_rejection_ko(code)
+                if code not in rejection.headline_ko:
+                    labels.append(rejection.detail_ko)
+                else:
+                    warning = format_warning_ko(code)
+                    labels.append(f"{warning.headline_ko}: {warning.detail_ko}")
+            return " · ".join(labels) or "없음"
+
+        def detail(row: Any) -> str:
+            return (
+                '<details><summary>상세</summary><pre class="sers-evidence">'
+                + escape(json.dumps({
+                    "filepath": row.filepath,
+                    "warnings": row.warnings,
+                    **({"reason": row.reason} if hasattr(row, "reason") else {}),
+                }, ensure_ascii=False, indent=2)) + '</pre></details>'
+            )
+
+        counts: dict[tuple[str, str], int] = {}
+        displayed_rows = []
+        for row in rows:
+            key = (row.region_id, row.filepath)
+            counts[key] = counts.get(key, 0) + 1
+            errors = dict(row.standard_errors or ())
+
+            def uncertainty(name: str, unit: str) -> str:
+                value = format_number_ko(errors.get(name), "uncertainty")
+                return value if value == "불확도 없음" else f"{value} {unit}"
+
+            displayed_rows.append({
+                "영역": row.region_label,
+                "기록": Path(row.filepath).name,
+                "SPOT": row.spot,
+                "전위 (V)": format_number_ko(row.potential_v, "voltage"),
+                "모델": f"{row.model_family} · {row.component_count}개 성분",
+                "성분": f"성분 {counts[key]}",
+                "중심 (cm⁻¹)": format_number_ko(row.center_cm1, "cm1"),
+                "높이": format_number_ko(row.height, "counts"),
+                "면적": format_number_ko(row.area, "area"),
+                "FWHM (cm⁻¹)": format_number_ko(row.fwhm_cm1, "cm1"),
+                "축소 χ²": format_number_ko(row.reduced_chi2, "chi2"),
+                "경고": (f"{Path(row.filepath).name}: {warning_labels(row.warnings)}"
+                       if row.warnings else "없음"),
+                "중심 불확도": uncertainty("center_cm1", "cm⁻¹"),
+                "높이 불확도": uncertainty("height", "counts"),
+                "면적 불확도": uncertainty("area", "counts·cm⁻¹"),
+                "FWHM 불확도": uncertainty("fwhm_cm1", "cm⁻¹"),
+                "상세": detail(row),
+            })
+        self.per_record_table.value = pd.DataFrame(
+            displayed_rows, columns=self.per_record_table.value.columns)
         self.failed_fit_ledger.value = pd.DataFrame(({
             "영역": row.region_label,
-            "기록": row.filepath,
+            "기록": Path(row.filepath).name,
             "SPOT": row.spot,
-            "전위 (V)": row.potential_v,
-            "모델": f"{row.model_family}/{row.component_count}",
-            "사유": row.reason,
-            "경고": ", ".join(row.warnings),
+            "전위 (V)": format_number_ko(row.potential_v, "voltage"),
+            "모델": f"{row.model_family} · {row.component_count}개 성분",
+            "사유": (format_status_ko("fit", "fit_failed") if row.reason == "fit_failed"
+                     else "피팅을 완료하지 못했습니다. 사유는 상세에서 확인하세요."),
+            "경고": (f"{Path(row.filepath).name}: {warning_labels(row.warnings)}"
+                   if row.warnings else "없음"),
+            "상세": detail(row),
         } for row in failures), columns=self.failed_fit_ledger.value.columns)
 
     def _sync_gallery_options(self) -> None:
@@ -496,13 +556,27 @@ class ResultSection:
             self.render_preview()
             return
 
-        regions = {label: key for key, label in registry.region_labels.items()}
+        bounds_by_region = {
+            item.region.region_id: item.region.bounds_cm1
+            for item in self.state.workflow.result.region_results
+        }
+        regions = {
+            ("모든 영역" if key == "all-regions" else
+             f"영역 {index} · " + "–".join(
+                 format_number_ko(bound, "cm1") for bound in bounds_by_region[key]
+             )): key
+            for index, key in enumerate(registry.selectable_region_ids, start=1)
+        }
         if regions != self.region_select.options:
             self.region_select.options = regions
             if self.region_select.value not in regions.values():
                 self.region_select.value = next(iter(regions.values()), None)
 
-        categories = {label: key for key, label in GALLERY_CATEGORIES}
+        category_names = {
+            "quality": "피팅 품질", "voltage": "전위 변화",
+            "evidence": "모델·전처리 근거", "publication": "출판 그림",
+        }
+        categories = {category_names[key]: key for key, _label in GALLERY_CATEGORIES}
         if categories != self.category_select.options:
             self.category_select.options = categories
             if self.category_select.value not in categories.values():
@@ -510,9 +584,20 @@ class ResultSection:
 
         region = self.region_select.value
         if region:
+            figure_names = {
+                "representative-fit-residual": "관측값·피팅·잔차",
+                "global-fit-voltage-set": "전위별 피팅",
+                "spot-slope-small-multiples": "SPOT별 중심 변화",
+                "aggregate-slope-forest": "중심 변화 모음",
+                "global-model-evidence": "모델 비교",
+                "voltage-matrix-qc": "전위·전처리 품질",
+                "joint-component-overlay": "영역별 성분 중첩",
+                "joint-center-voltage": "영역별 전위 변화",
+            }
             figures = {
-                label: name
-                for name, label in registry.choices(self.category_select.value, region)
+                figure_names.get(name, f"출판 그림 {index}"): name
+                for index, (name, _label) in enumerate(
+                    registry.choices(self.category_select.value, region), start=1)
             }
             self.figure_select.options = figures
             if self.figure_select.value not in figures.values():
@@ -523,7 +608,7 @@ class ResultSection:
             }
             self.voltage_select.options = {
                 "전체 전위": None,
-                **{f"{value:g} V": value
+                **{format_number_ko(value, "voltage"): value
                    for value in registry.voltages(region, self.spot_select.value)},
             }
         self.render_preview()
@@ -557,13 +642,19 @@ class ResultSection:
                 return
             png, caption = gallery_preview(registry, selection)
         except (ValueError, RuntimeError) as error:
-            self.preview.object = f'<div class="sers-error" role="alert">{error}</div>'
+            self.preview.object = (
+                '<div class="sers-error" role="alert">그림을 준비하지 못했습니다. '
+                '아래 상세에서 원인을 확인하세요.</div>'
+                '<details><summary>상세</summary><pre>' + escape(str(error)) + '</pre></details>'
+            )
             return
         encoded = base64.b64encode(png).decode("ascii")
         self.preview.object = (
             f'<img src="data:image/png;base64,{encoded}" '
             'alt="선택한 분석 결과 그림" style="width:100%;height:auto;">'
-            f'<p class="sers-muted-note">{caption}</p>'
+            '<p class="sers-muted-note">선택한 결과 그림입니다.</p>'
+            + ('<details><summary>상세 · 그림 기록</summary><pre>'
+               + escape(caption) + '</pre></details>' if caption else '')
         )
         self._preview_key = key
         self._preview_html = self.preview.object
@@ -584,7 +675,7 @@ class ResultSection:
             self.per_record_table,
             pn.pane.HTML('<h3 class="sers-heading">피팅 실패 기록</h3>', stylesheets=css),
             self.failed_fit_ledger,
-            pn.pane.HTML('<h3 class="sers-heading">A · 결과·근거 검토</h3>', stylesheets=css),
+            pn.pane.HTML('<h3 class="sers-heading">4 · 결과·근거 검토</h3>', stylesheets=css),
             pn.Row(self.prepare_result_review_button, self.approve_result_review_button,
                    self.reference_download, stylesheets=css),
             self.result_review_evidence,
@@ -595,7 +686,7 @@ class ResultSection:
     def save_layout(self) -> pn.Column:
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">A · 그림과 수치 데이터 준비</h3>',
+            pn.pane.HTML('<h3 class="sers-heading">6 · 그림과 수치 데이터 준비</h3>',
                          stylesheets=css),
             pn.Row(self.figure_type_select, self.figure_region_select, stylesheets=css),
             self.figure_record_select, self.figure_records_select,

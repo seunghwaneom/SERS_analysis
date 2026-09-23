@@ -141,22 +141,27 @@ class ModelSection:
             self.audit_download.disabled = True
             return
         self.audit_download.disabled = bool(self.state.workflow.busy)
+        from html import escape
+
         self.audit_summary.object = (
-            f'<pre class="sers-evidence">{summarize(audit)}</pre>'
-            "<details><summary>반복 피팅 전체 이력</summary>"
-            f'<pre class="sers-evidence">{to_json_bytes(audit).decode("utf-8")}</pre>'
+            '<p class="sers-evidence">반복 피팅 이력이 있습니다.</p>'
+            "<details><summary>상세 · 반복 피팅 전체 이력</summary>"
+            f'<pre class="sers-evidence">{escape(summarize(audit))}\n'
+            f'{escape(to_json_bytes(audit).decode("utf-8"))}</pre>'
             "</details>"
         )
 
     def _decision_row(self, card: Any) -> pn.Row:
-        from sers_core.rejection_catalog import describe_rejection
+        from sers_core.workspace_ux import format_rejection_ko
 
         css = [theme.component_css()]
         workflow = self.state.workflow
         choices = {
             f"{choice.family} · {choice.component_count}개 성분"
-            + (" · 경고: " + ", ".join(describe_rejection(code).label_ko for code in warnings)
-               if warnings else ""): choice
+            + (" · 경고: " + ", ".join(
+                item.detail_ko
+                for code in warnings for item in (format_rejection_ko(code),)
+            ) if warnings else ""): choice
             for choice, warnings in zip(card.choices, card.warning_codes)
         }
         chosen = card.decision.choice if card.decision else card.recommendation

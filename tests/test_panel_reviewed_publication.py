@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from sers_panel.sections.potential import PotentialResponseSection
 from sers_panel.sections.results import ResultSection
@@ -76,6 +77,12 @@ def test_a_controls_prepare_review_and_save_exact_selected_snapshot(tmp_path):
         section.approve_result_review_button.clicks += 1
         _publish(state)
         stage2 = workflow.a_result_review
+        readable = re.sub(r"<details\b[^>]*>.*?</details>", "",
+                          section.result_review_evidence.object, flags=re.S)
+        assert "<details" in section.result_review_evidence.object
+        assert "result_sha256" not in readable and "evidence_sha256" not in readable
+        assert not re.search(r"[0-9a-f]{64}", readable)
+        assert "result_sha256" in section.result_review_evidence.object
         region = workflow.result.region_results[0]
         section.figure_type_select.value = "native_fit_residual"
         section.figure_region_select.value = region.region.region_id
@@ -110,6 +117,7 @@ def test_a_controls_prepare_review_and_save_exact_selected_snapshot(tmp_path):
         assert (destination / "figure.png").read_bytes() == workflow.a_prepared_figure.asset("png")
         assert (destination / "plotted-data.csv").read_bytes() == data.csv_bytes
         assert str(workflow.a_reviewed_export) in section.export_paths.object
+        assert str(workflow.a_reviewed_export) not in section.export_paths.object.split("<details", 1)[0]
     finally:
         workflow.close()
 

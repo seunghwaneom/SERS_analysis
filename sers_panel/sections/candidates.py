@@ -15,6 +15,7 @@ import pandas as pd
 import panel as pn
 
 from sers_core.config import region_candidate_membership
+from sers_core import workspace_ux as ux
 
 from .. import theme
 from ..state import SelectionTracker, SessionState, SubmitForm
@@ -84,6 +85,7 @@ class CandidateSection:
         self.manual_button.on_click(self._on_manual)
 
         self.regions = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.warning_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         # Region edits retire the A result; SessionState asks before an unsaved one.
         self.region_discard_notice = state.register_discard_notice(
             pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
@@ -216,13 +218,22 @@ class CandidateSection:
                     f"영역 R{ordinals[region_id]}에 포함"
                     for region_id in membership.get(card.candidate_id, ())
                 ),
-                "경고": ", ".join(card.flags),
+                "경고": " ".join(ux.format_warning_ko(flag).detail_ko
+                                   if ":" in flag else ux.format_candidate_flag_ko(flag)
+                                   for flag in card.flags),
             }
             for index, card in enumerate(cards)
         ]
 
     def render(self) -> None:
         rows = self._candidate_rows()
+        draft_for_flags = self.state.workflow.draft
+        flags = (draft_for_flags.candidates.candidates if draft_for_flags is not None
+                 and draft_for_flags.candidates is not None else ())
+        self.warning_details.object = (
+            '<details><summary>상세 · 후보 경고 원본 코드</summary><pre>'
+            + escape(repr([(candidate.candidate_id, candidate.flags)
+                           for candidate in flags])) + '</pre></details>' if flags else "")
         if rows != self._rows:
             self.tracker.discard([row["candidate_id"] for row in rows if row["영역"]])
             self._updating_table = True
@@ -276,6 +287,7 @@ class CandidateSection:
             pn.pane.HTML('<h3 class="sers-heading">후보와 피팅 영역</h3>',
                          stylesheets=css),
             self.table,
+            self.warning_details,
             self.merge_checkbox,
             pn.Row(self.select_button, self.add_button, stylesheets=css),
             self.region_discard_notice,
@@ -287,7 +299,6 @@ class CandidateSection:
             self.regions,
             self.merge_overlap_button,
             self.merge_discard_notice,
-            self.padding_input,
             self.padded_button,
             self.padded_discard_notice,
             pn.pane.HTML(
@@ -295,13 +306,9 @@ class CandidateSection:
                 '측정 범위에서 자릅니다. 들어온 이웃 피크도 함께 평가합니다. '
                 '±200 cm⁻¹는 시작 제안이며 서로 다른 범위의 AICc를 직접 '
                 '순위화하지 마세요.</p>', stylesheets=css),
-            pn.Accordion(("수동 영역 지정", pn.Column(
-                *self.manual_form.widgets.values(),
-                self.manual_form.submit_button,
-                self.manual_button,
-                self.manual_discard_notice,
-                stylesheets=css,
-            )), stylesheets=css, sizing_mode="stretch_width"),
+            self.manual_form.submit_button,
+            self.manual_button,
+            self.manual_discard_notice,
             sizing_mode="stretch_width",
             stylesheets=css,
         )

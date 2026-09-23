@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -58,10 +57,13 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
     summary = section.summary_layout()
     assert summary is not None
     assert len(section.summary_table.value) == 2
-    assert list(section.summary_table.value["filepath"]) == ["spot/a.asc", "spot/b.asc"]
-    assert list(section.summary_table.value["potential_v"]) == [0.1, 0.1]
-    assert section.summary_table.value["area"].iloc[0] == 20.0
-    assert math.isnan(section.summary_table.value["area"].iloc[1])
+    assert list(section.summary_table.value["파일"]) == ["a.asc", "b.asc"]
+    assert list(section.summary_table.value["전위 (V)"]) == ["0.100 V", "0.100 V"]
+    assert section.summary_table.value["면적"].iloc[0] == "20.0 counts·cm⁻¹"
+    assert section.summary_table.value["면적"].iloc[1] == "계산 불가"
+    assert list(section.summary_table.value["불확도"]) == ["불확도 없음"] * 2
+    assert "spot/a.asc" in section.summary_details.object
+    assert "spot/a.asc" not in section.summary_table.value.to_string()
     assert section.joint_button.disabled is False
     assert calls == []
     assert session.workflow.potential_result is None
@@ -228,11 +230,21 @@ def test_result_review_preparation_uses_poll_publication_without_a_second_run(
         workflow._state.potential_result_approval_identity = (
             workflow._state.potential_approval_identity
         )
-        # The result is already published by the fixture; avoid rebuilding
-        # figures while checking the independent review pane.
-        section._result_key = id(result)
-        section._result_figures_key = id(result)
+        # Keep this review test about published evidence, not figure rendering.
+        from sers_core import potential_response_reporting
+
+        monkeypatch.setattr(
+            potential_response_reporting, "build_potential_response_figures",
+            lambda _payload: {},
+        )
         section.render()
+        import re
+
+        summary = section.result_summary.object
+        visible = re.sub(r"<details\b[^>]*>.*?</details>", "", summary, flags=re.S)
+        assert "<details>" in summary and "<summary>상세</summary>" in summary
+        assert workflow.potential_settings.settings_hash in summary
+        assert not re.search(r"[0-9a-f]{64}|\{&quot;|input_sha256", visible)
         assert section.prepare_result_review_button.disabled is False
 
         numerical_runs: list[object] = []
@@ -316,8 +328,14 @@ def test_result_review_approval_is_owner_thread_action_and_receipt_is_published(
         assert receipt.evidence_sha256 == evidence_ref.sha256
         assert receipt.reviewer is None
         assert receipt.reviewed_at is None
-        assert "potential_result_review" in section.result_review_evidence.object
-        assert receipt.pre_run_approval_identity in section.result_review_evidence.object
+        import re
+
+        markup = section.result_review_evidence.object
+        visible = re.sub(r"<details\b[^>]*>.*?</details>", "", markup, flags=re.S)
+        assert "<details>" in markup and "<summary>상세</summary>" in markup
+        assert "potential_result_review" in markup
+        assert receipt.pre_run_approval_identity in markup
+        assert not re.search(r"[0-9a-f]{64}|\{&quot;|result_ref.sha256", visible)
     finally:
         workflow.close()
 

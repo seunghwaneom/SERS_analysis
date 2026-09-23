@@ -111,6 +111,105 @@ def test_passive_progress_projects_published_state_without_workflow_action(sessi
     assert workflow.revision == revision
 
 
+def test_single_advanced_area_reparents_surviving_controls(session):
+    import panel as pn
+
+    app = build_app(session)
+    advanced = [item for item in app.select(pn.Accordion)
+                if "고급 설정" in item._names]
+    assert len(advanced) == 1
+    def descendants(container):
+        for child in getattr(container, "objects", ()):
+            yield child
+            yield from descendants(child)
+
+    children = tuple(descendants(advanced[0]))
+    source, candidate = app.sections["source"], app.sections["candidates"]
+    summary, potential = app.sections["summary"], app.sections["potential"]
+    expected = (
+        source.form.widgets["endpoint_leveling"],
+        source.form.widgets["assessment_fit_attempts"],
+        source.form.widgets["assessment_fit_maxfev"],
+        candidate.padding_input, *candidate.manual_form.widgets.values(),
+        summary.display_select, summary.low_target, summary.high_target,
+        summary.edge_width, potential.form.widgets["window_low"],
+        potential.form.widgets["window_high"],
+        potential.form.widgets["metadata_path"],
+        *[w for key, w in potential.form.widgets.items() if key.startswith("meta_")],
+        *potential.settings_controls.values(), potential.replicates,
+        potential.block_size, potential.seed, potential.model, potential.shared,
+        potential.roles["CN"].candidate, potential.roles["CN"].low,
+        potential.roles["CN"].center_mode, potential.roles["CN"].width_mode,
+    )
+    assert all(widget in children for widget in expected)
+    inherited = (
+        potential.form.widgets["window_low"], potential.form.widgets["window_high"],
+        potential.form.widgets["metadata_path"],
+        *[w for key, w in potential.form.widgets.items() if key.startswith("meta_")],
+    )
+    assert all(widget.disabled for widget in inherited)
+    assert all("확인된 A 원자료 코호트" in next(
+        row["pane"].object for row in app.advanced_rows if row["widget"] is widget
+    ) for widget in inherited)
+    assert potential.form.widgets["settings_path"].disabled is False
+    assert not app.select(pn.widgets.TextAreaInput)
+    assert candidate.manual_form.submit_button in tuple(descendants(app.steps["discovery"]))
+    assert potential.validate_button in tuple(descendants(app.steps["potential"]))
+
+    row = next(row for row in app.advanced_rows
+               if row["widget"] is source.form.widgets["endpoint_leveling"])
+    assert row["default"] is False and row["unit"] == "없음"
+    assert row["changed"] is False
+    source.form.widgets["endpoint_leveling"].value = True
+    assert row["changed"] is True
+    assert "기본값에서 변경됨" in row["pane"].object
+
+
+def test_candidate_warning_is_localized_with_raw_detail(session, monkeypatch):
+    from sers_panel.sections.candidates import CandidateSection
+    from sers_core import explorer_redesign
+
+    draft = SimpleNamespace(
+        selected_regions=(), candidates=SimpleNamespace(candidates=(
+            SimpleNamespace(candidate_id="peak-1",
+                            flags=("suspected_overlap", "irregular_grid")),
+        )))
+    monkeypatch.setattr(SessionWorkflow, "draft", property(lambda _self: draft))
+    monkeypatch.setattr(explorer_redesign, "build_staged_candidate_cards",
+                        lambda _draft: (SimpleNamespace(
+                            candidate_id="peak-1", center_cm1=2200.0,
+                            width_cm1=10.0, support_record_count=2,
+                            total_record_count=3,
+                            flags=("suspected_overlap", "irregular_grid")),))
+    section = CandidateSection(session)
+    warning = section.table.value["경고"].iloc[0]
+    assert "suspected_overlap" not in warning
+    assert "irregular_grid" not in warning
+    assert "suspected_overlap" in section.warning_details.object
+    assert "irregular_grid" in section.warning_details.object
+
+
+def test_repeatable_custom_role_uses_typed_guided_rows(session):
+    app = build_app(session)
+    potential = app.sections["potential"]
+    potential.add_role_button.clicks += 1
+    row, = potential.custom_roles
+    row.role_input.value = "custom_1"
+    row.use.value = True
+    row.origin.value = "manual"
+    row.manual_candidate.value = "custom-candidate"
+    row.low.value, row.high.value = 2200.0, 2240.0
+    row.confirmed_by.value = "analyst"
+    row.rationale.value = "reviewed separately"
+    payload, = potential._role_rows()
+    assert payload["role"] == "custom_1"
+    assert payload["candidate_id"] == "custom-candidate"
+    assert payload["bounds_cm1"] == [2200.0, 2240.0]
+    assert payload["origin"] == "manual"
+    row.remove_button.clicks += 1
+    assert potential.custom_roles == []
+
+
 # -- intake: explicit cohort, no silent pooling -------------------------
 
 
@@ -137,7 +236,7 @@ def test_mixed_cohorts_require_an_explicit_choice(session, tmp_path):
     # The sibling experiment stays listed in the ledger; it was never pooled.
     assert len(section.ledger.value) == 6
     assert {first.parent.name, second.parent.name} <= {
-        row["cohort"].rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+        row["코호트"]
         for row in section.ledger.value.to_dict("records")
     }
 
@@ -151,10 +250,11 @@ def test_the_ledger_lists_excluded_files_with_their_reason(session, tmp_path):
     session.workflow._worker.join(timeout=20)
     session.refresh(force=True)
     ledger = section.ledger.value
-    excluded = ledger[ledger["status"] == "excluded"]
-    assert list(excluded["file"]) == ["broken.asc"]
-    assert excluded["reason"].iloc[0]
+    excluded = ledger[ledger["상태"] == "제외됨"]
+    assert list(excluded["파일"]) == ["broken.asc"]
+    assert excluded["제외 사유"].iloc[0]
     assert "excluded 1" in section.intake_evidence.object
+    assert "broken.asc" in section.ledger_details.object
     assert 'role="alert"' in section.warnings.object
 
 
@@ -267,8 +367,11 @@ def test_a_single_spot_reports_sd_as_unavailable(session, tmp_path):
     section = SummarySection(session)
     load_and_apply(session, SourceSection(session), tmp_path)
     section._on_build(None)
-    assert "unavailable" in section.evidence.object
-    assert 'role="alert"' in section.evidence.object
+    from sers_core import workspace_ux as ux
+
+    assert ux.summary_status(section._summary.provenance)["sd_available"] is False
+    assert 'class="sers-muted-note"' in section.evidence.object
+    assert 'role="alert"' not in section.evidence.object
 
 
 def test_unchecking_a_spot_excludes_it_by_identity(session, tmp_path):

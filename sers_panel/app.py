@@ -20,6 +20,9 @@ Accessibility notes, from DESIGN.md section 8 and a WCAG 2.2 AA review:
 from __future__ import annotations
 
 from typing import Any
+from html import escape
+
+from sers_core import workspace_ux as ux
 
 import panel as pn
 
@@ -31,14 +34,17 @@ from .state import SessionState
 DESIGN = pn.theme.Native
 
 _STATE_WORDS = {
-    "busy": "BUSY",
-    "failed": "FAILED",
-    "ready": "READY",
+    "busy": "계산 중",
+    "failed": "오류",
+    "ready": "준비됨",
+    "refused": "거부됨",
 }
 
 
 def _state_word(workflow: Any, notice: str = "") -> str:
-    if workflow.error or notice:
+    if notice:
+        return _STATE_WORDS["refused"]
+    if workflow.error:
         return _STATE_WORDS["failed"]
     return _STATE_WORDS["busy"] if workflow.busy else _STATE_WORDS["ready"]
 
@@ -106,9 +112,10 @@ class ConsoleShell:
         notice = self.state.notice
         word = _state_word(workflow, notice)
         status_text = (
-            f"{self.state.notice_label} 실패 - 상세 내용은 아래 경고"
-            if notice
-            else workflow.status
+            f"{self.state.notice_label} 작업 거부 · 상세에서 이유를 확인하세요."
+            if notice else
+            "계산 오류 · 상세에서 이유를 확인하세요."
+            if workflow.error else workflow.status
         )
         self.status.object = (
             '<div class="sers-status" role="status" aria-live="polite" '
@@ -116,14 +123,17 @@ class ConsoleShell:
             '<span class="sers-status-dot" aria-hidden="true" '
             f'style="background:{_dot_color(workflow, notice)};"></span>'
             f'<span class="sers-state-word">{word}</span>'
-            f"<span>{status_text}</span></div>"
+            f"<span>{escape(status_text)}</span></div>"
         )
 
         message = self.state.notice or workflow.error
         self.error.visible = bool(message)
         if message:
             self.error.object = (
-                f'<div class="sers-error" role="alert">{message}</div>'
+                '<div class="sers-error" role="alert">'
+                + (f"{escape(self.state.notice_label)} 작업 거부" if notice else "계산 오류")
+                + '<details><summary>상세</summary><pre class="sers-evidence">'
+                + escape(str(message)) + '</pre></details></div>'
             )
 
         self.cancel_button.disabled = not workflow.busy
@@ -306,12 +316,167 @@ def build_app(state: SessionState | None = None) -> pn.Column:
             stylesheets=css,
         ),
     }
+    # Each existing widget has one parent. The submit/action buttons remain in
+    # their numbered steps; editing an advanced input still uses its original
+    # SubmitForm snapshot and workflow gate.
+    advanced_rows: list[dict[str, Any]] = []
+
+    def advanced_row(widget: Any, description: str, default: Any, unit: str,
+                     label: str | None = None) -> pn.Column:
+        if label is not None:
+            widget.label = label
+        pane = pn.pane.HTML(stylesheets=css)
+        data = {"widget": widget, "default": default, "unit": unit,
+                "changed": False, "pane": pane}
+        advanced_rows.append(data)
+
+        def update(_event: Any = None) -> None:
+            current = widget.value
+            data["changed"] = (list(current) != list(default)
+                               if isinstance(default, (tuple, list)) else current != default)
+            shown = "비움" if default is None or default == "" else (
+                ", ".join(map(str, default)) if isinstance(default, (list, tuple))
+                else "예" if default is True else "아니오" if default is False
+                else str(default))
+            pane.object = (
+                f'<p class="sers-muted-note">{escape(description)} '
+                f'기본값: {escape(shown)} · 단위: {escape(unit)}'
+                + (' · 기본값에서 변경됨' if data["changed"] else '') + '</p>'
+            )
+
+        widget.param.watch(update, "value")
+        update()
+        return pn.Column(widget, pane, stylesheets=css)
+
+    source = sections["source"]
+    candidate = sections["candidates"]
+    summary = sections["summary"]
+    potential = sections["potential"]
+    source_widgets = source.form.widgets
+    form_widgets = potential.form.widgets
+    stage_source = pn.Column(
+        advanced_row(source_widgets["endpoint_leveling"],
+                     "끝점 직선 기울기를 제거하며 강도 정규화는 하지 않습니다.", False, "없음"),
+        advanced_row(candidate.manual_form.widgets["low"],
+                     "후보 대신 직접 지정할 영역 시작 파수입니다.", 2200.0, "cm⁻¹"),
+        advanced_row(candidate.manual_form.widgets["high"],
+                     "후보 대신 직접 지정할 영역 끝 파수입니다.", 2240.0, "cm⁻¹"),
+        advanced_row(candidate.padding_input,
+                     "선택 피크 양쪽에 더할 피팅 여유 폭입니다.", 200.0, "cm⁻¹"),
+        stylesheets=css)
+    stage_fit = pn.Column(
+        advanced_row(source_widgets["assessment_fit_attempts"],
+                     "선별 평가의 최적화 시작점 수입니다.", 2, "시작점"),
+        advanced_row(source_widgets["assessment_fit_maxfev"],
+                     "선별 평가의 함수 평가 상한입니다.", 1200, "함수 평가"),
+        stylesheets=css)
+    defaults = ux.settings_form_values(None)
+    potential_descriptions = {
+        "models": ("비교할 joint-fit 모형을 선택합니다.", "모형 목록", "비교할 모형"),
+        "cc_window_low": ("CC 공통 창의 시작 파수입니다.", "cm⁻¹", "CC 창 시작"),
+        "cc_window_high": ("CC 공통 창의 끝 파수입니다.", "cm⁻¹", "CC 창 끝"),
+        "background": ("joint 피팅의 배경 모형입니다.", "모형", "배경 모형"),
+        "knot_spacing_cm1": ("스플라인 배경의 knot 간격입니다.", "cm⁻¹", "knot 간격"),
+        "baseline_penalty": ("배경 곡률 억제 강도입니다.", "무차원", "배경 곡률 패널티"),
+        "noise_model": ("잔차 잡음 모형입니다.", "모형", "잡음 모형"),
+        "starts": ("joint optimizer 시작점 수입니다.", "시작점", "최적화 시작점 수"),
+        "max_nfev": ("joint optimizer 함수 평가 상한입니다.", "함수 평가", "최적화 평가 한도"),
+        "seed": ("재현 가능한 초기화 난수 시드입니다.", "정수", "난수 시드"),
+        "noise_max_iterations": ("잡음 갱신의 최대 반복 횟수입니다.", "반복", "잡음 반복 한도"),
+        "noise_tolerance": ("잡음 갱신 수렴 허용오차입니다.", "무차원", "잡음 수렴 허용오차"),
+        "minimum_points": ("피팅에 필요한 최소 관측점 수입니다.", "관측점", "최소 관측점 수"),
+        "eta": ("eta 초기값입니다.", "무차원", "eta 초기값"),
+        "fit_eta": ("eta를 자유롭게 피팅할지 선택합니다.", "없음", "eta 피팅"),
+        "asymmetry": ("비대칭 초기값입니다.", "무차원", "비대칭 초기값"),
+        "fit_asymmetry": ("비대칭을 자유롭게 피팅할지 선택합니다.", "없음", "비대칭 피팅"),
+        "u0": ("기준 전위 offset이며 비워 둘 수 있습니다.", "V", "기준 전위 u0"),
+        "reference_record_id": ("기준 기록 ID이며 비워 둘 수 있습니다.", "기록 ID", "기준 기록 ID"),
+    }
+    inherited_reason = "joint 관측 창과 획득 메타데이터는 확인된 A 원자료 코호트에서 가져옵니다."
+    for key, widget in form_widgets.items():
+        if key in {"window_low", "window_high", "metadata_path"} or key.startswith("meta_"):
+            widget.disabled = True
+    stage_joint = pn.Column(
+        advanced_row(form_widgets["window_low"], inherited_reason,
+                     1700.0, "cm⁻¹"),
+        advanced_row(form_widgets["window_high"], inherited_reason,
+                     2400.0, "cm⁻¹"),
+        advanced_row(form_widgets["settings_path"],
+                     "기존에 바인딩된 설정 파일 경로입니다.", "", "파일 경로"),
+        advanced_row(form_widgets["metadata_path"], inherited_reason, "", "파일 경로"),
+        stylesheets=css)
+    metadata_labels = {
+        "electrode_id": "전극 ID", "reference_electrode": "기준 전극",
+        "laser_power_mw": "레이저 출력", "integration_time_s": "적분 시간",
+        "intensity_units": "강도 단위", "sam_compound": "SAM 화합물",
+        "batch_id": "배치 ID", "sweep_id": "스윕 ID",
+        "acquisition_cohort": "획득 코호트",
+    }
+    for key, widget in form_widgets.items():
+        if key.startswith("meta_"):
+            field = key[5:]
+            stage_joint.append(advanced_row(widget, inherited_reason,
+                                            "", "숫자" if field in {
+                                                "laser_power_mw", "integration_time_s"
+                                            } else "텍스트", metadata_labels[field]))
+    for key, widget in potential.settings_controls.items():
+        description, unit, label = potential_descriptions[key]
+        stage_joint.append(advanced_row(widget, description, defaults[key], unit, label))
+
+    def role_modes(row: Any) -> pn.Column:
+        return pn.Column(
+            advanced_row(row.center_mode, "역할 중심의 전위 의존 형태입니다.",
+                         "linear", "모드", f"{row.role} 중심 변화 방식"),
+            advanced_row(row.width_mode, "역할 폭의 전위 의존 형태입니다.",
+                         "constant", "모드", f"{row.role} 폭 변화 방식"),
+            stylesheets=css)
+
+    potential.advanced_row_factory = role_modes
+    potential.advanced_control_factory = advanced_row
+    if potential.joint_roles:
+        potential._joint_proposals_key = None
+        potential._render_joint_roles()
+    else:
+        potential.advanced_role_rows.objects = [
+            row.basic_layout(css, advanced_row) for row in potential.roles.values()
+        ]
+        potential.advanced_role_modes.objects = [
+            role_modes(row) for row in potential.roles.values()
+        ]
+    stage_joint.extend((potential.advanced_role_rows, potential.advanced_role_modes,
+                        pn.pane.HTML('<h4>추가 역할</h4>', stylesheets=css),
+                        potential.custom_role_layout, potential.add_role_button,
+                        advanced_row(potential.settings_import_path,
+                                     "UTF-8 설정 파일의 settings 또는 form/v1을 검증합니다.",
+                                     "", "파일 경로")))
+    for widget, description, default, unit in (
+        (potential.replicates, "bootstrap 반복 수이며 0은 사용 안 함입니다.", 0, "반복"),
+        (potential.block_size, "이동 블록 크기입니다.", 8, "블록"),
+        (potential.seed, "bootstrap 재현 시드입니다.", 1337, "정수"),
+        (potential.model, "검증할 피팅 모형을 선택합니다.", None, "모형"),
+        (potential.shared, "호환 native grid의 블록 공유 여부입니다.", False, "없음"),
+    ):
+        stage_joint.append(advanced_row(widget, description, default, unit))
+    stage_display = pn.Column(
+        advanced_row(summary.display_select, "SPOT 평균의 표시 방식만 바꿉니다.",
+                     "baseline", "표시 모드"),
+        advanced_row(summary.low_target, "낮은 파수 끝점 목표 강도입니다.", 300.0, "counts"),
+        advanced_row(summary.high_target, "높은 파수 끝점 목표 강도입니다.", 150.0, "counts"),
+        advanced_row(summary.edge_width, "끝점 목표를 평균할 창 폭이며 0은 한 점입니다.",
+                     5.0, "cm⁻¹"), stylesheets=css)
+    advanced = pn.Accordion(("고급 설정", pn.Column(
+        heading("불러오기·후보 탐색"), stage_source,
+        heading("모델 피팅"), stage_fit,
+        heading("전위 응답 joint 피팅"), stage_joint,
+        heading("표시"), stage_display,
+        stylesheets=css)), stylesheets=css, sizing_mode="stretch_width")
     progress = UnifiedProgress(session)
 
     layout = shell.layout()
     body = pn.Column(
         progress.layout(),
         *steps.values(),
+        advanced,
         styles={"padding": theme.SPACE["space-4"]},
         sizing_mode="stretch_width",
         stylesheets=css,
@@ -325,6 +490,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.sections = sections  # type: ignore[attr-defined]
     layout.steps = steps  # type: ignore[attr-defined]
     layout.progress = progress  # type: ignore[attr-defined]
+    layout.advanced_rows = advanced_rows  # type: ignore[attr-defined]
     return layout
 
 

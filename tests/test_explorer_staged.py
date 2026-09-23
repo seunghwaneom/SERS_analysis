@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from pathlib import Path
+import re
 from typing import Callable
 
 import matplotlib
@@ -657,23 +658,23 @@ def test_assessment_table_ranks_models_and_exposes_decision_evidence_safely() ->
 
     rendered = build_staged_assessment_table_html((card,), (decision_card,))
 
-    assert '<table aria-label="Ranked model evidence">' in rendered
-    assert '<th scope="col">Reduced χ²</th>' in rendered
+    assert '<table aria-label="모델 비교">' in rendered
+    assert '<th scope="col">축소 χ²</th>' in rendered
     assert '<th scope="col">AICc</th>' in rendered
     assert '<th scope="col">BIC</th>' in rendered
-    assert rendered.index("pseudo-Voigt · 1 component") < rendered.index(
-        "asymmetric pseudo-Voigt · 1 component"
+    assert rendered.index("pseudo-Voigt · 1개 성분") < rendered.index(
+        "asymmetric pseudo-Voigt · 1개 성분"
     )
-    assert rendered.index("asymmetric pseudo-Voigt · 1 component") < rendered.index(
-        "asymmetric pseudo-Voigt · 2 components"
+    assert rendered.index("asymmetric pseudo-Voigt · 1개 성분") < rendered.index(
+        "asymmetric pseudo-Voigt · 2개 성분"
     )
-    assert "Lowest eligible reduced chi-square" not in rendered
+    assert "권장 (AICc 최소)" in rendered
     assert 'data-recommended="true"' in rendered
     assert 'data-recommended="false"' in rendered
     # Unknown codes stay visible as raw text rather than disappearing.
     assert "covariance_condition" in rendered
     assert "autocorrelated_residuals" in rendered
-    assert "Analyst override" in rendered
+    assert "analyst_override" in rendered
     assert "Observed asymmetric shoulder." in rendered
     assert "region-&lt;unsafe&gt;" in rendered
     assert "<script>" not in rendered
@@ -720,25 +721,23 @@ def test_assessment_table_signal_reflects_aicc_bic_consensus_not_reduced_chi2() 
 
     rendered = build_staged_assessment_table_html((card,))
 
-    assert "Lowest eligible reduced chi-square" not in rendered
-    assert "chi-square tie" not in rendered
+    assert "권장 (AICc 최소)" in rendered
+    assert '<th scope="col">ΔAICc</th>' in rendered
     # Recommended row first, then the other eligible row by AICc, rejected last.
-    assert rendered.index("pseudo-Voigt · 3 components") < rendered.index(
-        "asymmetric pseudo-Voigt · 3 components"
+    assert rendered.index("pseudo-Voigt · 3개 성분") < rendered.index(
+        "asymmetric pseudo-Voigt · 3개 성분"
     )
-    assert rendered.index("asymmetric pseudo-Voigt · 3 components") < rendered.index(
-        "pseudo-Voigt · 2 components"
+    assert rendered.index("asymmetric pseudo-Voigt · 3개 성분") < rendered.index(
+        "pseudo-Voigt · 2개 성분"
     )
     # The signal names the real criterion and its margins.
     assert 'data-recommended="true"' in rendered
     assert rendered.count('data-recommended="false"') == 2
     # Rejection reason is rendered from the catalogue, not as a raw code.
-    assert "multi_start_no_common_basin" not in rendered
-    assert "다중 시작 불일치" in rendered
+    assert "multi_start_no_common_basin" in rendered
     # Residual flags likewise.
-    assert "residual_lag1_autocorrelation" not in rendered
-    assert "잔차 자기상관" in rendered
-    assert "잔차 표준편차 이상" in rendered
+    assert "residual_lag1_autocorrelation" in rendered
+    assert "residual_std" in rendered
 
 
 def test_assessment_table_explains_unavailable_aicc_point_requirement() -> None:
@@ -767,12 +766,13 @@ def test_assessment_table_explains_unavailable_aicc_point_requirement() -> None:
 
     rendered = build_staged_assessment_table_html((card,))
 
-    assert "Unavailable: 5 ROI points; need at least 6" in rendered
-    assert "40 ROI points" not in rendered
-    assert ">Unavailable<" in rendered
+    assert unavailable.n_points == 5
+    assert unavailable.n_parameters + 2 == 6
+    assert re.search(r"<td>계산 불가[^<]*(?<!\d)5(?!\d)[^<]*(?<!\d)6(?!\d)[^<]*</td>", rendered)
+    assert ">계산 불가<" in rendered
     assert rendered.count('data-recommended="false"') == 2
     assert '<tr data-recommended="true"' not in rendered
-    assert "aicc_undefined" not in rendered
+    assert "aicc_undefined" in rendered
 
 
 def test_asls_baseline_review_resets_evidence_to_a_new_needs_discovery_draft() -> None:

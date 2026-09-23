@@ -19,8 +19,8 @@ from ..widgets import AccessibleCheckbox
 
 BASELINES = {"arPLS (기본)": "arpls", "Endpoint": "endpoint"}
 
-LEDGER_COLUMNS = ["file", "status", "cohort", "spot", "voltage", "coverage_cm1",
-                  "metadata", "reason", "path"]
+LEDGER_COLUMNS = ["파일", "상태", "코호트", "SPOT", "전위 (V)", "관측 범위 (cm⁻¹)",
+                  "측정 정보", "제외 사유", "path"]
 SPOT_COLUMNS = ["spot_id", "SPOT", "원 스펙트럼 수", "전위 수"]
 PROCESSING_RECORD_PREFIXES = (
     "baseline_execution:",
@@ -137,6 +137,7 @@ class SourceSection:
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.ledger_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.exclusion_acknowledgement = AccessibleCheckbox(
             label="현재 exclusion ledger의 제외 경로와 사유를 검토하고 인정",
             value=False,
@@ -177,7 +178,7 @@ class SourceSection:
         self.metal_table = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         self.discover_button = pn.widgets.Button(
-            label="1 · 선택 코호트에서 후보 탐색", color="success",
+            label="3 · 선택 코호트에서 후보 탐색", color="success",
             disabled=True, stylesheets=css,
             description="자료를 불러오고 코호트를 적용해야 활성화됩니다.",
         )
@@ -336,7 +337,24 @@ class SourceSection:
         rows = ux.admission_ledger_rows(admission)
         if rows != self._ledger_rows:
             self._ledger_rows = rows
-            self.ledger.value = _frame([dict(row) for row in rows], LEDGER_COLUMNS)
+            self.ledger.value = _frame([{
+                "파일": row["file"],
+                "상태": ux.format_status_ko("admission", row["status"]),
+                "코호트": Path(str(row["cohort"])).name,
+                "SPOT": row["spot"], "전위 (V)": row["voltage"],
+                "관측 범위 (cm⁻¹)": row["coverage_cm1"],
+                "측정 정보": row["metadata"],
+                "제외 사유": (
+                    "허용 폴더 밖을 가리키는 링크라 제외했습니다."
+                    if str(row["reason"]).startswith("out_of_root_link:") else
+                    "파일을 읽을 수 없어 제외했습니다. 원본 오류는 상세에 있습니다."
+                    if row["reason"] else "없음"
+                ),
+                "path": row["path"],
+            } for row in rows], LEDGER_COLUMNS)
+            self.ledger_details.object = (
+                '<details><summary>상세 · 원본 제외 사유와 경로</summary><pre>'
+                + escape(repr(rows)) + '</pre></details>' if rows else "")
 
         if (
             admission is not self._rendered_admission
@@ -365,12 +383,16 @@ class SourceSection:
         )
         alert = ""
         if real_warnings:
+            rendered = [ux.format_warning_ko(warning) for warning in real_warnings]
             warning_rows = "".join(
-                f"<li>{escape(warning)}</li>" for warning in real_warnings
+                f"<li>{escape(warning.headline_ko)} · {escape(warning.detail_ko)}</li>"
+                for warning in rendered
             )
             alert = (
                 f'<div class="sers-error" role="alert">경고 {len(real_warnings)}건'
                 f"<ul>{warning_rows}</ul></div>"
+                '<details><summary>상세 · 원본 경고 코드</summary><pre>'
+                + escape("\n".join(real_warnings)) + '</pre></details>'
             )
         processing_detail = ""
         if processing_records:
@@ -555,20 +577,12 @@ class SourceSection:
             )), stylesheets=css, sizing_mode="stretch_width"),
             pn.Row(widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css),
             widgets["auto_range"],
-            widgets["endpoint_leveling"],
-            pn.Accordion(("고급 · 선별 계산량 (기본값 유지)", pn.Column(
-                widgets["assessment_fit_attempts"], widgets["assessment_fit_maxfev"],
-                pn.pane.HTML(
-                    '<p class="sers-muted-note">선별 단계의 계산량 설정입니다. 과학적 '
-                    '판정 기준이 아니며 분석 이력과 평가 해시에 기록됩니다.</p>',
-                    stylesheets=css),
-                stylesheets=css,
-            )), stylesheets=css, sizing_mode="stretch_width"),
             self.form.submit_button,
             self.load_discard_notice,
             self.intake_state,
             self.intake_evidence,
             self.ledger,
+            self.ledger_details,
             self.warnings,
             self.exclusion_acknowledgement,
             pn.pane.HTML('<h3 class="sers-heading">코호트 선택</h3>',

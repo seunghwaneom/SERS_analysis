@@ -42,16 +42,16 @@ def test_worker_result_reaches_the_view_only_through_a_poll(session, shell):
     session.workflow.start(operation, "Working")
     assert entered.wait(5)
     session.refresh(force=True)
-    assert "BUSY" in shell.status.object
+    assert '<span class="sers-state-word">계산 중</span>' in shell.status.object
     assert shell.cancel_button.disabled is False
     assert shell.reset_button.disabled is True
 
     release.set()
     session.workflow._worker.join(5)
     # The thread has finished, but nothing may be shown until poll() runs.
-    assert "BUSY" in shell.status.object
+    assert '<span class="sers-state-word">계산 중</span>' in shell.status.object
     session.refresh()
-    assert "READY" in shell.status.object
+    assert '<span class="sers-state-word">준비됨</span>' in shell.status.object
 
 
 def test_refresh_reports_whether_anything_was_published(session):
@@ -114,6 +114,10 @@ def test_an_error_is_announced_not_merely_coloured(session, shell):
     assert shell.error.visible is True
     assert 'role="alert"' in shell.error.object
     assert "Loader rejected the cohort" in shell.error.object
+    assert "<details>" in shell.error.object
+    assert "<summary>상세</summary>" in shell.error.object
+    assert 'open=' not in shell.error.object
+    assert "Loader rejected the cohort" not in shell.status.object
 
 
 def test_error_text_is_never_truncated(session, shell):
@@ -132,9 +136,9 @@ def test_error_text_is_never_truncated(session, shell):
 def test_state_is_carried_by_text_as_well_as_colour(session, shell):
     """Colour is never the sole carrier of a state."""
     for setter, word in (
-        (lambda: None, "READY"),
-        (lambda: setattr(session.workflow, "busy", True), "BUSY"),
-        (lambda: setattr(session.workflow, "error", "failed"), "FAILED"),
+        (lambda: None, "준비됨"),
+        (lambda: setattr(session.workflow, "busy", True), "계산 중"),
+        (lambda: setattr(session.workflow, "error", "failed"), "오류"),
     ):
         setter()
         shell.render()

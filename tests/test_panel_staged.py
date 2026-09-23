@@ -6,6 +6,10 @@ review controls cannot drift from the core's published decisions.
 from __future__ import annotations
 
 from threading import Event
+from pathlib import Path
+from html import unescape
+import json
+import re
 from types import SimpleNamespace
 
 import numpy as np
@@ -443,17 +447,51 @@ def test_per_record_table_projects_workflow_rows_without_fitting(session, tmp_pa
     assert len(columns) == len(rows) == 4
     assert {"영역", "기록", "SPOT", "전위 (V)", "모델", "성분", "중심 (cm⁻¹)",
             "높이", "면적", "FWHM (cm⁻¹)", "축소 χ²", "경고"} <= set(columns.columns)
-    assert columns["중심 (cm⁻¹)"].tolist() == [row.center_cm1 for row in rows]
-    assert columns["면적"].tolist() == [row.area for row in rows]
-    assert columns["기록"].tolist() == [row.filepath for row in rows]
+    assert columns["중심 (cm⁻¹)"].tolist() == ["2,228.00 cm⁻¹", "2,240.00 cm⁻¹"] * 2
+    assert columns["기록"].tolist() == [Path(row.filepath).name for row in rows]
+    assert set(columns["중심 불확도"]) == {"불확도 없음"}
+    assert "0" not in set(columns["높이 불확도"])
+    assert "budget_limit" not in columns["경고"].iloc[-1]
+    detail = re.search(r"<pre[^>]*>(.*?)</pre>", columns["상세"].iloc[0], re.S)
+    assert detail is not None
+    assert json.loads(unescape(detail.group(1)))["filepath"] == rows[0].filepath
     assert len(section.failed_fit_ledger.value) == 1
-    assert section.failed_fit_ledger.value.iloc[0]["기록"] == failed.filepath
-    assert section.failed_fit_ledger.value.iloc[0]["사유"] == "fit_failed"
+    assert section.failed_fit_ledger.value.iloc[0]["기록"] == "failed.asc"
+    assert section.failed_fit_ledger.value.iloc[0]["사유"] != "fit_failed"
+    assert "fit_failed" in section.failed_fit_ledger.value.iloc[0]["상세"]
 
     session.workflow._state.result = None
     session.refresh(force=True)
     assert section.per_record_table.value.empty
     assert section.failed_fit_ledger.value.empty
+
+
+def test_model_evidence_separates_readable_table_from_raw_reasons(session, tmp_path):
+    from dataclasses import replace
+
+    from sers_core.explorer_redesign import StagedAssessmentCard, build_staged_assessment_table_html
+    from tests.test_explorer_staged import _assessment
+    from sers_core.types import ModelChoice
+
+    choice = ModelChoice("pseudo_voigt", 1)
+    assessment = replace(_assessment(choice, eligible=True), reduced_chi2=2.22998,
+                         aicc=12.345, bic=15.678,
+                         warning_codes=("active_parameter_bound",))
+    card = StagedAssessmentCard(
+        "region-1", "recommended", choice, (assessment,),
+        "raw_rationale:a" + "a" * 64, (), ("aicc_near_tie",),
+    )
+    rendered = build_staged_assessment_table_html((card,))
+    readable = re.sub(r"<details\b[^>]*>.*?</details>", "", rendered, flags=re.S)
+    assert all(f"<th scope=\"col\">{name}</th>" in readable for name in
+               ("모델", "축소 χ²", "AICc", "BIC", "ΔAICc", "경고", "상태"))
+    assert "권장 (AICc 최소)" in readable
+    assert "2.23" in readable and "2.22998" not in readable
+    assert "active_parameter_bound" not in readable
+    assert "aicc_near_tie" not in readable
+    assert "raw_rationale" not in readable
+    assert not re.search(r"[0-9a-f]{64}", readable)
+    assert "raw_rationale" in rendered
 
 
 def test_three_component_model_row_preserves_both_families(session):

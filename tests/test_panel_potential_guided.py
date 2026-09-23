@@ -18,6 +18,7 @@ import pytest
 from sers_core.session_workflow import (
     JointRegionProposal, JointRoleProposal, SessionWorkflow,
 )
+from sers_panel.app import build_app
 from sers_panel.sections.potential import PotentialResponseSection
 from sers_panel.state import SessionState
 
@@ -300,8 +301,15 @@ def test_approval_binds_the_current_review_and_clears_on_change(session, section
     section.approve_button.clicks += 1
     session.refresh(force=True)
     assert session.workflow.potential_approved is True
-    assert "approved&quot;: true" in section.approval_evidence.object
-    assert session.workflow.potential_review["input_sha256"] in section.approval_evidence.object
+    import re
+
+    markup = section.approval_evidence.object
+    visible = re.sub(r"<details\b[^>]*>.*?</details>", "", markup, flags=re.S)
+    assert "<details>" in markup and "<summary>상세</summary>" in markup
+    assert "approved&quot;: true" in markup
+    assert session.workflow.potential_review["input_sha256"] in markup
+    assert "approved&quot;" not in visible
+    assert not re.search(r"[0-9a-f]{64}|\{&quot;", visible)
     assert section.run_button.disabled is False
 
     # An identical re-apply keeps the approval; a changed setting clears it.
@@ -347,15 +355,44 @@ def test_hydration_rebuilds_the_rows_from_applied_settings(session, section, tmp
     assert section.roles["CC_mid"].manual_candidate.value == "manual-mid"
 
 
+def test_file_import_updates_advanced_row_marker(session, tmp_path):
+    app = build_app(session)
+    section = app.sections["potential"]
+    payload = reviewed(session, section, tmp_path)
+    payload["seed"] += 1
+    payload["review_input_sha256"] = session.workflow.potential_review["input_sha256"]
+    imported = tmp_path / "form.json"
+    from sers_core.potential_response_form import potential_response_form_from_settings
+    from sers_core.potential_response_types import PotentialResponseSettings
+
+    form = potential_response_form_from_settings(PotentialResponseSettings.from_dict(payload))
+    imported.write_text(json.dumps(form), encoding="utf-8")
+    section.settings_import_path.value = str(imported)
+    section._on_apply_json(None)
+    assert session.notice == "", session.notice
+    assert section.settings_controls["seed"].value == payload["seed"]
+    marker = next(row for row in app.advanced_rows
+                  if row["widget"] is section.settings_controls["seed"])
+    assert marker["changed"] is True
+    assert "기본값에서 변경됨" in marker["pane"].object
+
+
 def test_the_settings_json_import_uses_the_same_adapter(session, section, tmp_path):
     payload = reviewed(session, section, tmp_path)
     payload["review_input_sha256"] = session.workflow.potential_review["input_sha256"]
-    section.form_json.value = json.dumps(payload)
+    imported = tmp_path / "settings.json"
+    imported.write_text(json.dumps(payload), encoding="utf-8")
+    section.settings_import_path.value = str(imported)
     section._on_apply_json(None)
     assert session.notice == "", session.notice
     assert session.workflow.potential_settings is not None
     # The import hydrated the guided rows, so a re-apply cannot regress.
     assert section.roles["CC_mid"].origin.value == "manual"
-    section.form_json.value = json.dumps({**payload, "unexpected": 1})
+    wrapped = json.loads(section._form_json_bytes().getvalue().decode("utf-8"))
+    imported.write_text(json.dumps(wrapped), encoding="utf-8")
+    section._on_apply_json(None)
+    assert session.notice == ""
+    assert session.workflow.potential_settings.review_input_sha256 == payload["review_input_sha256"]
+    imported.write_text(json.dumps({**payload, "unexpected": 1}), encoding="utf-8")
     section._on_apply_json(None)
     assert session.notice

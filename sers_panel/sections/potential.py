@@ -570,20 +570,32 @@ class RoleRow:
             width_mode=self.width_mode.value,
         )
 
-    def basic_layout(self, css: list[str]) -> pn.Column:
+    def basic_layout(self, css: list[str], factory: Any = None) -> pn.Column:
+        def control(widget: Any, description: str, default: Any, unit: str,
+                    label: str) -> Any:
+            return factory(widget, description, default, unit, label) if factory else widget
+
         return pn.Column(
             pn.pane.HTML(f'<p class="sers-muted-note"><b>{escape(self.role)}</b> · '
                          f'{escape(self.meaning)}</p>', stylesheets=css),
             pn.Row(
-                self.use, self.candidate, self.use_candidate_bounds,
+                control(self.use, "해당 역할을 포함할지 결정합니다.", False, "없음", "역할 사용"),
+                control(self.candidate, "검토된 후보의 ID를 선택합니다.", None, "후보 ID", "검토 후보"),
+                control(self.use_candidate_bounds, "후보의 검토된 경계를 사용합니다.",
+                        False, "없음", "검토 후보 경계 사용"),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
             pn.Row(
-                self.low, self.high, self.confirmed_by,
+                control(self.low, "역할 관측 하한입니다.", None, "cm⁻¹", "역할 하한"),
+                control(self.high, "역할 관측 상한입니다.", None, "cm⁻¹", "역할 상한"),
+                control(self.confirmed_by, "역할 검토자입니다.", "", "이름", "검토자"),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
             pn.Row(
-                self.origin, self.manual_candidate, self.rationale,
+                control(self.origin, "후보 출처를 고릅니다.", "automatic", "출처", "후보 출처"),
+                control(self.manual_candidate, "수동 후보 식별자입니다.", "", "후보 ID",
+                        "수동 후보 ID"),
+                control(self.rationale, "수동 지정의 검토 근거입니다.", "", "텍스트", "수동 근거"),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
             sizing_mode="stretch_width", stylesheets=css,
@@ -595,6 +607,41 @@ class RoleRow:
                          stylesheets=css),
             self.center_mode, self.width_mode, stylesheets=css,
         )
+
+
+class CustomRoleRow(RoleRow):
+    """Repeatable typed role with the same validated guided payload."""
+
+    def __init__(self, css: list[str]) -> None:
+        super().__init__("", "사용자 정의 역할", css)
+        self.role_input = pn.widgets.TextInput(label="역할 이름", value="", stylesheets=css)
+        self.remove_button = pn.widgets.Button(label="역할 삭제", stylesheets=css)
+
+    def basic_layout(self, css: list[str], factory: Any = None) -> pn.Column:
+        layout = super().basic_layout(css, factory)
+        layout.insert(0, factory(self.role_input, "사용자 정의 역할 이름입니다.", "",
+                                 "텍스트", "역할 이름") if factory else self.role_input)
+        layout.append(self.remove_button)
+        return layout
+
+    def payload(self, candidate_bounds: dict[str, Any]) -> dict[str, Any]:
+        self.role = self.role_input.value
+        return super().payload(candidate_bounds)
+
+    def hydrate_band(self, band: dict[str, Any]) -> None:
+        self.role_input.value = band["role"]
+        candidate_id = band["candidate_id"]
+        if band["origin"] != "manual" and candidate_id not in self.candidate.options.values():
+            self.candidate.options = {**self.candidate.options, candidate_id: candidate_id}
+        self.hydrate({
+            "use": True, "candidate": candidate_id if band["origin"] != "manual" else None,
+            "use_candidate_bounds": False,
+            "low": band["bounds_cm1"][0], "high": band["bounds_cm1"][1],
+            "confirmed_by": band["confirmed_by"], "origin": band["origin"],
+            "manual_candidate": candidate_id if band["origin"] == "manual" else "",
+            "rationale": band["rationale"], "center_mode": band["center_mode"],
+            "width_mode": band["width_mode"],
+        })
 
 
 class PotentialResponseSection:
@@ -618,16 +665,18 @@ class PotentialResponseSection:
         self._save_lane: pn.Column | None = None
         self._joint_lane: pn.Column | None = None
         self.summary_table = pn.widgets.Tabulator(
-            _frame((), ["region_id", "component_id", "filepath", "spot", "potential_v",
-                        "center_cm1", "height", "area", "fwhm_cm1", "reduced_chi2",
-                        "warnings", "standard_errors"]),
+            _frame((), ["영역", "성분", "파일", "SPOT", "전위 (V)",
+                        "중심 (cm⁻¹)", "높이", "면적", "FWHM (cm⁻¹)", "축소 χ²",
+                        "경고", "불확도"]),
             show_index=False, page_size=12, disabled=True,
             sizing_mode="stretch_width", stylesheets=css)
         self.summary_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.summary_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.summary_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.summary_region = pn.widgets.Select(
-            label="A 영역", options={"선택 · 영역": None}, value=None, stylesheets=css)
+            label="영역", options={"선택 · 영역": None}, value=None, stylesheets=css)
         self.summary_family = pn.widgets.Select(
-            label="A 전위별 그림", options={
+            label="전위별 그림", options={
                 "중심·높이": "potential_position_intensity",
                 "면적·FWHM": "area_fwhm",
             }, value="potential_position_intensity", stylesheets=css)
@@ -636,7 +685,7 @@ class PotentialResponseSection:
         for widget in (self.summary_region, self.summary_family):
             widget.param.watch(lambda _event: self.render_summary_plot(), "value")
         self.joint_button = pn.widgets.Button(
-            label="선택 · 확인된 A 영역으로 joint 피팅 시작", color="primary",
+            label="선택 · 확인된 영역으로 joint 피팅 시작", color="primary",
             disabled=True, stylesheets=css)
         self.joint_button.on_click(self._on_joint)
         self.joint_groups = pn.Column(sizing_mode="stretch_width", stylesheets=css)
@@ -673,7 +722,7 @@ class PotentialResponseSection:
         self.form.subscribe(self.render)
 
         self.load_button = pn.widgets.Button(
-            label="C · 원자료 불러오기 (후보 탐색 없음)", disabled=True,
+            label="원자료 불러오기 (후보 탐색 없음)", disabled=True,
             stylesheets=css, description="먼저 source를 적용하세요.")
         self.load_button.on_click(lambda _e: self.state.execute(
             self.state.workflow.load_potential_response_records,
@@ -689,7 +738,7 @@ class PotentialResponseSection:
         self.experiment_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.intake_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.review_button = pn.widgets.Button(
-            label="C · 원자료·후보 검토 (자동 피팅 없음)", color="success",
+            label="원자료·후보 검토 (자동 피팅 없음)", color="success",
             disabled=True, stylesheets=css,
             description="설정을 적용하고 실험을 선택해야 활성화됩니다.")
         self.review_button.on_click(lambda _e: self.state.execute(
@@ -715,13 +764,16 @@ class PotentialResponseSection:
         # -- guided roles and settings -----------------------------------
         self.roles = {role: RoleRow(role, meaning, css) for role, meaning in ux.ROLE_CATALOG}
         self._role_order: tuple[str, ...] = ()
-        self.extra_bands = pn.widgets.TextAreaInput(
-            label="고급 · 추가/사용자 정의 역할 행 (BandRole JSON 배열; 비우면 없음)",
-            value="", rows=4, sizing_mode="stretch_width", stylesheets=css)
+        self.custom_roles: list[CustomRoleRow] = []
+        self.custom_role_layout = pn.Column(stylesheets=css)
+        self.advanced_role_modes = pn.Column(stylesheets=css)
+        self.advanced_role_rows = pn.Column(stylesheets=css)
+        self.add_role_button = pn.widgets.Button(label="역할 추가", stylesheets=css)
+        self.add_role_button.on_click(lambda _event: self._add_custom_role())
         self.settings_controls = self._build_settings_controls(css)
-        self.form_json = pn.widgets.TextAreaInput(
-            label="고급 · 설정 JSON 가져오기 (기존 settings 또는 form/v1)", value="",
-            rows=8, sizing_mode="stretch_width", stylesheets=css)
+        self.settings_import_path = pn.widgets.TextInput(
+            label="설정 JSON 파일 경로 (기존 settings 또는 form/v1)", value="",
+            sizing_mode="stretch_width", stylesheets=css)
 
         self.apply_button = pn.widgets.Button(
             label="역할·설정 적용 (재검토 없이)", color="success", disabled=True,
@@ -733,7 +785,7 @@ class PotentialResponseSection:
         self.hydrate_button.on_click(lambda _e: self.state.execute(
             self._hydrate, "적용된 설정으로 폼 채우기", background=False))
         self.import_button = pn.widgets.Button(
-            label="가져온 설정 JSON 그대로 적용", disabled=True, stylesheets=css,
+            label="설정 파일 적용", disabled=True, stylesheets=css,
             description="역할 적용 전에 원자료·후보 검토를 먼저 실행하세요.")
         self.import_button.on_click(self._on_apply_json)
         self.apply_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -885,13 +937,13 @@ class PotentialResponseSection:
             widget.param.watch(lambda _e: self._sync_validation(), "value")
         self.model_hint = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.validate_button = pn.widgets.Button(
-            label="Optional bootstrap validation (explicit)",
+            label="선택 · bootstrap 검증 실행",
             disabled=True, stylesheets=css,
             description="양의 replicate 수와 현재 결과에 적합된 모델이 필요합니다.")
         self.validate_button.on_click(self._on_validate)
 
         self.export_path = pn.widgets.TextInput(
-            label="새 C 검토 패키지 폴더", value=default_export_dir(),
+            label="새 검토 패키지 폴더", value=default_export_dir(),
             sizing_mode="stretch_width", stylesheets=css)
         self._ordinary_export_form = SubmitForm(
             {"destination": self.export_path},
@@ -904,17 +956,17 @@ class PotentialResponseSection:
         self.export_button = self._ordinary_export_form.submit_button
         self.figure_approval_form = SubmitForm(
             {"destination": self.export_path},
-            submit_label="C 그림·CSV·새 폴더 최종 승인",
+            submit_label="그림·CSV·새 폴더 최종 승인",
             on_submit=self._on_approve_figure, stylesheets=css)
         self.approve_figure_button = self.figure_approval_form.submit_button
         self.reviewed_export_button = pn.widgets.Button(
-            label="승인한 C PDF·PNG·CSV 패키지 저장", color="success",
+            label="승인한 PDF·PNG·CSV 패키지 저장", color="success",
             disabled=True, stylesheets=css)
         self.reviewed_export_button.on_click(self._on_reviewed_export)
         self.reviewed_export_reason = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css)
         self.data_download = pn.widgets.FileDownload(
-            label="C 그림의 정확한 CSV 확인", filename="plotted-data.csv",
+            label="그림의 정확한 CSV 확인", filename="plotted-data.csv",
             callback=self._prepared_data_bytes, disabled=True, stylesheets=css)
         self.export_path.param.watch(self._on_reviewed_destination_changed, "value")
         self.export_paths = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -1016,10 +1068,30 @@ class PotentialResponseSection:
             for role, row in self.roles.items():
                 row.hydrate(state["values"][role])
         self._role_order = tuple(state["order"])
-        self.extra_bands.value = (
-            json.dumps(list(state["extras"]), ensure_ascii=False, indent=2, allow_nan=False)
-            if state["extras"] else ""
-        )
+        self.custom_roles.clear()
+        self.custom_role_layout.objects = []
+        for band in state["extras"]:
+            row = self._add_custom_role()
+            row.hydrate_band(band)
+
+    def _add_custom_role(self) -> CustomRoleRow:
+        css = [theme.component_css()]
+        row = CustomRoleRow(css)
+        row.set_candidates(ux.candidate_choice_labels(self._candidate_rows))
+        self.custom_roles.append(row)
+        layout = row.basic_layout(css, getattr(self, "advanced_control_factory", None))
+        self.custom_role_layout.append(layout)
+        factory = getattr(self, "advanced_row_factory", None)
+        row._advanced_layout = factory(row) if factory else row.advanced_layout(css)
+        self.custom_role_layout.append(row._advanced_layout)
+        row.remove_button.on_click(lambda _event: self._remove_custom_role(row, layout))
+        return row
+
+    def _remove_custom_role(self, row: CustomRoleRow, layout: pn.Column) -> None:
+        self.custom_roles.remove(row)
+        self.custom_role_layout.remove(layout)
+        self.custom_role_layout.remove(row._advanced_layout)
+        self._role_order = ()
 
     # -- the configuration boundary ------------------------------------
 
@@ -1077,7 +1149,8 @@ class PotentialResponseSection:
             role: row.payload(self._candidate_bounds)
             for role, row in self.roles.items() if row.use.value
         }
-        extras = ux.parse_extra_band_rows(self.extra_bands.value)
+        extras = tuple(row.payload(self._candidate_bounds)
+                       for row in self.custom_roles if row.use.value)
         rows = ux.assemble_band_rows(guided, extras, self._role_order)
         if not rows:
             raise ValueError("역할을 최소 하나 선택하거나 추가 역할 행을 입력하세요.")
@@ -1106,9 +1179,10 @@ class PotentialResponseSection:
             return
 
         def action() -> None:
-            text = str(self.form_json.value).strip()
-            if not text:
-                raise ValueError("가져올 JSON payload를 입력하세요.")
+            path = str(self.settings_import_path.value).strip()
+            if not path:
+                raise ValueError("가져올 설정 파일 경로를 입력하세요.")
+            text = Path(path).read_bytes().decode("utf-8")
             settings = ux.parse_settings_import(text, review_input_sha256=self._review_hash())
             self.state.workflow.apply_reviewed_potential_response_settings(settings)
             # Imported values become the guided form, so a later re-apply
@@ -1574,9 +1648,24 @@ class PotentialResponseSection:
         workflow = self.state.workflow
         rows = workflow.potential_summary_rows if self._resolved_a() else ()
         columns = list(self.summary_table.value.columns)
-        self.summary_table.value = _frame(
-            ({**asdict(row), "warnings": ", ".join(row.warnings),
-              "standard_errors": row.standard_errors} for row in rows), columns)
+        self.summary_table.value = _frame(({
+            "영역": row.region_id, "성분": row.component_id,
+            "파일": Path(row.filepath).name, "SPOT": row.spot,
+            "전위 (V)": ux.format_number_ko(row.potential_v, "voltage"),
+            "중심 (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
+            "높이": ux.format_number_ko(row.height, "counts"),
+            "면적": ux.format_number_ko(row.area, "area"),
+            "FWHM (cm⁻¹)": ux.format_number_ko(row.fwhm_cm1, "cm1"),
+            "축소 χ²": ux.format_number_ko(row.reduced_chi2, "chi2"),
+            "경고": " ".join(ux.format_warning_ko(warning).detail_ko
+                              for warning in row.warnings),
+            "불확도": ("불확도 없음" if row.standard_errors is None
+                       else ", ".join(f"{key}: {ux.format_number_ko(value, 'uncertainty')}"
+                                      for key, value in row.standard_errors)),
+        } for row in rows), columns)
+        self.summary_details.object = (
+            '<details><summary>상세 · 원본 파일 경로와 경고</summary><pre>'
+            + escape(repr([asdict(row) for row in rows])) + '</pre></details>' if rows else "")
         self.summary_note.object = (
             f'<p class="sers-evidence">적용 전위 기록 {len(rows)}개 · '
             '중복 전위 기록은 별개로 유지하며 OCV는 궤적에서 제외합니다. '
@@ -1659,12 +1748,24 @@ class PotentialResponseSection:
                     "center_mode": proposal.center_mode, "width_mode": proposal.width_mode,
                 })
                 self.joint_roles[proposal.role] = row
-                controls.extend((row.basic_layout(css), row.advanced_layout(css)))
+                controls.append(row.basic_layout(css, getattr(self, "advanced_control_factory", None)))
             groups.append(pn.Column(
                 pn.pane.HTML(f'<h4>{escape(group.region_label)} · '
                              f'{len(group.rows)}개 성분</h4>', stylesheets=css),
                 *controls, stylesheets=css, sizing_mode="stretch_width"))
-        self.joint_groups.objects = groups
+        factory = getattr(self, "advanced_row_factory", None)
+        if factory:
+            self.advanced_role_rows.objects = groups if proposals else [
+                row.basic_layout(css, getattr(self, "advanced_control_factory", None))
+                for row in self.roles.values()
+            ]
+            self.joint_groups.objects = []
+        else:
+            self.joint_groups.objects = groups
+        self.advanced_role_modes.objects = [
+            factory(row) if factory else row.advanced_layout(css)
+            for row in (self.joint_roles.values() if proposals else self.roles.values())
+        ]
 
     def _sync_figure_button(self) -> None:
         reason = self.prepare_figure_blocked_reason()
@@ -1863,11 +1964,14 @@ class PotentialResponseSection:
         self.settings_download.disabled = settings is None
         summary = ux.approval_summary(workflow.potential_approved)
         self.approval_evidence.object = (
-            '<pre class="sers-evidence">' + escape(json.dumps({
+            '<p class="sers-evidence">' + ('현재 원자료·설정 승인됨' if summary["approved"]
+                                           else '원자료·설정 승인 전') + '</p>'
+            '<details><summary>상세</summary><pre class="sers-evidence">'
+            + escape(json.dumps({
                 **summary,
                 "review_input_sha256": self._review_hash(),
                 "settings_sha256": None if settings is None else settings.settings_hash,
-            }, ensure_ascii=False, sort_keys=True, allow_nan=False)) + "</pre>"
+            }, ensure_ascii=False, sort_keys=True, allow_nan=False)) + "</pre></details>"
         )
 
     def _render_result(self) -> None:
@@ -1908,8 +2012,6 @@ class PotentialResponseSection:
         summary = [
             ("status", payload.get("status") or "unavailable"),
             ("calibration_status", "observed_profile_uncalibrated"),
-            ("input_sha256", provenance.get("input_sha256") or "unavailable"),
-            ("settings_sha256", payload.get("settings_sha256") or "unavailable"),
             ("groups", len(groups)),
             ("원자료 record 수", len(audit.get("records", ()) or ())),
             ("적합 모형", ", ".join(models) or "없음"),
@@ -1949,6 +2051,12 @@ class PotentialResponseSection:
         self.result_summary.object = (
             table("결과 요약 (관측 profile · 보정 없음)", summary)
             + table("Au/Ag 전위 범위 비교 · 교집합은 공통 측정점이 아닙니다", scope_rows)
+            + '<details><summary>상세</summary><pre class="sers-evidence">'
+            + escape(json.dumps({
+                "input_sha256": provenance.get("input_sha256"),
+                "settings_sha256": payload.get("settings_sha256"),
+            }, ensure_ascii=False, sort_keys=True, allow_nan=False))
+            + '</pre></details>'
         )
         self.model_table.value = _frame(model_rows, MODEL_COLUMNS)
         self.model_table.visible = bool(model_rows)
@@ -2012,20 +2120,16 @@ class PotentialResponseSection:
         receipt_payload = (
             receipt.to_dict() if receipt is not None else None
         )
-        receipt_text = (
-            escape(json.dumps(
-                receipt_payload, ensure_ascii=False, sort_keys=True, allow_nan=False,
-            ))
-            if receipt_payload is not None else "없음"
-        )
+        binding = {
+            "result_sha256": result_ref.sha256 if result_ref is not None else None,
+            "evidence_sha256": evidence_ref.sha256 if evidence_ref is not None else None,
+            "potential_result_review": receipt_payload,
+        }
         self.result_review_evidence.object = (
-            '<div class="sers-evidence">'
-            "<p>result_ref.sha256: "
-            f"{escape(result_ref.sha256 if result_ref is not None else '없음')}</p>"
-            "<p>evidence_ref.sha256: "
-            f"{escape(evidence_ref.sha256 if evidence_ref is not None else '없음')}</p>"
-            f"<p>potential_result_review: {receipt_text}</p>"
-            "</div>"
+            f'<p class="sers-evidence">{escape(ux.format_review_binding_ko(binding)["conclusion_ko"])}</p>'
+            '<details><summary>상세</summary><pre class="sers-evidence">'
+            + escape(json.dumps(binding, ensure_ascii=False, sort_keys=True, allow_nan=False))
+            + '</pre></details>'
         )
 
     def _render_figure_controls(self) -> None:
@@ -2123,7 +2227,6 @@ class PotentialResponseSection:
     def summary_layout(self) -> pn.Column:
         """Step 5: no-fit A projection and opt-in raw C review/fit."""
         css = [theme.component_css()]
-        controls = self.settings_controls
         self._joint_lane = pn.Column(
             pn.pane.HTML('<p class="sers-muted-note">선택 joint 피팅은 확인된 A의 원자료와 '
                          '코호트를 C 원자료 검토에 사용합니다. 성분 역할과 모형은 분석자가 '
@@ -2134,19 +2237,7 @@ class PotentialResponseSection:
             self.review_table,
             self.joint_groups,
             self.window_evidence,
-            pn.Row(controls["models"], controls["background"], controls["noise_model"],
-                   stylesheets=css),
-            pn.Accordion(("C · 상세 설정", pn.Column(
-                pn.Row(controls["cc_window_low"], controls["cc_window_high"],
-                       controls["knot_spacing_cm1"], controls["baseline_penalty"],
-                       stylesheets=css),
-                pn.Row(controls["starts"], controls["max_nfev"], controls["seed"],
-                       controls["noise_max_iterations"], controls["noise_tolerance"],
-                       controls["minimum_points"], stylesheets=css),
-                pn.Row(controls["eta"], controls["fit_eta"], controls["asymmetry"],
-                       controls["fit_asymmetry"], controls["u0"],
-                       controls["reference_record_id"], stylesheets=css),
-                stylesheets=css)), sizing_mode="stretch_width", stylesheets=css),
+            self.import_button,
             pn.Row(self.apply_button, self.hydrate_button, stylesheets=css),
             self.apply_reason, self.applied_note, self.applied_table,
             pn.Row(self.form_download, self.settings_download, self.template_download,
@@ -2158,18 +2249,14 @@ class PotentialResponseSection:
             pn.Row(self.prepare_result_review_button,
                    self.approve_result_review_button, stylesheets=css),
             self.result_review_reason, self.result_review_evidence,
-            pn.Accordion(("선택 · C bootstrap 검증", pn.Column(
-                pn.Row(self.replicates, self.block_size, self.seed, stylesheets=css),
-                pn.Row(self.model, self.shared, stylesheets=css),
-                self.model_hint, self.validate_button,
-                stylesheets=css)), sizing_mode="stretch_width", stylesheets=css),
+            self.model_hint, self.validate_button,
             visible=bool(self.state.workflow.joint_role_proposals),
             sizing_mode="stretch_width", stylesheets=css,
         )
         return pn.Column(
             pn.pane.HTML('<h2 class="sers-heading">5 · 전위별 정리 (+ 선택 joint 피팅)</h2>',
                          stylesheets=css),
-            self.summary_note, self.summary_table,
+            self.summary_note, self.summary_table, self.summary_details,
             pn.Row(self.summary_region, self.summary_family, stylesheets=css),
             self.summary_plot, self.joint_button, self._joint_lane,
             sizing_mode="stretch_width", stylesheets=css,
@@ -2179,7 +2266,7 @@ class PotentialResponseSection:
         """Step 6: independent C result/figure/data approval and fresh save."""
         css = [theme.component_css()]
         self._save_lane = pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">선택 joint 피팅 · C 그림·데이터 승인·저장</h3>',
+            pn.pane.HTML('<h3 class="sers-heading">선택 joint 피팅 · 그림·데이터 승인·저장</h3>',
                          stylesheets=css),
             pn.Row(self.figure_type_select, self.figure_group_select, stylesheets=css),
             pn.Row(self.figure_model_select, self.figure_record_select, stylesheets=css),
@@ -2191,7 +2278,7 @@ class PotentialResponseSection:
             self.data_download, self.export_path, self.approve_figure_button,
             self.reviewed_export_button, self.reviewed_export_reason,
             self.export_paths,
-            pn.Accordion(("선택 · 별도 C 전체 진단 보고서", self.export_button),
+            pn.Accordion(("선택 · 별도 전체 진단 보고서", self.export_button),
                          stylesheets=css),
             visible=(self.state.workflow.potential_result is not None
                      and bool(self.state.workflow.joint_role_proposals)),
@@ -2202,165 +2289,3 @@ class PotentialResponseSection:
     def layout(self) -> pn.Column:
         """Compatibility with callers that have not yet composed the six steps."""
         return self.summary_layout()
-
-    def _legacy_layout(self) -> pn.Column:
-        css = [theme.component_css()]
-        widgets = self.form.widgets
-        meta = [widgets[key] for key in widgets if key.startswith("meta_")]
-        controls = self.settings_controls
-        return pn.Column(
-            pn.pane.HTML(
-                '<h2 class="sers-heading">C · 관측 전위 응답 · 자료와 창</h2>'
-                '<p class="sers-muted-note">이 경로는 staged NIR 분석과 분리되어 원 native '
-                'counts를 사용합니다. 관측 profile은 보정되지 않으며'
-                '(observed_profile_uncalibrated), 2176 정체성은 후보 확인으로 확정되지 '
-                '않습니다. CC/CPA/UV-Vis 보정 근거는 분리된 상태로 유지됩니다.</p>',
-                stylesheets=css),
-            widgets["source"],
-            pn.Row(widgets["window_low"], widgets["window_high"], stylesheets=css),
-            pn.Accordion(("선택 · 사전 바인딩 설정 파일과 획득 메타데이터", pn.Column(
-                widgets["settings_path"], widgets["metadata_path"], *meta,
-                pn.pane.HTML('<p class="sers-muted-note">빈 항목은 보내지 않습니다. '
-                             '획득 메타데이터를 지어내지 않습니다.</p>', stylesheets=css),
-                stylesheets=css)), stylesheets=css, sizing_mode="stretch_width"),
-            self.form.submit_button,
-            self.load_button,
-            self.experiment_select,
-            self.experiment_notice,
-            self.experiment_button,
-            self.intake_evidence,
-            self.review_button,
-            self.review_reason,
-
-            pn.pane.HTML('<h3 class="sers-heading">C · 원자료 검토 → 후보 검토</h3>',
-                         stylesheets=css),
-            self.record_select,
-            self.preview,
-            self.review_evidence,
-            self.source_table,
-            self.review_warnings,
-            self.review_table,
-
-            pn.pane.HTML(
-                '<h3 class="sers-heading">C · 역할 지정과 설정 적용</h3>'
-                '<p class="sers-muted-note">역할 이름은 검색·보고용이며 화학종 배정이 '
-                '아닙니다. CN·band_2090·band_2176·auxiliary는 각각 독립적으로 선택 사항이고, '
-                'CC를 쓰면 <b>CC_low·CC_mid·CC_high 세 개를 모두</b> 지정해야 합니다(핵심 '
-                'validator 규칙). 검토자(confirmed_by)는 비어 있으며 분석자가 직접 '
-                '입력합니다.</p>'
-                '<p class="sers-muted-note">후보 탐색이 찾지 못한 밴드(예: CC 가운데 성분)는 '
-                '<b>origin=manual + manual candidate_id + 하한/상한(cm⁻¹) + manual '
-                'rationale</b>로 직접 지정합니다. JSON은 필요하지 않습니다. 가까운 다른 후보를 '
-                '대신 배정하거나 그 bounds를 빌려 쓰지 않으며, rationale이 비어 있으면 핵심 '
-                'validator가 거부합니다.</p>', stylesheets=css),
-            *(row.basic_layout(css) for row in self.roles.values()),
-            pn.Row(self.apply_button, self.hydrate_button, stylesheets=css),
-            self.apply_reason,
-            self.window_evidence,
-            pn.Accordion(("C · 고급 설정 (기본값 유지)", pn.Column(
-                pn.pane.HTML('<p class="sers-muted-note">아래 값은 설치된 dataclass 기본값에서 '
-                             '시작합니다. 수치 정책을 바꾸지 않고 경계 QA를 위해 노출합니다.</p>',
-                             stylesheets=css),
-                pn.Row(controls["models"], controls["background"], controls["noise_model"],
-                       stylesheets=css),
-                pn.Row(controls["cc_window_low"], controls["cc_window_high"],
-                       controls["knot_spacing_cm1"], controls["baseline_penalty"],
-                       stylesheets=css),
-                pn.Row(controls["starts"], controls["max_nfev"], controls["seed"],
-                       controls["noise_max_iterations"], controls["noise_tolerance"],
-                       controls["minimum_points"], stylesheets=css),
-                pn.Row(controls["eta"], controls["fit_eta"], controls["asymmetry"],
-                       controls["fit_asymmetry"], controls["u0"],
-                       controls["reference_record_id"], stylesheets=css),
-                pn.pane.HTML('<p class="sers-muted-note">역할별 nuisance 모드 '
-                             '(center_mode · width_mode)</p>', stylesheets=css),
-                *(row.advanced_layout(css) for row in self.roles.values()),
-                self.extra_bands,
-                self.form_json,
-                self.import_button,
-                pn.pane.HTML('<p class="sers-muted-note">가져온 JSON은 같은 어댑터와 validator를 '
-                             '그대로 통과합니다. 표현할 수 없는 값은 버리지 않고 오류로 '
-                             '거부합니다.</p>', stylesheets=css),
-                stylesheets=css)), stylesheets=css, sizing_mode="stretch_width"),
-
-            pn.pane.HTML('<h3 class="sers-heading">C · 적용 결과 확인과 승인</h3>',
-                         stylesheets=css),
-            self.applied_note,
-            self.applied_table,
-            pn.Row(self.form_download, self.settings_download, self.template_download,
-                   stylesheets=css),
-            self.approve_button,
-            self.approval_evidence,
-            self.run_button,
-            self.run_reason,
-            pn.pane.HTML('<p class="sers-muted-note">실행 결과는 조건부 observed profile이며 '
-                         'calibration이나 metal identity를 자동으로 부여하지 않습니다.</p>',
-                         stylesheets=css),
-
-            pn.pane.HTML('<h3 class="sers-heading">C · 결과 (요약 · 원자료/모델/잔차 · '
-                         '전위 응답)</h3>', stylesheets=css),
-            self.result_summary,
-            self.model_table,
-            self.result_warnings,
-            self.result_figures,
-            self.result_details,
-            pn.pane.HTML('<p class="sers-muted-note">관측 FWHM(cm⁻¹), 전축 면적(counts·cm⁻¹), '
-                         '중심 이동(cm⁻¹/V)은 모두 모형 조건부 관측량입니다. 보정되지 않은 '
-                         'observed profile이므로 기기 응답·절대 농도·메커니즘 정체성을 뜻하지 '
-                         '않습니다.</p>', stylesheets=css),
-            pn.pane.HTML('<h3 class="sers-heading">C · 결과 reference 검토</h3>',
-                         stylesheets=css),
-            pn.pane.HTML(
-                '<p class="sers-muted-note">결과와 근거 reference를 별도로 확인한 뒤 '
-                '명시적으로 승인합니다. 이 receipt는 아직 최종 그림·figure 또는 '
-                'package 저장 승인이 아닙니다.</p>', stylesheets=css),
-            pn.Row(self.prepare_result_review_button,
-                   self.approve_result_review_button, stylesheets=css),
-            self.result_review_reason,
-            self.result_review_evidence,
-
-            pn.pane.HTML(
-                '<h3 class="sers-heading">C · 선택한 그림 snapshot 준비 · no refit</h3>'
-                '<p class="sers-muted-note">현재 published C result에서 native·Shapley·'
-                '성분 면적/폭·전위별 저장값을 선택합니다. group·model·record ID는 '
-                'producer 순서와 record identity를 유지하며 전위가 같아도 합치지 않습니다. '
-                '현재 Stage 2 result/evidence receipt와 원래 source·설정 승인만 권한입니다. '
-                '이 준비 자체는 최종 승인이나 저장이 아닙니다. 그림과 정확한 CSV를 검토한 뒤 '
-                '아래에서 새 폴더를 최종 승인하고 해당 snapshot만 저장합니다.</p>',
-                stylesheets=css),
-            pn.Row(self.figure_type_select, self.figure_group_select,
-                   stylesheets=css),
-            pn.Row(self.figure_model_select, self.figure_record_select,
-                   stylesheets=css),
-            self.figure_records_select,
-            self.figure_component_select,
-            pn.Row(self.figure_width_preset, self.figure_width_input,
-                   self.figure_height_input, self.figure_dpi_input,
-                   stylesheets=css),
-            self.figure_svg_checkbox,
-            self.prepare_figure_button,
-            self.figure_prepare_reason,
-            self.prepared_figure_pane,
-            self.data_download,
-            self.export_path,
-            self.approve_figure_button,
-            self.reviewed_export_button,
-            self.reviewed_export_reason,
-            self.export_paths,
-
-            pn.Accordion(("선택 · 별도 검증 / 전체 진단 보고서", pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">Optional validation (no automatic '
-                         'bootstrap)</h3>', stylesheets=css),
-            pn.Row(self.replicates, self.block_size, self.seed, stylesheets=css),
-            pn.Row(self.model, self.shared, stylesheets=css),
-            self.model_hint,
-            self.validate_button,
-            pn.pane.HTML('<p class="sers-muted-note">Bootstrap output is conditional '
-                         'observed-profile uncertainty only; it does not certify '
-                         'calibration, reference covariance, or mechanism identity.</p>',
-                         stylesheets=css),
-            self.export_button,
-            )), stylesheets=css, sizing_mode="stretch_width"),
-            sizing_mode="stretch_width",
-            stylesheets=css,
-        )

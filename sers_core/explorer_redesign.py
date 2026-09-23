@@ -82,7 +82,7 @@ from .config import (
 )
 from .candidate_discovery import BaselineMethodEvidence, decode_baseline_execution
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
-from .rejection_catalog import CATEGORY_LABEL_KO, describe_rejection
+from .workspace_ux import format_number_ko, format_rejection_ko, format_status_ko
 from .types import (
     AcquisitionProfile,
     AnalysisPlanDraft,
@@ -1046,8 +1046,7 @@ def _model_choice_label(choice: ModelChoice) -> str:
         "pseudo_voigt": "pseudo-Voigt",
         "asymmetric_pseudo_voigt": "asymmetric pseudo-Voigt",
     }[choice.family]
-    suffix = "component" if choice.component_count == 1 else "components"
-    return f"{family} · {choice.component_count} {suffix}"
+    return f"{family} · {choice.component_count}개 성분"
 
 
 def _assessment_residual_flags(assessment: ModelAssessment) -> tuple[str, ...]:
@@ -1057,6 +1056,7 @@ def _assessment_residual_flags(assessment: ModelAssessment) -> tuple[str, ...]:
                 flag
                 for residual in assessment.residuals
                 for flag in residual.flags
+                if flag != "white_residuals"
             }
         )
     )
@@ -1077,54 +1077,13 @@ def build_staged_assessment_table_html(
             )
 
         fitted = [item for item in card.assessments if item.fit_status == "fit_success" or item.eligible]
-        recommended_assessment = next(
-            (item for item in fitted if item.choice == card.recommendation), None
-        )
-        aicc_margin: float | None = None
-        if recommended_assessment is not None and len(fitted) > 1:
-            others = [item for item in fitted if item is not recommended_assessment]
-            other_aicc = min(finite_metric(item.aicc) for item in others)
-            winner_aicc = finite_metric(recommended_assessment.aicc)
-            if isfinite(other_aicc) and isfinite(winner_aicc):
-                aicc_margin = other_aicc - winner_aicc
+        finite_aiccs = [finite_metric(item.aicc) for item in fitted]
+        minimum_aicc = min(finite_aiccs, default=float("inf"))
 
-        def metric_text(value: float | None) -> str:
-            return (
-                f"{float(value):.6g}"
-                if value is not None and isfinite(float(value))
-                else "—"
-            )
-
-        def aicc_metric_text(assessment: ModelAssessment) -> str:
-            value = assessment.aicc
-            if value is not None and isfinite(float(value)):
-                return f"{float(value):.6g}"
-            if (
-                "aicc_undefined" in (*assessment.warning_codes, *assessment.rejection_reasons)
-                and assessment.n_points <= assessment.n_parameters + 1
-            ):
-                return (
-                    f"Unavailable: {assessment.n_points} ROI points; "
-                    f"need at least {assessment.n_parameters + 2}"
-                )
-            return "Unavailable"
-
-        def rejection_reason_text(
-            assessment: ModelAssessment, reason: str
-        ) -> str:
-            if reason == "aicc_undefined" and (
-                assessment.n_points <= assessment.n_parameters + 1
-            ):
-                return (
-                    f"AICc unavailable: {assessment.n_points} ROI points; "
-                    f"need at least {assessment.n_parameters + 2}"
-                )
-            if reason == "aicc_undefined":
-                return "AICc unavailable"
-            info = describe_rejection(reason)
-            if info.category == "unknown":
-                return reason
-            return f"{info.label_ko} ({CATEGORY_LABEL_KO[info.category]})"
+        def warning_text(code: str) -> str:
+            warning = format_rejection_ko(code)
+            # Unknown machine codes belong in the fold, never the visible warning.
+            return warning.detail_ko
 
         def rank_key(assessment: ModelAssessment) -> tuple[object, ...]:
             return (
@@ -1136,101 +1095,79 @@ def build_staged_assessment_table_html(
                 assessment.choice.component_count,
             )
 
-        def margin_text(value: float | None) -> str:
-            return "n/a" if value is None else f"{value:.1f}"
-
         rows: list[str] = []
         for assessment in sorted(card.assessments, key=rank_key):
             recommended = assessment.choice == card.recommendation
-            choice_label = html.escape(_model_choice_label(assessment.choice))
-            badge = (
-                ' <span class="sers-assessment__badge">Recommended</span>'
-                if recommended
-                else ""
+            warnings = tuple(dict.fromkeys((
+                *assessment.warning_codes, *assessment.rejection_reasons,
+                *_assessment_residual_flags(assessment),
+            )))
+            delta = (
+                finite_metric(assessment.aicc) - minimum_aicc
+                if isfinite(minimum_aicc) and isfinite(finite_metric(assessment.aicc))
+                else None
             )
-            residual_flags = _assessment_residual_flags(assessment)
-            residual_text = ", ".join(
-                describe_rejection(flag).label_ko
-                if describe_rejection(flag).category != "unknown"
-                else flag
-                for flag in residual_flags
-            ) or "none reported"
-            if assessment in fitted:
-                eligibility = '<span class="sers-assessment__eligible">피팅 완료</span>'
-                signal = ("최소 유한 AICc · " f"ΔAICc {margin_text(aicc_margin)}"
-                          if recommended else "검토 가능한 피팅 모델")
-            else:
-                eligibility = '<span class="sers-assessment__excluded">피팅 실패</span>'
-                signal = "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요."
-            warnings = tuple(dict.fromkeys((*assessment.warning_codes, *assessment.rejection_reasons)))
-            if warnings:
-                signal += " · 경고: " + ", ".join(
-                    rejection_reason_text(assessment, reason) for reason in warnings
-                )
+            aicc_text = format_number_ko(assessment.aicc, "ic")
+            if (
+                "aicc_undefined" in warnings
+                and assessment.n_points <= assessment.n_parameters + 1
+            ):
+                aicc_text += (f" · ROI {assessment.n_points}점, "
+                              f"최소 {assessment.n_parameters + 2}점 필요")
+            details = (
+                '<details><summary>상세</summary><pre>'
+                + html.escape(json.dumps({
+                    "warnings": warnings,
+                    "rationale": card.rationale,
+                    "recommendation_warnings": card.warning_codes,
+                }, ensure_ascii=False)) + '</pre></details>'
+            )
             rows.append(
-                '<tr data-recommended="'
-                + ("true" if recommended else "false")
-                + '"><th scope="row">'
-                + choice_label
-                + badge
-                + "</th><td>"
-                + html.escape(metric_text(assessment.reduced_chi2))
-                + "</td><td>"
-                + html.escape(aicc_metric_text(assessment))
-                + "</td><td>"
-                + html.escape(metric_text(assessment.bic))
-                + "</td><td>"
-                + eligibility
-                + "</td><td>"
-                + html.escape(residual_text)
-                + "</td><td>"
-                + html.escape(signal)
-                + "</td></tr>"
+                '<tr data-recommended="' + ("true" if recommended else "false")
+                + '"><th scope="row">' + html.escape(_model_choice_label(assessment.choice))
+                + (" · 권장 (AICc 최소)" if recommended else "")
+                + "</th><td>" + html.escape(format_number_ko(assessment.reduced_chi2, "chi2"))
+                + "</td><td>" + html.escape(aicc_text)
+                + "</td><td>" + html.escape(format_number_ko(assessment.bic, "ic"))
+                + "</td><td>" + html.escape(format_number_ko(delta, "delta_ic"))
+                + "</td><td>" + html.escape(" · ".join(warning_text(code) for code in warnings) or "없음")
+                + "</td><td>" + html.escape(format_status_ko(
+                    "fit", "fit_success" if assessment in fitted else "fit_failed"))
+                + details + "</td></tr>"
             )
 
         decision_card = decisions.get(card.region_id)
         if decision_card is not None and decision_card.decision is not None:
             decision = decision_card.decision
-            origin = {
-                "analyst_accept": "Analyst accepted recommendation",
-                "analyst_override": "Analyst override",
-                "cli_auto_unambiguous": "Automatic unambiguous decision",
-                "cli_plan": "Command-line plan decision",
-                "migrated": "Migrated decision",
-            }[decision.origin]
             decision_summary = (
-                f"<strong>Saved decision:</strong> {html.escape(origin)} — "
-                f"{html.escape(_model_choice_label(decision.choice))}"
+                '<strong>확정된 모델:</strong> '
+                + html.escape(_model_choice_label(decision.choice))
+                + '<details><summary>상세</summary><pre>'
+                + html.escape(json.dumps({
+                    "origin": decision.origin, "override_reason": decision.override_reason,
+                }, ensure_ascii=False)) + '</pre></details>'
             )
-            if decision.override_reason:
-                decision_summary += (
-                    "<br><strong>Checklist selection:</strong> "
-                    + html.escape(decision.override_reason)
-                )
         else:
-            decision_summary = (
-                "<strong>Decision state:</strong> Awaiting analyst confirmation"
-            )
-        sensitivity = ", ".join(
-            describe_rejection(code).label_ko for code in
-            (*card.sensitivity_reasons, *card.warning_codes)
-        ) or "none flagged"
+            decision_summary = "<strong>모델 확정 대기 중</strong>"
+        sensitivity = " · ".join(
+            warning_text(code) for code in (*card.sensitivity_reasons, *card.warning_codes)
+        ) or "경고 없음"
         section_id = f"sers-assessment-{index}"
         sections.append(
             f'<section class="sers-assessment" aria-labelledby="{section_id}">'
-            f'<div class="sers-assessment__heading"><div><p class="sers-assessment__eyebrow">Model evidence</p>'
+            f'<div class="sers-assessment__heading"><div><p class="sers-assessment__eyebrow">모델 비교</p>'
             f'<h4 id="{section_id}">{html.escape(card.region_id)}</h4></div>'
-            f'<span class="sers-assessment__status">{html.escape({"recommended": "AICc 권장", "review_required_no_finite_aicc": "AICc 없이 직접 검토", "fit_failed": "피팅 실패"}.get(card.status, card.status))}</span></div>'
-            '<table aria-label="Ranked model evidence">'
-            f'<caption>Ranked alternatives · sensitivity: {html.escape(sensitivity)}</caption>'
-            '<thead><tr><th scope="col">Model</th><th scope="col">Reduced χ²</th>'
+            f'<span class="sers-assessment__status">{html.escape(format_status_ko("recommendation", card.status))}</span></div>'
+            '<table aria-label="모델 비교">'
+            f'<caption>모델별 비교 · {html.escape(sensitivity)}</caption>'
+            '<thead><tr><th scope="col">모델</th><th scope="col">축소 χ²</th>'
             '<th scope="col">AICc</th><th scope="col">BIC</th>'
-            '<th scope="col">피팅 상태</th><th scope="col">잔차 경고</th>'
-            '<th scope="col">Decision signal</th></tr></thead><tbody>'
+            '<th scope="col">ΔAICc</th><th scope="col">경고</th>'
+            '<th scope="col">상태</th></tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table>"
-            f'<p class="sers-assessment__rationale"><strong>Rationale:</strong> {html.escape(card.rationale)}</p>'
-            f'<p class="sers-assessment__decision">{decision_summary}</p></section>'
+            '<p class="sers-assessment__rationale">모델 비교의 이유와 원본 경고는 각 행의 상세에서 확인하세요.</p>'
+            f'<div class="sers-assessment__decision">{decision_summary}</div></section>'
         )
     if not sections:
         return ""
