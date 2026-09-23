@@ -411,3 +411,11 @@ def test_legacy_readers_keep_rejecting_reviewed_packages_without_delegation(
     with pytest.raises(prr.PotentialResponseReportError, match="manifest has unknown field"):
         prr.load_potential_response_report(published[0].parent)
     assert delegated == []
+
+
+def test_out_of_range_number_is_rejected_with_the_c_error_type(package):
+    raw = (package / "manifest.json").read_bytes()
+    marker = b'"columns":["source_id"'
+    assert raw.count(marker) == 1
+    (package / "manifest.json").write_bytes(raw.replace(marker, b'"columns":[1e400', 1))
+    _reject(package, "non-finite")

@@ -919,6 +919,8 @@ _A_PACKAGE_PREPARED_KEYS = frozenset({
 _A_PACKAGE_PREPARED_ASSET_KEYS = frozenset({"format", "sha256", "byte_length"})
 _A_PACKAGE_ASSET_KEYS = frozenset({"path", "byte_length", "sha256"})
 _A_PACKAGE_DATA_NAME = "plotted-data.csv"
+# Every renderer revision a v1 package writer has emitted (f529d59, 1d78085).
+_A_PACKAGE_RENDERER_REVISIONS = frozenset({"sers-reviewed-a/v1", "sers-reviewed-a/v2"})
 _A_PACKAGE_FORMATS = frozenset({"pdf", "png", "svg"})
 _A_PACKAGE_ASSET_NAMES = frozenset(
     {f"figure.{name}" for name in _A_PACKAGE_FORMATS} | {_A_PACKAGE_DATA_NAME}
@@ -1017,9 +1019,13 @@ def _a_package_spec(value: object) -> FixedPageSpec:
     for index, item in enumerate(pixel_size):
         require_int(item, f"spec.pixel_size[{index}]", error=ValueError, minimum=1)
     require_int(data["png_density_ppm"], "spec.png_density_ppm", error=ValueError, minimum=1)
-    # Renderer revision and Matplotlib version are recorded facts of a
-    # historical package; the reader reports them but does not pin them.
-    require_text(data["renderer_revision"], "spec.renderer_revision", error=ValueError)
+    # The renderer revision must be one a v1 writer emitted; the Matplotlib
+    # version is a recorded fact of a historical package and is not pinned.
+    revision = data["renderer_revision"]
+    if type(revision) is not str or revision not in _A_PACKAGE_RENDERER_REVISIONS:
+        raise ValueError(
+            f"Reviewed package spec.renderer_revision is not a known revision: {revision!r}."
+        )
     require_text(data["matplotlib_version"], "spec.matplotlib_version", error=ValueError)
     try:
         page = FixedPageSpec(width_mm, height_mm, dpi, tuple(formats))

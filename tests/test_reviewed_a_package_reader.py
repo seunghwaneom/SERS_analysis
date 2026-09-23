@@ -338,3 +338,30 @@ def test_symlinked_package_root_is_rejected(package, tmp_path):
     _symlink(link, package, directory=True)
     with pytest.raises(ValueError, match="ordinary directory"):
         api.load_reviewed_a_package(link)
+
+
+def test_out_of_range_number_is_rejected_as_non_finite(package):
+    raw = (package / "manifest.json").read_bytes()
+    marker = b'"columns":["series"'
+    assert raw.count(marker) == 1
+    (package / "manifest.json").write_bytes(raw.replace(marker, b'"columns":[1e400', 1))
+    _reject(package, "non-finite")
+
+
+def _set_renderer_revision(value):
+    def mutate(manifest):
+        for spec in (manifest["spec"], manifest["prepared"]["spec"]):
+            spec["renderer_revision"] = value
+    return mutate
+
+
+def test_historical_v1_renderer_revision_is_accepted(package):
+    # 1d78085 bumped the A renderer from v1 to v2 inside the same package schema.
+    rewrite_manifest(package, _set_renderer_revision("sers-reviewed-a/v1"))
+    assert api.load_reviewed_a_package(package).domain == "A"
+
+
+@pytest.mark.parametrize("value", ["sers-reviewed-a/v3", "", None, 2])
+def test_unknown_renderer_revision_is_rejected(package, value):
+    rewrite_manifest(package, _set_renderer_revision(value))
+    _reject(package, "renderer_revision is not a known revision")

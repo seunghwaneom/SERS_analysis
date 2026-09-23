@@ -2085,6 +2085,12 @@ _REVIEWED_RENDERER_POLICY = "matplotlib-publication-fixed-page/v1"
 _REVIEWED_RENDERER_ENVIRONMENT = "publication_rc_context+FixedPageSpec"
 _REVIEWED_NOMINAL_DPI = 600
 _REVIEWED_PNG_DENSITY_PPM = 23623
+# Reviewed page and type floors shared by PotentialFigureSpec and the
+# reviewed package reader, which must not construct that spec.
+_REVIEWED_MIN_PAGE_WIDTH_MM = 50.0
+_REVIEWED_MIN_PAGE_HEIGHT_MM = 55.0
+_REVIEWED_MIN_FONT_SIZE_PT = 7.0
+_REVIEWED_MIN_LINE_WIDTH_PT = 0.8
 _REVIEWED_FAMILY_POLICIES = {
     "native_fit_residual": {
         "layout_revision": _REVIEWED_LAYOUT_REVISION,
@@ -2499,11 +2505,11 @@ class PotentialFigureSpec:
                 raise ValueError(f"Reviewed figure spec {name} must be finite.")
             if not math.isfinite(float(value)) or float(value) <= 0:
                 raise ValueError(f"Reviewed figure spec {name} must be positive and finite.")
-        if self.minimum_font_size_pt < 7.0:
+        if self.minimum_font_size_pt < _REVIEWED_MIN_FONT_SIZE_PT:
             raise ValueError("Reviewed figure minimum font size must be at least 7 pt.")
         if self.font_size_pt < self.minimum_font_size_pt:
             raise ValueError("Reviewed figure font size cannot be below its minimum.")
-        if self.line_width_pt < 0.8:
+        if self.line_width_pt < _REVIEWED_MIN_LINE_WIDTH_PT:
             raise ValueError("Reviewed figure line width must be at least 0.8 pt.")
         if self.pixel_rounding_policy != "half_up":
             raise ValueError("Reviewed figure pixel rounding policy must be half_up.")
@@ -2515,7 +2521,10 @@ class PotentialFigureSpec:
         # legibly on an arbitrarily small physical page.  Reject it here
         # rather than allowing the exporter/layout engine to silently clip or
         # shrink the artists.
-        if self.page.width_mm < 50.0 or self.page.height_mm < 55.0:
+        if (
+            self.page.width_mm < _REVIEWED_MIN_PAGE_WIDTH_MM
+            or self.page.height_mm < _REVIEWED_MIN_PAGE_HEIGHT_MM
+        ):
             raise ValueError(
                 "Reviewed native-fit page is too small for the fixed two-panel layout."
             )
@@ -8704,8 +8713,8 @@ def _c_package_spec(value: object, selection: PotentialFigureSelection) -> tuple
         fixed.dpi != _REVIEWED_NOMINAL_DPI
         or fixed.png_density_ppm != _REVIEWED_PNG_DENSITY_PPM
         or not {"pdf", "png"} <= set(fixed.formats)
-        or width_mm < 50.0
-        or height_mm < 55.0
+        or width_mm < _REVIEWED_MIN_PAGE_WIDTH_MM
+        or height_mm < _REVIEWED_MIN_PAGE_HEIGHT_MM
         or tolerance <= 0
     ):
         raise error("Reviewed package prepared.spec.page violates the reviewed page policy.")
@@ -8720,7 +8729,11 @@ def _c_package_spec(value: object, selection: PotentialFigureSelection) -> tuple
         spec["minimum_font_size_pt"], "prepared.spec.minimum_font_size_pt", error=error,
     )
     line = require_number(spec["line_width_pt"], "prepared.spec.line_width_pt", error=error)
-    if minimum < 7.0 or font < minimum or line < 0.8:
+    if (
+        minimum < _REVIEWED_MIN_FONT_SIZE_PT
+        or font < minimum
+        or line < _REVIEWED_MIN_LINE_WIDTH_PT
+    ):
         raise error("Reviewed package prepared.spec violates the reviewed type and line policy.")
     return fixed.formats
 

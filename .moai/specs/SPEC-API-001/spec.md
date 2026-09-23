@@ -20,7 +20,7 @@ non_goals_ref: SPEC-CPA-004 (future, CPA package)
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1.0 | 2026-09-23 | 승환 | 최초 draft. HEAD `2f50a90` 기준 소스 확인 후 작성. 제품 코드 변경·시험 실행 없음. |
-| 0.1.1 | 2026-09-23 | 승환 | Run 시작 시 run-plan.md의 교정 7건 적용(C1-C7). 인용 줄 번호는 모두 `2f50a90` 소스로 재확인했으며 틀린 인용은 없었다. 구현 중 확인 사항: A `spec.renderer_revision`은 `1d78085`에서 `sers-reviewed-a/v1`→`/v2`로 바뀌었으므로 reader는 이 값과 `matplotlib_version`을 고정하지 않고 기록값으로만 보고한다. |
+| 0.1.1 | 2026-09-23 | 승환 | Run 시작 시 run-plan.md의 교정 7건 적용(C1-C7). 인용 줄 번호는 모두 `2f50a90` 소스로 재확인했으며 틀린 인용은 없었다. 구현 중 확인 사항: A `spec.renderer_revision`은 `1d78085`에서 `sers-reviewed-a/v1`→`/v2`로 바뀌었으므로 reader는 writer가 실제로 기록한 두 값 `{sers-reviewed-a/v1, sers-reviewed-a/v2}`만 허용하고(그 밖의 값은 거부), `matplotlib_version`은 고정하지 않고 기록값으로만 보고한다. |
 
 # SPEC-API-001: Reviewed A/C publication package의 closed reader 및 validator
 

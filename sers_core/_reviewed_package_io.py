@@ -119,6 +119,14 @@ def _reject_constant(value: str) -> object:
     raise _DecodeRejected(f"Reviewed package manifest contains non-finite number: {value}.")
 
 
+def _reject_non_finite_float(text: str) -> float:
+    # Out-of-range literals such as 1e400 parse to inf without reaching parse_constant.
+    value = float(text)
+    if not math.isfinite(value):
+        raise _DecodeRejected(f"Reviewed package manifest contains non-finite number: {text}.")
+    return value
+
+
 def decode_manifest(raw: bytes, *, error: ErrorFactory) -> dict[str, object]:
     """Decode UTF-8 JSON, rejecting duplicate keys and non-finite numbers."""
     try:
@@ -130,6 +138,7 @@ def decode_manifest(raw: bytes, *, error: ErrorFactory) -> dict[str, object]:
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_constant,
+            parse_float=_reject_non_finite_float,
         )
     except _DecodeRejected as exc:
         raise error(str(exc)) from exc
@@ -142,13 +151,24 @@ def decode_manifest(raw: bytes, *, error: ErrorFactory) -> dict[str, object]:
 
 def require_canonical(value: object, raw: bytes, *, error: ErrorFactory) -> None:
     """Require ``raw`` to be exactly the canonical JSON encoding of ``value``."""
-    if canonical_json_bytes(value) != raw:
+    try:
+        encoded = canonical_json_bytes(value)
+    except (TypeError, ValueError) as exc:
+        raise error("Reviewed package manifest cannot be canonically encoded.") from exc
+    if encoded != raw:
         _raise(error, "Reviewed package manifest bytes are not canonical JSON.")
 
 
 def canonical_equal(left: object, right: object) -> bool:
-    """Compare JSON values by canonical bytes, so int/float and order differences count."""
-    return canonical_json_bytes(left) == canonical_json_bytes(right)
+    """Compare JSON values by canonical bytes, so int/float and order differences count.
+
+    Values that cannot be canonically encoded never compare equal, so callers
+    reject them with their own domain error.
+    """
+    try:
+        return canonical_json_bytes(left) == canonical_json_bytes(right)
+    except (TypeError, ValueError):
+        return False
 
 
 def require_closed(

@@ -128,6 +128,8 @@ def test_decode_manifest_accepts_one_json_object():
     (b'{"a":NaN}', "non-finite"),
     (b'{"a":Infinity}', "non-finite"),
     (b'{"a":-Infinity}', "non-finite"),
+    (b'{"a":1e400}', "non-finite"),
+    (b'{"a":[-1e400]}', "non-finite"),
     (b"\xff\xfe", "not UTF-8"),
     (b'{"a":', "not valid JSON"),
     (b"[1]", "JSON object"),
@@ -288,3 +290,9 @@ def test_symlinked_root_and_files_are_not_followed(tmp_path):
     _symlink(root / "figure.png", outside)
     with pytest.raises(_PackageError, match="not a link"):
         package_io.verify_inventory(root, descriptors, error=_PackageError)
+
+
+def test_unencodable_values_are_reported_through_the_error_factory():
+    with pytest.raises(_PackageError, match="cannot be canonically encoded"):
+        package_io.require_canonical({"a": float("inf")}, b"{}", error=_PackageError)
+    assert package_io.canonical_equal({"a": float("nan")}, {"a": float("nan")}) is False
