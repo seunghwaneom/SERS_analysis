@@ -1297,6 +1297,82 @@ def test_c_actual_cc_registration_and_counterfactual_scalars_are_projected() -> 
     assert row["shapley"]["registration_shift_cm1"]["values"]["center"] == 1.0
 
 
+@pytest.mark.parametrize("reason", [None, "window_not_covered_or_no_roles"])
+def test_c_reference_accepts_unavailable_cc_finite_window(reason: str | None) -> None:
+    from sers_core.potential_response_reporting import validate_c_result_reference
+
+    payload = _cc_observable_reviewed_payload()
+    original_hash = build_c_references(PotentialResponseResult(payload)).result_ref.sha256
+    observables = payload["groups"][0]["models"]["R"]["observables"]
+    unchanged_observables = copy.deepcopy(observables)
+    envelope = copy.deepcopy(observables["records"][0]["cc_envelope"])
+    observables["records"][0]["cc_envelope"] = envelope
+    envelope.update(
+        status="unavailable",
+        reason="window_not_covered_or_no_roles",
+        finite_window={"status": "unavailable"},
+        continuous_envelope={
+            "status": "unavailable",
+            "reason": "window_not_covered_or_no_roles",
+        },
+    )
+    if reason is not None:
+        envelope["finite_window"]["reason"] = reason
+    payload["diagnostics"] = {
+        "voltage_scope": {
+            "status": "unavailable",
+            "full_ranges": {},
+            "overlap_status": "not_recorded",
+            "overlap_au_ag_range": None,
+            "actual_common_au_ag_voltages": [],
+            "actual_common_au_ag_range": None,
+            "unknown_records": [],
+            "endpoint_extrapolation": "not_recorded",
+        },
+        "groups": [{
+            "group_id": "group-0",
+            "models": {
+                model_id: {
+                    **copy.deepcopy(observables if model_id == "R" else unchanged_observables),
+                    "model_id": model_id,
+                }
+                for model_id in _MODEL_IDS
+            },
+        }],
+    }
+    refs = build_c_references(PotentialResponseResult(payload))
+    finite = refs.result_ref.to_dict()["projection"]["derived"][0]["records"][0][
+        "cc_envelope"
+    ]["finite_window"]
+    assert finite["status"] == "unavailable"
+    assert finite["reason"] == reason
+    assert finite["integral"] is None
+    assert finite["centroid_cm1"] is None
+    assert validate_c_result_reference(refs.result_ref) == refs.result_ref
+    assert build_c_references(
+        PotentialResponseResult(_cc_observable_reviewed_payload())
+    ).result_ref.sha256 == original_hash
+
+
+@pytest.mark.parametrize(
+    ("finite", "rejection"),
+    [
+        ({"status": "unknown"}, "status is unsupported"),
+        ({"status": "unavailable", "integral": 1.0}, "cannot carry values"),
+        ({"status": "unavailable", "centroid_cm1": 1975.0}, "cannot carry values"),
+        ({"status": "unavailable", "unexpected": 1}, "unsupported fields"),
+    ],
+)
+def test_c_reference_rejects_invalid_unavailable_finite_window(finite, rejection) -> None:
+    payload = _cc_observable_reviewed_payload()
+    observables = payload["groups"][0]["models"]["R"]["observables"]
+    envelope = copy.deepcopy(observables["records"][0]["cc_envelope"])
+    envelope["finite_window"] = finite
+    observables["records"][0]["cc_envelope"] = envelope
+    with pytest.raises(PotentialResponseReportError, match=rejection):
+        build_c_references(PotentialResponseResult(payload))
+
+
 def test_c_all_unavailable_registration_retains_reference_context() -> None:
     import hashlib
     from sers_core.potential_response_reporting import CReference, build_c_references

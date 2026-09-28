@@ -5345,7 +5345,7 @@ def _c_window_projection(
             "unavailable",
         }
         if continuous
-        else {"available", "unavailable_nonpositive_integral"}
+        else {"available", "unavailable", "unavailable_nonpositive_integral"}
     )
     if status not in allowed_status:
         raise PotentialResponseReportError(f"{location}.status is unsupported.")
