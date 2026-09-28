@@ -1505,6 +1505,13 @@ def timestamp_diagnostics(
         area_values.append(np.nan if cc is None else float(cc))
     y = np.asarray(area_values, dtype=float)
     mask = np.isfinite(y) & np.isfinite(voltage) & np.isfinite(time)
+    if mask.sum() < 2:
+        return {
+            "status": "unavailable",
+            "reason": "fewer_than_two_finite_CC_integrals",
+            "timestamp_source": "actual_record_timestamp_only",
+            "no_ordering_time_substitution": True,
+        }
     u = voltage[mask] - float(np.mean(voltage[mask]))
     t = time[mask]
     response = y[mask]
@@ -1522,7 +1529,7 @@ def timestamp_diagnostics(
     else:
         correlation = None
     return {
-        "status": "available" if mask.sum() >= 2 else "unavailable",
+        "status": "available",
         "timestamp_source": "actual_record_timestamp_only",
         "n_actual_timestamps": len(timestamps),
         "u_t_correlation": correlation,

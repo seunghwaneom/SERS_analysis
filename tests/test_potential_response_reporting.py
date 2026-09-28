@@ -1078,6 +1078,89 @@ def test_shapley_figure_separates_quantities_and_ignores_duplicate_leaves() -> N
         figure.set_canvas(None)
 
 
+def _timestamp_example(areas: tuple[float | None, ...]) -> dict[str, object]:
+    from sers_core.potential_response_observables import _json_safe, timestamp_diagnostics
+
+    records = [
+        {"timestamp": f"2026-01-01T00:00:0{i * i}+00:00", "voltage": float(i)}
+        for i in range(len(areas))
+    ]
+    observed = [
+        {"cc_envelope": {"finite_window": {"integral": area}}}
+        for area in areas
+    ]
+    return _json_safe(timestamp_diagnostics(records, observed, None))
+
+
+@pytest.mark.parametrize("areas", [(None, None, None), (1.0, None, None)])
+def test_c_timestamp_no_finite_cc_integrals_uses_unavailable_contract(
+    areas: tuple[float | None, ...],
+) -> None:
+    diagnostics = _timestamp_example(areas)
+    assert diagnostics == {
+        "status": "unavailable",
+        "reason": "fewer_than_two_finite_CC_integrals",
+        "timestamp_source": "actual_record_timestamp_only",
+        "no_ordering_time_substitution": True,
+    }
+    payload = _cc_observable_reviewed_payload()
+    payload["groups"][0]["models"]["R"]["observables"]["timestamp_diagnostics"] = diagnostics
+    refs = build_c_references(PotentialResponseResult(payload))
+    assert len(refs.result_ref.sha256) == 64
+    assert potential_response_reporting._c_timestamp_diagnostics_projection(
+        diagnostics, "timestamp"
+    ) == diagnostics
+
+
+def test_c_timestamp_two_finite_integrals_retains_unavailable_ols_ridge() -> None:
+    diagnostics = _timestamp_example((1.0, 2.0, None))
+    assert diagnostics["status"] == "available"
+    assert diagnostics["regressions"]["U_plus_t"]["status"] == "unavailable"
+    assert "ridge_diagnostic" in diagnostics["regressions"]["U_plus_t"]
+    assert potential_response_reporting._c_timestamp_diagnostics_projection(
+        diagnostics, "timestamp"
+    ) == diagnostics
+
+
+def test_c_timestamp_preserves_prior_unavailable_regression_without_ridge() -> None:
+    diagnostics = _timestamp_example((1.0, 2.0, None))
+    diagnostics["regressions"]["U_plus_t"].pop("ridge_diagnostic")
+    assert potential_response_reporting._c_timestamp_diagnostics_projection(
+        diagnostics, "timestamp"
+    ) == diagnostics
+
+
+def test_c_timestamp_rank_deficient_condition_remains_null() -> None:
+    diagnostics = _timestamp_example((1.0, 2.0, 3.0))
+    regression = diagnostics["regressions"]["U_only"]
+    regression["status"] = "qualified_rank_deficient"
+    regression["condition_number"] = None  # producer's JSON-safe infinity
+    assert potential_response_reporting._c_timestamp_diagnostics_projection(
+        diagnostics, "timestamp"
+    ) == diagnostics
+
+
+def test_c_timestamp_unavailable_ridge_retains_reason() -> None:
+    diagnostics = _timestamp_example((1.0, 2.0, 3.0))
+    diagnostics["regressions"]["U_plus_t"]["ridge_diagnostic"] = {
+        "status": "unavailable", "reason": "singular_ridge_system"
+    }
+    assert potential_response_reporting._c_timestamp_diagnostics_projection(
+        diagnostics, "timestamp"
+    ) == diagnostics
+
+
+def test_c_timestamp_rejects_unknown_fields_and_valid_hash_stays_identical() -> None:
+    payload = _cc_observable_reviewed_payload()
+    refs = build_c_references(PotentialResponseResult(payload))
+    assert refs.result_ref.sha256 == "c270e7cc5ee4fde3a778113fffe1ba92a27536c8910429034d2d98694ee73fb6"
+    assert refs.evidence_ref.sha256 == "aefe138f89c2ae9b17a3b223545e44c42f0174bbbd0d6f2d84a4c5db93227709"
+    value = _timestamp_example((1.0, 2.0, 3.0))
+    value["unrecognized"] = True
+    with pytest.raises(PotentialResponseReportError, match="unknown fields"):
+        potential_response_reporting._c_timestamp_diagnostics_projection(value, "timestamp")
+
+
 def test_c_reference_keys_are_canonical_and_sequence_is_meaningful() -> None:
     from sers_core.potential_response_reporting import build_c_references
 

@@ -6868,52 +6868,58 @@ def _c_timestamp_diagnostics_projection(
         regression_location = f"{location}.regressions.{name}"
         _c_str(regression.get("status"), f"{regression_location}.status")
         if regression["status"] == "unavailable":
-            _c_exact(regression, {"status", "reason", "loss"}, regression_location)
+            expected = {"status", "reason", "loss"}
+            if name == "U_plus_t" and "ridge_diagnostic" in regression:
+                expected.add("ridge_diagnostic")
+            _c_exact(regression, expected, regression_location)
             _c_str(regression["reason"], f"{regression_location}.reason")
             _c_number(regression["loss"], f"{regression_location}.loss", nullable=True)
-            continue
-        expected = {
-            "status",
-            "coefficients",
-            "loss",
-            "n",
-            "rank",
-            "condition_number",
-            "potential_associated_label",
-        }
-        if name == "U_plus_t":
-            expected.add("ridge_diagnostic")
-        _c_exact(regression, expected, regression_location)
-        _c_array(regression["coefficients"], f"{regression_location}.coefficients", ndim=1)
-        _c_number(regression["loss"], f"{regression_location}.loss")
-        _c_int(regression["n"], f"{regression_location}.n", nonnegative=True)
-        _c_int(regression["rank"], f"{regression_location}.rank", nonnegative=True)
-        _c_number(regression["condition_number"], f"{regression_location}.condition_number")
-        _c_optional_text(
-            regression["potential_associated_label"],
-            f"{regression_location}.potential_associated_label",
-        )
-        if name == "U_plus_t":
-            ridge = regression["ridge_diagnostic"]
-            if not isinstance(ridge, Mapping):
-                raise PotentialResponseReportError(
-                    f"{regression_location}.ridge_diagnostic must be an object."
-                )
-            _c_exact(
-                ridge,
-                {"status", "lambda", "coefficients", "loss", "label"},
-                f"{regression_location}.ridge_diagnostic",
+        else:
+            expected = {
+                "status",
+                "coefficients",
+                "loss",
+                "n",
+                "rank",
+                "condition_number",
+                "potential_associated_label",
+            }
+            if name == "U_plus_t":
+                expected.add("ridge_diagnostic")
+            _c_exact(regression, expected, regression_location)
+            _c_array(regression["coefficients"], f"{regression_location}.coefficients", ndim=1)
+            _c_number(regression["loss"], f"{regression_location}.loss")
+            _c_int(regression["n"], f"{regression_location}.n", nonnegative=True)
+            _c_int(regression["rank"], f"{regression_location}.rank", nonnegative=True)
+            _c_number(
+                regression["condition_number"],
+                f"{regression_location}.condition_number",
+                nullable=regression["status"] == "qualified_rank_deficient",
             )
-            _c_str(ridge["status"], f"{regression_location}.ridge_diagnostic.status")
-            if ridge["status"] == "available":
-                _c_number(ridge["lambda"], f"{regression_location}.ridge_diagnostic.lambda")
-                _c_array(
-                    ridge["coefficients"],
-                    f"{regression_location}.ridge_diagnostic.coefficients",
-                    ndim=1,
+            _c_optional_text(
+                regression["potential_associated_label"],
+                f"{regression_location}.potential_associated_label",
+            )
+        if name == "U_plus_t" and "ridge_diagnostic" in regression:
+            ridge = regression["ridge_diagnostic"]
+            ridge_location = f"{regression_location}.ridge_diagnostic"
+            if not isinstance(ridge, Mapping):
+                raise PotentialResponseReportError(f"{ridge_location} must be an object.")
+            status = _c_str(ridge.get("status"), f"{ridge_location}.status")
+            if status == "unavailable":
+                _c_exact(ridge, {"status", "reason"}, ridge_location)
+                _c_str(ridge["reason"], f"{ridge_location}.reason")
+            else:
+                _c_exact(
+                    ridge,
+                    {"status", "lambda", "coefficients", "loss", "label"},
+                    ridge_location,
                 )
-                _c_number(ridge["loss"], f"{regression_location}.ridge_diagnostic.loss")
-                _c_str(ridge["label"], f"{regression_location}.ridge_diagnostic.label")
+                if status == "available":
+                    _c_number(ridge["lambda"], f"{ridge_location}.lambda")
+                    _c_array(ridge["coefficients"], f"{ridge_location}.coefficients", ndim=1)
+                    _c_number(ridge["loss"], f"{ridge_location}.loss")
+                    _c_str(ridge["label"], f"{ridge_location}.label")
     _c_bool(value["losses_are_distinct"], f"{location}.losses_are_distinct")
     _c_bool(
         value["no_ordering_time_substitution"],
