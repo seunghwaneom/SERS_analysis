@@ -85,11 +85,12 @@ def _fixture(tmp_path, *, covariance_kind='valid'):
                               'global_eligible', (), np.tile(x, (len(rows), 1)),
                               np.asarray([record.intensities for record in records]),
                               np.ones((len(rows), len(x))), np.ones((len(rows), len(x)), dtype=bool))
-    assessment = replace(base.region_results[0].recommendation.assessments[0],
+    original = base.region_results[0].recommendation
+    assessment = replace(original.assessments[2],
                          record_count=len(records), matrix_fit_provenance=(provenance,),
                          covariance_condition=None if center_cov is None else center_cov.condition_number)
-    recommendation = replace(base.region_results[0].recommendation,
-                             assessments=(assessment, base.region_results[0].recommendation.assessments[1]),
+    recommendation = replace(original,
+                             assessments=(*original.assessments[:2], assessment, original.assessments[3]),
                              assessment_input_sha256=old.assessment_input_sha256)
     region = replace(base.region_results[0], fits=tuple(updated_fits), recommendation=recommendation,
                      voltage_matrices=(matrix,), final_fit_provenance=(provenance,),
