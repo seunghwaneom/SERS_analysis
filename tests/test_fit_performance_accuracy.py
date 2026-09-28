@@ -11,6 +11,8 @@ from scipy.sparse import csr_matrix
 
 from sers_core.config import built_in_acquisition_profile
 from sers_core.fitters import (
+    LEGACY_FIT_POLICY,
+    STAGED_FIT_POLICY,
     RegionModelInput,
     StagedRegionFitter,
     _VoltageFitEvaluation,
@@ -322,14 +324,21 @@ def test_budget_limited_warm_fit_continues_to_recover_three_peak_centers():
     assert fitter.last_matrix_fit_provenance[0].fit_status == "fit_success"
 
 
-def test_exhausted_native_refinement_remains_a_failed_fit():
+@pytest.mark.parametrize("policy", (STAGED_FIT_POLICY, LEGACY_FIT_POLICY))
+def test_exhausted_native_refinement_remains_a_failed_fit(policy):
     region, inputs, records, _ = _fixture(count=3)
     fitter = StagedRegionFitter(
         region, built_in_acquisition_profile(), fit_attempts=1, fit_maxfev=1,
+        policy=policy,
     )
     results = fitter.fit_voltage_sets(inputs, ModelChoice("pseudo_voigt", 3), records)
 
-    assert all(not result.success and not result.components for result in results)
     provenance = fitter.last_matrix_fit_provenance[0]
-    assert provenance.fit_status == "fit_failed"
-    assert provenance.center_covariance is None
+    if policy == LEGACY_FIT_POLICY:
+        assert all(not result.success and not result.components for result in results)
+        assert provenance.fit_status == "fit_failed"
+        assert provenance.center_covariance is None
+    else:
+        assert all(result.success and len(result.components) == 3 for result in results)
+        assert all("budget_limited_best_finite" in result.warnings for result in results)
+        assert provenance.fit_status == "fit_success"

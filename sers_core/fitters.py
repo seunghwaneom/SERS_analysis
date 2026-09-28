@@ -15,6 +15,7 @@ import unicodedata
 
 import numpy as np
 from scipy.optimize import OptimizeResult, brentq, curve_fit, least_squares, linear_sum_assignment
+from scipy.optimize._numdiff import approx_derivative
 from scipy.signal import find_peaks, peak_widths, savgol_filter
 from scipy.sparse import csr_matrix, issparse
 
@@ -3744,7 +3745,11 @@ class StagedRegionFitter:
         winning_jacobian = None
         if self.policy == STAGED_FIT_POLICY:
             try:
-                winning_jacobian = full_evaluation.jacobian(best.x) if analytic else None
+                winning_jacobian = (
+                    full_evaluation.jacobian(best.x) if analytic else
+                    approx_derivative(full_residuals, best.x, method="2-point",
+                                      bounds=(lower, upper), sparsity=full_jacobian_sparsity)
+                )
             except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                 pass
         else:

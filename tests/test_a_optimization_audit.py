@@ -11,6 +11,8 @@ import pytest
 from sers_core.config import built_in_acquisition_profile
 from sers_core.fitters import (
     GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+    LEGACY_FIT_POLICY,
+    STAGED_FIT_POLICY,
     StagedRegionFitter,
     assess_region_models,
     build_voltage_matrices,
@@ -35,7 +37,8 @@ def _solver_result(candidate: np.ndarray, *, status: int = 1) -> SimpleNamespace
     )
 
 
-def test_voltage_audit_captures_collective_starts_and_warm_reuse() -> None:
+@pytest.mark.parametrize("policy", (STAGED_FIT_POLICY, LEGACY_FIT_POLICY))
+def test_voltage_audit_captures_collective_starts_and_warm_reuse(policy) -> None:
     region, inputs, records = _global_voltage_input(points=61)
     matrix = build_voltage_matrices(region, inputs, records)[0]
     fitter = StagedRegionFitter(
@@ -45,6 +48,7 @@ def test_voltage_audit_captures_collective_starts_and_warm_reuse() -> None:
         fit_maxfev=3,
         random_seed=19,
         assessment_max_rounds=1,
+        policy=policy,
     )
     calls: list[np.ndarray] = []
 
@@ -57,7 +61,10 @@ def test_voltage_audit_captures_collective_starts_and_warm_reuse() -> None:
         fitter.fit_voltage_matrix(matrix, inputs, ModelChoice("pseudo_voigt", 2))
 
     audit = fitter._last_voltage_fit_diagnostics["optimization_audit"]
-    assert audit["schema"] == "sers-a-optimization-audit/v1"
+    assert audit["schema"] == (
+        "sers-a-optimization-audit/v1" if policy == LEGACY_FIT_POLICY
+        else "sers-a-optimization-audit/v2"
+    )
     assert audit["rng"]["kind"] == "collective_unit_stream"
     assert len(audit["rounds"]) == 1
     events = audit["rounds"][0]["events"]
@@ -147,7 +154,8 @@ def test_independent_assessment_audit_keeps_choice_and_record_outcomes() -> None
     assert recommendation.assessment_operation == "ready"
 
 
-def test_audit_snapshots_do_not_change_after_continuation_rounds() -> None:
+@pytest.mark.parametrize("policy", (STAGED_FIT_POLICY, LEGACY_FIT_POLICY))
+def test_audit_snapshots_do_not_change_after_continuation_rounds(policy) -> None:
     from sers_core.fitters import _VoltageOptimizationState
 
     region, inputs, records = _global_voltage_input(points=61)
@@ -159,6 +167,7 @@ def test_audit_snapshots_do_not_change_after_continuation_rounds() -> None:
         fit_maxfev=1,
         random_seed=5,
         assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
+        policy=policy,
     )
     state = _VoltageOptimizationState()
 
@@ -191,20 +200,29 @@ def test_audit_snapshots_do_not_change_after_continuation_rounds() -> None:
     third_event = final["rounds"][2]["events"][0]
     assert second_events[0]["start_kind"] == "continuation"
     assert second_events[1]["start_kind"] == "independent_generated"
-    assert third_event["parent_event_id"] == first_event["event_id"]
-    assert third_event["parent_event_id"] != second_events[0]["event_id"]
-    np.testing.assert_allclose(
-        third_event["initial_parameters"]["values"],
-        first_event["final_parameters"]["values"],
-    )
+    if policy == LEGACY_FIT_POLICY:
+        assert third_event["parent_event_id"] == first_event["event_id"]
+        assert third_event["parent_event_id"] != second_events[0]["event_id"]
+        np.testing.assert_allclose(
+            third_event["initial_parameters"]["values"],
+            first_event["final_parameters"]["values"],
+        )
+    else:
+        assert second_events[0]["retained_native_objective"] < first_event["retained_native_objective"]
+        assert third_event["parent_event_id"] == second_events[0]["event_id"]
+        np.testing.assert_allclose(
+            third_event["initial_parameters"]["values"],
+            second_events[0]["retained_parameters"]["values"],
+        )
     first_event["initial_parameters"]["values"][0] = -999.0
     assert final["rounds"][:1] == before["rounds"]
     json.dumps(final, allow_nan=False)
 
 
 @pytest.mark.parametrize("retain_native_initial", [True, False])
+@pytest.mark.parametrize("policy", (STAGED_FIT_POLICY, LEGACY_FIT_POLICY))
 def test_failed_solver_lineage_depends_on_actual_retained_iterate(
-    retain_native_initial,
+    retain_native_initial, policy,
 ) -> None:
     from sers_core.fitters import _VoltageOptimizationState
 
@@ -212,6 +230,7 @@ def test_failed_solver_lineage_depends_on_actual_retained_iterate(
     matrix = build_voltage_matrices(region, inputs, records)[0]
     fitter = StagedRegionFitter(
         region, built_in_acquisition_profile(), fit_attempts=1, fit_maxfev=1,
+        policy=policy,
     )
     state = _VoltageOptimizationState()
 
@@ -243,22 +262,27 @@ def test_failed_solver_lineage_depends_on_actual_retained_iterate(
     audit = fitter._last_voltage_fit_diagnostics["optimization_audit"]
     regenerated, introduced = audit["rounds"][1]["events"]
     first = audit["rounds"][0]["events"][0]
-    assert regenerated["start_kind"] == (
-        "continuation" if retain_native_initial else "regenerated_start"
-    )
     assert introduced["start_kind"] == "independent_generated"
-    assert regenerated["parent_event_id"] == (
-        first["event_id"] if retain_native_initial else None
-    )
     assert first["final_parameters"]["availability"] == "unavailable"
-    assert first["retained_parameters"]["availability"] == (
-        "available" if retain_native_initial else "unavailable"
-    )
-    if retain_native_initial:
-        np.testing.assert_allclose(
-            regenerated["initial_parameters"]["values"],
-            first["retained_parameters"]["values"],
+    if policy == LEGACY_FIT_POLICY:
+        assert regenerated["start_kind"] == (
+            "continuation" if retain_native_initial else "regenerated_start"
         )
+        assert regenerated["parent_event_id"] == (
+            first["event_id"] if retain_native_initial else None
+        )
+        assert first["retained_parameters"]["availability"] == (
+            "available" if retain_native_initial else "unavailable"
+        )
+        if retain_native_initial:
+            np.testing.assert_allclose(
+                regenerated["initial_parameters"]["values"],
+                first["retained_parameters"]["values"],
+            )
+    else:
+        assert first["retained_parameters"]["availability"] == "unavailable"
+        assert regenerated["start_kind"] == "regenerated_start"
+        assert regenerated["parent_event_id"] is None
     assert introduced["parent_event_id"] is None
 
 
