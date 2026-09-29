@@ -137,6 +137,7 @@ class SourceSection:
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.intake_voltage_warning = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.ledger_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.exclusion_acknowledgement = AccessibleCheckbox(
             label="현재 exclusion ledger의 제외 경로와 사유를 검토하고 인정",
@@ -170,6 +171,8 @@ class SourceSection:
         self.cohort_discard_notice = notice()
         self.discover_discard_notice = notice()
         self.cohort_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.cohort_voltage_warning = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.range_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.spot_table = pn.widgets.Tabulator(
             _frame([], SPOT_COLUMNS), hidden_columns=["spot_id"], show_index=False,
             page_size=8, pagination="local", disabled=True,
@@ -263,7 +266,8 @@ class SourceSection:
             ),
             "코호트 선택", background=False,
         )
-        if not self.state.notice and self.state.workflow.native_cohort_id == cohort:
+        if (not self.state.notice and self.state.workflow.native_cohort_id == cohort
+                and self.state.workflow.native_range_status.code == "ready"):
             self.state.execute(self.state.workflow.prepare_background_view, "배경 제거 준비")
 
     def _on_discover(self, _event: Any) -> None:
@@ -277,9 +281,44 @@ class SourceSection:
 
     def discover_blocked_reason(self) -> str | None:
         workflow = self.state.workflow
-        return ux.discover_blocked_reason(
+        reason = ux.discover_blocked_reason(
             busy=workflow.busy, admission=workflow.native_admission,
             cohort_id=workflow.native_cohort_id,
+        )
+        return reason or self._range_blocked_reason()
+
+    def _range_blocked_reason(self) -> str | None:
+        """Present the workflow's published preflight; never recheck the numbers."""
+        status = self.state.workflow.native_range_status
+        if not self.state.workflow.native_cohort_id or status.code == "ready":
+            return None
+        requested = f"{status.requested_low:g}–{status.requested_high:g} cm⁻¹"
+        shared = f"{status.shared_low:g}–{status.shared_high:g} cm⁻¹"
+        if status.code == "no_common_coverage":
+            return (f"선택 코호트에 공통 관측 범위가 없습니다 ({shared}). "
+                    f"요청 범위 {requested}에서 탐색할 수 없습니다. 다른 코호트를 선택하세요.")
+        if status.code == "manual_outside_coverage":
+            return (f"요청 범위 {requested}가 선택 코호트의 공통 관측 범위 "
+                    f"{shared}를 벗어납니다. 범위를 고쳐 설정을 다시 적용하고 코호트를 재선택하세요.")
+        return f"탐색 범위를 적용할 수 없습니다 ({status.code})."
+
+    @staticmethod
+    def _unknown_voltage_warning(ledger: dict[str, Any]) -> str:
+        """Informational warning for admitted unknowns, with unambiguous IDs."""
+        ids = ledger["unknown_record_ids"]
+        if not ids:
+            return ""
+        names = [Path(record_id).name for record_id in ids]
+        detail = (
+            '<details><summary>동일 파일명 · 전체 기록 ID</summary><pre>'
+            + escape("\n".join(ids)) + "</pre></details>"
+            if len(set(names)) != len(names) else ""
+        )
+        return (
+            f'<div class="sers-error" role="alert" data-voltage-category="unknown" '
+            f'data-count="{len(ids)}">전위 미상·모호 {len(ids)}개: '
+            f'{escape(", ".join(names))}. 이 기록은 포함되지만 전위 계열 해석의 '
+            f'수치 전위를 입증하지 않습니다.</div>{detail}'
         )
 
     def cohort_blocked_reason(self) -> str | None:
@@ -402,6 +441,9 @@ class SourceSection:
                 f"{escape(chr(10).join(processing_records))}</pre></details>"
             )
         self.warnings.object = alert + processing_detail
+        self.intake_voltage_warning.object = self._unknown_voltage_warning(
+            ux.voltage_ledger(admission.records if admission is not None else ())
+        )
 
     def _render_cohort(self) -> None:
         workflow = self.state.workflow
@@ -445,7 +487,15 @@ class SourceSection:
             f"인가 전위 {escape(', '.join(voltages['applied']) or '없음')} "
             f"({voltages['applied_records']}개 기록) · OCV "
             f"{escape(', '.join(voltages['ocv']) or '없음')} ({voltages['ocv_records']}개 기록) · "
-            f"{coverage_text}</p>"
+            f"명시적 미인가 {voltages['non_applied_records']}개 기록 · "
+            f"전위 미상·모호 {voltages['unknown_records']}개 기록 · {coverage_text}</p>"
+        )
+        self.cohort_voltage_warning.object = self._unknown_voltage_warning(voltages)
+        status = workflow.native_range_status
+        reason = self._range_blocked_reason()
+        self.range_reason.object = (
+            f'<p class="sers-blocked" data-range-status="{escape(status.code)}" '
+            f'role="alert">{escape(reason)}</p>' if reason else ""
         )
         if spot_rows != self._spot_rows:
             self._spot_rows = spot_rows
@@ -576,6 +626,7 @@ class SourceSection:
                 sizing_mode="stretch_width", stylesheets=css,
             )), stylesheets=css, sizing_mode="stretch_width"),
             pn.Row(widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css),
+            self.range_reason,
             widgets["auto_range"],
             self.form.submit_button,
             self.load_discard_notice,
@@ -584,6 +635,7 @@ class SourceSection:
             self.ledger,
             self.ledger_details,
             self.warnings,
+            self.intake_voltage_warning,
             self.exclusion_acknowledgement,
             pn.pane.HTML('<h3 class="sers-heading">코호트 선택</h3>',
                          stylesheets=css),
@@ -592,6 +644,7 @@ class SourceSection:
             self.cohort_discard_notice,
             self.cohort_notice,
             self.cohort_evidence,
+            self.cohort_voltage_warning,
             self.spot_table,
             self.metal_table,
             sizing_mode="stretch_width",

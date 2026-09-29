@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -125,6 +125,124 @@ def test_native_intake_retains_sibling_cohorts_without_discovery(tmp_path, monke
     assert {summary_cohort_id(record) for record in first_records} == {first}
     assert {summary_cohort_id(record) for record in second_records} == {second}
     assert workflow.native_admission is admission
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ((1900.0, 2200.0), "ready"),
+        ((1800.0, 2300.0), "ready"),
+        ((1700.0, 2200.0), "manual_outside_coverage"),
+        ((1900.0, 2400.0), "manual_outside_coverage"),
+        ((99999.0, 100000.0), "manual_outside_coverage"),
+        ((1700.0, 1800.0), "manual_outside_coverage"),
+    ],
+)
+def test_native_range_status_and_preflight_for_shared_coverage(
+    tmp_path, monkeypatch, requested, expected,
+):
+    source = tmp_path / "Spot A"
+    _write_spectrum(source / "first.asc")
+    x = np.linspace(1800.0, 2300.0, 51)
+    np.savetxt(source / "second.asc", np.c_[x, np.ones_like(x)])
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), *requested)
+    assert workflow.native_range_status.code == "awaiting_selection"
+    assert workflow.native_range_status.requested_low is None
+    assert workflow.native_range_status.shared_low is None
+    admission = workflow.load_native_records()
+    assert workflow.native_range_status.code == "awaiting_selection"
+    selected = workflow.select_native_cohort("")
+    status = workflow.native_range_status
+    assert status.code == expected
+    assert (status.requested_low, status.requested_high) == requested
+    assert (status.shared_low, status.shared_high) == (1800.0, 2300.0)
+    assert selected == tuple(admission.records)
+    with pytest.raises(FrozenInstanceError):
+        status.code = "ready"
+
+    if expected == "ready":
+        return
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Invalid manual bounds must stop before background, provider or discovery.")
+
+    monkeypatch.setattr("sers_core.session_workflow.prepare_discovery_background", forbidden)
+    monkeypatch.setattr("sers_core.session_workflow.run_analysis_on_records", forbidden)
+    monkeypatch.setattr(workflow.controller, "preview", forbidden)
+    workflow._state.joint_a_binding = "existing-joint-binding"
+    for action in (workflow.prepare_background_view, workflow.discover):
+        with pytest.raises(ValueError, match="Requested candidate window.*shared native coverage") as error:
+            action()
+        assert f"{requested[0]:g}-{requested[1]:g}" in str(error.value)
+        assert "1800-2300" in str(error.value)
+        assert workflow._state.joint_a_binding == "existing-joint-binding"
+        assert workflow.background is None
+        assert workflow.draft.candidates is None
+        assert workflow.records == list(selected)
+        assert workflow.native_admission is admission
+        assert workflow.native_range_status is status
+
+
+def test_native_range_no_common_coverage_blocks_before_background_or_discovery(
+    tmp_path, monkeypatch,
+):
+    source = tmp_path / "Spot A"
+    _write_spectrum(source / "first.asc")
+    x = np.linspace(2500.0, 2600.0, 11)
+    np.savetxt(source / "second.asc", np.c_[x, np.ones_like(x)])
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200.0, 2280.0)
+    admission = workflow.load_native_records()
+    workflow.select_native_cohort("")
+    status = workflow.native_range_status
+    assert status.code == "no_common_coverage"
+    assert (status.requested_low, status.requested_high) == (2200.0, 2280.0)
+    assert (status.shared_low, status.shared_high) == (2500.0, 2400.0)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("No shared coverage must block all expensive preparation.")
+
+    monkeypatch.setattr("sers_core.session_workflow.prepare_discovery_background", forbidden)
+    monkeypatch.setattr(workflow.controller, "preview", forbidden)
+    for action in (workflow.prepare_background_view, workflow.discover):
+        with pytest.raises(ValueError, match="no common coverage") as error:
+            action()
+        assert "2200-2280" in str(error.value)
+        assert "2500-2400" in str(error.value)
+        assert workflow.native_admission is admission
+        assert workflow.background is None
+
+
+def test_native_range_recovery_after_resubmitting_bounds(tmp_path):
+    source = tmp_path / "Spot A"
+    _write_spectrum(source / "first.asc")
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 99999.0, 100000.0)
+    workflow.load_native_records()
+    workflow.select_native_cohort("")
+    assert workflow.native_range_status.code == "manual_outside_coverage"
+    workflow.configure(str(source), 2200.0, 2280.0, "endpoint")
+    assert workflow.native_range_status.code == "awaiting_selection"
+    workflow.load_native_records()
+    workflow.select_native_cohort("")
+    assert workflow.native_range_status.code == "ready"
+    assert (workflow.native_range_status.requested_low,
+            workflow.native_range_status.requested_high) == (2200.0, 2280.0)
+    assert len(workflow.records) == 1
+    assert workflow.prepare_background_view() is workflow.background
+
+
+@pytest.mark.parametrize("bounds", [(2200.0, 2200.0), (2280.0, 2200.0),
+                                   (float("nan"), 2280.0), (2200.0, float("inf"))])
+def test_invalid_search_bounds_fail_before_native_admission(tmp_path, bounds):
+    source = tmp_path / "Spot A"
+    _write_spectrum(source / "first.asc")
+    workflow = SessionWorkflow()
+    with pytest.raises(ValueError, match="finite increasing pair"):
+        workflow.configure(str(source), *bounds)
+    assert workflow.native_admission is None
+    assert workflow.native_range_status.code == "awaiting_selection"
 
 
 def test_background_publishes_before_discovery_and_reuses_only_exact_binding(tmp_path, monkeypatch):

@@ -249,18 +249,46 @@ def test_common_coverage_is_the_intersection_of_native_ranges(tmp_path):
     assert workspace_ux.common_coverage([first, disjoint]) is None
 
 
-def test_voltage_ledger_separates_applied_potentials_from_ocv(tmp_path):
-    applied = _Record(tmp_path / "a.asc", voltage=0.2,
-                      metadata={"voltage_label": "+0.20 V", "voltage_kind": "applied"})
-    ocv = _Record(tmp_path / "b.asc", voltage=0.0,
-                  metadata={"voltage_label": "OCV", "voltage_kind": "ocv"})
-    ledger = workspace_ux.voltage_ledger([applied, ocv])
-    assert ledger["applied"] == ("+0.20 V",)
+def test_voltage_ledger_classifies_four_disjoint_categories_without_mutation(tmp_path):
+    evidence = (
+        ("zero.asc", 0.0, {"voltage_label": "0 V", "voltage_kind": "applied",
+                            "is_voltage_applied": True}, "applied"),
+        ("ocv.asc", 0.0, {"voltage_label": "OCV", "voltage_kind": "ocv",
+                           "is_voltage_applied": False}, "ocv"),
+        ("none.asc", 0.0, {"voltage_label": "none", "voltage_kind": "none",
+                            "is_voltage_applied": False}, "non_applied"),
+        ("no-kind.asc", 0.0, {"is_voltage_applied": False}, "non_applied"),
+        ("none-unknown.asc", 0.0, {"voltage_label": "unknown", "voltage_kind": "none",
+                                    "is_voltage_applied": False}, "unknown"),
+        ("unknown.asc", 0.0, {"voltage_kind": "unknown",
+                               "is_voltage_applied": False}, "unknown"),
+        ("ambiguous.asc", 0.0, {"voltage_label": "ambiguous",
+                                 "is_voltage_applied": True, "voltage_kind": "applied"}, "unknown"),
+        ("conflict.asc", 0.0, {"voltage_kind": "ocv",
+                                "is_voltage_applied": True}, "unknown"),
+        ("missing.asc", 0.0, {}, "unknown"),
+    )
+    records = [_Record(tmp_path / name, voltage=voltage, metadata=metadata)
+               for name, voltage, metadata, _ in evidence]
+    original_metadata = [dict(record.metadata) for record in records]
+    ledger = workspace_ux.voltage_ledger(records)
+    categories = ("applied", "ocv", "non_applied", "unknown")
+    assert {category: ledger[f"{category}_records"] for category in categories} == {
+        "applied": 1, "ocv": 1, "non_applied": 2, "unknown": 5,
+    }
+    for category in categories:
+        assert set(ledger[f"{category}_record_ids"]) == {
+            str(tmp_path / name) for name, _, _, expected in evidence
+            if expected == category
+        }
+        assert len(ledger[f"{category}_record_ids"]) == ledger[f"{category}_records"]
+    assert sum(ledger[f"{category}_records"] for category in categories) == len(records)
+    assert ledger["applied"] == ("0 V",)
     assert ledger["ocv"] == ("OCV",)
-    assert ledger["applied_records"] == 1
-    assert ledger["ocv_records"] == 1
+    assert [record.metadata for record in records] == original_metadata
     empty = workspace_ux.voltage_ledger([])
-    assert empty["applied"] == () and empty["ocv"] == ()
+    assert all(empty[f"{category}_records"] == 0 and
+               empty[f"{category}_record_ids"] == () for category in categories)
 
 
 def test_spot_summary_status_reports_inclusion_and_sd_availability():

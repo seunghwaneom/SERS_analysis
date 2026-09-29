@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import re
+from html import escape
 
 import numpy as np
 import pytest
 
 from sers_core.session_workflow import SessionWorkflow
+from sers_core import workspace_ux as ux
 from sers_panel.sections.source import SourceSection
 from sers_panel.state import SessionState
 
@@ -101,3 +103,96 @@ def test_pre_cohort_summary_does_not_claim_ranges_differ(session, tmp_path):
     assert not session.workflow.records
     assert "다릅니다" not in section.cohort_evidence.object
     assert "코호트 적용 전" in section.cohort_evidence.object
+
+
+def test_outside_range_blocks_background_and_discovery_until_resubmitted(
+    session, tmp_path, monkeypatch,
+):
+    write_spot(tmp_path)
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form.widgets["auto_range"].value = False
+    section.form.widgets["low"].value = 99999.0
+    section.form.widgets["high"].value = 100000.0
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    assert not session.workflow._worker.is_alive()
+    session.refresh(force=True)
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(session.workflow, "prepare_background_view",
+                        lambda: pytest.fail("outside range prepared a background"))
+        section._on_cohort(None)
+    status = session.workflow.native_range_status
+    assert status.code == "manual_outside_coverage"
+    assert (status.requested_low, status.requested_high) == (99999.0, 100000.0)
+    assert (status.shared_low, status.shared_high) == (1652.0, 2692.0)
+    assert session.workflow.background is None
+    assert session.workflow.draft.candidates is None
+    assert section.discover_blocked_reason() is not None
+    assert section.discover_button.disabled is True
+    assert 'data-range-status="manual_outside_coverage"' in section.range_reason.object
+    assert section.range_reason in section.layout().objects
+    assert "99999" in section.range_reason.object and "2692" in section.range_reason.object
+
+    section.form.widgets["low"].value = 2200.0
+    section.form.widgets["high"].value = 2280.0
+    assert section.discover_button.disabled is True
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    assert not session.workflow._worker.is_alive()
+    session.refresh(force=True)
+    section._on_cohort(None)
+    worker = session.workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+    session.refresh(force=True)
+    assert session.workflow.native_range_status.code == "ready"
+    assert session.workflow.background is not None
+    assert section.range_reason.object == ""
+    assert section.discover_blocked_reason() is None
+    assert section.discover_button.disabled is False
+
+
+def test_unknown_voltage_warning_scopes_intake_and_cohort_with_colliding_names(
+    session, tmp_path,
+):
+    for experiment in ("exp-1", "exp-2"):
+        root = tmp_path / experiment
+        write_spot(root)
+        (root / "SPOT A1" / "Bare cell.asc").write_text(
+            "\n".join(f"{x:.3f}\t120" for x in np.linspace(1652, 2692, 180)) + "\n",
+            encoding="utf-8",
+        )
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form.widgets["auto_range"].value = False
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    assert not session.workflow._worker.is_alive()
+    session.refresh(force=True)
+    admission = session.workflow.native_admission
+    assert admission is not None and len(admission.records) == 8
+    intake = ux.voltage_ledger(admission.records)
+    assert intake["applied_records"] == 6 and intake["unknown_records"] == 2
+    assert 'data-voltage-category="unknown" data-count="2"' in section.intake_voltage_warning.object
+    assert section.intake_voltage_warning.object.count("Bare cell.asc") >= 2
+    assert all(escape(record_id) in section.intake_voltage_warning.object
+               for record_id in intake["unknown_record_ids"])
+    assert "<details>" in section.intake_voltage_warning.object
+    assert section.intake_voltage_warning in section.layout().objects
+
+    section.cohort_select.value = next(iter(section.cohort_select.options.values()))
+    section._on_cohort(None)
+    worker = session.workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+    session.refresh(force=True)
+    cohort = ux.voltage_ledger(session.workflow.records)
+    assert cohort["applied_records"] == 3 and cohort["unknown_records"] == 1
+    assert set(cohort["unknown_record_ids"]) < set(intake["unknown_record_ids"])
+    assert 'data-voltage-category="unknown" data-count="1"' in section.cohort_voltage_warning.object
+    assert "Bare cell.asc" in section.cohort_voltage_warning.object
+    assert section.cohort_voltage_warning in section.layout().objects

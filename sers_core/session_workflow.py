@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 
-from .candidate_discovery import record_content_digests
+from .candidate_discovery import common_record_domain, record_content_digests
 from .discovery_background import DiscoveryBackground, prepare_discovery_background
 from .batch_plan import BatchExclusion, BatchPlanSource, FrozenBatchPlan, freeze_batch_plan
 from .config import (
@@ -256,6 +256,17 @@ class ReviewedFigureApprovalReceipt:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class NativeRangeStatus:
+    """Selected cohort's shared coverage against the submitted search bounds."""
+
+    code: Literal["awaiting_selection", "ready", "manual_outside_coverage", "no_common_coverage"]
+    requested_low: float | None = None
+    requested_high: float | None = None
+    shared_low: float | None = None
+    shared_high: float | None = None
+
+
 class InclusionMismatchError(ValueError):
     """A and C do not admit exactly the same raw selected cohort."""
 
@@ -328,6 +339,7 @@ class _WorkflowState:
     native_admission: AdmissionResult | None = None
     native_exclusions_acknowledged: bool = False
     native_cohort_id: str | None = None
+    native_range_status: NativeRangeStatus = field(default_factory=lambda: NativeRangeStatus("awaiting_selection"))
     full_candidates: CandidateSet | None = None
     background: DiscoveryBackground | None = None
     background_cohort_id: str | None = None
@@ -478,6 +490,10 @@ class SessionWorkflow:
     @property
     def native_cohort_id(self) -> str | None:
         return self._state.native_cohort_id
+
+    @property
+    def native_range_status(self) -> NativeRangeStatus:
+        return self._state.native_range_status
 
     @property
     def native_cohorts(self) -> tuple[str, ...]:
@@ -3540,6 +3556,7 @@ class SessionWorkflow:
         self._state.native_admission = admission
         self._state.native_exclusions_acknowledged = False
         self._state.native_cohort_id = None
+        self._state.native_range_status = NativeRangeStatus("awaiting_selection")
         self._state.records = []
         self._state.full_candidates = None
         self._state.background = None
@@ -3552,6 +3569,33 @@ class SessionWorkflow:
         self._invalidate_cpa_batch()
         self._changed(f"Loaded admission ledger for {len(admission.discovered)} native files.")
         return admission
+
+    @staticmethod
+    def _native_range_status(
+        records: Sequence[SpectralRecord], controller: StagedExplorerController,
+    ) -> NativeRangeStatus:
+        low, high = controller.draft.acquisition_profile.region_search.search_range_cm1
+        try:
+            shared_low, shared_high = common_record_domain(list(records))
+        except ValueError as error:
+            if str(error) != "Spectral records do not share a common full-spectrum domain.":
+                raise
+            shared_low = max(float(np.min(record.wavenumbers)) for record in records)
+            shared_high = min(float(np.max(record.wavenumbers)) for record in records)
+            return NativeRangeStatus("no_common_coverage", low, high, shared_low, shared_high)
+        code = "ready" if (math.isfinite(low) and math.isfinite(high)
+                           and shared_low <= low < high <= shared_high) else "manual_outside_coverage"
+        return NativeRangeStatus(code, low, high, shared_low, shared_high)
+
+    def _preflight_native_range(self, controller: StagedExplorerController) -> None:
+        status = self._native_range_status(self._state.records, controller)
+        if status.code == "ready":
+            return
+        raise ValueError(
+            f"Requested candidate window {status.requested_low:g}-{status.requested_high:g} cm^-1 "
+            f"is outside shared native coverage {status.shared_low:g}-{status.shared_high:g} cm^-1"
+            + (" (no common coverage)." if status.code == "no_common_coverage" else ".")
+        )
 
     def select_native_cohort(
         self,
@@ -3577,11 +3621,13 @@ class SessionWorkflow:
             record for record in admission.records
             if summary_cohort_id(record) == selected_id
         )
+        range_status = self._native_range_status(selected, controller)
         controller.invalidate_for_source_change((self._state.source,))
         self._state.native_exclusions_acknowledged = bool(
             admission.skipped and acknowledge_exclusions
         )
         self._state.native_cohort_id = selected_id
+        self._state.native_range_status = range_status
         self._state.records = list(selected)
         self._state.full_candidates = None
         self._state.background = None
@@ -3689,6 +3735,7 @@ class SessionWorkflow:
         state = self._state
         if state.config is None or state.native_cohort_id is None or not state.records:
             raise ValueError("Select a native cohort before preparing its background view.")
+        self._preflight_native_range(controller)
         self._check_cancel()
         config = _analysis_config(
             state.source, controller.draft.acquisition_profile,
@@ -3713,7 +3760,6 @@ class SessionWorkflow:
 
     def discover(self):
         controller = self._require_controller()
-        self._retire_joint()
         self._check_cancel()
         if self._state.native_admission is None:
             self.load_native_records()
@@ -3725,6 +3771,8 @@ class SessionWorkflow:
         admission.require_complete(
             acknowledged=self.native_exclusions_acknowledged
         )
+        self._preflight_native_range(controller)
+        self._retire_joint()
         warnings = partial_parse_warnings(self._state.records)
         self.prepare_background_view()
         controller.preview((self._state.source,))

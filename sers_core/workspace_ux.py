@@ -1264,27 +1264,42 @@ def common_coverage(records: Iterable[Any]) -> tuple[float, float] | None:
 
 
 def voltage_ledger(records: Iterable[Any]) -> dict[str, Any]:
-    """Separate applied potentials from OCV without reinterpreting either."""
-    applied: list[str] = []
-    ocv: list[str] = []
-    applied_records = 0
-    ocv_records = 0
+    """Classify explicit voltage evidence without trusting numeric placeholders."""
+    categories = ("applied", "ocv", "non_applied", "unknown")
+    labels: dict[str, set[str]] = {category: set() for category in categories}
+    ids: dict[str, list[str]] = {category: [] for category in categories}
     for record in records:
         metadata = getattr(record, "metadata", {}) or {}
-        label = _voltage_label(record)
-        if str(metadata.get("voltage_kind", "")).casefold() == "ocv":
-            ocv_records += 1
-            if label not in ocv:
-                ocv.append(label)
+        kind = str(metadata.get("voltage_kind") or "").strip().casefold()
+        raw_label = metadata.get("voltage_label")
+        label = raw_label.strip() if isinstance(raw_label, str) else ""
+        applied = metadata.get("is_voltage_applied")
+        ambiguous = label.casefold() in {"unknown", "ambiguous"}
+        if ambiguous or kind == "unknown" or applied not in (True, False, None):
+            category = "unknown"
+        elif kind == "ocv":
+            category = "unknown" if applied is True else "ocv"
+        elif kind == "none":
+            category = "unknown" if applied is True else "non_applied"
+        elif kind == "applied":
+            category = "applied" if applied is True else "unknown"
+        elif not kind and applied is True:
+            category = "applied"
+        elif not kind and applied is False:
+            category = "non_applied"
         else:
-            applied_records += 1
-            if label not in applied:
-                applied.append(label)
+            category = "unknown"
+        display = label or (
+            _voltage_label(record) if category == "applied" else
+            "OCV" if category == "ocv" else
+            "미인가" if category == "non_applied" else "unknown"
+        )
+        labels[category].add(display)
+        ids[category].append(str(record.filepath))
     return {
-        "applied": tuple(sorted(applied)),
-        "ocv": tuple(sorted(ocv)),
-        "applied_records": applied_records,
-        "ocv_records": ocv_records,
+        **{category: tuple(sorted(labels[category])) for category in categories},
+        **{f"{category}_records": len(ids[category]) for category in categories},
+        **{f"{category}_record_ids": tuple(ids[category]) for category in categories},
     }
 
 
