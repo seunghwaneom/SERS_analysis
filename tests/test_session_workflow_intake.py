@@ -23,6 +23,12 @@ def _write_spectrum(path: Path, center: float = 2200.0) -> None:
     np.savetxt(path, np.c_[x, y])
 
 
+def _write_domain(path: Path, low: float, high: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    x = np.linspace(low, high, 71)
+    np.savetxt(path, np.c_[x, np.ones_like(x)])
+
+
 def _mixed_source(tmp_path: Path) -> Path:
     source = tmp_path / "intake"
     _write_spectrum(source / "experiment-a" / "Spot A" / "sample_+0.1V.asc")
@@ -212,6 +218,204 @@ def test_native_range_no_common_coverage_blocks_before_background_or_discovery(
         assert "2500-2400" in str(error.value)
         assert workflow.native_admission is admission
         assert workflow.background is None
+
+
+def test_automatic_range_waits_for_selection_then_applies_homogeneous_cohort(tmp_path):
+    source = tmp_path / "Spot A"
+    _write_domain(source / "first.asc", 1700.0, 2400.0)
+    _write_domain(source / "second.asc", 1700.0, 2400.0)
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200.0, 2280.0, "endpoint", auto_range=True)
+    placeholder = workflow.draft.acquisition_profile
+    admission = workflow.load_native_records()
+    assert workflow.native_range_status.code == "awaiting_selection"
+    assert workflow.draft.acquisition_profile is placeholder
+    assert workflow.draft.acquisition_profile.region_search.search_range_cm1 == (2200.0, 2280.0)
+    with pytest.raises(ValueError, match="Select a native cohort"):
+        workflow.discover()
+    assert workflow.native_range_status.code == "awaiting_selection"
+    selected = workflow.select_native_cohort("")
+    status = workflow.native_range_status
+    assert selected == tuple(admission.records)
+    assert status.code == "ready"
+    assert status.envelope == status.interval == (1700.0, 2400.0)
+    assert status.narrowed is False
+    assert status.proposal_digest is None
+    assert status.per_record_coverage == tuple(
+        (record.filepath, 1700.0, 2400.0) for record in selected
+    )
+    assert (status.requested_low, status.requested_high) == status.interval
+    assert workflow.draft.acquisition_profile.region_search.search_range_cm1 == status.interval
+    assert workflow.draft.acquisition_profile.region_search.fallback_region_cm1 == status.interval
+    assert workflow.draft.lifecycle == "needs_discovery"
+    receipt = dict(dict(workflow.draft.preprocessing_provenance)["search_range_review"])
+    assert receipt == {
+        "schema": "cohort-search-range/v1", "mode": "automatic",
+        "envelope": status.envelope, "interval": status.interval,
+        "narrowed": False, "proposal_digest": None, "confirmed": True,
+    }
+    with pytest.raises(ValueError, match="absent or stale"):
+        workflow.confirm_native_range("x" * 64)
+
+
+def test_automatic_range_narrowing_requires_exact_confirmation(tmp_path, monkeypatch):
+    source = tmp_path / "Spot A"
+    _write_domain(source / "first.asc", 1700.0, 2400.0)
+    _write_domain(source / "second.asc", 1800.0, 2300.0)
+    workflow = SessionWorkflow()
+    workflow.configure(
+        str(source), 2200.0, 2280.0, "endpoint", endpoint_leveling=True,
+        assessment_fit_attempts=4, assessment_fit_maxfev=2300, auto_range=True,
+    )
+    original = workflow.draft.acquisition_profile
+    original_provenance = dict(workflow.draft.preprocessing_provenance)
+    admission = workflow.load_native_records()
+    selected = workflow.select_native_cohort("")
+    status = workflow.native_range_status
+    assert status.code == "confirmation_required"
+    assert status.envelope == (1700.0, 2400.0)
+    assert status.interval == (1800.0, 2300.0)
+    assert status.narrowed is True
+    assert status.per_record_coverage == tuple(
+        (record.filepath, float(min(record.wavenumbers)), float(max(record.wavenumbers)))
+        for record in selected
+    )
+    assert len(status.proposal_digest) == 64
+    assert workflow.draft.acquisition_profile is original
+    assert "search_range_review" not in dict(workflow.draft.preprocessing_provenance)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("An unconfirmed proposal cannot execute background or discovery.")
+
+    monkeypatch.setattr("sers_core.session_workflow.prepare_discovery_background", forbidden)
+    monkeypatch.setattr(workflow.controller, "preview", forbidden)
+    for action in (workflow.prepare_background_view, workflow.discover):
+        with pytest.raises(ValueError, match="confirmation_required"):
+            action()
+    with pytest.raises(ValueError, match="absent or stale"):
+        workflow.confirm_native_range("0" * 64)
+    assert workflow.native_range_status is status
+    assert workflow.draft.acquisition_profile is original
+    workflow.confirm_native_range(status.proposal_digest)
+    assert workflow.native_range_status.code == "ready"
+    assert (workflow.native_range_status.requested_low,
+            workflow.native_range_status.requested_high) == status.interval
+    assert workflow.native_admission is admission
+    assert workflow.native_cohort_id == summary_cohort_id(selected[0])
+    assert workflow.records == list(selected)
+    assert workflow.draft.lifecycle == "needs_discovery"
+    profile = workflow.draft.acquisition_profile
+    assert profile.region_search.search_range_cm1 == status.interval
+    assert profile.region_search.fallback_region_cm1 == status.interval
+    assert profile.discovery == original.discovery
+    assert workflow.config.acquisition_profile == profile
+    provenance = dict(workflow.draft.preprocessing_provenance)
+    for key in ("despike", "endpoint_leveling", "fitting"):
+        assert provenance[key] == original_provenance[key]
+    assert dict(provenance["search_range_review"]) == {
+        "schema": "cohort-search-range/v1", "mode": "automatic",
+        "envelope": status.envelope, "interval": status.interval,
+        "narrowed": True, "proposal_digest": status.proposal_digest, "confirmed": True,
+    }
+    with pytest.raises(ValueError, match="absent or stale"):
+        workflow.confirm_native_range(status.proposal_digest)
+    monkeypatch.undo()
+    assert workflow.prepare_background_view() is workflow.background
+
+
+def test_automatic_range_ignores_other_cohort_and_retires_old_proposal(tmp_path):
+    source = tmp_path / "intake"
+    wide = source / "experiment-a" / "Spot A"
+    narrow = source / "experiment-b" / "Spot B"
+    _write_domain(wide / "first.asc", 1700.0, 2400.0)
+    _write_domain(wide / "second.asc", 1700.0, 2400.0)
+    _write_domain(narrow / "third.asc", 1800.0, 2300.0)
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200.0, 2280.0, auto_range=True)
+    admission = workflow.load_native_records()
+    wide_id = next(id_ for id_ in workflow.native_cohorts if "experiment-a" in id_)
+    narrow_id = next(id_ for id_ in workflow.native_cohorts if "experiment-b" in id_)
+    workflow.select_native_cohort(wide_id)
+    assert len(admission.records) == 3
+    assert workflow.native_range_status.code == "ready"
+    assert workflow.native_range_status.interval == (1700.0, 2400.0)
+    assert workflow.draft.acquisition_profile.region_search.search_range_cm1 == (1700.0, 2400.0)
+    workflow.select_native_cohort(narrow_id)
+    assert workflow.native_range_status.code == "ready"
+    assert workflow.native_range_status.interval == (1800.0, 2300.0)
+    assert workflow.native_admission is admission
+    workflow.select_native_cohort(wide_id)
+    assert workflow.native_range_status.interval == (1700.0, 2400.0)
+    assert workflow.draft.acquisition_profile.region_search.search_range_cm1 == (1700.0, 2400.0)
+
+
+def test_automatic_range_rejects_proposal_after_processing_settings_change(tmp_path):
+    source = tmp_path / "Spot A"
+    _write_domain(source / "first.asc", 1700.0, 2400.0)
+    _write_domain(source / "second.asc", 1800.0, 2300.0)
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200.0, 2280.0, auto_range=True)
+    workflow.load_native_records()
+    workflow.select_native_cohort("")
+    pending = workflow.native_range_status
+    workflow.controller.invalidate_for_preprocessing_change(
+        despike_enabled=False, endpoint_leveling_enabled=False,
+    )
+    with pytest.raises(ValueError, match="absent or stale"):
+        workflow.confirm_native_range(pending.proposal_digest)
+    assert workflow.native_range_status is pending
+    assert workflow.draft.acquisition_profile.region_search.search_range_cm1 == (2200.0, 2280.0)
+
+
+def test_automatic_range_switch_retires_proposal_and_background(tmp_path):
+    source = tmp_path / "intake"
+    _write_domain(source / "experiment-a" / "Spot A" / "first.asc", 1700.0, 2400.0)
+    _write_domain(source / "experiment-a" / "Spot A" / "second.asc", 1800.0, 2300.0)
+    _write_domain(source / "experiment-b" / "Spot B" / "third.asc", 1700.0, 2400.0)
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200.0, 2280.0, "endpoint", auto_range=True)
+    admission = workflow.load_native_records()
+    first, second = workflow.native_cohorts
+    workflow.select_native_cohort(first)
+    pending = workflow.native_range_status
+    assert pending.code == "confirmation_required"
+    workflow.confirm_native_range(pending.proposal_digest)
+    workflow.prepare_background_view()
+    assert workflow.background is not None
+    workflow.select_native_cohort(second)
+    assert workflow.native_range_status.code == "ready"
+    assert workflow.background is None
+    assert workflow.draft.candidates is None
+    assert workflow.native_admission is admission
+    with pytest.raises(ValueError, match="absent or stale"):
+        workflow.confirm_native_range(pending.proposal_digest)
+    workflow.select_native_cohort(first)
+    assert workflow.native_range_status.code == "confirmation_required"
+    assert workflow.draft.acquisition_profile.region_search.search_range_cm1 == (1700.0, 2400.0)
+    assert "search_range_review" not in dict(workflow.draft.preprocessing_provenance)
+
+
+def test_automatic_range_no_common_coverage_blocks(tmp_path, monkeypatch):
+    source = tmp_path / "Spot A"
+    _write_domain(source / "first.asc", 1700.0, 2000.0)
+    _write_domain(source / "second.asc", 2100.0, 2400.0)
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 2200.0, 2280.0, auto_range=True)
+    workflow.load_native_records()
+    workflow.select_native_cohort("")
+    status = workflow.native_range_status
+    assert status.code == "no_common_coverage"
+    assert status.envelope == (1700.0, 2400.0)
+    assert status.interval == (2100.0, 2000.0)
+    assert status.proposal_digest is None
+    assert workflow.draft.acquisition_profile.region_search.search_range_cm1 == (2200.0, 2280.0)
+    monkeypatch.setattr("sers_core.session_workflow.prepare_discovery_background",
+                        lambda *_args, **_kwargs: pytest.fail("No background allowed."))
+    for action in (workflow.prepare_background_view, workflow.discover):
+        with pytest.raises(ValueError, match="no_common_coverage"):
+            action()
+    with pytest.raises(ValueError, match="absent or stale"):
+        workflow.confirm_native_range("0" * 64)
 
 
 def test_native_range_recovery_after_resubmitting_bounds(tmp_path):

@@ -258,13 +258,18 @@ class ReviewedFigureApprovalReceipt:
 
 @dataclass(frozen=True, slots=True)
 class NativeRangeStatus:
-    """Selected cohort's shared coverage against the submitted search bounds."""
+    """Selected cohort's shared coverage and, in automatic mode, its range review."""
 
-    code: Literal["awaiting_selection", "ready", "manual_outside_coverage", "no_common_coverage"]
+    code: Literal["awaiting_selection", "ready", "manual_outside_coverage", "no_common_coverage", "confirmation_required"]
     requested_low: float | None = None
     requested_high: float | None = None
     shared_low: float | None = None
     shared_high: float | None = None
+    envelope: tuple[float, float] | None = None
+    interval: tuple[float, float] | None = None
+    narrowed: bool | None = None
+    per_record_coverage: tuple[tuple[str, float, float], ...] = ()
+    proposal_digest: str | None = None
 
 
 class InclusionMismatchError(ValueError):
@@ -339,6 +344,7 @@ class _WorkflowState:
     native_admission: AdmissionResult | None = None
     native_exclusions_acknowledged: bool = False
     native_cohort_id: str | None = None
+    auto_range: bool = False
     native_range_status: NativeRangeStatus = field(default_factory=lambda: NativeRangeStatus("awaiting_selection"))
     full_candidates: CandidateSet | None = None
     background: DiscoveryBackground | None = None
@@ -1287,7 +1293,7 @@ class SessionWorkflow:
 
     def configure(self, source: str, low: float, high: float, baseline: str = "arpls",
                   endpoint_leveling: bool = False, *, assessment_fit_attempts: int = 2,
-                  assessment_fit_maxfev: int = 1200) -> None:
+                  assessment_fit_maxfev: int = 1200, auto_range: bool = False) -> None:
         self._guard()
         self._mark_worker_task("staged")
         for name, value in (("assessment_fit_attempts", assessment_fit_attempts),
@@ -1303,6 +1309,8 @@ class SessionWorkflow:
             raise ValueError("Choose arpls or endpoint baseline.")
         if not isinstance(endpoint_leveling, bool):
             raise ValueError("endpoint_leveling must be boolean.")
+        if not isinstance(auto_range, bool):
+            raise ValueError("auto_range must be boolean.")
         profile = built_in_acquisition_profile()
         selected_baseline = profile.discovery.baseline
         if baseline == "endpoint":
@@ -1341,7 +1349,7 @@ class SessionWorkflow:
         prior = self._state
         self._retire_joint()
         state = _WorkflowState(
-            source=str(source_path), controller=controller,
+            source=str(source_path), controller=controller, auto_range=auto_range,
             a_source_admission=self._capture_potential_source_admission(
                 source_path
             ),
@@ -3587,10 +3595,120 @@ class SessionWorkflow:
                            and shared_low <= low < high <= shared_high) else "manual_outside_coverage"
         return NativeRangeStatus(code, low, high, shared_low, shared_high)
 
+    def _automatic_native_range_status(
+        self, records: Sequence[SpectralRecord], controller: StagedExplorerController,
+    ) -> NativeRangeStatus:
+        coverage = tuple(
+            (record.filepath, float(np.min(record.wavenumbers)), float(np.max(record.wavenumbers)))
+            for record in records
+        )
+        envelope = (min(row[1] for row in coverage), max(row[2] for row in coverage))
+        interval = (max(row[1] for row in coverage), min(row[2] for row in coverage))
+        narrowed = interval != envelope
+        shared_low, shared_high = interval
+        if math.isfinite(shared_low) and math.isfinite(shared_high) and shared_low < shared_high:
+            interval = common_record_domain(list(records))
+        else:
+            return NativeRangeStatus(
+                "no_common_coverage", shared_low=shared_low, shared_high=shared_high,
+                envelope=envelope, interval=interval, narrowed=narrowed,
+                per_record_coverage=coverage,
+            )
+        # Bind the proposal to the current processing settings, not to the
+        # placeholder bounds (or the range-dependent profile ID).
+        profile = controller.draft.acquisition_profile
+        search_settings = asdict(profile.region_search)
+        search_settings.pop("search_range_cm1")
+        search_settings.pop("fallback_region_cm1")
+        provenance = dict(controller.draft.preprocessing_provenance)
+        digest = canonical_sha256({
+            "source": self._state.source,
+            "selected_record_ids": [row[0] for row in coverage],
+            "envelope": envelope,
+            "interval": interval,
+            "processing_settings": {
+                "discovery": asdict(profile.discovery),
+                "region_search": search_settings,
+                "preprocessing": {
+                    key: provenance[key] for key in (
+                        "normalization", "despike", "endpoint_leveling", "fitting"
+                    ) if key in provenance
+                },
+            },
+        }) if narrowed else None
+        return NativeRangeStatus(
+            "confirmation_required" if narrowed else "ready",
+            shared_low=shared_low, shared_high=shared_high,
+            envelope=envelope, interval=interval, narrowed=narrowed,
+            per_record_coverage=coverage, proposal_digest=digest,
+        )
+
+    def _apply_native_range(self, status: NativeRangeStatus) -> None:
+        controller = self._require_controller()
+        assert status.interval is not None and status.envelope is not None
+        profile = controller.draft.acquisition_profile
+        interval = status.interval
+        updated = derive_acquisition_profile(
+            profile,
+            region_search=replace(
+                profile.region_search,
+                search_range_cm1=interval, fallback_region_cm1=interval,
+            ),
+        )
+        controller._publish(build_analysis_plan_draft(
+            lifecycle="needs_discovery", acquisition_profile=updated,
+            preprocessing_provenance=dict(controller.draft.preprocessing_provenance),
+        ))
+        controller.invalidate_for_source_change((self._state.source,))
+        provenance = dict(controller.draft.preprocessing_provenance)
+        provenance["search_range_review"] = {
+            "schema": "cohort-search-range/v1",
+            "mode": "automatic",
+            "envelope": status.envelope,
+            "interval": interval,
+            "narrowed": status.narrowed,
+            "proposal_digest": status.proposal_digest,
+            "confirmed": True,
+        }
+        controller._publish(build_analysis_plan_draft(
+            lifecycle="needs_discovery", acquisition_profile=updated,
+            preprocessing_provenance=provenance,
+        ))
+        self._state.config = _analysis_config(
+            self._state.source, updated, source_kind=controller.profile_source_kind,
+            provenance=controller.draft.preprocessing_provenance,
+        )
+        self._state.native_range_status = replace(
+            status, code="ready", requested_low=interval[0], requested_high=interval[1],
+        )
+
+    def confirm_native_range(self, proposal_digest: str) -> None:
+        """Apply only the current selected cohort's exact narrowing proposal."""
+        self._guard()
+        status = self._state.native_range_status
+        if (not self._state.auto_range or status.code != "confirmation_required"
+                or not isinstance(proposal_digest, str)
+                or status.proposal_digest != proposal_digest
+                or self._automatic_native_range_status(
+                    self._state.records, self._require_controller(),
+                ) != status):
+            raise ValueError("Automatic search range proposal is absent or stale.")
+        self._invalidate_result()
+        self._invalidate_cpa_batch()
+        self._state.full_candidates = None
+        self._state.background = None
+        self._state.background_cohort_id = None
+        self._state.background_config = None
+        self._apply_native_range(status)
+        self._changed("Selected cohort's automatic search range confirmed.")
+
     def _preflight_native_range(self, controller: StagedExplorerController) -> None:
-        status = self._native_range_status(self._state.records, controller)
+        status = (self._state.native_range_status if self._state.auto_range
+                  else self._native_range_status(self._state.records, controller))
         if status.code == "ready":
             return
+        if self._state.auto_range:
+            raise ValueError(f"Automatic search range is not ready: {status.code}.")
         raise ValueError(
             f"Requested candidate window {status.requested_low:g}-{status.requested_high:g} cm^-1 "
             f"is outside shared native coverage {status.shared_low:g}-{status.shared_high:g} cm^-1"
@@ -3621,7 +3739,8 @@ class SessionWorkflow:
             record for record in admission.records
             if summary_cohort_id(record) == selected_id
         )
-        range_status = self._native_range_status(selected, controller)
+        range_status = (self._automatic_native_range_status(selected, controller)
+                        if self._state.auto_range else self._native_range_status(selected, controller))
         controller.invalidate_for_source_change((self._state.source,))
         self._state.native_exclusions_acknowledged = bool(
             admission.skipped and acknowledge_exclusions
@@ -3636,6 +3755,8 @@ class SessionWorkflow:
         self._state.warnings = partial_parse_warnings(selected)
         self._invalidate_result()
         self._invalidate_cpa_batch()
+        if self._state.auto_range and range_status.code == "ready":
+            self._apply_native_range(range_status)
         self._changed(f"Selected {len(selected)} native spectra from one cohort.")
         return selected
 
@@ -3767,6 +3888,8 @@ class SessionWorkflow:
         if admission is None:
             raise RuntimeError("Native admission was not retained.")
         if self._state.native_cohort_id is None:
+            if self._state.auto_range:
+                raise ValueError("Select a native cohort before resolving its automatic search range.")
             self.select_native_cohort("")
         admission.require_complete(
             acknowledged=self.native_exclusions_acknowledged
