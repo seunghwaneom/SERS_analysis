@@ -209,7 +209,27 @@ def test_ocv_and_applied_zero_are_distinct_conditions_and_labels() -> None:
         ("applied", True, 0.0), ("ocv", False, 0.0)
     }
     labels = {line.get_label() for line in build_spot_mean_figure(summary).axes[0].lines}
-    assert labels == {"0 V", "OCV (0 V)"}
+    assert labels == {"0 V", "OCV"}
+
+
+def test_none_and_unknown_conditions_have_non_numeric_display_outputs() -> None:
+    from sers_core.spot_summary import _summary_ko_csv, build_spot_mean_figure, summarize_spots
+
+    records = [
+        _record(spot, 0.0, np.arange(7) + offset, kind=kind, repeat=index)
+        for index, (kind, offset) in enumerate((("none", 1), ("unknown", 10)))
+        for spot in ("A", "B")
+    ]
+    summary = summarize_spots(records)
+    labels = {line.get_label() for line in build_spot_mean_figure(summary).axes[0].lines}
+    assert labels == {"No applied potential", "Unknown potential"}
+    assert all("V" not in label for label in labels)
+
+    rows = list(csv.DictReader(StringIO(_summary_ko_csv(summary).decode("utf-8-sig"))))
+    assert {(row["조건"], row["전위 (V)"]) for row in rows} == {
+        ("인가 전위 없음", "해당 없음"),
+        ("전위 미상", "미상"),
+    }
 
 
 @pytest.mark.parametrize("problem", ["missing", "duplicate-path", "mixed-cohort", "metadata", "synthetic"])

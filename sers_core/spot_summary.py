@@ -443,7 +443,13 @@ def summarize_spots(
 
 def _condition_label(condition: tuple[str, bool, float]) -> str:
     kind, applied, voltage = condition
-    return f"{voltage:g} V" if applied else f"{kind.upper()} ({voltage:g} V)"
+    if applied:
+        return f"{voltage:g} V"
+    return {
+        "ocv": "OCV",
+        "none": "No applied potential",
+        "unknown": "Unknown potential",
+    }[kind]
 
 
 def build_spot_mean_figure(summary: SpotSummary) -> Figure:
@@ -502,11 +508,17 @@ def _summary_ko_csv(summary: SpotSummary) -> bytes:
         f"SPOT 간 SD ({intensity_units})", "SPOT 수 (개)",
     ])
     for curve in summary.curves:
-        condition = "인가 전위" if curve.condition[1] else "개방 회로"
+        kind, _, voltage = curve.condition
+        condition, potential = {
+            "applied": ("인가 전위", _summary_ko_number(voltage, 3)),
+            "ocv": ("개방 회로", "해당 없음"),
+            "none": ("인가 전위 없음", "해당 없음"),
+            "unknown": ("전위 미상", "미상"),
+        }[kind]
         writer.writerows(
             (
                 condition,
-                _summary_ko_number(curve.condition[2], 3),
+                potential,
                 _summary_ko_number(x_value, 2),
                 _summary_ko_number(mean, 3),
                 "계산 불가" if curve.sd is None else _summary_ko_number(curve.sd[index], 3),
