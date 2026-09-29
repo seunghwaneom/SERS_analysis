@@ -508,7 +508,7 @@ def _finite_number(value: Any) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
-def format_number_ko(value: Any, kind: str) -> str:
+def format_number_ko(value: Any, kind: str, *, intensity_unit: str = "counts") -> str:
     """Format a finite stored number with the Korean display policy.
 
     ``percent`` receives a fraction (for example, ``0.8``) and presents it as
@@ -529,9 +529,9 @@ def format_number_ko(value: Any, kind: str) -> str:
     if display_kind == "voltage":
         return f"{numeric:,.3f} V"
     if display_kind == "counts":
-        return f"{numeric:,.0f} counts"
+        return f"{numeric:,.0f} {intensity_unit}"
     if display_kind == "area":
-        return f"{numeric:,.1f} counts·cm⁻¹"
+        return f"{numeric:,.1f} {intensity_unit}·cm⁻¹"
     if display_kind == "chi2":
         return f"{numeric:.3g}"
     if display_kind == "ic":

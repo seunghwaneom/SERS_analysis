@@ -466,6 +466,68 @@ def test_per_record_table_projects_workflow_rows_without_fitting(session, tmp_pa
     assert section.failed_fit_ledger.value.empty
 
 
+@pytest.mark.parametrize(("source_units", "display_unit"), [
+    (("counts", "counts"), "counts"),
+    (("photons", "photons"), "photons"),
+    ((None, None), "단위 미상"),
+    (("counts", None), "단위 미상"),
+    (("counts", "photons"), "단위 미상"),
+])
+def test_result_table_units_follow_all_published_records(
+    session, tmp_path, source_units, display_unit,
+):
+    from dataclasses import replace
+
+    from sers_core.types import ParameterUncertainty
+    from sers_core.workspace_ux import format_number_ko
+    from tests.test_reporting import _staged_reporting_result
+
+    first_path, second_path = (str(tmp_path / name) for name in ("first.asc", "second.asc"))
+    result = _staged_reporting_result(first_path)
+    fit = result.region_results[0].fits[0]
+    components = tuple(replace(component, standard_errors=(
+        ParameterUncertainty("height", 0.123456),
+        ParameterUncertainty("area", 3.12345),
+    )) for component in fit.components)
+    first_fit = replace(fit, components=components, covariance=np.eye(2))
+    result.region_results[0].fits = (first_fit, replace(first_fit, filepath=second_path))
+    original = result.raw_records[0]
+    result.raw_records = [
+        replace(original, filepath=path, metadata=(
+            {"intensity_units": unit} if unit is not None else {}
+        ))
+        for path, unit in zip((first_path, second_path), source_units)
+    ]
+    result.records = result.raw_records
+    session.workflow._state.result = result
+
+    section = ResultSection(session)
+    projected = session.workflow.staged_result_rows
+    displayed = section.per_record_table.value.to_dict("records")
+    assert len(displayed) == len(projected) == 4
+    for row, cell in zip(projected, displayed):
+        errors = dict(row.standard_errors)
+        assert errors["height"] == 0.123456
+        assert errors["area"] is not None
+        assert cell["높이"] == (
+            f"{format_number_ko(row.height, 'counts').removesuffix(' counts')} {display_unit}"
+        )
+        assert cell["면적"] == (
+            f"{format_number_ko(row.area, 'area').removesuffix(' counts·cm⁻¹')} "
+            f"{display_unit}·cm⁻¹"
+        )
+        assert cell["높이 불확도"] == (
+            f"{format_number_ko(errors['height'], 'uncertainty')} {display_unit}"
+        )
+        assert cell["면적 불확도"] == (
+            f"{format_number_ko(errors['area'], 'uncertainty')} {display_unit}·cm⁻¹"
+        )
+        assert cell["중심 (cm⁻¹)"] == format_number_ko(row.center_cm1, "cm1")
+        assert cell["FWHM (cm⁻¹)"] == format_number_ko(row.fwhm_cm1, "cm1")
+        assert cell["전위 (V)"] == format_number_ko(row.potential_v, "voltage")
+        assert cell["축소 χ²"] == format_number_ko(row.reduced_chi2, "chi2")
+
+
 def test_model_evidence_separates_readable_table_from_raw_reasons(session, tmp_path):
     from dataclasses import replace
 

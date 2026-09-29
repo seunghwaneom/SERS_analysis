@@ -475,6 +475,17 @@ class ResultSection:
         resolved = result is not None and result.plan is not None and result.draft is None
         rows = workflow.staged_result_rows if resolved else ()
         failures = workflow.staged_result_failures if resolved else ()
+        records = result.raw_records if resolved else ()
+        unit_values = [record.metadata.get("intensity_units") for record in records]
+        record_paths = {record.filepath for record in records}
+        known_unit = unit_values[0].strip() if unit_values and isinstance(unit_values[0], str) else ""
+        intensity_unit = (
+            known_unit if known_unit and known_unit.casefold() not in ("unknown", "units unknown", "단위 미상")
+            and all(isinstance(value, str) and value.strip() == known_unit for value in unit_values)
+            and all(row.filepath in record_paths for row in rows)
+            else "단위 미상"
+        )
+        area_unit = f"{intensity_unit}·cm⁻¹"
 
         def warning_labels(codes: tuple[str, ...]) -> str:
             labels = []
@@ -516,15 +527,15 @@ class ResultSection:
                 "모델": f"{row.model_family} · {row.component_count}개 성분",
                 "성분": f"성분 {counts[key]}",
                 "중심 (cm⁻¹)": format_number_ko(row.center_cm1, "cm1"),
-                "높이": format_number_ko(row.height, "counts"),
-                "면적": format_number_ko(row.area, "area"),
+                "높이": format_number_ko(row.height, "counts", intensity_unit=intensity_unit),
+                "면적": format_number_ko(row.area, "area", intensity_unit=intensity_unit),
                 "FWHM (cm⁻¹)": format_number_ko(row.fwhm_cm1, "cm1"),
                 "축소 χ²": format_number_ko(row.reduced_chi2, "chi2"),
                 "경고": (f"{Path(row.filepath).name}: {warning_labels(row.warnings)}"
                        if row.warnings else "없음"),
                 "중심 불확도": uncertainty("center_cm1", "cm⁻¹"),
-                "높이 불확도": uncertainty("height", "counts"),
-                "면적 불확도": uncertainty("area", "counts·cm⁻¹"),
+                "높이 불확도": uncertainty("height", intensity_unit),
+                "면적 불확도": uncertainty("area", area_unit),
                 "FWHM 불확도": uncertainty("fwhm_cm1", "cm⁻¹"),
                 "상세": detail(row),
             })
