@@ -42,6 +42,25 @@ class _Record:
         self.intensities = np.linspace(100.0, 160.0, 64)
 
 
+@pytest.mark.parametrize(("units", "paths", "expected"), [
+    ((" photons ", "photons"), ("a.asc", "b.asc"), "photons"),
+    (("counts", "counts"), ("a.asc", "b.asc"), "counts"),
+    ((None, "counts"), ("a.asc",), "단위 미상"),
+    (("", ""), ("a.asc",), "단위 미상"),
+    (("counts", "photons"), ("a.asc",), "단위 미상"),
+    (("unknown", "unknown"), ("a.asc",), "단위 미상"),
+    (("units unknown", "units unknown"), ("a.asc",), "단위 미상"),
+    (("단위 미상", "단위 미상"), ("a.asc",), "단위 미상"),
+    (("counts", "counts"), ("missing.asc",), "단위 미상"),
+    ((), (), "단위 미상"),
+])
+def test_result_intensity_unit_requires_shared_provenance_and_row_paths(units, paths, expected):
+    records = [_Record(f"{letter}.asc", metadata=(
+        {"intensity_units": unit} if unit is not None else {}
+    )) for letter, unit in zip("ab", units)]
+    assert workspace_ux.result_intensity_unit(records, paths) == expected
+
+
 def test_settings_field_defaults_come_from_the_installed_dataclass():
     defaults = workspace_ux.settings_field_defaults()
     installed = {

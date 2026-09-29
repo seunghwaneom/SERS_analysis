@@ -23,6 +23,7 @@ from ..widgets import AccessibleCheckbox
 from sers_core.workspace_ux import (
     format_number_ko, format_path_notice_ko, format_rejection_ko,
     format_review_binding_ko, format_status_ko, format_warning_ko,
+    result_intensity_unit,
 )
 
 
@@ -476,15 +477,7 @@ class ResultSection:
         rows = workflow.staged_result_rows if resolved else ()
         failures = workflow.staged_result_failures if resolved else ()
         records = result.raw_records if resolved else ()
-        unit_values = [record.metadata.get("intensity_units") for record in records]
-        record_paths = {record.filepath for record in records}
-        known_unit = unit_values[0].strip() if unit_values and isinstance(unit_values[0], str) else ""
-        intensity_unit = (
-            known_unit if known_unit and known_unit.casefold() not in ("unknown", "units unknown", "단위 미상")
-            and all(isinstance(value, str) and value.strip() == known_unit for value in unit_values)
-            and all(row.filepath in record_paths for row in rows)
-            else "단위 미상"
-        )
+        intensity_unit = result_intensity_unit(records, (row.filepath for row in rows))
         area_unit = f"{intensity_unit}·cm⁻¹"
 
         def warning_labels(codes: tuple[str, ...]) -> str:

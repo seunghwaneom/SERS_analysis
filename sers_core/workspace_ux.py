@@ -508,6 +508,21 @@ def _finite_number(value: Any) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
+def result_intensity_unit(records: Sequence[Any], row_filepaths: Iterable[str]) -> str:
+    """Use the shared published-record unit only when it covers every displayed A row."""
+    unit_values = [record.metadata.get("intensity_units") for record in records]
+    record_paths = {record.filepath for record in records}
+    known_unit = unit_values[0].strip() if unit_values and isinstance(unit_values[0], str) else ""
+    return (
+        known_unit if known_unit and known_unit.casefold() not in (
+            "unknown", "units unknown", "단위 미상"
+        )
+        and all(isinstance(value, str) and value.strip() == known_unit for value in unit_values)
+        and all(filepath in record_paths for filepath in row_filepaths)
+        else "단위 미상"
+    )
+
+
 def format_number_ko(value: Any, kind: str, *, intensity_unit: str = "counts") -> str:
     """Format a finite stored number with the Korean display policy.
 

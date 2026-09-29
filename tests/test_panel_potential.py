@@ -49,7 +49,11 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
                         "component-1", 2241.0, 13.0, None, 4.1, 1.3, (), None),
     )
     monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: rows))
-    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    session.workflow._state.result = SimpleNamespace(
+        plan=object(), draft=None,
+        raw_records=(SimpleNamespace(filepath="spot/a.asc", metadata={}),
+                     SimpleNamespace(filepath="spot/b.asc", metadata={})),
+    )
     calls = []
     monkeypatch.setattr(session.workflow, "initialize_joint_from_confirmed_a",
                         lambda: calls.append("joint"))
@@ -59,7 +63,7 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
     assert len(section.summary_table.value) == 2
     assert list(section.summary_table.value["파일"]) == ["a.asc", "b.asc"]
     assert list(section.summary_table.value["전위 (V)"]) == ["0.100 V", "0.100 V"]
-    assert section.summary_table.value["면적"].iloc[0] == "20.0 counts·cm⁻¹"
+    assert section.summary_table.value["면적"].iloc[0] == "20.0 단위 미상·cm⁻¹"
     assert section.summary_table.value["면적"].iloc[1] == "계산 불가"
     assert list(section.summary_table.value["불확도"]) == ["불확도 없음"] * 2
     assert "spot/a.asc" in section.summary_details.object
@@ -70,6 +74,49 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
     assert section.joint_button.disabled is False
     assert calls == []
     assert session.workflow.potential_result is None
+
+
+@pytest.mark.parametrize(("source_units", "display_unit"), [
+    (("photons", "photons"), "photons"),
+    ((None, None), "단위 미상"),
+    (("counts", "photons"), "단위 미상"),
+])
+def test_potential_summary_intensities_and_uncertainties_follow_all_a_records(
+        session, section, monkeypatch, source_units, display_unit):
+    from sers_core.workspace_ux import format_number_ko
+
+    path = "spot/a.asc"
+    row = StagedResultRow(
+        "r1", "r1", path, "spot", 0.1, "PV", 1, "component-0",
+        2240.0, 456.4, 14787.24, 4.0, 1.2, (),
+        (("center_cm1", 0.123456), ("height", 0.234567),
+         ("area", 1.234567), ("fwhm_cm1", 0.345678)),
+    )
+    monkeypatch.setattr(SessionWorkflow, "potential_summary_rows",
+                        property(lambda _self: (row,)))
+    records = tuple(SimpleNamespace(
+        filepath=filepath,
+        metadata={"intensity_units": unit} if unit is not None else {},
+    ) for filepath, unit in zip((path, "spot/b.asc"), source_units))
+    session.workflow._state.result = SimpleNamespace(
+        plan=object(), draft=None, raw_records=records)
+
+    section._render_summary()
+    cells = section.summary_table.value.iloc[0]
+    assert cells["높이"] == format_number_ko(row.height, "counts", intensity_unit=display_unit)
+    assert cells["면적"] == format_number_ko(row.area, "area", intensity_unit=display_unit)
+    assert cells["불확도"] == (
+        f"center_cm1: {format_number_ko(0.123456, 'uncertainty')}, "
+        f"height: {format_number_ko(0.234567, 'uncertainty')} {display_unit}, "
+        f"area: {format_number_ko(1.234567, 'uncertainty')} {display_unit}·cm⁻¹, "
+        f"fwhm_cm1: {format_number_ko(0.345678, 'uncertainty')}"
+    )
+    assert cells["중심 (cm⁻¹)"] == format_number_ko(row.center_cm1, "cm1")
+    assert cells["전위 (V)"] == format_number_ko(row.potential_v, "voltage")
+    assert cells["FWHM (cm⁻¹)"] == format_number_ko(row.fwhm_cm1, "cm1")
+    assert cells["축소 χ²"] == format_number_ko(row.reduced_chi2, "chi2")
+    if display_unit == "단위 미상":
+        assert "counts" not in " ".join(str(cells[name]) for name in ("높이", "면적", "불확도"))
 
 
 def test_default_a_plot_families_use_resolved_values_without_joint_fit(
@@ -88,6 +135,11 @@ def test_default_a_plot_families_use_resolved_values_without_joint_fit(
     section.summary_family.value = "area_fwhm"
     assert "data:image/png;base64," in section.summary_plot.object
     assert len(session.workflow.potential_summary_rows) == 2
+    assert section.summary_table.value["높이"].tolist() == [
+        "100 단위 미상", "70 단위 미상"
+    ]
+    assert all(value.endswith(" 단위 미상·cm⁻¹")
+               for value in section.summary_table.value["면적"])
     assert session.workflow.potential_result is None
     assert numerical_runs == []
 
@@ -97,7 +149,7 @@ def test_joint_save_lane_requires_a_linked_c_result_and_its_own_approval(
     from sers_core.session_workflow import JointRegionProposal
 
     monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: ()))
-    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None, raw_records=())
     session.workflow._state.a_figure_review = object()  # A receipt never authorizes C.
     section.render()
     lane = section.save_layout()

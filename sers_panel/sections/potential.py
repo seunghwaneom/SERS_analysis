@@ -1654,20 +1654,30 @@ class PotentialResponseSection:
     def _render_summary(self) -> None:
         workflow = self.state.workflow
         rows = workflow.potential_summary_rows if self._resolved_a() else ()
+        records = workflow.result.raw_records if self._resolved_a() else ()
+        intensity_unit = ux.result_intensity_unit(records, (row.filepath for row in rows))
+
+        def uncertainty(key: str, value: float) -> str:
+            formatted = ux.format_number_ko(value, "uncertainty")
+            if formatted != "불확도 없음" and key in ("height", "area"):
+                unit = intensity_unit if key == "height" else f"{intensity_unit}·cm⁻¹"
+                formatted = f"{formatted} {unit}"
+            return f"{key}: {formatted}"
+
         columns = list(self.summary_table.value.columns)
         self.summary_table.value = _frame(({
             "영역": row.region_id, "성분": _component_label(row.component_id),
             "파일": Path(row.filepath).name, "SPOT": row.spot,
             "전위 (V)": ux.format_number_ko(row.potential_v, "voltage"),
             "중심 (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
-            "높이": ux.format_number_ko(row.height, "counts"),
-            "면적": ux.format_number_ko(row.area, "area"),
+            "높이": ux.format_number_ko(row.height, "counts", intensity_unit=intensity_unit),
+            "면적": ux.format_number_ko(row.area, "area", intensity_unit=intensity_unit),
             "FWHM (cm⁻¹)": ux.format_number_ko(row.fwhm_cm1, "cm1"),
             "축소 χ²": ux.format_number_ko(row.reduced_chi2, "chi2"),
             "경고": " ".join(ux.format_warning_ko(warning).detail_ko
                               for warning in row.warnings),
             "불확도": ("불확도 없음" if row.standard_errors is None
-                       else ", ".join(f"{key}: {ux.format_number_ko(value, 'uncertainty')}"
+                       else ", ".join(uncertainty(key, value)
                                       for key, value in row.standard_errors)),
         } for row in rows), columns)
         self.summary_details.object = (
