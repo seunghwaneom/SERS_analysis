@@ -1211,6 +1211,16 @@ class SessionWorkflow:
             self._invalidate_potential_evidence()
             raise
 
+    @staticmethod
+    def _destination_in_intake(
+        destination: Path,
+        root: Path,
+        admission: _PotentialSourceAdmission,
+    ) -> bool:
+        return destination == root or (
+            admission.kind == "directory" and destination.is_relative_to(root)
+        )
+
     def _validate_reviewed_destination_scope(
         self,
         admission: _PotentialSourceAdmission | None,
@@ -1236,14 +1246,8 @@ class SessionWorkflow:
         canonical_destination, final_exists = self._resolve_reviewed_destination(
             destination_path,
         )
-        if (
-            canonical_destination == current_root
-            or (
-                admission is not None
-                and admission.kind == "directory"
-                and canonical_destination.is_relative_to(current_root)
-            )
-        ):
+        assert admission is not None
+        if self._destination_in_intake(canonical_destination, current_root, admission):
             raise ValueError(
                 f"Reviewed {label} destination must be outside the original intake."
             )
@@ -3960,7 +3964,12 @@ class SessionWorkflow:
             raise ValueError("Run final analysis before exporting a resolved report.")
         if not str(destination).strip():
             raise ValueError("Provide an output directory.")
+        admission = self._state.a_source_admission
+        if admission is not None:
+            current_root = self._validate_source_admission(admission, label="A")
         output = Path(destination).expanduser().resolve()
+        if admission is not None and self._destination_in_intake(output, current_root, admission):
+            raise ValueError("Report output must be outside the original intake.")
         if output.exists() and (not output.is_dir() or any(output.iterdir())):
             raise FileExistsError("Report output already exists; choose a new or empty directory.")
         write_report_manifest(self.result, output, cancel_check=self._check_cancel)

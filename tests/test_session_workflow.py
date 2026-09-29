@@ -1,5 +1,6 @@
 from concurrent.futures import CancelledError
 import ast
+import os
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -427,7 +428,7 @@ def test_no_finite_aicc_still_allows_manual_fitted_decision(tmp_path):
     assert workflow.draft.partial_decisions[0].choice == card.choices[-1]
 
 
-def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp_path):
+def _native_export_workflow(tmp_path):
     source = tmp_path / "Spot A"
     source.mkdir()
     x = np.linspace(2160, 2320, 321)
@@ -441,16 +442,21 @@ def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp
     workflow = SessionWorkflow()
     workflow.configure(str(source), 2200, 2280, "endpoint")
     workflow.discover()
-    assert len(workflow.records) == 4
-    assert {record.voltage for record in workflow.records} == {-0.4, -0.2, 0, 0.2}
     candidate = min(workflow.draft.candidates.candidates, key=lambda item: abs(item.center_cm1 - 2240))
     workflow.select_candidates((candidate.candidate_id,))
     workflow.assess()
     card, = build_staged_decision_cards(workflow.draft)
-    assert card.choices, workflow.draft.recommendations
     selected_choice = card.recommendation or card.choices[0]
     workflow.decide(card.region_id, selected_choice)
     result = workflow.run_final()
+    return workflow, source, x, hashes, card, selected_choice, result
+
+
+def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp_path):
+    workflow, source, x, hashes, card, selected_choice, result = _native_export_workflow(tmp_path)
+    assert len(workflow.records) == 4
+    assert {record.voltage for record in workflow.records} == {-0.4, -0.2, 0, 0.2}
+    assert card.choices, workflow.draft.recommendations
     assert result.plan is not None and result.draft is None
     assert result.region_results[0].fits
     assert all(np.array_equal(record.wavenumbers, x) for record in result.raw_records)
@@ -469,6 +475,28 @@ def test_native_numerical_workflow_preserves_raw_and_exports_resolved_report(tmp
     assert workflow.last_export is None
     with pytest.raises(ValueError, match="Run final analysis"):
         workflow.export_result(str(tmp_path / "stale-report"))
+
+
+def test_export_result_refuses_admitted_a_intake_before_writing(tmp_path, monkeypatch):
+    workflow, source, *_ = _native_export_workflow(tmp_path)
+    assert workflow._state.a_source_admission is not None
+    original_files = {path.relative_to(source) for path in source.rglob("*")}
+    inside = source / "new-report"
+    monkeypatch.chdir(tmp_path)
+    relative = os.path.relpath(source / "relative-report", Path.cwd())
+
+    for destination in (source, inside, relative):
+        with pytest.raises(ValueError, match=r"^Report output must be outside the original intake\.$"):
+            workflow.export_result(str(destination))
+        assert {path.relative_to(source) for path in source.rglob("*")} == original_files
+        assert workflow.last_export is None
+
+    assert not inside.exists()
+    assert not (source / "relative-report").exists()
+    outside = tmp_path / "outside-report"
+    output = workflow.export_result(str(outside))
+    assert output == outside / "summary_manifest.json"
+    assert output.is_file()
 
 
 def _approved_potential_workflow(tmp_path):
