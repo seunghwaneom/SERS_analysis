@@ -102,7 +102,7 @@ class SourceSection:
                 "high": pn.widgets.FloatInput(
                     label="탐색 끝 (cm⁻¹)", value=2280.0, stylesheets=css),
                 "auto_range": AccessibleCheckbox(
-                    label="전체 파수 범위 자동 (불러온 파일의 공통 관측 범위 · 직접 고치면 해제)",
+                    label="전체 파수 범위 자동 (선택 코호트의 공통 관측 범위 · 직접 고치면 해제)",
                     value=True, stylesheets=css),
                 "baseline": pn.widgets.Select(
                     label="배경 보정", options=BASELINES, value="arpls",
@@ -173,6 +173,12 @@ class SourceSection:
         self.cohort_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.cohort_voltage_warning = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.range_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.range_proposal = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.range_confirm_button = pn.widgets.Button(
+            label="범위 확정", color="primary", disabled=True, stylesheets=css,
+        )
+        self.range_confirm_button.on_click(self._on_confirm_range)
+        self.range_discard_notice = notice()
         self.spot_table = pn.widgets.Tabulator(
             _frame([], SPOT_COLUMNS), hidden_columns=["spot_id"], show_index=False,
             page_size=8, pagination="local", disabled=True,
@@ -230,7 +236,7 @@ class SourceSection:
             "assessment_fit_maxfev": values["assessment_fit_maxfev"],
         }
 
-        auto_range = bool(values.get("auto_range"))
+        settings["auto_range"] = bool(values["auto_range"])
 
         def action() -> None:
             if selection["error"] is not None:
@@ -238,18 +244,6 @@ class SourceSection:
             workflow = self.state.workflow
             workflow.configure(**settings)
             workflow.load_native_records()
-            if not auto_range:
-                return
-            # The search range is part of the configured profile, so the full
-            # shared range is only known after one load; reload once with it.
-            admission = workflow.native_admission
-            coverage = ux.common_coverage(
-                entry.record for entry in getattr(admission, "loaded", ())
-            )
-            if coverage is not None and coverage != (float(settings["low"]),
-                                                     float(settings["high"])):
-                workflow.configure(**{**settings, "low": coverage[0], "high": coverage[1]})
-                workflow.load_native_records()
 
         self.state.execute(action, "자료 불러오기 (admission ledger)")
 
@@ -269,6 +263,25 @@ class SourceSection:
         if (not self.state.notice and self.state.workflow.native_cohort_id == cohort
                 and self.state.workflow.native_range_status.code == "ready"):
             self.state.execute(self.state.workflow.prepare_background_view, "배경 제거 준비")
+
+    def _on_confirm_range(self, _event: Any) -> None:
+        workflow = self.state.workflow
+        status = workflow.native_range_status
+        cohort = workflow.native_cohort_id
+        digest = status.proposal_digest
+        if workflow.busy or not cohort or status.code != "confirmation_required" or not digest:
+            return
+        if not self.state.confirm_discard(
+            ("native_range", cohort, digest), self.range_discard_notice,
+        ):
+            return
+        self.state.execute(
+            lambda: workflow.confirm_native_range(digest), "탐색 범위 확정", background=False,
+        )
+        if (not self.state.notice and workflow.native_cohort_id == cohort
+                and workflow.native_range_status.code == "ready"
+                and workflow.native_range_status.proposal_digest == digest):
+            self.state.execute(workflow.prepare_background_view, "배경 제거 준비")
 
     def _on_discover(self, _event: Any) -> None:
         if self.discover_blocked_reason() is not None:
@@ -292,7 +305,11 @@ class SourceSection:
         status = self.state.workflow.native_range_status
         if not self.state.workflow.native_cohort_id or status.code == "ready":
             return None
-        requested = f"{status.requested_low:g}–{status.requested_high:g} cm⁻¹"
+        if status.code == "confirmation_required":
+            return "선택 기록의 공통 범위를 확정해야 배경 제거와 후보 탐색을 시작할 수 있습니다."
+        requested = (f"{status.requested_low:g}–{status.requested_high:g} cm⁻¹"
+                     if status.requested_low is not None and status.requested_high is not None
+                     else "자동 범위")
         shared = f"{status.shared_low:g}–{status.shared_high:g} cm⁻¹"
         if status.code == "no_common_coverage":
             return (f"선택 코호트에 공통 관측 범위가 없습니다 ({shared}). "
@@ -497,6 +514,28 @@ class SourceSection:
             f'<p class="sers-blocked" data-range-status="{escape(status.code)}" '
             f'role="alert">{escape(reason)}</p>' if reason else ""
         )
+        if status.code == "confirmation_required":
+            assert status.envelope is not None and status.interval is not None
+            coverage_rows = "".join(
+                f"<li><code>{escape(record_id)}</code>: {low:g}–{high:g} cm⁻¹</li>"
+                for record_id, low, high in status.per_record_coverage
+            )
+            self.range_proposal.object = (
+                f'<div class="sers-evidence" data-proposal-digest="{escape(status.proposal_digest or "")}">'
+                f"선택 기록의 전체 관측 범위 {status.envelope[0]:g}–{status.envelope[1]:g} cm⁻¹에서 "
+                f"공통 제안 범위 {status.interval[0]:g}–{status.interval[1]:g} cm⁻¹로 "
+                "좁아집니다. 이 범위를 확인한 뒤 확정하세요."
+                f"<details><summary>기록별 관측 범위</summary><ul>{coverage_rows}</ul></details></div>"
+            )
+        elif (status.code == "awaiting_selection" and workflow.native_admission is not None
+              and (self.form.value or {}).get("auto_range")):
+            self.range_proposal.object = (
+                '<p class="sers-evidence" data-range-status="awaiting_selection">'
+                "자동 탐색 범위는 아직 정해지지 않았습니다. 위 숫자는 적용된 범위가 아니며, "
+                "코호트를 적용하면 선택 기록의 공통 관측 범위로 정해집니다.</p>"
+            )
+        else:
+            self.range_proposal.object = ""
         if spot_rows != self._spot_rows:
             self._spot_rows = spot_rows
             self.spot_table.value = _frame([dict(row) for row in spot_rows], SPOT_COLUMNS)
@@ -523,6 +562,11 @@ class SourceSection:
         self.cohort_button.disabled = cohort_reason is not None
         if cohort_reason:
             self.cohort_button.description = cohort_reason
+        status = self.state.workflow.native_range_status
+        self.range_confirm_button.disabled = (
+            self.state.workflow.busy or not self.state.workflow.native_cohort_id
+            or status.code != "confirmation_required" or not status.proposal_digest
+        )
         reason = self.discover_blocked_reason()
         self.discover_button.disabled = reason is not None
         self.discover_reason.object = (
@@ -544,7 +588,11 @@ class SourceSection:
         """Show the automatically applied range in the editable fields."""
         submitted = self.form.value
         draft = self.state.workflow.draft
-        if not submitted or not submitted.get("auto_range") or draft is None:
+        workflow = self.state.workflow
+        if (not submitted or not submitted.get("auto_range") or draft is None
+                or not workflow.native_cohort_id
+                or workflow.native_range_status.code != "ready"
+                or workflow.native_range_status.interval is None):
             return
         low, high = (float(v) for v in draft.acquisition_profile.region_search.search_range_cm1)
         widgets = self.form.widgets
@@ -627,6 +675,9 @@ class SourceSection:
             )), stylesheets=css, sizing_mode="stretch_width"),
             pn.Row(widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css),
             self.range_reason,
+            self.range_proposal,
+            self.range_confirm_button,
+            self.range_discard_notice,
             widgets["auto_range"],
             self.form.submit_button,
             self.load_discard_notice,

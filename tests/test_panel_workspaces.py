@@ -275,12 +275,37 @@ def _search_range(session):
 
 
 def test_the_search_range_defaults_to_the_full_shared_range_of_the_loaded_files(
-        session, tmp_path):
+        session, tmp_path, monkeypatch):
     write_spot(tmp_path, "SPOT A1")  # native grid 2150-2330 cm-1
     section = SourceSection(session)
     widgets = section.form.widgets
     assert widgets["auto_range"].value is True
-    load_and_apply(session, section, tmp_path)
+    loads = []
+    load_native_records = session.workflow.load_native_records
+
+    def counted_load():
+        loads.append(1)
+        return load_native_records()
+
+    monkeypatch.setattr(session.workflow, "load_native_records", counted_load)
+    widgets["source"].value = str(tmp_path)
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    assert not session.workflow._worker.is_alive()
+    session.refresh(force=True)
+    assert loads == [1]
+    assert session.workflow.native_range_status.code == "awaiting_selection"
+    assert _search_range(session) == (2200.0, 2280.0)
+    assert (widgets["low"].value, widgets["high"].value) == (2200.0, 2280.0)
+    assert (section.form.value["low"], section.form.value["high"]) == (2200.0, 2280.0)
+
+    section._on_cohort(None)
+    session.workflow._worker.join(timeout=20)
+    assert not session.workflow._worker.is_alive()
+    session.refresh(force=True)
+    assert session.workflow.native_range_status.code == "ready"
+    assert session.workflow.native_range_status.narrowed is False
+    assert section.range_confirm_button.disabled is True
     assert _search_range(session) == pytest.approx((2150.0, 2330.0))
     assert (widgets["low"].value, widgets["high"].value) == pytest.approx((2150.0, 2330.0))
     assert (section.form.value["low"], section.form.value["high"]) == pytest.approx(

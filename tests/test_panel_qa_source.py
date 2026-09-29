@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from html import escape
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,11 +21,12 @@ def session():
     state.workflow.close()
 
 
-def write_spot(root):
+def write_spot(root, *, narrow_voltage=None):
     folder = root / "SPOT A1"
     folder.mkdir(parents=True, exist_ok=True)
-    grid = np.linspace(1652.0, 2692.0, 180)
     for voltage in (-0.4, 0.0, 0.4):
+        bounds = (1752.0, 2592.0) if voltage == narrow_voltage else (1652.0, 2692.0)
+        grid = np.linspace(*bounds, 180)
         peak = 900.0 * np.exp(-0.5 * ((grid - (2240.0 + 4.0 * voltage)) / 7.0) ** 2)
         body = "\n".join(f"{x:.3f}\t{y:.3f}" for x, y in zip(grid, peak + 120.0))
         name = f"sample {voltage:+.2f}V".replace(".", "_") + ".asc"
@@ -196,3 +198,109 @@ def test_unknown_voltage_warning_scopes_intake_and_cohort_with_colliding_names(
     assert 'data-voltage-category="unknown" data-count="1"' in section.cohort_voltage_warning.object
     assert "Bare cell.asc" in section.cohort_voltage_warning.object
     assert section.cohort_voltage_warning in section.layout().objects
+
+
+def _mixed_range_proposal(session, tmp_path):
+    write_spot(tmp_path, narrow_voltage=0.0)
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form._submit()
+    worker = session.workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+    session.refresh(force=True)
+    assert session.workflow.native_range_status.code == "awaiting_selection"
+    assert 'data-range-status="awaiting_selection"' in section.range_proposal.object
+    assert tuple(session.workflow.draft.acquisition_profile.region_search.search_range_cm1) == (
+        2200.0, 2280.0,
+    )
+    assert (section.form.widgets["low"].value, section.form.widgets["high"].value) == (
+        2200.0, 2280.0,
+    )
+    section._on_cohort(None)
+    session.refresh(force=True)
+    return section, session.workflow.native_range_status
+
+
+def test_mixed_coverage_proposes_narrowing_without_preparing_background(session, tmp_path):
+    section, status = _mixed_range_proposal(session, tmp_path)
+    workflow = session.workflow
+
+    assert status.code == "confirmation_required"
+    assert status.envelope == (1652.0, 2692.0)
+    assert status.interval == (1752.0, 2592.0)
+    assert status.narrowed is True
+    assert len(status.proposal_digest) == 64
+    assert len(status.per_record_coverage) == len(workflow.records) == 3
+    assert {coverage[1:] for coverage in status.per_record_coverage} == {
+        (1652.0, 2692.0), (1752.0, 2592.0),
+    }
+    assert f'data-proposal-digest="{status.proposal_digest}"' in section.range_proposal.object
+    assert "<details>" in section.range_proposal.object
+    assert section.range_proposal in section.layout().objects
+    assert section.range_confirm_button in section.layout().objects
+    assert section.range_confirm_button.disabled is False
+    assert workflow.background is None
+    assert workflow.draft.candidates is None
+    assert tuple(workflow.draft.acquisition_profile.region_search.search_range_cm1) == (
+        2200.0, 2280.0,
+    )
+    assert (section.form.widgets["low"].value, section.form.widgets["high"].value) == (
+        2200.0, 2280.0,
+    )
+    assert (section.form.value["low"], section.form.value["high"]) == (2200.0, 2280.0)
+    assert section.discover_blocked_reason() is not None
+    assert section.discover_button.disabled is True
+    assert 'data-range-status="confirmation_required"' in section.range_reason.object
+
+    section._on_confirm_range(None)
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+    session.refresh(force=True)
+    assert workflow.native_range_status.code == "ready"
+    assert workflow.native_range_status.proposal_digest == status.proposal_digest
+    assert workflow.background is not None
+    assert tuple(workflow.draft.acquisition_profile.region_search.search_range_cm1) == status.interval
+    assert (section.form.widgets["low"].value, section.form.widgets["high"].value) == status.interval
+    assert (section.form.value["low"], section.form.value["high"]) == status.interval
+    assert section.range_proposal.object == ""
+    assert section.range_confirm_button.disabled is True
+    assert section.discover_blocked_reason() is None
+    assert section.discover_button.disabled is False
+
+
+def test_narrowed_range_confirmation_uses_matching_two_press_guard(session, tmp_path):
+    section, status = _mixed_range_proposal(session, tmp_path)
+    workflow = session.workflow
+    unsaved = SimpleNamespace(plan=object(), draft=None)
+    workflow._state.result = unsaved
+    profile = workflow.draft.acquisition_profile
+    cohort = workflow.native_cohort_id
+
+    section._on_confirm_range(None)
+    assert session._discard_armed[0] == ("native_range", cohort, status.proposal_digest)
+    assert workflow.result is unsaved
+    assert workflow.native_cohort_id == cohort
+    assert workflow.native_range_status is status
+    assert workflow.draft.acquisition_profile is profile
+    assert workflow.background is None
+    assert workflow._worker is None
+    assert section.range_confirm_button.disabled is False
+    assert 'role="alert"' in section.range_discard_notice.object
+
+    section._on_confirm_range(None)
+    assert workflow.result is None
+    assert workflow.native_range_status.code == "ready"
+    assert workflow.native_range_status.proposal_digest == status.proposal_digest
+    assert section.range_discard_notice.object == ""
+    worker = workflow._worker
+    assert worker is not None
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+    session.refresh(force=True)
+    assert workflow.background is not None
+    assert tuple(workflow.draft.acquisition_profile.region_search.search_range_cm1) == status.interval
+    assert (section.form.value["low"], section.form.value["high"]) == status.interval
