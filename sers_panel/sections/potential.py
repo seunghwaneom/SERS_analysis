@@ -59,6 +59,7 @@ from sers_core.potential_response_reporting import (
 from sers_core.publication_export import FixedPageSpec
 
 from .. import theme
+from ..display import short_record_names
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -675,7 +676,7 @@ class PotentialResponseSection:
             _frame((), ["영역", "성분", "파일", "SPOT", "전위 (V)",
                         "중심 (cm⁻¹)", "높이", "면적", "FWHM (cm⁻¹)", "축소 χ²",
                         "경고", "불확도"]),
-            show_index=False, page_size=12, disabled=True,
+            show_index=False, pagination="local", page_size=12, disabled=True,
             sizing_mode="stretch_width", stylesheets=css)
         self.summary_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.summary_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -1237,6 +1238,7 @@ class PotentialResponseSection:
             self.state.workflow.approve_potential_result_review,
             "Potential-response 결과 검토 승인",
             background=False,
+            defer=True,
         )
 
     def _on_figure_width_preset(self, event: Any) -> None:
@@ -1483,7 +1485,7 @@ class PotentialResponseSection:
         destination = str(values["destination"])
         self.state.execute(
             lambda: self.state.workflow.approve_potential_figure_review(destination),
-            "C 그림·데이터·목적지 최종 승인", background=False)
+            "C 그림·데이터·목적지 최종 승인", background=False, defer=True)
 
     def _on_reviewed_export(self, _event: Any) -> None:
         receipt = self.state.workflow.potential_figure_review
@@ -1667,9 +1669,10 @@ class PotentialResponseSection:
             return f"{key}: {formatted}"
 
         columns = list(self.summary_table.value.columns)
+        names = short_record_names(row.filepath for row in rows)
         self.summary_table.value = _frame(({
             "영역": row.region_id, "성분": _component_label(row.component_id),
-            "파일": Path(row.filepath).name, "SPOT": row.spot,
+            "파일": names[row.filepath], "SPOT": row.spot,
             "전위 (V)": ux.format_number_ko(row.potential_v, "voltage"),
             "중심 (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
             "높이": ux.format_number_ko(row.height, "counts", intensity_unit=intensity_unit),

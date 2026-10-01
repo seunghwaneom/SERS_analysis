@@ -19,6 +19,7 @@ import panel as pn
 
 from .. import theme
 from ..state import SessionState, SubmitForm
+from ..display import short_record_names
 from ..widgets import AccessibleCheckbox
 from sers_core.workspace_ux import (
     format_number_ko, format_path_notice_ko, format_rejection_ko,
@@ -59,13 +60,15 @@ class ResultSection:
                                   "축소 χ²", "경고", "중심 불확도", "높이 불확도",
                                   "면적 불확도", "FWHM 불확도", "상세"]),
             formatters={"상세": {"type": "html"}},
-            disabled=True, show_index=False, selectable=False, page_size=12,
+            disabled=True, show_index=False, selectable=False,
+            pagination="local", page_size=12,
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.failed_fit_ledger = pn.widgets.Tabulator(
             pd.DataFrame(columns=["영역", "기록", "SPOT", "전위 (V)", "모델", "사유", "경고", "상세"]),
             formatters={"상세": {"type": "html"}},
-            disabled=True, show_index=False, selectable=False, page_size=12,
+            disabled=True, show_index=False, selectable=False,
+            pagination="local", page_size=12,
             sizing_mode="stretch_width", stylesheets=css,
         )
 
@@ -121,7 +124,8 @@ class ResultSection:
         self.approve_result_review_button = pn.widgets.Button(
             label="현재 결과·근거 검토 승인", color="success", stylesheets=css)
         self.approve_result_review_button.on_click(lambda _event: self.state.execute(
-            workflow.approve_a_result_review, "결과 검토 승인", background=False))
+            workflow.approve_a_result_review, "결과 검토 승인",
+            background=False, defer=True))
         self.result_review_evidence = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css)
         self.reference_download = pn.widgets.FileDownload(
@@ -278,6 +282,32 @@ class ResultSection:
         )
         return selection, spec
 
+    def _figure_missing(self) -> list[str]:
+        """Inputs the figure still needs, named as the analyst sees them.
+
+        This only gates the button and explains why; the action itself still
+        acts on the submitted snapshot.
+        """
+        missing = []
+        family = self.figure_type_select.value
+        if family is None:
+            missing.append("그림 종류")
+        if self.figure_region_select.value is None:
+            missing.append("그림 영역")
+        if family == "native_fit_residual":
+            if self.figure_record_select.value is None:
+                missing.append("원자료 기록")
+        elif family is not None and not self.figure_records_select.value:
+            missing.append("전위별 기록")
+        if not self.figure_components_select.value:
+            missing.append("성분 (하나 이상)")
+        for label, widget in (("그림 폭", self.figure_width_input),
+                              ("그림 높이", self.figure_height_input)):
+            value = widget.value
+            if value is None or not value > 0:
+                missing.append(f"{label} (mm)")
+        return missing
+
     def _on_figure_draft_changed(self, _event: Any) -> None:
         if self._review_syncing:
             return
@@ -301,6 +331,7 @@ class ResultSection:
             selection, spec = self._figure_snapshot(values)
         except (TypeError, ValueError) as error:
             self.state.notice = str(error)
+            self.state.notice_label = "선택 그림·CSV 준비"
             self.state.refresh(force=True)
             return
         self.figure_approval_form.invalidate()
@@ -322,12 +353,13 @@ class ResultSection:
     def _on_approve_reviewed_figure(self, values: dict[str, Any]) -> None:
         if not self._prepared_matches_submission():
             self.state.notice = "현재 선택·크기의 그림과 CSV를 먼저 준비하세요."
+            self.state.notice_label = "그림·데이터·목적지 최종 승인"
             self.state.refresh(force=True)
             return
         destination = str(values["destination"])
         self.state.execute(
             lambda: self.state.workflow.approve_a_figure_review(destination),
-            "그림·데이터·목적지 최종 승인", background=False)
+            "그림·데이터·목적지 최종 승인", background=False, defer=True)
 
     def _on_save_reviewed(self, _event: Any) -> None:
         receipt = self.state.workflow.a_figure_review
@@ -336,6 +368,7 @@ class ResultSection:
             or not self._prepared_matches_submission()
         ):
             self.state.notice = "현재 그림·CSV와 새 저장 폴더를 최종 승인하세요."
+            self.state.notice_label = "승인한 결과 패키지 저장"
             self.state.refresh(force=True)
             return
         destination = receipt.destination
@@ -365,7 +398,9 @@ class ResultSection:
         )
         for widget in self.figure_form.widgets.values():
             widget.disabled = workflow.busy or result_review is None
-        self.prepare_figure_button.disabled = workflow.busy or result_review is None
+        missing = self._figure_missing()
+        self.prepare_figure_button.disabled = (
+            workflow.busy or result_review is None or bool(missing))
         current = self._prepared_matches_submission()
         self.approve_figure_button.disabled = workflow.busy or not current
         self.reviewed_export_button.disabled = (
@@ -390,7 +425,9 @@ class ResultSection:
             self._prepared_key = prepared.prepared_sha256
         reason = (
             "4단계 결과·근거를 먼저 검토·승인하세요." if result_review is None else
-            "그림 종류·영역·기록·성분·물리 크기를 정하고 준비하세요." if not current else
+            "그림을 준비하려면 다음을 정하세요: " + ", ".join(missing) + "."
+            if not current and missing else
+            "선택한 그림과 CSV를 준비하세요." if not current else
             "그림과 정확한 CSV를 확인한 뒤 새 저장 폴더를 최종 승인하세요."
             if workflow.a_figure_review is None else
             "승인된 바이트만 저장합니다. 재피팅·재렌더링·덮어쓰기는 없습니다."
@@ -501,6 +538,9 @@ class ResultSection:
                 }, ensure_ascii=False, indent=2)) + '</pre></details>'
             )
 
+        # Full paths stay in each row's details; the table shows what differs.
+        names = short_record_names(
+            [row.filepath for row in rows] + [row.filepath for row in failures])
         counts: dict[tuple[str, str], int] = {}
         displayed_rows = []
         for row in rows:
@@ -515,7 +555,7 @@ class ResultSection:
 
             displayed_rows.append({
                 "영역": row.region_label,
-                "기록": Path(row.filepath).name,
+                "기록": names[row.filepath],
                 "SPOT": row.spot,
                 "전위 (V)": format_number_ko(row.potential_v, "voltage"),
                 "모델": f"{row.model_family} · {row.component_count}개 성분",
@@ -525,8 +565,7 @@ class ResultSection:
                 "면적": format_number_ko(row.area, "area", intensity_unit=intensity_unit),
                 "FWHM (cm⁻¹)": format_number_ko(row.fwhm_cm1, "cm1"),
                 "축소 χ²": format_number_ko(row.reduced_chi2, "chi2"),
-                "경고": (f"{Path(row.filepath).name}: {warning_labels(row.warnings)}"
-                       if row.warnings else "없음"),
+                "경고": warning_labels(row.warnings) if row.warnings else "없음",
                 "중심 불확도": uncertainty(f"{component_key}.center_cm1", "cm⁻¹"),
                 "높이 불확도": uncertainty(f"{component_key}.height", intensity_unit),
                 "면적 불확도": uncertainty("area", area_unit),
@@ -537,14 +576,13 @@ class ResultSection:
             displayed_rows, columns=self.per_record_table.value.columns)
         self.failed_fit_ledger.value = pd.DataFrame(({
             "영역": row.region_label,
-            "기록": Path(row.filepath).name,
+            "기록": names[row.filepath],
             "SPOT": row.spot,
             "전위 (V)": format_number_ko(row.potential_v, "voltage"),
             "모델": f"{row.model_family} · {row.component_count}개 성분",
             "사유": (format_status_ko("fit", "fit_failed") if row.reason == "fit_failed"
                      else "피팅을 완료하지 못했습니다. 사유는 상세에서 확인하세요."),
-            "경고": (f"{Path(row.filepath).name}: {warning_labels(row.warnings)}"
-                   if row.warnings else "없음"),
+            "경고": warning_labels(row.warnings) if row.warnings else "없음",
             "상세": detail(row),
         } for row in failures), columns=self.failed_fit_ledger.value.columns)
 

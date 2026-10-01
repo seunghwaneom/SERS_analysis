@@ -40,16 +40,16 @@ _STATE_WORDS = {
 }
 
 
-def _state_word(workflow: Any) -> str:
+def _state_word(workflow: Any, pending: bool = False) -> str:
     if workflow.error:
         return _STATE_WORDS["failed"]
-    return _STATE_WORDS["busy"] if workflow.busy else _STATE_WORDS["ready"]
+    return _STATE_WORDS["busy"] if workflow.busy or pending else _STATE_WORDS["ready"]
 
 
-def _dot_color(workflow: Any) -> str:
+def _dot_color(workflow: Any, pending: bool = False) -> str:
     if workflow.error:
         return theme.COLORS["danger"]
-    return theme.COLORS["signal"] if workflow.busy else theme.COLORS["accent"]
+    return theme.COLORS["signal"] if workflow.busy or pending else theme.COLORS["accent"]
 
 
 class ConsoleShell:
@@ -111,16 +111,19 @@ class ConsoleShell:
     def render(self) -> None:
         workflow = self.state.workflow
         notice = self.state.notice
-        word = _state_word(workflow)
+        pending = self.state.pending_label
+        word = _state_word(workflow, bool(pending))
         status_text = (
             "계산 오류 · 상세에서 이유를 확인하세요."
-            if workflow.error else workflow.status
+            if workflow.error else
+            f"{pending} 처리 중… 끝날 때까지 기다려 주세요." if pending
+            else workflow.status
         )
         self.status.object = (
             '<div class="sers-status" role="status" aria-live="polite" '
             'aria-atomic="true">'
             '<span class="sers-status-dot" aria-hidden="true" '
-            f'style="background:{_dot_color(workflow)};"></span>'
+            f'style="background:{_dot_color(workflow, bool(pending))};"></span>'
             f'<span class="sers-state-word">{word}</span>'
             f"<span>{escape(status_text)}</span></div>"
         )
@@ -139,7 +142,7 @@ class ConsoleShell:
         )
 
         self.cancel_button.disabled = not workflow.busy
-        self.reset_button.disabled = bool(workflow.busy)
+        self.reset_button.disabled = self.state.busy
 
     # -- layout --------------------------------------------------------
 

@@ -19,6 +19,10 @@ from sers_core.session_workflow import SessionWorkflow
 #: publication.  One second matches the notebook surface this replaces.
 POLL_PERIOD_MS = 1000
 
+#: How long a deferred owner-thread action waits after publishing its busy
+#: state, so the browser receives that state before the action blocks.
+DEFER_DELAY_MS = 150
+
 
 class SessionState:
     """One analyst session plus the tick that publishes its worker results."""
@@ -42,6 +46,8 @@ class SessionState:
         #: The action armed by an unsaved-result warning: (key, lane result objects).
         self._discard_armed: tuple[Any, tuple[Any | None, Any | None]] | None = None
         self._discard_notices: list[Any] = []
+        #: The label of a deferred action that has been accepted but not run.
+        self.pending_label: str = ""
         if self._owns_workflow:
             atexit.register(self.close)
 
@@ -184,19 +190,56 @@ class SessionState:
 
     # -- running an action ---------------------------------------------
 
+    @property
+    def busy(self) -> bool:
+        """The worker runs, or a deferred owner-thread action is still pending."""
+        return bool(self.workflow.busy or self.pending_label)
+
+    def _served_document(self) -> Any:
+        """The live document a deferred action is scheduled on, if any."""
+        import panel as pn
+
+        return pn.state.curdoc
+
     def execute(
         self,
         action: Callable[[], Any],
         label: str,
         *,
         background: bool = True,
+        defer: bool = False,
     ) -> None:
         """Run an analyst action and surface its refusal rather than raising.
 
         The workflow refuses invalid requests by raising, and those refusals are
         information the analyst needs, not crashes. They land in ``notice`` and
         are rendered beside the workflow's own error.
+
+        ``defer`` is for slow actions that must stay on the owner thread, such
+        as approvals that rebuild their references. The busy state is published
+        first and the action runs on a later tick of the same document, so the
+        page shows that work is under way instead of looking unresponsive.
+        Without a served document the action runs at once.
         """
+        if self.pending_label:
+            self.notice = f"{self.pending_label} 처리가 끝난 뒤 다시 시도하세요."
+            self.notice_label = label
+            self.refresh(force=True)
+            return
+        if defer and not background:
+            document = self._served_document()
+            if document is not None:
+                self.pending_label = label
+                self.refresh(force=True)
+
+                def run() -> None:
+                    self.pending_label = ""
+                    self.execute(action, label, background=False)
+
+                # A short timeout, not a next-tick callback: the busy patch has
+                # to reach the browser before the blocking call starts.
+                document.add_timeout_callback(run, DEFER_DELAY_MS)
+                return
         try:
             if background:
                 self.workflow.start(action, label)
