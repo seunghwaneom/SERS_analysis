@@ -1656,6 +1656,7 @@ class PotentialResponseSection:
         rows = workflow.potential_summary_rows if self._resolved_a() else ()
         records = workflow.result.raw_records if self._resolved_a() else ()
         intensity_unit = ux.result_intensity_unit(records, (row.filepath for row in rows))
+        source_record_count = len({row.filepath for row in rows})
 
         def uncertainty(key: str, value: float) -> str:
             formatted = ux.format_number_ko(value, "uncertainty")
@@ -1684,7 +1685,9 @@ class PotentialResponseSection:
             '<details><summary>상세 · 원본 파일 경로와 경고</summary><pre>'
             + escape(repr([asdict(row) for row in rows])) + '</pre></details>' if rows else "")
         self.summary_note.object = (
-            f'<p class="sers-evidence">적용 전위 기록 {len(rows)}개 · '
+            f'<p class="sers-evidence" data-source-record-count="{source_record_count}" '
+            f'data-component-row-count="{len(rows)}">적용 전위 원자료 기록 '
+            f'{source_record_count}개 · 성분 행 {len(rows)}개 · '
             '중복 전위 기록은 별개로 유지하며 OCV는 궤적에서 제외합니다. '
             'A 피팅 결과를 다시 계산하지 않습니다.</p>'
             if self._resolved_a() else

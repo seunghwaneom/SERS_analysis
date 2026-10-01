@@ -224,6 +224,30 @@ def test_joint_layout_has_no_second_source_or_experiment_intake(session, section
     assert section._joint_lane is not None and section._joint_lane.visible is False
 
 
+def test_potential_summary_counts_full_source_records_separately_from_component_rows(
+        session, section, monkeypatch):
+    from types import SimpleNamespace
+    from sers_core.staged_result_projection import StagedResultRow
+
+    rows = (
+        StagedResultRow("r1", "r1", "SPOTA/shared.asc", "SPOTA", -0.6, "PV", 2,
+                        "component-0", 2224.0, 100.0, None, 4.0, 1.0, (), None),
+        StagedResultRow("r1", "r1", "SPOTA/shared.asc", "SPOTA", -0.6, "PV", 2,
+                        "component-1", 2226.0, 80.0, None, 4.0, 1.0, (), None),
+        StagedResultRow("r1", "r1", "SPOTB/shared.asc", "SPOTB", -0.6, "PV", 2,
+                        "component-0", 2225.0, 90.0, None, 4.0, 1.0, (), None),
+        StagedResultRow("r1", "r1", "SPOTB/shared.asc", "SPOTB", -0.6, "PV", 2,
+                        "component-1", 2227.0, 70.0, None, 4.0, 1.0, (), None),
+    )
+    monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: rows))
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None, raw_records=())
+
+    section._render_summary()
+
+    assert 'data-source-record-count="2"' in section.summary_note.object
+    assert 'data-component-row-count="4"' in section.summary_note.object
+
+
 # -- order of operations -----------------------------------------------
 
 

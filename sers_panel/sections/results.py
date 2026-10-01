@@ -507,6 +507,7 @@ class ResultSection:
             key = (row.region_id, row.filepath)
             counts[key] = counts.get(key, 0) + 1
             errors = dict(row.standard_errors or ())
+            component_key = f"component_{counts[key] - 1}"
 
             def uncertainty(name: str, unit: str) -> str:
                 value = format_number_ko(errors.get(name), "uncertainty")
@@ -526,8 +527,8 @@ class ResultSection:
                 "축소 χ²": format_number_ko(row.reduced_chi2, "chi2"),
                 "경고": (f"{Path(row.filepath).name}: {warning_labels(row.warnings)}"
                        if row.warnings else "없음"),
-                "중심 불확도": uncertainty("center_cm1", "cm⁻¹"),
-                "높이 불확도": uncertainty("height", intensity_unit),
+                "중심 불확도": uncertainty(f"{component_key}.center_cm1", "cm⁻¹"),
+                "높이 불확도": uncertainty(f"{component_key}.height", intensity_unit),
                 "면적 불확도": uncertainty("area", area_unit),
                 "FWHM 불확도": uncertainty("fwhm_cm1", "cm⁻¹"),
                 "상세": detail(row),

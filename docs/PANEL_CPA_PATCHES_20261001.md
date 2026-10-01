@@ -37,8 +37,21 @@ Evidence root: `.omc/state/panel-cpa-patches-20261001/`.
   `A-lead-regressions.log`. Mandatory patch-tool autoformat explains additional
   whitespace changes in the already-in-scope source/test files.
 
+## F03/F11 - component uncertainty and record counts
+
+- Stage 4 reads the producer's component-prefixed center/height SE keys.
+  Missing covariance remains unavailable; no uncertainty method changed.
+- Stage 5 distinguishes unique full-path source records from component rows,
+  including colliding basenames in different SPOT folders.
+- Lead independently ran the three related Panel modules: **86 passed**.
+  Tests include the observed 0.0818 center SE, multi-component indexing,
+  missing errors and separate source/component counts.
+- Receipts: `A3/report.md`, `A-lead-regressions.log`.
+
 ## Status
 
-- `software_status`: F01/F02/F05/F08 scoped checks pass; remaining patches and final integration pending.
+- `software_status`: F01/F02/F03/F05/F08/F11 scoped checks pass. Lead totals:
+  247 tests plus 28 scoped reviewed-workflow tests, all passed; remaining patches
+  and final real-surface integration pending.
 - `scientific_status`: unchanged and not scientifically validated.
 - `native_gui_status`: live Panel verification in progress; not accepted yet.

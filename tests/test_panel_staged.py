@@ -466,6 +466,48 @@ def test_per_record_table_projects_workflow_rows_without_fitting(session, tmp_pa
     assert section.failed_fit_ledger.value.empty
 
 
+def test_result_table_reads_component_parameter_uncertainties(session, monkeypatch):
+    from sers_core.staged_result_projection import StagedResultRow
+    from sers_core.workspace_ux import format_number_ko
+
+    rows = (
+        StagedResultRow(
+            "region-a", "region-a", "SPOTA/R2.asc", "SPOTA", -0.6,
+            "pseudo_voigt", 2, "component-0", 2224.5, 1000.0, None, 4.0, 1.0, (),
+            (("component_0.center_cm1", 0.0818), ("component_0.height", 184.0)),
+        ),
+        StagedResultRow(
+            "region-a", "region-a", "SPOTA/R2.asc", "SPOTA", -0.6,
+            "pseudo_voigt", 2, "component-1", 2227.5, 800.0, None, 4.0, 1.0, (),
+            (("component_1.center_cm1", 0.205),),
+        ),
+        StagedResultRow(
+            "region-a", "region-a", "SPOTB/R2.asc", "SPOTB", -0.6,
+            "pseudo_voigt", 1, "component-0", 2225.0, 900.0, None, 4.0, 1.0, (), None,
+        ),
+    )
+    monkeypatch.setattr(SessionWorkflow, "staged_result_rows", property(lambda _self: rows))
+    monkeypatch.setattr(SessionWorkflow, "staged_result_failures", property(lambda _self: ()))
+    section = ResultSection(session)
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None, raw_records=())
+
+    section._render_result_rows()
+
+    displayed = section.per_record_table.value
+    unavailable = format_number_ko(None, "uncertainty")
+    assert displayed["중심 불확도"].tolist() == [
+        f"{format_number_ko(0.0818, 'uncertainty')} cm⁻¹",
+        f"{format_number_ko(0.205, 'uncertainty')} cm⁻¹",
+        unavailable,
+    ]
+    assert displayed["높이 불확도"].tolist() == [
+        f"{format_number_ko(184.0, 'uncertainty')} 단위 미상",
+        unavailable,
+        unavailable,
+    ]
+    assert displayed["FWHM 불확도"].tolist() == [unavailable, unavailable, unavailable]
+
+
 @pytest.mark.parametrize(("source_units", "display_unit"), [
     (("counts", "counts"), "counts"),
     (("photons", "photons"), "photons"),
@@ -486,9 +528,9 @@ def test_result_table_units_follow_all_published_records(
     result = _staged_reporting_result(first_path)
     fit = result.region_results[0].fits[0]
     components = tuple(replace(component, standard_errors=(
-        ParameterUncertainty("height", 0.123456),
+        ParameterUncertainty(f"component_{index}.height", 0.123456),
         ParameterUncertainty("area", 3.12345),
-    )) for component in fit.components)
+    )) for index, component in enumerate(fit.components))
     first_fit = replace(fit, components=components, covariance=np.eye(2))
     result.region_results[0].fits = (first_fit, replace(first_fit, filepath=second_path))
     original = result.raw_records[0]
@@ -505,9 +547,14 @@ def test_result_table_units_follow_all_published_records(
     projected = session.workflow.staged_result_rows
     displayed = section.per_record_table.value.to_dict("records")
     assert len(displayed) == len(projected) == 4
+    component_indices = {
+        component.component_id: index for index, component in enumerate(first_fit.components)
+    }
+
     for row, cell in zip(projected, displayed):
         errors = dict(row.standard_errors)
-        assert errors["height"] == 0.123456
+        height_key = f"component_{component_indices[row.component_id]}.height"
+        assert errors[height_key] == 0.123456
         assert errors["area"] is not None
         assert cell["높이"] == (
             f"{format_number_ko(row.height, 'counts').removesuffix(' counts')} {display_unit}"
@@ -517,7 +564,7 @@ def test_result_table_units_follow_all_published_records(
             f"{display_unit}·cm⁻¹"
         )
         assert cell["높이 불확도"] == (
-            f"{format_number_ko(errors['height'], 'uncertainty')} {display_unit}"
+            f"{format_number_ko(errors[height_key], 'uncertainty')} {display_unit}"
         )
         assert cell["면적 불확도"] == (
             f"{format_number_ko(errors['area'], 'uncertainty')} {display_unit}·cm⁻¹"
