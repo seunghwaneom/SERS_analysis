@@ -59,7 +59,7 @@ from sers_core.potential_response_reporting import (
 from sers_core.publication_export import FixedPageSpec
 
 from .. import theme
-from ..display import short_record_names
+from ..display import region_names, short_record_names
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -1649,6 +1649,14 @@ class PotentialResponseSection:
         if self._joint_lane is not None:
             self._joint_lane.visible = bool(self.state.workflow.joint_role_proposals)
 
+    def _region_names(self, rows: Any) -> dict[str, str]:
+        result = self.state.workflow.result
+        ordered = [
+            item.region.region_id
+            for item in (getattr(result, "region_results", ()) if self._resolved_a() else ())
+        ]
+        return region_names([*ordered, *(row.region_id for row in rows)])
+
     def _resolved_a(self) -> bool:
         result = self.state.workflow.result
         return result is not None and result.plan is not None and result.draft is None
@@ -1670,8 +1678,10 @@ class PotentialResponseSection:
 
         columns = list(self.summary_table.value.columns)
         names = short_record_names(row.filepath for row in rows)
+        # Number regions in the A result's order, as steps 3 and 4 do.
+        region_label = self._region_names(rows)
         self.summary_table.value = _frame(({
-            "영역": row.region_id, "성분": _component_label(row.component_id),
+            "영역": region_label[row.region_id], "성분": _component_label(row.component_id),
             "파일": names[row.filepath], "SPOT": row.spot,
             "전위 (V)": ux.format_number_ko(row.potential_v, "voltage"),
             "중심 (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
@@ -1698,7 +1708,9 @@ class PotentialResponseSection:
             '<p class="sers-muted-note">A 최종 결과가 확정되면 전위별 표가 나타납니다.</p>'
         )
         regions = {"선택 · 영역": None}
-        regions.update({row.region_id: row.region_id for row in rows})
+        regions.update({
+            name: region_id for region_id, name in self._region_names(rows).items()
+        })
         if regions != self.summary_region.options:
             self.summary_region.options = regions
             if self.summary_region.value not in regions.values():

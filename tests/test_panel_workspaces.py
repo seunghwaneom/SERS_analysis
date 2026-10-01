@@ -174,20 +174,31 @@ def test_passive_progress_projects_published_state_without_workflow_action(sessi
     assert workflow.revision == revision
 
 
-def test_single_advanced_area_reparents_surviving_controls(session):
+def test_each_step_owns_its_advanced_settings(session):
     import panel as pn
 
     app = build_app(session)
     advanced = [item for item in app.select(pn.Accordion)
                 if "고급 설정" in item._names]
-    assert len(advanced) == 1
+    assert set(app.advanced) == {"source", "background", "discovery", "potential"}
+    assert len(advanced) == len(app.advanced)
     def descendants(container):
         for child in getattr(container, "objects", ()):
             yield child
             yield from descendants(child)
 
-    children = tuple(descendants(advanced[0]))
+    # Each collapsed area sits inside the step whose action uses its values.
+    for key, panel in app.advanced.items():
+        assert panel in tuple(descendants(app.steps[key]))
+        assert panel.active == []
+    children = tuple(child for panel in advanced for child in descendants(panel))
     source, candidate = app.sections["source"], app.sections["candidates"]
+    step_children = {key: tuple(descendants(panel)) for key, panel in app.advanced.items()}
+    assert source.form.widgets["endpoint_leveling"] in step_children["source"]
+    assert source.form.widgets["assessment_fit_attempts"] in step_children["source"]
+    assert candidate.padding_input in step_children["discovery"]
+    assert app.sections["summary"].display_select in step_children["background"]
+    assert app.sections["potential"].replicates in step_children["potential"]
     summary, potential = app.sections["summary"], app.sections["potential"]
     expected = (
         source.form.widgets["endpoint_leveling"],

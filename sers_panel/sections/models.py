@@ -10,6 +10,7 @@ from typing import Any
 import panel as pn
 
 from .. import theme
+from ..display import model_label, region_names
 from ..state import SessionState
 
 
@@ -108,7 +109,10 @@ class ModelSection:
             'AICc·BIC와 피팅 경고가 표로 표시됩니다.</p>'
         )
 
-        self.decisions.objects = [self._decision_row(card) for card in decision_cards]
+        names = region_names(card.region_id for card in decision_cards)
+        self.decisions.objects = [
+            self._decision_row(card, names[card.region_id]) for card in decision_cards
+        ]
 
         self.accept_button.disabled = (
             workflow.busy or draft is None
@@ -151,13 +155,13 @@ class ModelSection:
             "</details>"
         )
 
-    def _decision_row(self, card: Any) -> pn.Row:
+    def _decision_row(self, card: Any, name: str | None = None) -> pn.Row:
         from sers_core.workspace_ux import format_rejection_ko
 
         css = [theme.component_css()]
         workflow = self.state.workflow
         choices = {
-            f"{choice.family} · {choice.component_count}개 성분"
+            model_label(choice.family, choice.component_count)
             + (" · 경고: " + ", ".join(
                 item.detail_ko
                 for code in warnings for item in (format_rejection_ko(code),)
@@ -168,12 +172,12 @@ class ModelSection:
         default = next((c for c in choices.values() if c == chosen), None)
 
         select = pn.widgets.Select(
-            label=f"{card.region_id} · 피팅된 모델", options=choices,
+            label=f"{name or card.region_id} · 피팅된 모델", options=choices,
             value=default, sizing_mode="stretch_width", stylesheets=css,
         )
 
         confirm = pn.widgets.Button(
-            label=f"모델 확정 · {card.region_id}",
+            label=f"모델 확정 · {name or card.region_id}",
             disabled=workflow.busy or not choices, stylesheets=css,
             description="피팅된 모델 중에서 고른 모델을 확정합니다.")
 

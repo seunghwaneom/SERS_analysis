@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from sers_core.session_workflow import SessionWorkflow
+from sers_panel.display import format_status_text
 from sers_panel.app import build_app
 from sers_panel.state import SessionState
 
@@ -32,7 +33,7 @@ def test_failed_action_status_names_the_failed_action_then_clears(session):
     assert "테스트 작업" not in app.shell.status.object
     assert "테스트 작업" in app.shell.error.object
     assert '<span class="sers-state-word">오류</span>' not in app.shell.status.object
-    assert previous_status in app.shell.status.object
+    assert format_status_text(previous_status) in app.shell.status.object
     assert "boom" not in app.shell.status.object
     assert "<details>" in app.shell.error.object
     assert "boom" in app.shell.error.object
@@ -44,7 +45,7 @@ def test_failed_action_status_names_the_failed_action_then_clears(session):
     assert session.notice_label == ""
     assert "테스트 작업" not in app.shell.status.object
     assert app.shell.error.visible is False
-    assert previous_status in app.shell.status.object
+    assert format_status_text(previous_status) in app.shell.status.object
 
 
 def test_saved_cpa_export_does_not_hide_unsaved_bound_result_lanes(session, tmp_path):

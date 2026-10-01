@@ -16,6 +16,7 @@ import pytest
 
 from sers_core.session_workflow import SessionWorkflow
 from sers_panel import theme
+from sers_panel.display import format_status_text
 from sers_panel.app import ConsoleShell, build_app
 from sers_panel.state import POLL_PERIOD_MS, SessionState
 
@@ -112,7 +113,7 @@ def test_reset_restores_the_opening_status(session, shell):
     shell.render()
     assert "Something happened" in shell.status.object
     shell._on_reset(None)
-    assert "Configure a source" in shell.status.object
+    assert "초기화했습니다" in shell.status.object
 
 
 def test_reset_requires_two_matching_clicks_for_current_unsaved_results(
@@ -239,7 +240,7 @@ def test_refused_submit_does_not_mask_progress_or_worker_outcome(
         advance.set()
         assert progressed.wait(5)
         session.refresh()
-        assert escape(workflow.status) in shell.status.object
+        assert escape(format_status_text(workflow.status)) in shell.status.object
         assert shell.status.object != running_status
         assert session.notice == refusal
 
@@ -261,7 +262,7 @@ def test_refused_submit_does_not_mask_progress_or_worker_outcome(
             assert escape(workflow.error) in shell.error.object
         else:
             assert workflow.error is None
-            assert escape(workflow.status) in shell.status.object
+            assert escape(format_status_text(workflow.status)) in shell.status.object
     finally:
         advance.set()
         release.set()
@@ -285,7 +286,7 @@ def test_reset_clears_a_previous_action_refusal(session, shell):
     assert session.notice == ""
     assert session.notice_label == ""
     assert shell.error.visible is False
-    assert escape(session.workflow.status) in shell.status.object
+    assert escape(format_status_text(session.workflow.status)) in shell.status.object
 
 
 # -- accessibility contracts from DESIGN.md section 8 ------------------

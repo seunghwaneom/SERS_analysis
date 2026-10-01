@@ -27,6 +27,7 @@ from sers_core import workspace_ux as ux
 import panel as pn
 
 from . import theme
+from .display import format_status_text
 from .state import SessionState
 
 #: DESIGN.md section 6: no decorative animation, deterministic redraws.
@@ -117,7 +118,7 @@ class ConsoleShell:
             "계산 오류 · 상세에서 이유를 확인하세요."
             if workflow.error else
             f"{pending} 처리 중… 끝날 때까지 기다려 주세요." if pending
-            else workflow.status
+            else format_status_text(workflow.status)
         )
         self.status.object = (
             '<div class="sers-status" role="status" aria-live="polite" '
@@ -501,6 +502,8 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     stage_source = pn.Column(
         advanced_row(source_widgets["endpoint_leveling"],
                      "끝점 직선 기울기를 제거하며 강도 정규화는 하지 않습니다.", False, "없음"),
+        stylesheets=css)
+    stage_regions = pn.Column(
         advanced_row(candidate.manual_form.widgets["low"],
                      "후보 대신 직접 지정할 영역 시작 파수입니다.", 2200.0, "cm⁻¹"),
         advanced_row(candidate.manual_form.widgets["high"],
@@ -608,12 +611,20 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         advanced_row(summary.high_target, "높은 파수 끝점 목표 강도입니다.", 150.0, "counts"),
         advanced_row(summary.edge_width, "끝점 목표를 평균할 창 폭이며 0은 한 점입니다.",
                      5.0, "cm⁻¹"), stylesheets=css)
-    advanced = pn.Accordion(("고급 설정", pn.Column(
-        heading("불러오기·후보 탐색"), stage_source,
-        heading("모델 피팅"), stage_fit,
-        heading("전위 응답 joint 피팅"), stage_joint,
-        heading("표시"), stage_display,
-        stylesheets=css)), stylesheets=css, sizing_mode="stretch_width")
+    # Each step carries its own advanced settings, collapsed. The screening
+    # limits belong to the intake form, so they apply with "설정 적용".
+    advanced = {
+        "source": (stage_source, heading("모델 피팅 평가 한도 (설정 적용 시 반영)"), stage_fit),
+        "background": (stage_display,),
+        "discovery": (stage_regions,),
+        "potential": (stage_joint,),
+    }
+    for key, parts in advanced.items():
+        panel = pn.Accordion(
+            ("고급 설정", pn.Column(*parts, stylesheets=css)),
+            stylesheets=css, sizing_mode="stretch_width")
+        steps[key].append(panel)
+        advanced[key] = panel
     progress = UnifiedProgress(session)
     navigator = StepNavigator(session, steps)
 
@@ -622,7 +633,6 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         navigator.layout(),
         *steps.values(),
         navigator.footer(),
-        advanced,
         styles={"padding": theme.SPACE["space-4"]},
         sizing_mode="stretch_width",
         stylesheets=css,
@@ -638,6 +648,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.progress = progress  # type: ignore[attr-defined]
     layout.navigator = navigator  # type: ignore[attr-defined]
     layout.advanced_rows = advanced_rows  # type: ignore[attr-defined]
+    layout.advanced = advanced  # type: ignore[attr-defined]
     return layout
 
 

@@ -19,7 +19,7 @@ import panel as pn
 
 from .. import theme
 from ..state import SessionState, SubmitForm
-from ..display import short_record_names
+from ..display import model_label, region_names, short_record_names
 from ..widgets import AccessibleCheckbox
 from sers_core.workspace_ux import (
     format_number_ko, format_path_notice_ko, format_rejection_ko,
@@ -210,7 +210,13 @@ class ResultSection:
                 else ()
             )
             options = {"선택 · 영역": None}
-            options.update({region.region.region_id: region.region.region_id for region in regions})
+            names = region_names(region.region.region_id for region in regions)
+            options.update({
+                f"{names[region.region.region_id]} · "
+                f"{region.region.bounds_cm1[0]:,.0f}–{region.region.bounds_cm1[1]:,.0f} cm⁻¹":
+                region.region.region_id
+                for region in regions
+            })
             self.figure_region_select.options = options
             if self.figure_region_select.value not in options.values():
                 self.figure_region_select.value = None
@@ -541,6 +547,9 @@ class ResultSection:
         # Full paths stay in each row's details; the table shows what differs.
         names = short_record_names(
             [row.filepath for row in rows] + [row.filepath for row in failures])
+        regions = region_names(
+            item.region.region_id
+            for item in (getattr(result, "region_results", ()) if resolved else ()))
         counts: dict[tuple[str, str], int] = {}
         displayed_rows = []
         for row in rows:
@@ -554,11 +563,11 @@ class ResultSection:
                 return value if value == "불확도 없음" else f"{value} {unit}"
 
             displayed_rows.append({
-                "영역": row.region_label,
+                "영역": regions.get(row.region_id, row.region_label),
                 "기록": names[row.filepath],
                 "SPOT": row.spot,
                 "전위 (V)": format_number_ko(row.potential_v, "voltage"),
-                "모델": f"{row.model_family} · {row.component_count}개 성분",
+                "모델": model_label(row.model_family, row.component_count),
                 "성분": f"성분 {counts[key]}",
                 "중심 (cm⁻¹)": format_number_ko(row.center_cm1, "cm1"),
                 "높이": format_number_ko(row.height, "counts", intensity_unit=intensity_unit),
@@ -575,11 +584,11 @@ class ResultSection:
         self.per_record_table.value = pd.DataFrame(
             displayed_rows, columns=self.per_record_table.value.columns)
         self.failed_fit_ledger.value = pd.DataFrame(({
-            "영역": row.region_label,
+            "영역": regions.get(row.region_id, row.region_label),
             "기록": names[row.filepath],
             "SPOT": row.spot,
             "전위 (V)": format_number_ko(row.potential_v, "voltage"),
-            "모델": f"{row.model_family} · {row.component_count}개 성분",
+            "모델": model_label(row.model_family, row.component_count),
             "사유": (format_status_ko("fit", "fit_failed") if row.reason == "fit_failed"
                      else "피팅을 완료하지 못했습니다. 사유는 상세에서 확인하세요."),
             "경고": warning_labels(row.warnings) if row.warnings else "없음",

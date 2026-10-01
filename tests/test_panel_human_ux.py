@@ -112,3 +112,25 @@ def test_result_tables_page_their_rows(session):
     section = ResultSection(session)
     assert section.per_record_table.pagination == "local"
     assert section.failed_fit_ledger.pagination == "local"
+
+
+def test_workflow_status_is_shown_in_korean_and_unknown_text_passes_through():
+    from sers_panel.display import format_status_text
+
+    assert format_status_text("Discovered candidates in 35 native spectra.") == (
+        "스펙트럼 35개에서 후보를 찾았습니다. 후보를 골라 피팅 영역을 지정하세요.")
+    assert format_status_text("최종 피팅 · 기울기 분석 complete.") == "최종 피팅 · 기울기 분석 완료."
+    assert format_status_text("publication_original_fit: 3/35") == "출판 원자료 피팅: 3/35"
+    assert format_status_text("Reviewed A package saved: C:/out/manifest.json").endswith(
+        "C:/out/manifest.json")
+    # A status nobody has translated yet is shown as published, never hidden.
+    assert format_status_text("A brand new status.") == "A brand new status."
+
+
+def test_regions_and_models_use_the_names_the_page_already_uses():
+    from sers_panel.display import model_label, region_names
+
+    assert region_names(["region-2", "region-1", "region-2"]) == {
+        "region-2": "R1", "region-1": "R2"}
+    assert model_label("asymmetric_pseudo_voigt", 3) == "asymmetric pseudo-Voigt · 3개 성분"
+    assert model_label("unknown_family", 1) == "unknown_family · 1개 성분"

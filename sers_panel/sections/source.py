@@ -523,12 +523,22 @@ class SourceSection:
             if selection
             else ""
         )
+        # A plain sentence first; the audit line stays one click away.
+        summary = (
+            f"파일 {counts['discovered']}개 중 {counts['admitted']}개를 불러왔고 "
+            f"{counts['excluded']}개를 제외했습니다."
+            if counts["discovered"] else "아직 불러온 파일이 없습니다."
+        )
         self.intake_evidence.object = (
+            f'<p class="sers-muted-note">{summary}</p>'
+            '<details><summary>상세 · 불러오기 기록</summary>'
             f'<p class="sers-evidence">{origin}'
             f"discovered {counts['discovered']} · admitted {counts['admitted']} · "
             f"excluded {counts['excluded']} · 완전 admission "
-            f"{'예' if counts['complete'] else '아니오'}</p>"
+            f"{'예' if counts['complete'] else '아니오'}</p></details>"
         )
+        # Acknowledging exclusions only means something when there are any.
+        self.exclusion_acknowledgement.visible = bool(counts["excluded"])
 
         rows = ux.admission_ledger_rows(admission)
         if rows != self._ledger_rows:
@@ -598,9 +608,17 @@ class SourceSection:
                 f"<li>{escape(warning.headline_ko)} · {escape(warning.detail_ko)}</li>"
                 for warning in rendered
             )
+            # Many records often share one warning; count them by kind and
+            # keep the per-record list collapsed beneath the alert.
+            kinds: dict[str, int] = {}
+            for warning in rendered:
+                kinds[warning.headline_ko] = kinds.get(warning.headline_ko, 0) + 1
+            kind_text = " · ".join(f"{escape(name)} {count}건" for name, count in kinds.items())
             alert = (
-                f'<div class="sers-error" role="alert">경고 {len(real_warnings)}건'
-                f"<ul>{warning_rows}</ul></div>"
+                f'<div class="sers-error" role="alert">경고 {len(real_warnings)}건 · '
+                f"{kind_text}</div>"
+                f"<details><summary>경고 목록 · 기록별</summary><ul>{warning_rows}</ul>"
+                "</details>"
                 "<details><summary>상세 · 원본 경고 코드</summary><pre>"
                 + escape("\n".join(real_warnings))
                 + "</pre></details>"
@@ -657,14 +675,32 @@ class SourceSection:
             coverage_text = "공통 관측 범위 없음 (파일마다 측정 구간이 다릅니다)"
         else:
             coverage_text = "공통 관측 범위: 코호트 적용 전"
+        if records:
+            extras = [
+                f"{label} {count}개"
+                for label, count in (
+                    ("OCV 기록", voltages["ocv_records"]),
+                    ("전위 미인가 기록", voltages["non_applied_records"]),
+                    ("전위 미상 기록", voltages["unknown_records"]),
+                )
+                if count
+            ]
+            summary = " · ".join([
+                f"스펙트럼 {len(records)}개", f"SPOT {len(spot_rows)}개",
+                f"인가 전위 {len(voltages['applied'])}개", *extras, coverage_text,
+            ])
+        else:
+            summary = f"코호트를 아직 적용하지 않았습니다 · {coverage_text}"
         self.cohort_evidence.object = (
+            f'<p class="sers-muted-note">{escape(summary)}</p>'
+            '<details><summary>상세 · 코호트 기록</summary>'
             f'<p class="sers-evidence">선택된 cohort: {escape(workflow.native_cohort_id or "없음")} · '
             f"기록 {len(records)}개 · SPOT {len(spot_rows)}개 · "
             f"인가 전위 {escape(', '.join(voltages['applied']) or '없음')} "
             f"({voltages['applied_records']}개 기록) · OCV "
             f"{escape(', '.join(voltages['ocv']) or '없음')} ({voltages['ocv_records']}개 기록) · "
             f"명시적 미인가 {voltages['non_applied_records']}개 기록 · "
-            f"전위 미상·모호 {voltages['unknown_records']}개 기록 · {coverage_text}</p>"
+            f"전위 미상·모호 {voltages['unknown_records']}개 기록 · {coverage_text}</p></details>"
         )
         self.cohort_voltage_warning.object = self._unknown_voltage_warning(voltages)
         status = workflow.native_range_status
