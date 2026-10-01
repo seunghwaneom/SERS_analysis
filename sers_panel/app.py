@@ -252,6 +252,144 @@ class UnifiedProgress:
         return self.pane
 
 
+#: Which published flag opens each step. ``None`` is always open; the index
+#: points into ``unified_progress_flags``. Steps 5 and 6 open with a resolved
+#: final A result, which is what flag 4 reports.
+_STEP_PREREQUISITE = {
+    "source": None,
+    "background": 0,
+    "discovery": 1,
+    "review": 2,
+    "potential": 4,
+    "save": 4,
+}
+
+
+#: Steps whose completion moves the view on by itself. Only the steps that
+#: finish with one decisive analyst action: applying a cohort, and approving
+#: the A result. Region selection can take several actions and the SPOT view is
+#: completed automatically, so those wait for "다음 단계".
+_AUTO_ADVANCE_FROM = frozenset({"source", "review"})
+
+
+class StepNavigator:
+    """Shows one step at a time; switching steps never touches the workflow.
+
+    Every step stays built, so entered values and widget state survive a
+    switch. A step whose prerequisite is not yet published shows a one-line
+    reason instead of its disabled controls. When the viewed step is one that
+    ends with a single decisive action and a newly published state completes
+    it, the view moves on to the next step; the analyst can always go back.
+    """
+
+    def __init__(self, state: SessionState, steps: dict[str, pn.Column]) -> None:
+        css = [theme.component_css()]
+        self.state = state
+        self.steps = steps
+        self.keys = tuple(steps)
+        self.labels = dict(_FLOW_STEPS)
+        self.current = self.keys[0]
+        self.flags = unified_progress_flags(state.workflow)
+        self.selector = pn.widgets.RadioButtonGroup(
+            name="분석 단계", options=self._options(), value=self.current,
+            button_type="default", sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.selector.param.watch(self._on_select, "value")
+        self.locked_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.previous_button = pn.widgets.Button(
+            label="← 이전 단계", stylesheets=css)
+        self.next_button = pn.widgets.Button(
+            label="다음 단계 →", color="primary", stylesheets=css)
+        self.previous_button.on_click(lambda _e: self.show(self._neighbour(-1)))
+        self.next_button.on_click(lambda _e: self.show(self._neighbour(+1)))
+        self.state.subscribe(self.render)
+        self.render()
+
+    # -- state ---------------------------------------------------------
+
+    def is_open(self, key: str) -> bool:
+        index = _STEP_PREREQUISITE[key]
+        return index is None or self.flags[index]
+
+    def _neighbour(self, offset: int) -> str:
+        index = self.keys.index(self.current) + offset
+        return self.keys[max(0, min(index, len(self.keys) - 1))]
+
+    def _options(self) -> dict[str, str]:
+        options = {}
+        for position, key in enumerate(self.keys):
+            mark = (
+                " ✓" if self.flags[position] and self.is_open(key)
+                else "" if self.is_open(key) else " (잠김)"
+            )
+            options[f"{self.labels[key]}{mark}"] = key
+        return options
+
+    # -- navigation ----------------------------------------------------
+
+    def _on_select(self, event: Any) -> None:
+        if event.new is not None and event.new != self.current:
+            self.show(event.new)
+
+    def show(self, key: str) -> None:
+        """Change the visible step. This is presentation only."""
+        self.current = key
+        self._apply()
+
+    def render(self) -> None:
+        previous = self.flags
+        self.flags = unified_progress_flags(self.state.workflow)
+        position = self.keys.index(self.current)
+        completed_now = self.flags[position] and not previous[position]
+        if (completed_now and self.current in _AUTO_ADVANCE_FROM
+                and position + 1 < len(self.keys)):
+            following = self.keys[position + 1]
+            if self.is_open(following):
+                self.current = following
+        # A reset or an upstream change can close the viewed step.
+        while not self.is_open(self.current):
+            self.current = self.keys[self.keys.index(self.current) - 1]
+        self._apply()
+
+    def _apply(self) -> None:
+        open_ = self.is_open(self.current)
+        for key, step in self.steps.items():
+            step.visible = key == self.current and open_
+        self.selector.options = self._options()
+        if self.selector.value != self.current:
+            self.selector.value = self.current
+        if open_:
+            self.locked_notice.object = ""
+        else:
+            index = _STEP_PREREQUISITE[self.current]
+            needed = self.labels[self.keys[index]] if index < 4 else "4 · 모델 피팅·결과 검토"
+            self.locked_notice.object = (
+                '<p class="sers-muted-note">'
+                f"이 단계는 아직 열리지 않았습니다. 먼저 {escape(needed)}"
+                f"{'의 최종 분석을 실행' if index == 4 else '을(를) 마치'}세요.</p>"
+            )
+        position = self.keys.index(self.current)
+        self.previous_button.disabled = position == 0
+        following = self.keys[position + 1] if position + 1 < len(self.keys) else None
+        self.next_button.disabled = following is None or not self.is_open(following)
+        self.next_button.label = (
+            f"다음 단계: {self.labels[following]} →" if following else "마지막 단계입니다"
+        )
+
+    def layout(self) -> pn.Column:
+        css = [theme.component_css()]
+        return pn.Column(
+            self.selector, self.locked_notice,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+
+    def footer(self) -> pn.Row:
+        return pn.Row(
+            self.previous_button, self.next_button,
+            sizing_mode="stretch_width", stylesheets=[theme.component_css()],
+        )
+
+
 def build_app(state: SessionState | None = None) -> pn.Column:
     """Build the console. Pass a state to drive it from a test."""
     from .sections.candidates import CandidateSection
@@ -477,11 +615,13 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         heading("표시"), stage_display,
         stylesheets=css)), stylesheets=css, sizing_mode="stretch_width")
     progress = UnifiedProgress(session)
+    navigator = StepNavigator(session, steps)
 
     layout = shell.layout()
     body = pn.Column(
-        progress.layout(),
+        navigator.layout(),
         *steps.values(),
+        navigator.footer(),
         advanced,
         styles={"padding": theme.SPACE["space-4"]},
         sizing_mode="stretch_width",
@@ -496,6 +636,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.sections = sections  # type: ignore[attr-defined]
     layout.steps = steps  # type: ignore[attr-defined]
     layout.progress = progress  # type: ignore[attr-defined]
+    layout.navigator = navigator  # type: ignore[attr-defined]
     layout.advanced_rows = advanced_rows  # type: ignore[attr-defined]
     return layout
 

@@ -1,6 +1,7 @@
 """Unified Panel flow contracts, driven without a browser.
 
-The page keeps all six analyst steps visible. Intake stops at the admission
+The page shows one of six analyst steps at a time; switching steps is
+presentation only and never changes the workflow. Intake stops at the admission
 ledger until a cohort is chosen explicitly, and the SPOT mean remains a
 description of the selected cohort rather than a fitting input.
 """
@@ -66,16 +67,36 @@ def load_and_apply(session, section, root):
 STEP_KEYS = ("source", "background", "discovery", "review", "potential", "save")
 
 
-def test_unified_page_exposes_six_always_visible_steps_without_workspace_router(session):
+def test_unified_page_shows_one_step_at_a_time_without_workspace_router(session):
     app = build_app(session)
 
     assert tuple(app.steps) == STEP_KEYS
-    assert all(step.visible for step in app.steps.values())
-    assert not hasattr(app, "nav")
+    assert [key for key, step in app.steps.items() if step.visible] == ["source"]
+    assert app.navigator.selector.value == "source"
     assert not hasattr(app, "columns")
 
 
-def test_entered_forms_persist_while_all_steps_remain_visible(session):
+def test_switching_steps_is_presentation_only(session):
+    app = build_app(session)
+    workflow = session.workflow
+    revision = workflow.revision
+    navigator = app.navigator
+
+    navigator.selector.value = "review"
+    assert navigator.current == "review"
+    # A step whose prerequisite is unpublished shows its reason, not its controls.
+    assert not any(step.visible for step in app.steps.values())
+    assert "3 · 후보·영역" in navigator.locked_notice.object
+    assert navigator.next_button.disabled
+    navigator.previous_button.clicks += 1
+    assert navigator.current == "discovery"
+    navigator.show("source")
+    assert app.steps["source"].visible
+    assert navigator.locked_notice.object == ""
+    assert workflow.revision == revision
+
+
+def test_entered_forms_persist_across_step_switches(session):
     app = build_app(session)
     source = app.sections["source"]
     summary = app.sections["summary"]
@@ -84,12 +105,52 @@ def test_entered_forms_persist_while_all_steps_remain_visible(session):
     source.form.widgets["low"].value = 2210.0
     summary.display_select.value = "raw"
     potential.summary_family.value = "area_fwhm"
+    for key in STEP_KEYS + ("source",):
+        app.navigator.show(key)
     session.refresh(force=True)
 
     assert source.form.widgets["low"].value == 2210.0
     assert summary.display_select.value == "raw"
     assert potential.summary_family.value == "area_fwhm"
-    assert all(step.visible for step in app.steps.values())
+
+
+def test_completing_the_viewed_step_moves_the_view_on(session):
+    app = build_app(session)
+    navigator = app.navigator
+    workflow = session.workflow
+
+    workflow._state.records = (object(),)
+    workflow._state.native_cohort_id = "cohort"
+    workflow._state.background = object()
+    navigator.render()
+    assert navigator.current == "background"
+    assert app.steps["background"].visible
+
+    # Region selection can take several actions, so it waits for "다음 단계".
+    navigator.show("discovery")
+    workflow._state.controller = SimpleNamespace(
+        draft=SimpleNamespace(candidates=object(), selected_regions=(object(),)),
+    )
+    navigator.render()
+    assert navigator.current == "discovery"
+    assert not navigator.next_button.disabled
+    navigator.next_button.clicks += 1
+    assert navigator.current == "review"
+
+    # Approving the A result moves the view on to the potential summary.
+    workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    navigator.render()
+    assert navigator.current == "review"
+    workflow._state.a_result_review = object()
+    navigator.render()
+    assert navigator.current == "potential"
+
+    # An upstream reset closes later steps and brings the view back.
+    navigator.show("review")
+    assert app.steps["review"].visible
+    workflow._state.records = ()
+    navigator.render()
+    assert navigator.current == "source"
 
 
 def test_passive_progress_projects_published_state_without_workflow_action(session):
