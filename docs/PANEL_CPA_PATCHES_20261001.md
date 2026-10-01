@@ -21,8 +21,24 @@ Evidence root: `.omc/state/panel-cpa-patches-20261001/`.
 - Real CPA reviewed-save acceptance remains pending; the live browser has loaded
   35 records, recovered the same four candidates and assessed the same R1/R2.
 
+## F02/F05/F08 - safe controls, submitted intent and truthful status
+
+- Reset uses action/result-bound discard confirmation; a single click preserves
+  unsaved A/C, and other actions or replacement results cannot reuse consent.
+- A benign summary refresh preserves unsent manual bounds and the unchecked
+  automatic-range draft. New accepted automatic ranges still synchronize.
+- Refused source submissions cannot replace the accepted form snapshot.
+  Workflow progress/completion stays visible beside refusal details, with the
+  applied baseline and pending live edits explicitly distinguished.
+- Lead independently ran all four affected Panel modules: **75 passed**.
+  Event-controlled tests cover both worker success and failure without sleeps.
+  The intentionally stale status expectation was corrected, not classified as pre-existing.
+- Receipts: `A2/report.md`, `A4/report.md`, `A-integration.md`,
+  `A-lead-regressions.log`. Mandatory patch-tool autoformat explains additional
+  whitespace changes in the already-in-scope source/test files.
+
 ## Status
 
-- `software_status`: F01 scoped checks pass; remaining patches and final integration pending.
+- `software_status`: F01/F02/F05/F08 scoped checks pass; remaining patches and final integration pending.
 - `scientific_status`: unchanged and not scientifically validated.
 - `native_gui_status`: live Panel verification in progress; not accepted yet.

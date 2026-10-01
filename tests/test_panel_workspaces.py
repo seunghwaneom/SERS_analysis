@@ -26,13 +26,14 @@ def session():
     state.workflow.close()
 
 
-def write_spot(root, spot, *, voltages=(-0.4, 0.0, 0.4)):
+def write_spot(root, spot, *, voltages=(-0.4, 0.0, 0.4),
+               coverage=(2150.0, 2330.0)):
     folder = root / spot
     folder.mkdir(parents=True, exist_ok=True)
-    grid = np.linspace(2150.0, 2330.0, 180)
+    grid = np.linspace(*coverage, 180)
     for voltage in voltages:
         peak = 900.0 * np.exp(-0.5 * ((grid - (2240.0 + 4.0 * voltage)) / 7.0) ** 2)
-        body = "\n".join(f"{x:.3f}\t{y:.3f}" for x, y in zip(grid, peak + 120.0))
+        body = "\n".join(f"{x:.4f}\t{y:.3f}" for x, y in zip(grid, peak + 120.0))
         name = f"sample {voltage:+.2f}V".replace(".", "_") + ".asc"
         (folder / name).write_text(
             "Date and Time:   Mon Jan 06 10:00:00 2026\n"
@@ -305,6 +306,7 @@ def test_the_search_range_defaults_to_the_full_shared_range_of_the_loaded_files(
     session.refresh(force=True)
     assert session.workflow.native_range_status.code == "ready"
     assert session.workflow.native_range_status.narrowed is False
+    assert widgets["auto_range"].value is True
     assert section.range_confirm_button.disabled is True
     assert _search_range(session) == pytest.approx((2150.0, 2330.0))
     assert (widgets["low"].value, widgets["high"].value) == pytest.approx((2150.0, 2330.0))
@@ -314,6 +316,36 @@ def test_the_search_range_defaults_to_the_full_shared_range_of_the_loaded_files(
     # The filled range stays editable, and editing it turns the automatic range off.
     widgets["low"].value = 2200.0
     assert widgets["auto_range"].value is False
+
+
+def test_pending_manual_range_survives_summary_refresh_after_automatic_cohort_application(
+        session, tmp_path):
+    applied_range = (1651.5835, 2692.4841)
+    manual_range = (1652.5835, 2691.4841)
+    write_spot(tmp_path, "SPOT A1", coverage=applied_range)
+    write_spot(tmp_path, "SPOT A2", coverage=applied_range)
+    source = SourceSection(session)
+    summary = SummarySection(session)
+    load_and_apply(session, source, tmp_path)
+    widgets = source.form.widgets
+
+    assert widgets["auto_range"].value is True
+    assert (widgets["low"].value, widgets["high"].value) == pytest.approx(applied_range)
+    assert _search_range(session) == pytest.approx(applied_range)
+    applied_profile = session.workflow.draft.acquisition_profile
+
+    widgets["low"].value, widgets["high"].value = manual_range
+    assert widgets["auto_range"].value is False
+    assert (source.form.value["low"], source.form.value["high"]) == pytest.approx(
+        applied_range)
+
+    summary.table.selection = [0]
+    summary._on_build(None)
+
+    assert (widgets["low"].value, widgets["high"].value) == pytest.approx(manual_range)
+    assert widgets["auto_range"].value is False
+    assert session.workflow.draft.acquisition_profile is applied_profile
+    assert _search_range(session) == pytest.approx(applied_range)
 
 
 def test_an_edited_search_range_is_used_as_typed(session, tmp_path):

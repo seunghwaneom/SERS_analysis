@@ -1,4 +1,5 @@
 """Status-line regression coverage for analyst action refusals."""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -28,10 +29,10 @@ def test_failed_action_status_names_the_failed_action_then_clears(session):
         background=False,
     )
 
-    assert "테스트 작업" in app.shell.status.object
-    assert "거부" in app.shell.status.object
+    assert "테스트 작업" not in app.shell.status.object
+    assert "테스트 작업" in app.shell.error.object
     assert '<span class="sers-state-word">오류</span>' not in app.shell.status.object
-    assert previous_status not in app.shell.status.object
+    assert previous_status in app.shell.status.object
     assert "boom" not in app.shell.status.object
     assert "<details>" in app.shell.error.object
     assert "boom" in app.shell.error.object
@@ -42,6 +43,7 @@ def test_failed_action_status_names_the_failed_action_then_clears(session):
     assert session.notice == ""
     assert session.notice_label == ""
     assert "테스트 작업" not in app.shell.status.object
+    assert app.shell.error.visible is False
     assert previous_status in app.shell.status.object
 
 

@@ -4,10 +4,14 @@ No browser and no server: the shell is built against a real SessionWorkflow
 and driven through the same refresh path a served session uses. That keeps
 these tests as cheap as the rest of the suite.
 """
+
 from __future__ import annotations
 
+from html import escape
 from threading import Event
+from types import SimpleNamespace
 
+import panel as pn
 import pytest
 
 from sers_core.session_workflow import SessionWorkflow
@@ -26,6 +30,21 @@ def session():
 @pytest.fixture
 def shell(session):
     return ConsoleShell(session)
+
+
+@pytest.fixture(
+    params=[("a_result",), ("joint_fit_c_result",), ("a_result", "joint_fit_c_result")]
+)
+def unsaved_results(session, tmp_path, request):
+    workflow = session.workflow
+    workflow.configure(str(tmp_path), 2200.0, 2280.0)
+    if "a_result" in request.param:
+        workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    if "joint_fit_c_result" in request.param:
+        workflow._state.joint_role_proposals = (SimpleNamespace(),)
+        workflow._state.potential_result = SimpleNamespace()
+    assert session.unsaved_result_lanes == request.param
+    return workflow._published
 
 
 # -- the publish-only-from-poll contract -------------------------------
@@ -96,6 +115,179 @@ def test_reset_restores_the_opening_status(session, shell):
     assert "Configure a source" in shell.status.object
 
 
+def test_reset_requires_two_matching_clicks_for_current_unsaved_results(
+    session, shell, unsaved_results
+):
+    # Given an unsaved result and its retained source/draft.
+    revision = session.workflow.revision
+
+    # When Reset is clicked once, nothing is retired.
+    shell.reset_button.clicks += 1
+
+    # Then the warning is visible on the shell's real surface.
+    assert session.workflow._published is unsaved_results
+    assert session.workflow.revision == revision
+    assert 'role="alert"' in shell.reset_discard_notice.object
+    assert shell.reset_discard_notice in shell.layout().select(pn.pane.HTML)
+
+    # A second identical confirmation resets both result lanes and setup.
+    shell.reset_button.clicks += 1
+    assert session.workflow.config is None
+    assert session.workflow.draft is None
+    assert session.workflow.result is None
+    assert session.workflow.potential_result is None
+    assert session.workflow.joint_role_proposals == ()
+    assert shell.reset_discard_notice.object == ""
+    assert session._discard_armed is None
+
+
+def test_another_armed_action_cannot_authorize_reset(session, shell, unsaved_results):
+    # Given a source action armed against these exact same result objects.
+    notice = session.register_discard_notice(pn.pane.HTML())
+    assert session.confirm_discard(("load", "replacement"), notice) is False
+
+    # When the user switches to Reset, it needs its own first warning.
+    shell.reset_button.clicks += 1
+
+    # Then the source consent has not authorized Reset.
+    assert session.workflow._published is unsaved_results
+    assert notice.object == ""
+    assert 'role="alert"' in shell.reset_discard_notice.object
+
+
+def test_replaced_result_requires_fresh_reset_confirmation(
+    session, shell, unsaved_results
+):
+    # Given Reset armed against a result that has since been replaced.
+    shell.reset_button.clicks += 1
+    if session.workflow.result is not None:
+        replacement = SimpleNamespace(plan=object(), draft=None)
+        session.workflow._state.result = replacement
+    else:
+        replacement = SimpleNamespace()
+        session.workflow._state.potential_result = replacement
+
+    # When Reset is clicked again, old result consent is no longer current.
+    shell.reset_button.clicks += 1
+
+    # Then the replacement remains and requires another confirmation.
+    assert session.workflow._published is unsaved_results
+    assert any(
+        result is replacement
+        for result in (session.workflow.result, session.workflow.potential_result)
+    )
+    assert 'role="alert"' in shell.reset_discard_notice.object
+    shell.reset_button.clicks += 1
+    assert session.workflow.result is None
+    assert session.workflow.potential_result is None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_refused_submit_does_not_mask_progress_or_worker_outcome(
+    session, shell, tmp_path, fails
+):
+    from sers_panel.sections.source import SourceSection
+
+    # Given an accepted arPLS job with event-controlled progress/completion.
+    workflow = session.workflow
+    workflow.configure(str(tmp_path), 2200.0, 2280.0)
+    applied_config = workflow.config
+    source = SourceSection(session)
+    entered, advance, progressed, release = Event(), Event(), Event(), Event()
+
+    def operation():
+        workflow._progress("prepare <job>", 1, 2)
+        entered.set()
+        assert advance.wait(5)
+        workflow._progress("prepare <job>", 2, 2)
+        progressed.set()
+        assert release.wait(5)
+        if fails:
+            raise ValueError("worker <failure>")
+        workflow._changed("published <job> complete")
+
+    session.execute(operation, "accepted <job>")
+    worker = workflow._worker
+    assert worker is not None
+    try:
+        assert entered.wait(5)
+        session.refresh()
+        running_status = shell.status.object
+        widgets = source.form.widgets
+        widgets["source"].value = str(tmp_path)
+        widgets["baseline"].value = "endpoint"
+        accepted_snapshot = source.form.value
+
+        # When an Endpoint load is submitted while that worker is active.
+        source.form.submit_button.clicks += 1
+
+        # Then refusal detail stays separate from the actual running job.
+        refusal = session.notice
+        assert refusal
+        assert shell.status.object == running_status
+        assert escape(refusal) in shell.error.object
+        assert escape(session.notice_label) in shell.error.object
+        assert workflow.config is applied_config
+        assert workflow.draft.acquisition_profile.discovery.baseline.method == "arpls"
+        assert widgets["baseline"].value == "endpoint"
+        assert source.form.value == accepted_snapshot
+        assert 'data-settings-state="pending"' in source.intake_state.object
+        assert 'data-applied-baseline="arpls"' in source.intake_state.object
+        assert shell.cancel_button.disabled is False
+        assert shell.reset_button.disabled is True
+
+        advance.set()
+        assert progressed.wait(5)
+        session.refresh()
+        assert escape(workflow.status) in shell.status.object
+        assert shell.status.object != running_status
+        assert session.notice == refusal
+
+        release.set()
+        worker.join(5)
+        assert not worker.is_alive()
+        # Finished worker state still cannot appear before poll publication.
+        assert workflow.busy is True
+        session.refresh()
+        assert workflow.busy is False
+        assert workflow.config is applied_config
+        assert workflow.draft.acquisition_profile.discovery.baseline.method == "arpls"
+        assert session.notice == refusal
+        assert escape(refusal) in shell.error.object
+        assert shell.cancel_button.disabled is True
+        assert shell.reset_button.disabled is False
+        if fails:
+            assert workflow.error
+            assert escape(workflow.error) in shell.error.object
+        else:
+            assert workflow.error is None
+            assert escape(workflow.status) in shell.status.object
+    finally:
+        advance.set()
+        release.set()
+        worker.join(5)
+        assert not worker.is_alive()
+
+
+def test_reset_clears_a_previous_action_refusal(session, shell):
+    # Given an idle session with a separately reported refusal.
+    session.execute(
+        lambda: session.workflow.select_candidates(("missing",)),
+        "refused <action>",
+        background=False,
+    )
+    assert session.notice
+
+    # When a safe Reset succeeds in one click.
+    shell.reset_button.clicks += 1
+
+    # Then the old refusal cannot mask the reset state or remain as an alert.
+    assert session.notice == ""
+    assert session.notice_label == ""
+    assert shell.error.visible is False
+    assert escape(session.workflow.status) in shell.status.object
+
+
 # -- accessibility contracts from DESIGN.md section 8 ------------------
 
 
@@ -116,7 +308,7 @@ def test_an_error_is_announced_not_merely_coloured(session, shell):
     assert "Loader rejected the cohort" in shell.error.object
     assert "<details>" in shell.error.object
     assert "<summary>상세</summary>" in shell.error.object
-    assert 'open=' not in shell.error.object
+    assert "open=" not in shell.error.object
     assert "Loader rejected the cohort" not in shell.status.object
 
 
@@ -185,7 +377,12 @@ def test_build_app_keeps_one_session_and_exposes_the_passive_flow_state(session)
 
     assert app.session is session
     assert tuple(app.steps) == (
-        "source", "background", "discovery", "review", "potential", "save",
+        "source",
+        "background",
+        "discovery",
+        "review",
+        "potential",
+        "save",
     )
     assert app.progress.state is session
 

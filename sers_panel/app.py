@@ -37,20 +37,17 @@ _STATE_WORDS = {
     "busy": "계산 중",
     "failed": "오류",
     "ready": "준비됨",
-    "refused": "거부됨",
 }
 
 
-def _state_word(workflow: Any, notice: str = "") -> str:
-    if notice:
-        return _STATE_WORDS["refused"]
+def _state_word(workflow: Any) -> str:
     if workflow.error:
         return _STATE_WORDS["failed"]
     return _STATE_WORDS["busy"] if workflow.busy else _STATE_WORDS["ready"]
 
 
-def _dot_color(workflow: Any, notice: str = "") -> str:
-    if workflow.error or notice:
+def _dot_color(workflow: Any) -> str:
+    if workflow.error:
         return theme.COLORS["danger"]
     return theme.COLORS["signal"] if workflow.busy else theme.COLORS["accent"]
 
@@ -91,6 +88,9 @@ class ConsoleShell:
             stylesheets=css,
         )
         self.reset_button.on_click(self._on_reset)
+        self.reset_discard_notice = self.state.register_discard_notice(
+            pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        )
 
         self.state.subscribe(self.render)
         self.render()
@@ -102,18 +102,17 @@ class ConsoleShell:
         self.state.refresh(force=True)
 
     def _on_reset(self, _event: Any) -> None:
-        self.state.workflow.reset()
-        self.state.refresh(force=True)
+        if not self.state.confirm_discard(("reset",), self.reset_discard_notice):
+            return
+        self.state.execute(self.state.workflow.reset, "Reset", background=False)
 
     # -- rendering -----------------------------------------------------
 
     def render(self) -> None:
         workflow = self.state.workflow
         notice = self.state.notice
-        word = _state_word(workflow, notice)
+        word = _state_word(workflow)
         status_text = (
-            f"{self.state.notice_label} 작업 거부 · 상세에서 이유를 확인하세요."
-            if notice else
             "계산 오류 · 상세에서 이유를 확인하세요."
             if workflow.error else workflow.status
         )
@@ -121,20 +120,23 @@ class ConsoleShell:
             '<div class="sers-status" role="status" aria-live="polite" '
             'aria-atomic="true">'
             '<span class="sers-status-dot" aria-hidden="true" '
-            f'style="background:{_dot_color(workflow, notice)};"></span>'
+            f'style="background:{_dot_color(workflow)};"></span>'
             f'<span class="sers-state-word">{word}</span>'
             f"<span>{escape(status_text)}</span></div>"
         )
 
-        message = self.state.notice or workflow.error
-        self.error.visible = bool(message)
-        if message:
-            self.error.object = (
-                '<div class="sers-error" role="alert">'
-                + (f"{escape(self.state.notice_label)} 작업 거부" if notice else "계산 오류")
-                + '<details><summary>상세</summary><pre class="sers-evidence">'
-                + escape(str(message)) + '</pre></details></div>'
-            )
+        # A refused action is independent of the accepted worker's outcome.
+        messages = (
+            (workflow.error, "계산 오류"),
+            (notice, f"{self.state.notice_label} 작업 거부"),
+        )
+        self.error.visible = any(message for message, _label in messages)
+        self.error.object = "".join(
+            '<div class="sers-error" role="alert">' + escape(label)
+            + '<details><summary>상세</summary><pre class="sers-evidence">'
+            + escape(str(message)) + '</pre></details></div>'
+            for message, label in messages if message
+        )
 
         self.cancel_button.disabled = not workflow.busy
         self.reset_button.disabled = bool(workflow.busy)
@@ -163,6 +165,7 @@ class ConsoleShell:
                 self.status,
                 self.error,
                 action_strip,
+                self.reset_discard_notice,
                 styles={"padding": theme.SPACE["space-4"]},
                 sizing_mode="stretch_width",
                 stylesheets=css,

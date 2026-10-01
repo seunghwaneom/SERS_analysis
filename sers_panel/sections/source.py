@@ -19,8 +19,17 @@ from ..widgets import AccessibleCheckbox
 
 BASELINES = {"arPLS (기본)": "arpls", "Endpoint": "endpoint"}
 
-LEDGER_COLUMNS = ["파일", "상태", "코호트", "SPOT", "전위 (V)", "관측 범위 (cm⁻¹)",
-                  "측정 정보", "제외 사유", "path"]
+LEDGER_COLUMNS = [
+    "파일",
+    "상태",
+    "코호트",
+    "SPOT",
+    "전위 (V)",
+    "관측 범위 (cm⁻¹)",
+    "측정 정보",
+    "제외 사유",
+    "path",
+]
 SPOT_COLUMNS = ["spot_id", "SPOT", "원 스펙트럼 수", "전위 수"]
 PROCESSING_RECORD_PREFIXES = (
     "baseline_execution:",
@@ -47,7 +56,9 @@ def browse_roots() -> list[str]:
     in SERS_BROWSE_ROOTS (os.pathsep-separated) and must be existing folders.
     """
     candidates = [browse_root(), str(Path(__file__).resolve().parents[2])]
-    candidates += [p for p in os.environ.get("SERS_BROWSE_ROOTS", "").split(os.pathsep) if p]
+    candidates += [
+        p for p in os.environ.get("SERS_BROWSE_ROOTS", "").split(os.pathsep) if p
+    ]
     roots: list[str] = []
     for candidate in candidates:
         path = os.path.abspath(os.path.expanduser(candidate))
@@ -57,7 +68,9 @@ def browse_roots() -> list[str]:
 
 
 def _frame(rows: list[dict[str, Any]], columns: list[str]) -> pd.DataFrame:
-    return pd.DataFrame(rows, columns=columns) if rows else pd.DataFrame(columns=columns)
+    return (
+        pd.DataFrame(rows, columns=columns) if rows else pd.DataFrame(columns=columns)
+    )
 
 
 class SourceSection:
@@ -69,51 +82,76 @@ class SourceSection:
 
         # The picker lists the analysis server's own disk. It is not an upload.
         self.browser = pn.widgets.FileSelector(
-            directory=browse_root(), only_files=False, show_hidden=False,
+            directory=browse_root(),
+            only_files=False,
+            show_hidden=False,
             label="서버 로컬 ASC 파일/폴더 선택 (하나만 · 업로드 아님)",
-            sizing_mode="stretch_width", stylesheets=css,
+            sizing_mode="stretch_width",
+            stylesheets=css,
         )
         roots = browse_roots()
         self.browse_root_select = pn.widgets.Select(
-            label="탐색 허용 루트", options=roots, value=self.browser.root_directory
-            if self.browser.root_directory in roots else roots[0], stylesheets=css)
+            label="탐색 허용 루트",
+            options=roots,
+            value=self.browser.root_directory
+            if self.browser.root_directory in roots
+            else roots[0],
+            stylesheets=css,
+        )
         self.browse_root_select.param.watch(self._on_browse_root, "value")
         self.browse_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         # FileSelector silently reverts a path outside its root; say why instead.
         self.browser._directory.param.watch(self._on_browse_path, "value")
         # FileSelector can only select list entries, never the folder it shows.
         self.use_folder_button = pn.widgets.Button(
-            label="이 폴더 사용", color="primary", stylesheets=css,
-            description="파일 브라우저의 Directory 칸에 보이는 폴더를 자료 경로로 지정합니다.")
+            label="이 폴더 사용",
+            color="primary",
+            stylesheets=css,
+            description="파일 브라우저의 Directory 칸에 보이는 폴더를 자료 경로로 지정합니다.",
+        )
         self.use_folder_button.on_click(self._on_use_folder)
         self._render_browse_notice()
         self.form = SubmitForm(
             {
                 "source_mode": pn.widgets.RadioButtonGroup(
-                    label="source 입력 방식", options=ux.SOURCE_MODES, value="text",
-                    color="default", stylesheets=css),
+                    label="source 입력 방식",
+                    options=ux.SOURCE_MODES,
+                    value="text",
+                    color="default",
+                    stylesheets=css,
+                ),
                 "source": pn.widgets.TextInput(
-                    label="ASC 파일 또는 폴더 경로 (서버 로컬)", value=default_source(),
-                    sizing_mode="stretch_width", stylesheets=css,
+                    label="ASC 파일 또는 폴더 경로 (서버 로컬)",
+                    value=default_source(),
+                    sizing_mode="stretch_width",
+                    stylesheets=css,
                 ),
                 "browse": self.browser,
                 "low": pn.widgets.FloatInput(
-                    label="탐색 시작 (cm⁻¹)", value=2200.0, stylesheets=css),
+                    label="탐색 시작 (cm⁻¹)", value=2200.0, stylesheets=css
+                ),
                 "high": pn.widgets.FloatInput(
-                    label="탐색 끝 (cm⁻¹)", value=2280.0, stylesheets=css),
+                    label="탐색 끝 (cm⁻¹)", value=2280.0, stylesheets=css
+                ),
                 "auto_range": AccessibleCheckbox(
                     label="전체 파수 범위 자동 (선택 코호트의 공통 관측 범위 · 직접 고치면 해제)",
-                    value=True, stylesheets=css),
+                    value=True,
+                    stylesheets=css,
+                ),
                 "baseline": pn.widgets.Select(
-                    label="배경 보정", options=BASELINES, value="arpls",
-                    stylesheets=css),
+                    label="배경 보정", options=BASELINES, value="arpls", stylesheets=css
+                ),
                 "endpoint_leveling": AccessibleCheckbox(
                     label="끝점 기반 선형 기울기 제거 (선택사항 · 강도 정규화 아님)",
-                    value=False, stylesheets=css),
+                    value=False,
+                    stylesheets=css,
+                ),
                 "assessment_fit_attempts": pn.widgets.IntInput(
-                    label="선별 시작점 수", value=2, start=1, step=1, stylesheets=css),
+                    label="선별 시작점 수", value=2, start=1, step=1, stylesheets=css
+                ),
                 "assessment_fit_maxfev": pn.widgets.IntInput(
-                    label="선별 평가 한도", value=1200, start=1, step=1, stylesheets=css),
+                    label="선별 평가 한도", value=1200, start=1, step=1, stylesheets=css
+                ),
             },
             submit_label="설정 적용 · 자료 불러오기",
             on_submit=self._on_apply,
@@ -130,14 +168,23 @@ class SourceSection:
             self.form.widgets[name].param.watch(self._on_range_edit, "value")
 
         self.intake_state = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
-        self.intake_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.intake_evidence = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
         self.ledger = pn.widgets.Tabulator(
-            _frame([], LEDGER_COLUMNS), hidden_columns=["path"], show_index=False,
-            page_size=10, pagination="local", disabled=True,
-            sizing_mode="stretch_width", stylesheets=css,
+            _frame([], LEDGER_COLUMNS),
+            hidden_columns=["path"],
+            show_index=False,
+            page_size=10,
+            pagination="local",
+            disabled=True,
+            sizing_mode="stretch_width",
+            stylesheets=css,
         )
         self.warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
-        self.intake_voltage_warning = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.intake_voltage_warning = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
         self.ledger_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.exclusion_acknowledgement = AccessibleCheckbox(
             label="현재 exclusion ledger의 제외 경로와 사유를 검토하고 인정",
@@ -150,16 +197,22 @@ class SourceSection:
         )
 
         self.cohort_select = pn.widgets.Select(
-            label="실험 폴더(cohort) 선택", options={}, sizing_mode="stretch_width",
+            label="실험 폴더(cohort) 선택",
+            options={},
+            sizing_mode="stretch_width",
             stylesheets=css,
         )
         self.cohort_select.param.watch(lambda _e: self._sync_buttons(), "value")
         self.cohort_button = pn.widgets.Button(
-            label="선택한 코호트 적용", color="success", disabled=True,
-            stylesheets=css, description="자료를 불러온 뒤 코호트를 고르면 활성화됩니다.",
+            label="선택한 코호트 적용",
+            color="success",
+            disabled=True,
+            stylesheets=css,
+            description="자료를 불러온 뒤 코호트를 고르면 활성화됩니다.",
         )
         self.cohort_button.on_click(self._on_cohort)
         self.cohort_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+
         # Reloading, re-selecting a cohort or rediscovering retires the A result;
         # SessionState asks before an unsaved one.
         def notice() -> pn.pane.HTML:
@@ -170,29 +223,46 @@ class SourceSection:
         self.load_discard_notice = notice()
         self.cohort_discard_notice = notice()
         self.discover_discard_notice = notice()
-        self.cohort_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
-        self.cohort_voltage_warning = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.cohort_evidence = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
+        self.cohort_voltage_warning = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
         self.range_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.range_proposal = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.range_confirm_button = pn.widgets.Button(
-            label="범위 확정", color="primary", disabled=True, stylesheets=css,
+            label="범위 확정",
+            color="primary",
+            disabled=True,
+            stylesheets=css,
         )
         self.range_confirm_button.on_click(self._on_confirm_range)
         self.range_discard_notice = notice()
         self.spot_table = pn.widgets.Tabulator(
-            _frame([], SPOT_COLUMNS), hidden_columns=["spot_id"], show_index=False,
-            page_size=8, pagination="local", disabled=True,
-            sizing_mode="stretch_width", stylesheets=css, visible=False,
+            _frame([], SPOT_COLUMNS),
+            hidden_columns=["spot_id"],
+            show_index=False,
+            page_size=8,
+            pagination="local",
+            disabled=True,
+            sizing_mode="stretch_width",
+            stylesheets=css,
+            visible=False,
         )
         self.metal_table = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         self.discover_button = pn.widgets.Button(
-            label="3 · 선택 코호트에서 후보 탐색", color="success",
-            disabled=True, stylesheets=css,
+            label="3 · 선택 코호트에서 후보 탐색",
+            color="success",
+            disabled=True,
+            stylesheets=css,
             description="자료를 불러오고 코호트를 적용해야 활성화됩니다.",
         )
         self.discover_button.on_click(self._on_discover)
-        self.discover_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.discover_reason = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
 
         self._cohort_options: dict[str, str] = {}
         self._ledger_rows: tuple[dict[str, Any], ...] = ()
@@ -216,11 +286,23 @@ class SourceSection:
     # -- actions -------------------------------------------------------
 
     def _before_apply(self, values: dict[str, Any]) -> bool:
+        if self.state.workflow.busy:
+
+            def refuse() -> None:
+                raise RuntimeError("계산 중인 작업이 끝난 뒤 설정을 적용하세요.")
+
+            self.state.execute(
+                refuse, "자료 불러오기 (admission ledger)", background=False
+            )
+            return False
         selection = self.selection_of(values)
         if selection is None or selection["error"] is not None:
             # Nothing would be discarded; let the apply report the path error.
             return True
-        key = ("load", tuple(sorted((name, repr(value)) for name, value in values.items())))
+        key = (
+            "load",
+            tuple(sorted((name, repr(value)) for name, value in values.items())),
+        )
         return self.state.confirm_discard(key, self.load_discard_notice)
 
     def _on_apply(self, values: dict[str, Any]) -> None:
@@ -251,36 +333,55 @@ class SourceSection:
         cohort = self.cohort_select.value
         if not cohort:
             return
-        if not self.state.confirm_discard(("cohort", cohort), self.cohort_discard_notice):
+        if not self.state.confirm_discard(
+            ("cohort", cohort), self.cohort_discard_notice
+        ):
             return
         self.state.execute(
             lambda: self.state.workflow.select_native_cohort(
                 cohort,
                 acknowledge_exclusions=bool(self.exclusion_acknowledgement.value),
             ),
-            "코호트 선택", background=False,
+            "코호트 선택",
+            background=False,
         )
-        if (not self.state.notice and self.state.workflow.native_cohort_id == cohort
-                and self.state.workflow.native_range_status.code == "ready"):
-            self.state.execute(self.state.workflow.prepare_background_view, "배경 제거 준비")
+        if (
+            not self.state.notice
+            and self.state.workflow.native_cohort_id == cohort
+            and self.state.workflow.native_range_status.code == "ready"
+        ):
+            self.state.execute(
+                self.state.workflow.prepare_background_view, "배경 제거 준비"
+            )
 
     def _on_confirm_range(self, _event: Any) -> None:
         workflow = self.state.workflow
         status = workflow.native_range_status
         cohort = workflow.native_cohort_id
         digest = status.proposal_digest
-        if workflow.busy or not cohort or status.code != "confirmation_required" or not digest:
+        if (
+            workflow.busy
+            or not cohort
+            or status.code != "confirmation_required"
+            or not digest
+        ):
             return
         if not self.state.confirm_discard(
-            ("native_range", cohort, digest), self.range_discard_notice,
+            ("native_range", cohort, digest),
+            self.range_discard_notice,
         ):
             return
         self.state.execute(
-            lambda: workflow.confirm_native_range(digest), "탐색 범위 확정", background=False,
+            lambda: workflow.confirm_native_range(digest),
+            "탐색 범위 확정",
+            background=False,
         )
-        if (not self.state.notice and workflow.native_cohort_id == cohort
-                and workflow.native_range_status.code == "ready"
-                and workflow.native_range_status.proposal_digest == digest):
+        if (
+            not self.state.notice
+            and workflow.native_cohort_id == cohort
+            and workflow.native_range_status.code == "ready"
+            and workflow.native_range_status.proposal_digest == digest
+        ):
             self.state.execute(workflow.prepare_background_view, "배경 제거 준비")
 
     def _on_discover(self, _event: Any) -> None:
@@ -295,7 +396,8 @@ class SourceSection:
     def discover_blocked_reason(self) -> str | None:
         workflow = self.state.workflow
         reason = ux.discover_blocked_reason(
-            busy=workflow.busy, admission=workflow.native_admission,
+            busy=workflow.busy,
+            admission=workflow.native_admission,
             cohort_id=workflow.native_cohort_id,
         )
         return reason or self._range_blocked_reason()
@@ -307,16 +409,22 @@ class SourceSection:
             return None
         if status.code == "confirmation_required":
             return "선택 기록의 공통 범위를 확정해야 배경 제거와 후보 탐색을 시작할 수 있습니다."
-        requested = (f"{status.requested_low:g}–{status.requested_high:g} cm⁻¹"
-                     if status.requested_low is not None and status.requested_high is not None
-                     else "자동 범위")
+        requested = (
+            f"{status.requested_low:g}–{status.requested_high:g} cm⁻¹"
+            if status.requested_low is not None and status.requested_high is not None
+            else "자동 범위"
+        )
         shared = f"{status.shared_low:g}–{status.shared_high:g} cm⁻¹"
         if status.code == "no_common_coverage":
-            return (f"선택 코호트에 공통 관측 범위가 없습니다 ({shared}). "
-                    f"요청 범위 {requested}에서 탐색할 수 없습니다. 다른 코호트를 선택하세요.")
+            return (
+                f"선택 코호트에 공통 관측 범위가 없습니다 ({shared}). "
+                f"요청 범위 {requested}에서 탐색할 수 없습니다. 다른 코호트를 선택하세요."
+            )
         if status.code == "manual_outside_coverage":
-            return (f"요청 범위 {requested}가 선택 코호트의 공통 관측 범위 "
-                    f"{shared}를 벗어납니다. 범위를 고쳐 설정을 다시 적용하고 코호트를 재선택하세요.")
+            return (
+                f"요청 범위 {requested}가 선택 코호트의 공통 관측 범위 "
+                f"{shared}를 벗어납니다. 범위를 고쳐 설정을 다시 적용하고 코호트를 재선택하세요."
+            )
         return f"탐색 범위를 적용할 수 없습니다 ({status.code})."
 
     @staticmethod
@@ -327,15 +435,17 @@ class SourceSection:
             return ""
         names = [Path(record_id).name for record_id in ids]
         detail = (
-            '<details><summary>동일 파일명 · 전체 기록 ID</summary><pre>'
-            + escape("\n".join(ids)) + "</pre></details>"
-            if len(set(names)) != len(names) else ""
+            "<details><summary>동일 파일명 · 전체 기록 ID</summary><pre>"
+            + escape("\n".join(ids))
+            + "</pre></details>"
+            if len(set(names)) != len(names)
+            else ""
         )
         return (
             f'<div class="sers-error" role="alert" data-voltage-category="unknown" '
             f'data-count="{len(ids)}">전위 미상·모호 {len(ids)}개: '
-            f'{escape(", ".join(names))}. 이 기록은 포함되지만 전위 계열 해석의 '
-            f'수치 전위를 입증하지 않습니다.</div>{detail}'
+            f"{escape(', '.join(names))}. 이 기록은 포함되지만 전위 계열 해석의 "
+            f"수치 전위를 입증하지 않습니다.</div>{detail}"
         )
 
     def cohort_blocked_reason(self) -> str | None:
@@ -364,25 +474,55 @@ class SourceSection:
     def _render_intake(self) -> None:
         workflow = self.state.workflow
         admission = workflow.native_admission
-        selection = self.selection_of(self.form.value)
+        snapshot = self.form.value
+        selection = self.selection_of(snapshot)
         submitted = selection["path"] if selection else ""
         loaded = workflow.config.base_dir if workflow.config is not None else ""
         # The typed path and the stored resolved path differ textually for the
         # same source, so pending-versus-applied compares resolved paths.
         pending = bool(submitted) and not ux.same_source(submitted, loaded)
+        edited = bool(loaded) and (
+            snapshot is None
+            or any(
+                widget.value != snapshot[name]
+                for name, widget in self.form.widgets.items()
+            )
+        )
+        applied_baseline = (
+            workflow.draft.acquisition_profile.discovery.baseline.method
+            if workflow.draft is not None
+            else ""
+        )
         if selection and selection["error"]:
             state, klass = selection["error"], "sers-error"
+            settings_state = "invalid"
         elif pending:
-            state, klass = "적용 대기: 제출한 경로가 아직 반영되지 않았습니다.", "sers-muted-note"
+            state, klass = (
+                "적용 대기: 제출한 경로가 아직 반영되지 않았습니다.",
+                "sers-muted-note",
+            )
+            settings_state = "pending"
         elif not loaded:
             state, klass = "불러온 자료 없음", "sers-muted-note"
+            settings_state = "empty"
         else:
-            state, klass = f"적용됨: {loaded}", "sers-muted-note"
-        self.intake_state.object = f'<p class="{klass}">{escape(state)}</p>'
+            state = f"적용됨: {loaded} · 배경 보정: {applied_baseline}"
+            if edited:
+                state += " · 현재 입력 변경은 적용 대기입니다."
+            klass = "sers-muted-note"
+            settings_state = "pending" if edited else "applied"
+        self.intake_state.object = (
+            f'<p class="{klass}" data-settings-state="{settings_state}" '
+            f'data-applied-baseline="{escape(applied_baseline)}">{escape(state)}</p>'
+        )
 
         counts = ux.admission_counts(admission)
-        origin = (f"입력 방식: {escape(selection['origin'])} · 제출 경로: "
-                  f"{escape(submitted) or '없음'} · " if selection else "")
+        origin = (
+            f"입력 방식: {escape(selection['origin'])} · 제출 경로: "
+            f"{escape(submitted) or '없음'} · "
+            if selection
+            else ""
+        )
         self.intake_evidence.object = (
             f'<p class="sers-evidence">{origin}'
             f"discovered {counts['discovered']} · admitted {counts['admitted']} · "
@@ -393,24 +533,36 @@ class SourceSection:
         rows = ux.admission_ledger_rows(admission)
         if rows != self._ledger_rows:
             self._ledger_rows = rows
-            self.ledger.value = _frame([{
-                "파일": row["file"],
-                "상태": ux.format_status_ko("admission", row["status"]),
-                "코호트": Path(str(row["cohort"])).name,
-                "SPOT": row["spot"], "전위 (V)": row["voltage"],
-                "관측 범위 (cm⁻¹)": row["coverage_cm1"],
-                "측정 정보": row["metadata"],
-                "제외 사유": (
-                    "허용 폴더 밖을 가리키는 링크라 제외했습니다."
-                    if str(row["reason"]).startswith("out_of_root_link:") else
-                    "파일을 읽을 수 없어 제외했습니다. 원본 오류는 상세에 있습니다."
-                    if row["reason"] else "없음"
-                ),
-                "path": row["path"],
-            } for row in rows], LEDGER_COLUMNS)
+            self.ledger.value = _frame(
+                [
+                    {
+                        "파일": row["file"],
+                        "상태": ux.format_status_ko("admission", row["status"]),
+                        "코호트": Path(str(row["cohort"])).name,
+                        "SPOT": row["spot"],
+                        "전위 (V)": row["voltage"],
+                        "관측 범위 (cm⁻¹)": row["coverage_cm1"],
+                        "측정 정보": row["metadata"],
+                        "제외 사유": (
+                            "허용 폴더 밖을 가리키는 링크라 제외했습니다."
+                            if str(row["reason"]).startswith("out_of_root_link:")
+                            else "파일을 읽을 수 없어 제외했습니다. 원본 오류는 상세에 있습니다."
+                            if row["reason"]
+                            else "없음"
+                        ),
+                        "path": row["path"],
+                    }
+                    for row in rows
+                ],
+                LEDGER_COLUMNS,
+            )
             self.ledger_details.object = (
-                '<details><summary>상세 · 원본 제외 사유와 경로</summary><pre>'
-                + escape(repr(rows)) + '</pre></details>' if rows else "")
+                "<details><summary>상세 · 원본 제외 사유와 경로</summary><pre>"
+                + escape(repr(rows))
+                + "</pre></details>"
+                if rows
+                else ""
+            )
 
         if (
             admission is not self._rendered_admission
@@ -430,11 +582,13 @@ class SourceSection:
 
         warnings = tuple(workflow.warnings)
         processing_records = tuple(
-            warning for warning in warnings
+            warning
+            for warning in warnings
             if warning.startswith(PROCESSING_RECORD_PREFIXES)
         )
         real_warnings = tuple(
-            warning for warning in warnings
+            warning
+            for warning in warnings
             if not warning.startswith(PROCESSING_RECORD_PREFIXES)
         )
         alert = ""
@@ -447,14 +601,15 @@ class SourceSection:
             alert = (
                 f'<div class="sers-error" role="alert">경고 {len(real_warnings)}건'
                 f"<ul>{warning_rows}</ul></div>"
-                '<details><summary>상세 · 원본 경고 코드</summary><pre>'
-                + escape("\n".join(real_warnings)) + '</pre></details>'
+                "<details><summary>상세 · 원본 경고 코드</summary><pre>"
+                + escape("\n".join(real_warnings))
+                + "</pre></details>"
             )
         processing_detail = ""
         if processing_records:
             processing_detail = (
                 f"<details><summary>처리 기록 {len(processing_records)}건</summary>"
-                f"<pre class=\"sers-evidence\">"
+                f'<pre class="sers-evidence">'
                 f"{escape(chr(10).join(processing_records))}</pre></details>"
             )
         self.warnings.object = alert + processing_detail
@@ -467,8 +622,11 @@ class SourceSection:
         admission = workflow.native_admission
         choices = ux.cohort_choices(admission.records if admission is not None else ())
         available = tuple(workflow.native_cohorts) or choices["ids"]
-        labels = {label: cohort for label, cohort in choices["labels"].items()
-                  if cohort in set(available)}
+        labels = {
+            label: cohort
+            for label, cohort in choices["labels"].items()
+            if cohort in set(available)
+        }
         labels = labels or {cohort: cohort for cohort in available}
         if labels != self._cohort_options:
             self._cohort_options = labels
@@ -485,7 +643,8 @@ class SourceSection:
         self.cohort_notice.object = (
             '<div class="sers-error" role="alert">여러 실험 폴더가 섞여 있습니다. '
             "하나를 명시적으로 선택해야 하며 자동으로 합치지 않습니다.</div>"
-            if mixed else ""
+            if mixed
+            else ""
         )
 
         records = workflow.records
@@ -512,7 +671,9 @@ class SourceSection:
         reason = self._range_blocked_reason()
         self.range_reason.object = (
             f'<p class="sers-blocked" data-range-status="{escape(status.code)}" '
-            f'role="alert">{escape(reason)}</p>' if reason else ""
+            f'role="alert">{escape(reason)}</p>'
+            if reason
+            else ""
         )
         if status.code == "confirmation_required":
             assert status.envelope is not None and status.interval is not None
@@ -527,8 +688,11 @@ class SourceSection:
                 "좁아집니다. 이 범위를 확인한 뒤 확정하세요."
                 f"<details><summary>기록별 관측 범위</summary><ul>{coverage_rows}</ul></details></div>"
             )
-        elif (status.code == "awaiting_selection" and workflow.native_admission is not None
-              and (self.form.value or {}).get("auto_range")):
+        elif (
+            status.code == "awaiting_selection"
+            and workflow.native_admission is not None
+            and (self.form.value or {}).get("auto_range")
+        ):
             self.range_proposal.object = (
                 '<p class="sers-evidence" data-range-status="awaiting_selection">'
                 "자동 탐색 범위는 아직 정해지지 않았습니다. 위 숫자는 적용된 범위가 아니며, "
@@ -538,7 +702,9 @@ class SourceSection:
             self.range_proposal.object = ""
         if spot_rows != self._spot_rows:
             self._spot_rows = spot_rows
-            self.spot_table.value = _frame([dict(row) for row in spot_rows], SPOT_COLUMNS)
+            self.spot_table.value = _frame(
+                [dict(row) for row in spot_rows], SPOT_COLUMNS
+            )
         self.spot_table.visible = bool(spot_rows)
 
         metals = ux.metal_groups(records)
@@ -564,8 +730,10 @@ class SourceSection:
             self.cohort_button.description = cohort_reason
         status = self.state.workflow.native_range_status
         self.range_confirm_button.disabled = (
-            self.state.workflow.busy or not self.state.workflow.native_cohort_id
-            or status.code != "confirmation_required" or not status.proposal_digest
+            self.state.workflow.busy
+            or not self.state.workflow.native_cohort_id
+            or status.code != "confirmation_required"
+            or not status.proposal_digest
         )
         reason = self.discover_blocked_reason()
         self.discover_button.disabled = reason is not None
@@ -589,13 +757,19 @@ class SourceSection:
         submitted = self.form.value
         draft = self.state.workflow.draft
         workflow = self.state.workflow
-        if (not submitted or not submitted.get("auto_range") or draft is None
-                or not workflow.native_cohort_id
-                or workflow.native_range_status.code != "ready"
-                or workflow.native_range_status.interval is None):
-            return
-        low, high = (float(v) for v in draft.acquisition_profile.region_search.search_range_cm1)
         widgets = self.form.widgets
+        if (
+            not submitted
+            or not widgets["auto_range"].value
+            or draft is None
+            or not workflow.native_cohort_id
+            or workflow.native_range_status.code != "ready"
+            or workflow.native_range_status.interval is None
+        ):
+            return
+        low, high = (
+            float(v) for v in draft.acquisition_profile.region_search.search_range_cm1
+        )
         if (widgets["low"].value, widgets["high"].value) == (low, high):
             return
         self._syncing_range = True
@@ -615,16 +789,22 @@ class SourceSection:
         path = os.path.abspath(os.path.expanduser(str(event.new or "")))
         root = self.browser.root_directory
         inside = os.path.normcase(path) == os.path.normcase(root) or os.path.normcase(
-            path).startswith(os.path.normcase(os.path.join(root, "")))
+            path
+        ).startswith(os.path.normcase(os.path.join(root, "")))
         if not os.path.isdir(path):
-            self._render_browse_notice(f"존재하지 않는 폴더라 이동하지 않았습니다: {path}")
+            self._render_browse_notice(
+                f"존재하지 않는 폴더라 이동하지 않았습니다: {path}"
+            )
             return
         if not inside:
             # This server only listens on loopback and the typed-path mode can
             # already read any local folder, so an explicitly typed existing
             # folder becomes a browse root instead of being refused.
             if path not in self.browse_root_select.options:
-                self.browse_root_select.options = [*self.browse_root_select.options, path]
+                self.browse_root_select.options = [
+                    *self.browse_root_select.options,
+                    path,
+                ]
             self.browse_root_select.value = path
             return
         self._render_browse_notice()
@@ -632,14 +812,17 @@ class SourceSection:
     def _on_use_folder(self, _event: Any) -> None:
         path = os.path.abspath(os.path.expanduser(str(self.browser.directory or "")))
         if not os.path.isdir(path):
-            self._render_browse_notice(f"폴더가 없어 자료 경로로 지정하지 않았습니다: {path}")
+            self._render_browse_notice(
+                f"폴더가 없어 자료 경로로 지정하지 않았습니다: {path}"
+            )
             return
         # The typed field is the visible source, so the chosen folder goes there.
         self.form.widgets["source"].value = path
         self._render_browse_notice(chosen=path)
 
-    def _render_browse_notice(self, reason: str | None = None,
-                              chosen: str | None = None) -> None:
+    def _render_browse_notice(
+        self, reason: str | None = None, chosen: str | None = None
+    ) -> None:
         root = self.browser.root_directory
         text = (
             f'<p class="sers-muted-note">현재 탐색 루트: {escape(root)}. 폴더 안으로 '
@@ -664,16 +847,29 @@ class SourceSection:
         css = [theme.component_css()]
         widgets = self.form.widgets
         return pn.Column(
-            pn.pane.HTML('<h2 class="sers-heading">1 · 자료·코호트</h2>',
-                         stylesheets=css),
+            pn.pane.HTML(
+                '<h2 class="sers-heading">1 · 자료·코호트</h2>', stylesheets=css
+            ),
             widgets["source_mode"],
             widgets["source"],
-            pn.Accordion(("서버 로컬 파일 브라우저", pn.Column(
-                self.browse_root_select, self.browse_notice, widgets["browse"],
-                self.use_folder_button,
-                sizing_mode="stretch_width", stylesheets=css,
-            )), stylesheets=css, sizing_mode="stretch_width"),
-            pn.Row(widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css),
+            pn.Accordion(
+                (
+                    "서버 로컬 파일 브라우저",
+                    pn.Column(
+                        self.browse_root_select,
+                        self.browse_notice,
+                        widgets["browse"],
+                        self.use_folder_button,
+                        sizing_mode="stretch_width",
+                        stylesheets=css,
+                    ),
+                ),
+                stylesheets=css,
+                sizing_mode="stretch_width",
+            ),
+            pn.Row(
+                widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css
+            ),
             self.range_reason,
             self.range_proposal,
             self.range_confirm_button,
@@ -688,8 +884,7 @@ class SourceSection:
             self.warnings,
             self.intake_voltage_warning,
             self.exclusion_acknowledgement,
-            pn.pane.HTML('<h3 class="sers-heading">코호트 선택</h3>',
-                         stylesheets=css),
+            pn.pane.HTML('<h3 class="sers-heading">코호트 선택</h3>', stylesheets=css),
             self.cohort_select,
             self.cohort_button,
             self.cohort_discard_notice,
@@ -706,8 +901,7 @@ class SourceSection:
         """Step 3 discovery action; preview lives in the preceding background step."""
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">후보 탐색</h3>',
-                         stylesheets=css),
+            pn.pane.HTML('<h3 class="sers-heading">후보 탐색</h3>', stylesheets=css),
             self.discover_button,
             self.discover_reason,
             self.discover_discard_notice,

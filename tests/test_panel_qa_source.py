@@ -262,6 +262,7 @@ def test_mixed_coverage_proposes_narrowing_without_preparing_background(session,
     session.refresh(force=True)
     assert workflow.native_range_status.code == "ready"
     assert workflow.native_range_status.proposal_digest == status.proposal_digest
+    assert section.form.widgets["auto_range"].value is True
     assert workflow.background is not None
     assert tuple(workflow.draft.acquisition_profile.region_search.search_range_cm1) == status.interval
     assert (section.form.widgets["low"].value, section.form.widgets["high"].value) == status.interval
