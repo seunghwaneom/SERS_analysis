@@ -12,6 +12,7 @@ from .plotting import MATPLOTLIB_LOCK
 from .discovery_background import DiscoveryBackgroundTrace
 from .spot_summary import SpotSummary, build_spot_mean_figure
 from .types import AnalysisPlanDraft, PeakCandidate, SpectralRecord
+from .workspace_ux import result_intensity_unit
 
 #: DESIGN.md section 2 tokens. This is a preview figure, so it follows the
 #: console palette; publication figures keep their own scientific colour sets.
@@ -37,11 +38,14 @@ def raw_preview(record: SpectralRecord, draft: AnalysisPlanDraft | None,
     ``selected_centers`` marks the rows currently checked in the candidate
     table; it changes presentation only and never touches the native arrays.
     """
+    units = result_intensity_unit((record,), (record.filepath,))
+    if units == "단위 미상":
+        units = "units unknown"
     with MATPLOTLIB_LOCK:
         figure = Figure(figsize=(10, 3.6), layout="constrained")
         axis = figure.subplots()
         axis.plot(record.wavenumbers, record.intensities, color=ACCENT, lw=1)
-        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel="Raw intensity (counts, a.u.)",
+        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel=f"Raw intensity ({units})",
                  title=Path(record.filepath).name)
         if draft is not None:
             axis.set_xlim(*draft.acquisition_profile.region_search.search_range_cm1)
@@ -63,6 +67,7 @@ def background_record_preview(
     trace: DiscoveryBackgroundTrace, *, search_range_cm1: tuple[float, float],
     candidates: Sequence[PeakCandidate] = (),
     selected_regions: Sequence[tuple[float, float]] = (),
+    intensity_units: str = "units unknown",
 ) -> bytes:
     """Show exactly the corrected native search samples used for detection."""
     with MATPLOTLIB_LOCK:
@@ -71,7 +76,7 @@ def background_record_preview(
         if trace.reason is None:
             axis.plot(trace.x_context[trace.search_mask],
                       trace.corrected_context[trace.search_mask], color=ACCENT, lw=1)
-        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel="Corrected intensity (a.u.)",
+        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel=f"Corrected intensity ({intensity_units})",
                  title=Path(trace.filepath).name)
         axis.set_xlim(*search_range_cm1)
         for candidate in candidates:
@@ -96,12 +101,15 @@ def background_spot_mean_preview(
 
 def potential_raw_preview(record: SpectralRecord, window_cm1: Sequence[float],
                           role_bounds: Sequence[tuple[str, Sequence[float]]] = ()) -> bytes:
-    """Observed native counts for the C review, before any role assignment.
+    """Observed native intensities for the C review, before any role assignment.
 
     The observed profile is uncalibrated: the axes show native Raman shift and
-    raw counts, and role bounds are drawn only as the analyst's proposed
-    computational windows.
+    recorded intensity units, and role bounds are drawn only as the analyst's
+    proposed computational windows.
     """
+    units = result_intensity_unit((record,), (record.filepath,))
+    if units == "단위 미상":
+        units = "units unknown"
     with MATPLOTLIB_LOCK:
         figure = Figure(figsize=(10, 3.6), layout="constrained")
         axis = figure.subplots()
@@ -115,7 +123,7 @@ def potential_raw_preview(record: SpectralRecord, window_cm1: Sequence[float],
             axis.annotate(str(label), xy=((left + right) / 2.0, 1.0),
                           xycoords=axis.get_xaxis_transform(),
                           ha="center", va="bottom", fontsize=8, color=INK)
-        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel="Observed native counts",
+        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel=f"Observed native intensity ({units})",
                  title=f"{Path(record.filepath).name} · observed_profile_uncalibrated")
         axis.grid(alpha=.16, color=BORDER)
         return _png(figure)

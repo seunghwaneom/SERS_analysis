@@ -79,7 +79,7 @@ class VisualWorkflowTests(unittest.TestCase):
     def test_intensity_labels_use_recorded_normalization_in_priority_order(self) -> None:
         result = self._scientific_plot_result()
         for normalization, suffix in (
-            ("none", " (counts)"),
+            ("none", " (units unknown)"),
             ("minmax", " (normalized units)"),
             ("background_match", " (normalized units)"),
             ("unrecognized", ""),
@@ -95,7 +95,7 @@ class VisualWorkflowTests(unittest.TestCase):
         )
         mixed = replace(result, plan=self._intensity_plan(result, {"normalization": "none"}),
                         diagnostics={"normalization": "minmax"})
-        self.assertEqual(intensity_axis_label(mixed), "Intensity (counts)")
+        self.assertEqual(intensity_axis_label(mixed), "Intensity (units unknown)")
         drafted = replace(mixed, plan=None, draft=draft, region_results=())
         self.assertEqual(intensity_axis_label(drafted), "Intensity (normalized units)")
         unknown_plan = self._intensity_plan(result, {"normalization": "unrecognized"})
@@ -104,7 +104,7 @@ class VisualWorkflowTests(unittest.TestCase):
         self.assertEqual(intensity_axis_label(replace(mixed, plan=absent_plan)), "Intensity (normalized units)")
         self.assertEqual(intensity_axis_label(replace(mixed, plan=absent_plan, diagnostics={})), "Intensity")
         empty_draft = replace(draft, preprocessing_provenance={})
-        self.assertEqual(intensity_axis_label(replace(drafted, draft=empty_draft, diagnostics={"normalization": "none"})), "Intensity (counts)")
+        self.assertEqual(intensity_axis_label(replace(drafted, draft=empty_draft, diagnostics={"normalization": "none"})), "Intensity (units unknown)")
 
     def test_intensity_labels_preserve_overlay_voltage_and_gallery_numeric_data(self) -> None:
         base = self._scientific_plot_result()
@@ -113,7 +113,7 @@ class VisualWorkflowTests(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertIsNotNone(representative)
         snapshots = {}
-        for normalization, suffix in (("none", " (counts)"), ("minmax", " (normalized units)"),
+        for normalization, suffix in (("none", " (units unknown)"), ("minmax", " (normalized units)"),
                                       ("background_match", " (normalized units)"), ("unknown", "")):
             with self.subTest(normalization=normalization):
                 result = replace(base, plan=self._intensity_plan(base, {"normalization": normalization}))

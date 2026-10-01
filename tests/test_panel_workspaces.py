@@ -6,6 +6,7 @@ description of the selected cohort rather than a fitting input.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
@@ -389,6 +390,208 @@ def test_pending_edits_are_shown_as_not_yet_applied(session, tmp_path):
 
 
 # -- workspace B: descriptive only ----------------------------------------
+
+
+def _presentation_background(units, normalization="none"):
+    from sers_core.config import (
+        AnalysisConfig, acquisition_profile_sha256, built_in_acquisition_profile,
+    )
+    from sers_core.discovery_background import DiscoveryBackground, DiscoveryBackgroundTrace
+    from sers_core.spot_combination import spot_record_id
+    from sers_core.types import SpectralRecord
+
+    profile = built_in_acquisition_profile()
+    config = AnalysisConfig(
+        base_dir="C:/synthetic", acquisition_profile=profile,
+        acquisition_profile_sha256=acquisition_profile_sha256(profile),
+        profile_source_kind="built_in", profile_base_id=profile.profile_id,
+        spectrum_normalization=normalization,
+    )
+    x = np.linspace(2200.0, 2280.0, 12)
+    records = []
+    for index, (letter, unit) in enumerate(zip("AB", units)):
+        metadata = {
+            "metal_group_path": "Ag", "reference_electrode": None,
+            "unconfirmed_fields": ["metal_group_path", "reference_electrode"],
+            "acquisition_header": {"normalized": {"data_type": "Counts"}},
+        }
+        if unit is not None:
+            metadata["intensity_units"] = unit
+        y = (np.arange(12.0) + index if normalization == "none"
+             else np.linspace(0.0, 1.0, 12))
+        records.append(SpectralRecord(
+            filepath=f"C:/synthetic/SPOT {letter}/{letter}.asc", datetime=None,
+            voltage=0.0, suffix=1, spot_folder=f"SPOT {letter}", spot_letter=letter,
+            wavenumbers=x.copy(), intensities=y, metadata=metadata,
+        ))
+    traces = tuple(DiscoveryBackgroundTrace(
+        record_id=record.filepath, filepath=record.filepath,
+        spot_id=spot_record_id(record), voltage=record.voltage,
+        x_context=record.wavenumbers, corrected_context=record.intensities,
+        baseline=np.zeros_like(x), search_mask=np.ones_like(x, dtype=bool),
+        converged=True, termination="completed", reason=None,
+        raw_context=record.intensities,
+    ) for record in records)
+    return DiscoveryBackground(
+        profile_sha256=config.acquisition_profile_sha256, record_digests=(),
+        method="arpls", effective_search_range_cm1=(2200.0, 2280.0),
+        display_window_cm1=(2200.0, 2280.0), traces=traces, warnings=(),
+        working_records=tuple(records), config=config,
+    )
+
+
+def test_f04_corrected_mean_retains_admitted_unconfirmed_metadata(session, tmp_path):
+    from sers_core import workspace_ux as ux
+
+    write_spot(tmp_path, "SPOT A1")
+    section = SummarySection(session)
+    load_and_apply(session, SourceSection(session), tmp_path)
+
+    unresolved = set(section._summary.provenance["unverified_metadata"])
+    assert {"metal_group_path", "reference_electrode", "intensity_units"} <= unresolved
+    assert set(ux.summary_status(section._summary.provenance)["unverified"]) == unresolved
+    assert all({"metal_group_path", "reference_electrode"} <=
+               set(record.metadata["unconfirmed_fields"])
+               for record in session.workflow.records)
+
+
+@pytest.mark.parametrize(("provenance", "expected"), [
+    ({}, None),
+    ({"unverified_metadata": None}, None),
+    ({"unverified_metadata": []}, ()),
+    ({"unverified_metadata": ["metal_group_path"]}, ("metal_group_path",)),
+])
+def test_f04_summary_status_preserves_unknown_verification_state(provenance, expected):
+    from sers_core import workspace_ux as ux
+
+    assert ux.summary_status(provenance)["unverified"] == expected
+
+
+def test_f04_unconfirmed_metadata_uses_only_mean_contributors():
+    from sers_core.discovery_background import summarize_discovery_background
+
+    background = _presentation_background(("counts", "counts"))
+    background.working_records[1].metadata["unconfirmed_fields"].append("calibration_id")
+
+    summary = summarize_discovery_background(background, (background.traces[0].spot_id,))
+
+    assert {"metal_group_path", "reference_electrode"} <= set(summary.provenance["unverified_metadata"])
+    assert "calibration_id" not in summary.provenance["unverified_metadata"]
+
+
+@pytest.mark.parametrize(("units", "normalization", "expected"), [
+    ((None, None), "none", "units unknown"),
+    (("counts", "counts"), "none", "counts"),
+    ((" photons ", " photons "), "none", "photons"),
+    (("Unknown", "Unknown"), "none", "units unknown"),
+    (("None", "None"), "none", "units unknown"),
+    ((None, None), "minmax", "normalized units"),
+    (("counts", "counts"), "minmax", "normalized units"),
+    ((None, None), "background_match", "normalized units"),
+])
+def test_f07_unit_provenance_matches_corrected_record_and_mean(
+        session, monkeypatch, units, normalization, expected):
+    from sers_core import preview_views
+
+    background = _presentation_background(units, normalization)
+    snapshots = tuple((record.wavenumbers.copy(), record.intensities.copy())
+                      for record in background.working_records)
+    figures = []
+    monkeypatch.setattr(preview_views, "_png", lambda figure: figures.append(figure) or b"preview")
+    session.workflow._state.records = background.working_records
+    session.workflow._state.background = background
+    try:
+        section = SummarySection(session)
+
+        assert section._summary.provenance["intensity_units"] == expected
+        assert any(figure.axes[0].get_title() == "A.asc" for figure in figures)
+        assert all(axis.get_ylabel().endswith(f"({expected})")
+                   for figure in figures for axis in figure.axes)
+        np.testing.assert_array_equal(
+            section._summary.curves[0].mean,
+            np.mean([trace.corrected_context for trace in background.traces], axis=0),
+        )
+        for record, (x, y) in zip(background.working_records, snapshots):
+            np.testing.assert_array_equal(record.wavenumbers, x)
+            np.testing.assert_array_equal(record.intensities, y)
+    finally:
+        for figure in figures:
+            figure.clear()
+
+
+@pytest.mark.parametrize("preview", ["raw", "potential"])
+@pytest.mark.parametrize(("unit", "expected"), [
+    (None, "units unknown"), ("None", "units unknown"),
+    ("counts", "counts"), ("photons", "photons"),
+])
+def test_f07_native_record_previews_use_only_explicit_units(monkeypatch, preview, unit, expected):
+    from sers_core import preview_views
+
+    record = _presentation_background((unit, unit)).working_records[0]
+    x, y = record.wavenumbers.copy(), record.intensities.copy()
+    figures = []
+    monkeypatch.setattr(preview_views, "_png", lambda figure: figures.append(figure) or b"preview")
+    try:
+        if preview == "raw":
+            preview_views.raw_preview(record, None)
+        else:
+            preview_views.potential_raw_preview(record, (2200.0, 2280.0))
+
+        axis = figures[0].axes[0]
+        assert axis.get_ylabel().endswith(f"({expected})")
+        np.testing.assert_array_equal(axis.lines[0].get_xdata(), x)
+        np.testing.assert_array_equal(axis.lines[0].get_ydata(), y)
+        np.testing.assert_array_equal(record.wavenumbers, x)
+        np.testing.assert_array_equal(record.intensities, y)
+    finally:
+        for figure in figures:
+            figure.clear()
+
+
+@pytest.mark.parametrize("units", [("counts", "photons"), ("counts", None)])
+def test_f07_corrected_mean_refuses_mixed_or_missing_native_units(units):
+    from sers_core.discovery_background import summarize_discovery_background
+
+    background = _presentation_background(units)
+
+    with pytest.raises(ValueError, match="intensity_units"):
+        summarize_discovery_background(background)
+
+
+def test_f07_native_unit_display_does_not_change_content_identity():
+    from sers_core.types import native_record_content_sha256
+
+    record = _presentation_background((None, None)).working_records[0]
+    declared = replace(record, metadata={**record.metadata, "intensity_units": "counts"})
+
+    assert native_record_content_sha256(declared) == native_record_content_sha256(record)
+
+
+def test_f07_corrected_record_unit_changes_invalidate_preview_cache(session, monkeypatch):
+    from sers_core import preview_views
+
+    background = _presentation_background(("counts", "counts"))
+    figures = []
+    monkeypatch.setattr(preview_views, "_png", lambda figure: figures.append(figure) or b"preview")
+    session.workflow._state.records = background.working_records
+    session.workflow._state.background = background
+    try:
+        section = SummarySection(session)
+        changed_records = tuple(replace(
+            record, metadata={**record.metadata, "intensity_units": "photons"},
+        ) for record in background.working_records)
+        session.workflow._state.background = replace(background, working_records=changed_records)
+        previous_count = len(figures)
+
+        section._render_record()
+
+        assert len(figures) == previous_count + 1
+        assert figures[-1].axes[0].get_ylabel().endswith("(photons)")
+        np.testing.assert_array_equal(figures[-1].axes[0].lines[0].get_ydata(),
+                                      background.traces[0].corrected_context)
+    finally:
+        for figure in figures:
+            figure.clear()
 
 
 def test_the_spot_mean_needs_a_cohort_and_a_checked_spot(session, tmp_path):

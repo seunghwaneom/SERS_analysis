@@ -258,7 +258,12 @@ class SummarySection:
         draft = workflow.draft
         candidates = draft.candidates.candidates if draft and draft.candidates else ()
         regions = tuple(region.bounds_cm1 for region in draft.selected_regions) if draft else ()
-        preview_key = (id(trace), background.display_window_cm1, tuple(candidates), regions)
+        units = ux.result_intensity_unit(background.working_records, (trace.filepath,))
+        if background.config is not None and background.config.spectrum_normalization != "none":
+            units = "normalized units"
+        elif units == "단위 미상":
+            units = "units unknown"
+        preview_key = (id(trace), background.display_window_cm1, tuple(candidates), regions, units)
         warning = (f' · 수렴하지 않음 ({escape(trace.termination)}) · 평균에 포함'
                    if trace.converged is False else '')
         self.record_status.object = f'<p class="sers-evidence">{name} · {method}{warning}</p>'
@@ -266,7 +271,7 @@ class SummarySection:
             return
         png = background_record_preview(
             trace, search_range_cm1=background.display_window_cm1,
-            candidates=candidates, selected_regions=regions,
+            candidates=candidates, selected_regions=regions, intensity_units=units,
         )
         self.record_preview.object = (
             f'<img src="data:image/png;base64,{base64.b64encode(png).decode("ascii")}" '
@@ -334,9 +339,12 @@ class SummarySection:
                 '<p class="sers-muted-note">SPOT이 하나뿐이라 SPOT 간 SD는 '
                 "계산할 수 없습니다. 0이 아닙니다.</p>"
             )
+        unverified = status["unverified"]
+        unverified_text = ("기록되지 않음" if unverified is None
+                           else ", ".join(unverified) or "없음")
         parts.append(
             '<p class="sers-muted-note">미확인 측정 메타데이터: '
-            f'{escape(", ".join(status["unverified"]) or "없음")}</p>'
+            f'{escape(unverified_text)}</p>'
         )
         if summary.provenance.get("warnings"):
             parts.append('<p class="sers-muted-note">수렴하지 않은 기록이 '

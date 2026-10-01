@@ -52,6 +52,7 @@ from .types import (
     SpotSlopeResult,
 )
 from .visuals import VisualStyle, get_visual_style
+from .workspace_ux import result_intensity_unit
 
 # One lock shared by native canvases, notebook rendering, and the Agg worker.
 MATPLOTLIB_LOCK = RLock()
@@ -158,7 +159,11 @@ def _result_intensity_units(result: AnalysisResult) -> str | None:
         if isinstance(result.diagnostics, Mapping):
             normalization = result.diagnostics.get("normalization")
     if normalization == "none":
-        return "counts"
+        units = result_intensity_unit(
+            result.raw_records,
+            (fit.filepath for region in result.region_results for fit in region.fits),
+        )
+        return "units unknown" if units == "단위 미상" else units
     if normalization in ("background_match", "minmax"):
         return "normalized units"
     return None

@@ -50,6 +50,59 @@ def close_figure(figure):
         figure.clear()
 
 
+@pytest.mark.parametrize(("units", "normalization", "drop_last", "expected"), [
+    ((None,) * 6, "none", False, "units unknown"),
+    (("counts",) * 6, "none", False, "counts"),
+    (("photons",) * 6, "none", False, "photons"),
+    (("None",) * 6, "none", False, "units unknown"),
+    (("counts",) * 5 + (None,), "none", False, "units unknown"),
+    (("counts",) * 5 + ("photons",), "none", False, "units unknown"),
+    (("counts",) * 6, "none", True, "units unknown"),
+    ((None,) * 6, "minmax", False, "normalized units"),
+    (("photons",) * 6, "background_match", False, "normalized units"),
+])
+def test_f07_quality_units_require_shared_explicit_metadata(
+        units, normalization, drop_last, expected):
+    from sers_core.types import SpectralRecord
+
+    base = scientific_result()
+    fits = base.region_results[0].fits
+    records = []
+    for fit, unit in zip(fits, units):
+        metadata = {"acquisition_header": {"normalized": {"data_type": "Counts"}}}
+        if unit is not None:
+            metadata["intensity_units"] = unit
+        records.append(SpectralRecord(
+            filepath=fit.filepath, datetime=None, voltage=fit.voltage, suffix=1,
+            spot_folder=fit.spot_folder, spot_letter=fit.spot_letter,
+            wavenumbers=fit.x_roi.copy(), intensities=fit.y_roi.copy(), metadata=metadata,
+        ))
+    if drop_last:
+        records = records[:-1]
+    plan = fixtures.VisualWorkflowTests()._intensity_plan(base, {"normalization": normalization})
+    result = replace(base, records=tuple(records), raw_records=tuple(records), plan=plan)
+    arrays = tuple((fit.x_roi.copy(), fit.y_roi.copy(), fit.fitted_y.copy()) for fit in fits)
+    parameters = tuple((fit.components, fit.rmse) for fit in fits)
+    representative = plotting.representative_fit(result)
+
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one"))
+    try:
+        assert plotting._result_intensity_units(result) == expected
+        assert all(axis.get_ylabel().endswith(f"({expected})") for axis in figure.axes)
+        observed = next(line for line in figure.axes[0].lines if line.get_label() == "observed")
+        np.testing.assert_array_equal(observed.get_xdata(), representative.x_roi)
+        np.testing.assert_array_equal(observed.get_ydata(), representative.y_roi)
+        np.testing.assert_array_equal(figure.axes[1].lines[0].get_ydata(),
+                                      representative.y_roi - representative.fitted_y)
+        assert tuple((fit.components, fit.rmse) for fit in fits) == parameters
+        for fit, (x, y, fitted) in zip(fits, arrays):
+            np.testing.assert_array_equal(fit.x_roi, x)
+            np.testing.assert_array_equal(fit.y_roi, y)
+            np.testing.assert_array_equal(fit.fitted_y, fitted)
+    finally:
+        close_figure(figure)
+
+
 def test_registry_is_lazy_and_retains_every_gallery_key():
     result = scientific_result()
     with patch.object(plotting, "_subplots", side_effect=AssertionError("eager figure")):

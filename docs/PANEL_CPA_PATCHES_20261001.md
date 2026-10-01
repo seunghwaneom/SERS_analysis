@@ -48,10 +48,30 @@ Evidence root: `.omc/state/panel-cpa-patches-20261001/`.
   missing errors and separate source/component counts.
 - Receipts: `A3/report.md`, `A-lead-regressions.log`.
 
+## F04 and native F07 - metadata and intensity-unit provenance
+
+- Corrected means retain unresolved and explicitly unconfirmed contributor
+  metadata, including metal/reference. Absent verification evidence stays unknown.
+- Native previews, corrected means and quality plots share explicit record units
+  or unknown; `normalization="none"` no longer certifies counts. Recorded
+  normalization remains labelled as normalized.
+- Scoped run: **155 passed**, with **2 pre-existing gallery failures** reproduced
+  unchanged using HEAD plotting code. Existing normalization/array tests:
+  **2 passed plus 9 subtests** after four intentionally stale unit expectations
+  were updated. No numeric assertions were removed.
+- Receipts: `B1/report.md`, `B1/green.log`, `B1/preexisting-gallery.log`,
+  `B1/legacy-unit-green.log`. The required patch tool normalized the previously
+  CRLF `tests/test_visual_workflow.py`; its semantic delta is four expectations.
+- Inherited 2c changes are excluded by constructing staged blobs from HEAD
+  plus this patch, leaving the working files and their prior edits intact.
+- A clean archive of the staged tree, without inherited changes, passed all
+  **35 new F04/F07 cases** (`B1/staged-tree-tests.log`).
+
 ## Status
 
 - `software_status`: F01/F02/F03/F05/F08/F11 scoped checks pass. Lead totals:
-  247 tests plus 28 scoped reviewed-workflow tests, all passed; remaining patches
-  and final real-surface integration pending.
+  247 tests plus 28 scoped reviewed-workflow tests, all passed. F04/native-unit
+  checks also pass with the two separately reproduced existing gallery failures.
+  Final B rendering and integration remain pending.
 - `scientific_status`: unchanged and not scientifically validated.
 - `native_gui_status`: live Panel verification in progress; not accepted yet.

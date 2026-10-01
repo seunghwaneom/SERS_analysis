@@ -515,7 +515,7 @@ def result_intensity_unit(records: Sequence[Any], row_filepaths: Iterable[str]) 
     known_unit = unit_values[0].strip() if unit_values and isinstance(unit_values[0], str) else ""
     return (
         known_unit if known_unit and known_unit.casefold() not in (
-            "unknown", "units unknown", "단위 미상"
+            "unknown", "none", "units unknown", "단위 미상"
         )
         and all(isinstance(value, str) and value.strip() == known_unit for value in unit_values)
         and all(filepath in record_paths for filepath in row_filepaths)
@@ -1621,7 +1621,8 @@ def summary_status(provenance: Mapping[str, Any]) -> dict[str, Any]:
         "units": str(provenance.get("intensity_units", "units unknown")),
         "coverage_cm1": tuple(float(value) for value in coverage) if coverage else (),
         "uncertainty": str(provenance.get("uncertainty", "")),
-        "unverified": tuple(provenance.get("unverified_metadata", ()) or ()),
+        "unverified": (tuple(provenance["unverified_metadata"])
+                       if provenance.get("unverified_metadata") is not None else None),
         "cohort": str(provenance.get("cohort", "")),
         "summary_sha256": provenance.get("summary_sha256"),
     }

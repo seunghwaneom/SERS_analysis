@@ -20,11 +20,12 @@ from .candidate_discovery import (
 from .config import AnalysisConfig, acquisition_profile_sha256, validate_acquisition_profile
 from .preprocess import ProjectBaselineProvider
 from .spot_combination import _condition, spot_record_id
-from .spot_summary import SpotMean, SpotSummary, _check_acquisition_metadata, _metadata_value
+from .spot_summary import SpotMean, SpotSummary, _UNVERIFIED_KEYS, _check_acquisition_metadata, _metadata_value
 from .types import (
     AcquisitionProfile, BaselineProvider, BaselineResult, CancelCheck, CandidateSet,
     RecordContentDigest, SpectralRecord,
 )
+from .workspace_ux import result_intensity_unit
 
 
 def _readonly(values: np.ndarray, *, dtype=np.float64) -> np.ndarray:
@@ -301,9 +302,20 @@ def summarize_discovery_background(
     by_path = {record.filepath: record for record in background.working_records}
     selected_records = tuple(by_path[trace.record_id] for trace in contributors)
     _check_acquisition_metadata(selected_records)
-    units = (_metadata_value(selected_records[0], "intensity_units") or "units unknown")
+    units = result_intensity_unit(selected_records, (trace.record_id for trace in contributors))
+    if units == "단위 미상":
+        units = "units unknown"
     if background.config is not None and background.config.spectrum_normalization != "none":
-        units = f"normalized intensity ({background.config.spectrum_normalization})"
+        units = "normalized units"
+    unverified = {
+        key for key in _UNVERIFIED_KEYS
+        if any(_metadata_value(record, key) in (None, "", "Unknown", "None")
+               for record in selected_records)
+    }
+    unverified.update(
+        key for record in selected_records
+        for key in (record.metadata.get("unconfirmed_fields") or ())
+    )
     low = max(float(trace.x_context[trace.search_mask][0]) for trace in contributors)
     high = min(float(trace.x_context[trace.search_mask][-1]) for trace in contributors)
     if low >= high:
@@ -343,6 +355,7 @@ def summarize_discovery_background(
         "display_mode": "baseline_corrected", "baseline_method": background.method,
         "used_for_inference": False, "n_spots": len(selected),
         "intensity_units": units, "selected_spot_ids": list(selected),
+        "unverified_metadata": sorted(unverified),
         "contributor_record_ids": sorted(trace.record_id for trace in contributors),
         "excluded_spot_ids": sorted(catalogue - set(selected)),
         "averaging": "replicate_mean_within_spot_then_equal_spot_mean",
