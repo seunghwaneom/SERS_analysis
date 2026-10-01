@@ -20,18 +20,25 @@ from sers_core.session_workflow import SessionWorkflow
 from tests.test_reporting import _a_reference_result
 
 
-def resolved_a_workflow(tmp_path):
+def resolved_a_workflow(tmp_path, *, auto_range=False, narrowed=False):
     source = tmp_path / "Spot A"
     source.mkdir()
     x = np.linspace(2160, 2320, 321)
     rng = np.random.default_rng(47)
     for voltage in (-0.4, -0.2, 0.0, 0.2):
+        if narrowed and voltage != -0.4:
+            x = np.linspace(2180, 2300, 241)
         intensity = 80 + 0.025 * (x - 2240)
         intensity += pseudo_voigt(x, 160, 2240 + 2 * voltage, 4.0, 0.45)
         intensity += rng.normal(0, 0.08, x.size)
         np.savetxt(source / f"sample_{voltage:+.1f}V.asc", np.c_[x, intensity])
     workflow = SessionWorkflow()
-    workflow.configure(str(source), 2200, 2280, "endpoint")
+    workflow.configure(str(source), 2200, 2280, "endpoint", auto_range=auto_range)
+    if auto_range:
+        workflow.load_native_records()
+        workflow.select_native_cohort("")
+        if narrowed:
+            workflow.confirm_native_range(workflow.native_range_status.proposal_digest)
     workflow.discover()
     candidate = min(
         workflow.draft.candidates.candidates,
@@ -90,6 +97,117 @@ def test_candidate_window_rejects_unknown_or_inconsistent_evidence(tmp_path, cha
     }
     with pytest.raises(ValueError):
         _a_preprocessing_payload(preprocessing)
+
+
+def test_search_range_receipt_changes_evidence_not_scientific_identity(tmp_path):
+    from dataclasses import replace
+    from sers_core.config import analysis_plan_content_sha256
+    from sers_core.reporting import _plain_json, validate_a_evidence_reference, validate_a_result_reference
+    from sers_core.types import freeze_json_mapping
+
+    workflow = resolved_a_workflow(tmp_path, auto_range=True, narrowed=True)
+    try:
+        result = workflow.result
+        preprocessing = _plain_json(result.plan.preprocessing_provenance)
+        receipt = preprocessing.pop("search_range_review")
+        plan = replace(result.plan, preprocessing_provenance=freeze_json_mapping(preprocessing))
+        result.plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
+        original = build_a_references(result)
+        evidence_hashes = []
+        for digest in ("a" * 64, "b" * 64):
+            receipt["proposal_digest"] = digest
+            plan = replace(result.plan, preprocessing_provenance=freeze_json_mapping({
+                **preprocessing, "search_range_review": receipt,
+            }))
+            result.plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
+            references = build_a_references(result)
+            assert references.result_ref.sha256 == original.result_ref.sha256
+            assert "search_range_review" not in references.result_ref.to_dict()["projection"]["preprocessing"]
+            assert references.evidence_ref.to_dict()["projection"]["preprocessing"]["search_range_review"] == receipt
+            validate_a_result_reference(references.result_ref.to_dict())
+            validate_a_evidence_reference(references.evidence_ref.to_dict())
+            evidence_hashes.append(references.evidence_ref.sha256)
+        assert len({original.evidence_ref.sha256, *evidence_hashes}) == 3
+    finally:
+        workflow.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"unexpected": True}, {"schema": "cohort-search-range/v2"}, {"mode": "manual"},
+    {"envelope": [2320.0, 2160.0]}, {"interval": [2280.0, 2200.0]},
+    {"envelope": [2160.0]}, {"interval": [2200.0, 2280.0, 2300.0]},
+    {"envelope": [float("nan"), 2320.0]}, {"interval": [2200.0, float("inf")]},
+    {"interval": [True, 2280.0]}, {"interval": [2150.0, 2280.0]},
+    {"interval": [2200.0, 2330.0]}, {"narrowed": False}, {"narrowed": 1},
+    {"confirmed": False}, {"confirmed": 1}, {"proposal_digest": None},
+    {"proposal_digest": "A" * 64}, {"proposal_digest": "a" * 63},
+    {"envelope": [2200.0, 2280.0], "narrowed": False, "proposal_digest": "a" * 64},
+])
+def test_search_range_receipt_rejects_malformed_fields(tmp_path, change):
+    from sers_core.reporting import _a_preprocessing_payload
+
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    preprocessing = dict(result.plan.preprocessing_provenance)
+    preprocessing["search_range_review"] = {
+        "schema": "cohort-search-range/v1", "mode": "automatic",
+        "envelope": [2160.0, 2320.0], "interval": [2200.0, 2280.0],
+        "narrowed": True, "proposal_digest": "a" * 64, "confirmed": True,
+        **change,
+    }
+    with pytest.raises(ValueError):
+        _a_preprocessing_payload(preprocessing)
+
+
+@pytest.mark.parametrize("missing", [
+    "schema", "mode", "envelope", "interval", "narrowed", "proposal_digest", "confirmed",
+])
+def test_search_range_receipt_requires_complete_closed_fields(tmp_path, missing):
+    from sers_core.reporting import _a_preprocessing_payload
+
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    preprocessing = dict(result.plan.preprocessing_provenance)
+    receipt = {
+        "schema": "cohort-search-range/v1", "mode": "automatic",
+        "envelope": [2200.0, 2280.0], "interval": [2200.0, 2280.0],
+        "narrowed": False, "proposal_digest": None, "confirmed": True,
+    }
+    del receipt[missing]
+    preprocessing["search_range_review"] = receipt
+    with pytest.raises(ValueError):
+        _a_preprocessing_payload(preprocessing)
+
+
+def test_search_range_receipt_must_match_effective_profile_in_producer_and_archive(tmp_path):
+    from dataclasses import replace
+    from sers_core.config import analysis_plan_content_sha256
+    from sers_core.reporting import _plain_json, a_reference_sha256, validate_a_evidence_reference
+    from sers_core.types import freeze_json_mapping
+
+    workflow = resolved_a_workflow(tmp_path, auto_range=True)
+    try:
+        result = workflow.result
+        archived = build_a_references(result).evidence_ref.to_dict()
+        projection = archived["projection"]
+        receipt = {
+            "schema": "cohort-search-range/v1", "mode": "automatic",
+            "envelope": [2160.0, 2320.0], "interval": [2180.0, 2300.0],
+            "narrowed": True, "proposal_digest": "a" * 64, "confirmed": True,
+        }
+        plan = replace(result.plan, preprocessing_provenance=freeze_json_mapping({
+            **_plain_json(result.plan.preprocessing_provenance), "search_range_review": receipt,
+        }))
+        result.plan = replace(plan, content_sha256=analysis_plan_content_sha256(plan))
+        with pytest.raises(ValueError):
+            build_a_references(result)
+
+        projection["preprocessing"]["search_range_review"] = receipt
+        projection["plan"]["preprocessing_provenance"]["search_range_review"] = receipt
+        projection["plan"]["content_sha256"] = result.plan.content_sha256
+        archived["sha256"] = a_reference_sha256(archived["schema_version"], projection)
+        with pytest.raises(ValueError):
+            validate_a_evidence_reference(archived)
+    finally:
+        workflow.close()
 
 
 def _api():

@@ -1,0 +1,28 @@
+# CPA Panel red-team patches - 2026-10-01
+
+Patch follow-up to [the actual-data review](PANEL_CPA_REDTEAM_20261001.md).
+Scope is F01-F11 on the same 35-file Ag/CPA corpus. No estimator, threshold,
+uncertainty-method, holdout or source-data change is authorized.
+
+Evidence root: `.omc/state/panel-cpa-patches-20261001/`.
+
+## F01 - automatic reviewed references and result retention
+
+- Accept the producer's optional closed `cohort-search-range/v1` receipt and
+  validate its effective bounds. Keep approval evidence separate from scientific identity.
+- Retain completed results when reference construction fails after source validation,
+  while revoking every review/save authority. Stale sources still invalidate results,
+  including mutations between worker failure and owner-thread publication.
+- Lead independently re-read all changed production/tests and ran 86 complete
+  publication/intake tests plus 28 scoped reviewed-workflow tests: **114 passed**.
+  LSP, Ruff, compilation and scoped whitespace checks pass.
+- Receipts: `A1/report.md`, `A-check.md`, `A-lead-regressions.log`,
+  `A-lead-reviewed.log`. The incomplete earlier broad run is not a green receipt.
+- Real CPA reviewed-save acceptance remains pending; the live browser has loaded
+  35 records, recovered the same four candidates and assessed the same R1/R2.
+
+## Status
+
+- `software_status`: F01 scoped checks pass; remaining patches and final integration pending.
+- `scientific_status`: unchanged and not scientifically validated.
+- `native_gui_status`: live Panel verification in progress; not accepted yet.

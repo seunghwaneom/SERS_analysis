@@ -1922,6 +1922,7 @@ _A_PREPROCESSING_FIELDS = frozenset({
     "legacy_requested_region",
     "legacy_requested_choice",
     "assessment_policy",
+    "search_range_review",
     "candidate_window",
     "explorer_stage",
     "provisional",
@@ -2304,6 +2305,11 @@ def _a_validate_profile_context(
     for key in ("profile_sha256", "profile_source_kind", "profile_base_id"):
         if preprocessing[key] != context[key]:
             raise ValueError(f"A projection producer context {key} differs from preprocessing.")
+    if "search_range_review" in preprocessing:
+        interval = tuple(preprocessing["search_range_review"]["interval"])
+        if (interval != profile.region_search.search_range_cm1
+                or interval != profile.region_search.fallback_region_cm1):
+            raise ValueError("A search range review differs from its effective profile bounds.")
 
 
 def _a_validate_optimization_audit(
@@ -2546,6 +2552,37 @@ def _a_preprocessing_payload(
             _a_text(record_id, "preprocessing.record_ids")
         if len(record_ids) != len(set(record_ids)):
             raise ValueError("preprocessing.record_ids must be unique.")
+    if "search_range_review" in payload:
+        review = _a_closed(
+            payload["search_range_review"], "preprocessing.search_range_review",
+            frozenset({
+                "schema", "mode", "envelope", "interval", "narrowed",
+                "proposal_digest", "confirmed",
+            }),
+        )
+        if review["schema"] != "cohort-search-range/v1" or review["mode"] != "automatic":
+            raise ValueError("preprocessing.search_range_review has an unsupported schema or mode.")
+        ranges = []
+        for key in ("envelope", "interval"):
+            bounds = _closed_sequence(review[key], f"preprocessing.search_range_review.{key}")
+            if len(bounds) != 2:
+                raise ValueError(f"preprocessing.search_range_review.{key} requires two bounds.")
+            for bound in bounds:
+                _validate_finite_real(bound, f"preprocessing.search_range_review.{key}")
+            if bounds[0] >= bounds[1]:
+                raise ValueError(f"preprocessing.search_range_review.{key} must increase.")
+            ranges.append(bounds)
+        envelope, interval = ranges
+        if interval[0] < envelope[0] or interval[1] > envelope[1]:
+            raise ValueError("preprocessing.search_range_review exceeds its native envelope.")
+        if type(review["narrowed"]) is not bool or review["narrowed"] != (interval != envelope):
+            raise ValueError("preprocessing.search_range_review.narrowed differs from its ranges.")
+        if review["confirmed"] is not True:
+            raise ValueError("preprocessing.search_range_review requires confirmed approval.")
+        if review["narrowed"]:
+            _a_sha256(review["proposal_digest"], "preprocessing.search_range_review.proposal_digest")
+        elif review["proposal_digest"] is not None:
+            raise ValueError("preprocessing.search_range_review has an unexpected proposal digest.")
     if "candidate_window" in payload:
         window_fields = frozenset({
             "policy", "range_cm1", "source_discovery_range_cm1",
@@ -3638,12 +3675,7 @@ def _a_result_projection(result: AnalysisResult) -> dict[str, object]:
         plan.preprocessing_provenance,
         scientific_only=True,
     )
-    if context["profile_sha256"] != preprocessing_all.get("profile_sha256"):
-        raise ValueError("Producer context profile hash differs from preprocessing.")
-    if context["profile_source_kind"] != preprocessing_all.get("profile_source_kind"):
-        raise ValueError("Producer context profile source differs from preprocessing.")
-    if context["profile_base_id"] != preprocessing_all.get("profile_base_id"):
-        raise ValueError("Producer context profile base differs from preprocessing.")
+    _a_validate_profile_context(plan.acquisition_profile, preprocessing_all, context)
     return {
         "schema": SERS_A_RESULT_PROJECTION_SCHEMA,
         "producer_context": context,

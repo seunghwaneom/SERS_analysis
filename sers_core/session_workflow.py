@@ -1768,10 +1768,10 @@ class SessionWorkflow:
         self._state.potential_approval_identity = identity
         self._changed("Current potential-response inputs approved.")
 
-    def _verify_a_result_current_state(
+    def _verify_a_result_sources(
         self,
         state: _WorkflowState,
-    ) -> AReferenceBundle:
+    ) -> AnalysisResult:
         result = state.result
         if not isinstance(result, AnalysisResult) or result.plan is None:
             raise ValueError("A current resolved A result is required.")
@@ -1790,6 +1790,16 @@ class SessionWorkflow:
         )
         if ledger != retained:
             raise ValueError("The A result ledger differs from retained intake and selection.")
+        from .types import verify_record_admission_binding
+
+        sources = tuple(result.source_records or result.raw_records)
+        if tuple(record.filepath for record in sources) != ledger.selected_record_ids:
+            raise ValueError("The A result sources differ from the retained selection.")
+        for record in (*state.native_admission.records, *sources):
+            verify_record_admission_binding(record)
+        bindings = {entry.record_id: entry.binding for entry in ledger.admitted}
+        if any(record.admission_binding != bindings[record.filepath] for record in sources):
+            raise ValueError("The A result source bindings differ from retained admission.")
         for admitted in ledger.admitted:
             self._check_cancel()
             path = self._validate_admitted_file(
@@ -1812,17 +1822,38 @@ class SessionWorkflow:
                     f"A raw source changed since analysis: {admitted.record_id}"
                 )
             self._check_cancel()
+        return result
+
+    def _verify_a_result_current_state(
+        self,
+        state: _WorkflowState,
+    ) -> AReferenceBundle:
+        """Strictly recheck references before attachment, cancellation or commit."""
+        result = self._verify_a_result_sources(state)
         from .reporting import build_a_references
 
         return build_a_references(result)
 
     def _current_a_references(self) -> AReferenceBundle:
         try:
-            return self._verify_a_result_current_state(self._state)
+            result = self._verify_a_result_sources(self._state)
         except CancelledError:
             raise
         except (OSError, TypeError, ValueError):
             self._invalidate_a_evidence()
+            raise
+        from .reporting import build_a_references
+
+        try:
+            return build_a_references(result)
+        except CancelledError:
+            raise
+        except (OSError, TypeError, ValueError):
+            # Construction failure is not proof that retained sources are stale.
+            # Revoke publication authority, but keep the result for inspection/retry.
+            self._retire_a_result_review()
+            if hasattr(self._local, "state"):
+                self._local.a_reference_failed = True
             raise
 
     def prepare_a_result_review(self) -> AReferenceBundle:
@@ -4192,6 +4223,7 @@ class SessionWorkflow:
             self._local.task = None
             self._local.potential_evidence_invalidated = False
             self._local.a_evidence_invalidated = False
+            self._local.a_reference_failed = False
             self._local.cpa_batch_invalidated = False
             self._local.potential_export_commit = None
             self._local.reviewed_export_commit = None
@@ -4237,6 +4269,7 @@ class SessionWorkflow:
                     invalidated,
                     a_invalidated,
                     cpa_invalidated,
+                    bool(self._local.a_reference_failed),
                 ),
             ))
 
@@ -4281,6 +4314,7 @@ class SessionWorkflow:
                     invalidated,
                     a_invalidated,
                     cpa_invalidated,
+                    a_reference_failed,
                 ) = payload
                 if self._cancel.is_set() and commit is None:
                     candidate = self._published
@@ -4451,6 +4485,12 @@ class SessionWorkflow:
                             self._published, cpa_batch=CPABatchContext()
                         )
                     self.status, self.error = message, error
+                if a_reference_failed:
+                    try:
+                        self._verify_a_result_sources(self._published)
+                    except (OSError, TypeError, ValueError):
+                        self._published = self._without_a_evidence(self._published)
+                    self._retire_a_result_review()
                 self._sync_reviewed_authorities()
         if changed:
             self.revision += 1

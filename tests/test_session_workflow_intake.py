@@ -323,6 +323,42 @@ def test_automatic_range_narrowing_requires_exact_confirmation(tmp_path, monkeyp
     assert workflow.prepare_background_view() is workflow.background
 
 
+@pytest.mark.parametrize("narrowed", [False, True])
+def test_automatic_range_reaches_reviewed_references_without_refitting(tmp_path, monkeypatch, narrowed):
+    from sers_core.reporting import validate_a_evidence_reference, validate_a_result_reference
+    from tests.test_reviewed_a_publication import resolved_a_workflow
+
+    workflow = resolved_a_workflow(tmp_path, auto_range=True, narrowed=narrowed)
+    try:
+        result = workflow.result
+        status = workflow.native_range_status
+        monkeypatch.setattr("sers_core.session_workflow.run_analysis_on_records",
+                            lambda *_args, **_kwargs: pytest.fail("review preparation refitted"))
+
+        references = workflow.prepare_a_result_review()
+
+        assert workflow.result is result
+        assert workflow.a_result_references == references
+        assert workflow.a_result_review is None
+        evidence = references.evidence_ref.to_dict()["projection"]
+        receipt = evidence["preprocessing"]["search_range_review"]
+        assert receipt == {
+            "schema": "cohort-search-range/v1", "mode": "automatic",
+            "envelope": [2160.0, 2320.0],
+            "interval": [2180.0, 2300.0] if narrowed else [2160.0, 2320.0],
+            "narrowed": narrowed, "proposal_digest": status.proposal_digest, "confirmed": True,
+        }
+        science = references.result_ref.to_dict()["projection"]
+        assert "search_range_review" not in science["preprocessing"]
+        assert science["effective_profile"]["region_search"]["search_range_cm1"] == receipt["interval"]
+        validate_a_result_reference(references.result_ref.to_dict())
+        validate_a_evidence_reference(references.evidence_ref.to_dict())
+        workflow.approve_a_result_review()
+        assert workflow.a_result_review.result_sha256 == references.result_ref.sha256
+    finally:
+        workflow.close()
+
+
 def test_automatic_range_ignores_other_cohort_and_retires_old_proposal(tmp_path):
     source = tmp_path / "intake"
     wide = source / "experiment-a" / "Spot A"

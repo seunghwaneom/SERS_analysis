@@ -388,6 +388,113 @@ def test_a_result_ledger_cannot_omit_retained_unselected_input(tmp_path):
     assert workflow.a_figure_review is None
 
 
+@pytest.mark.parametrize("worker", [False, True])
+@pytest.mark.parametrize("operation", ["prepare", "export"])
+def test_reference_construction_failure_retains_exact_result_but_revokes_review(
+    tmp_path, monkeypatch, worker, operation,
+):
+    workflow, references, review, _prepared = _ready_a(tmp_path)
+    destination = tmp_path / "reviewed"
+    approval = workflow.approve_a_figure_review(destination)
+    result = workflow.result
+    failure = ValueError("synthetic reference-construction failure")
+
+    def fail_references(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr("sers_core.reporting.build_a_references", fail_references)
+    action = (workflow.prepare_a_result_review if operation == "prepare"
+              else lambda: workflow.export_reviewed_a_package(destination))
+    try:
+        if worker:
+            workflow.start(action, "Prepare references")
+            _wait_for_worker(workflow)
+            assert workflow.result is result
+            assert workflow.a_result_review is review
+            assert workflow.a_figure_review is approval
+            assert workflow.poll()
+            assert workflow.error is not None
+        else:
+            with pytest.raises(ValueError) as caught:
+                action()
+            assert caught.value is failure
+
+        assert workflow.result is result
+        assert workflow.a_result_references is None
+        assert workflow.a_result_review is None
+        assert workflow.a_prepared_figure is None
+        assert workflow.a_prepared_data is None
+        assert workflow.a_figure_review is None
+        assert workflow.a_reviewed_export is None
+        assert workflow._a_figure_authority is None
+        assert not destination.exists()
+        monkeypatch.undo()
+        with pytest.raises(ValueError):
+            workflow.export_reviewed_a_package(destination)
+        assert workflow.prepare_a_result_review() == references
+        assert workflow.result is result
+    finally:
+        workflow.close()
+
+
+@pytest.mark.parametrize("corruption", ["raw", "selection", "native", "admission"])
+def test_current_source_corruption_still_invalidates_completed_result(tmp_path, corruption):
+    workflow = resolved_a_workflow(tmp_path)
+    try:
+        result = workflow.result
+        if corruption == "raw":
+            source = Path(result.raw_records[0].filepath)
+            source.write_bytes(source.read_bytes() + b"\nchanged")
+        elif corruption == "selection":
+            workflow._state.records = workflow.records[:-1]
+        elif corruption == "admission":
+            sources = result.source_records or result.raw_records
+            changed = replace(sources[0], admission_binding=replace(
+                sources[0].admission_binding, raw_bytes_sha256="0" * 64,
+            ))
+            result.source_records = (changed, *sources[1:])
+        else:
+            result.raw_records[0].metadata["sam_compound"] = "changed"
+
+        with pytest.raises(ValueError):
+            workflow.prepare_a_result_review()
+
+        assert workflow.result is None
+        assert workflow.a_result_references is None
+        assert workflow.a_result_review is None
+    finally:
+        workflow.close()
+
+
+@pytest.mark.parametrize("phase", ["worker", "attachment", "cancel", "reference_failure"])
+def test_raw_source_mutation_still_invalidates_review_through_worker_poll(tmp_path, monkeypatch, phase):
+    workflow, _refs, _review, _prepared = _ready_a(tmp_path)
+    try:
+        source = Path(workflow.result.raw_records[0].filepath)
+        if phase == "reference_failure":
+            def fail_references(*_args, **_kwargs):
+                raise ValueError("synthetic reference-construction failure")
+
+            monkeypatch.setattr("sers_core.reporting.build_a_references", fail_references)
+        if phase == "worker":
+            source.write_bytes(source.read_bytes() + b"\nchanged")
+        workflow.start(workflow.prepare_a_result_review, "Prepare references")
+        _wait_for_worker(workflow)
+        if phase != "worker":
+            source.write_bytes(source.read_bytes() + b"\nchanged")
+        if phase == "cancel":
+            workflow.cancel()
+
+        assert workflow.poll()
+
+        assert workflow.result is None
+        assert workflow.a_result_references is None
+        assert workflow.a_result_review is None
+        assert workflow.a_figure_review is None
+    finally:
+        workflow.close()
+
+
 def test_configuration_does_not_walk_or_inspect_unrelated_source_files(
     tmp_path, monkeypatch,
 ):
