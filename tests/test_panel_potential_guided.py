@@ -113,7 +113,7 @@ def test_opt_in_uses_bridge_and_prefills_editable_grouped_component_rows(
 
     workflow = session.workflow
     monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: ()))
-    workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    workflow._state.result = SimpleNamespace(plan=object(), draft=None, raw_records=())
     proposals = (
         JointRegionProposal("region-1", "region-1", (2180.0, 2260.0), (
             JointRoleProposal("region-1", 0, "region-1_component_1", "reviewed-1",
