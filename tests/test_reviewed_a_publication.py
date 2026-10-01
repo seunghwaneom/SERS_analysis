@@ -406,7 +406,7 @@ def test_a_reviewed_package_saves_exact_bytes_and_refuses_stale_or_colliding_out
 
 @pytest.mark.parametrize("family, series, expected", [
     ("potential_position_intensity", "중심 (cm⁻¹)", "2228.00"),
-    ("area_fwhm", "면적 (counts·cm⁻¹)", None),
+    ("area_fwhm", None, None),
 ])
 def test_human_summary_projects_sealed_trend_rows_without_refitting(
     tmp_path, monkeypatch, family, series, expected,
@@ -423,7 +423,8 @@ def test_human_summary_projects_sealed_trend_rows_without_refitting(
     api.save_reviewed_a_package(prepared, data, _receipt(prepared, data, destination), destination)
     with (destination / "summary_ko.csv").open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    selected = next(row for row in rows if row["계열"] == series)
+    series_label = series or api._A_SUMMARY_SERIES["area"][0]
+    selected = next(row for row in rows if row["계열"] == series_label)
     assert selected["전위 (V)"] == f"{prepared.rows[0].potential_v:.3f}"
     sealed = next(row for row in prepared.rows if row.series == (
         "center_cm1" if expected is not None else "area"
@@ -525,3 +526,234 @@ def test_native_page_wraps_a_long_unbroken_file_name(width_mm):
         # The fixed-page bounds check raises if the wrapped title overflows.
         figure = _render_figure(selection, rows, FixedPageSpec(width_mm, 70))
     assert "\n" in figure._suptitle.get_text()
+
+
+def _five_spot_reviewed_rows(figure_id, component_indices=(0,)):
+    """Synthetic sealed rows with distinct equal-potential observations."""
+    api = _api()
+    rows = []
+    for spot_index, spot in enumerate(("SPOTA1", "SPOTB1", "SPOTC1", "SPOTD1", "SPOTE1")):
+        for record_index, voltage in enumerate((-0.6, -0.3, 0.0, 0.0)):
+            record_id = f"{spot}/record-{record_index}.asc"
+            for component_index in component_indices:
+                quantities = (
+                    ("center_cm1", 2224 + spot_index + 10 * component_index + voltage),
+                    ("height", 100 + 15 * spot_index + 10 * component_index + 20 * voltage),
+                ) if figure_id == "potential_position_intensity" else (
+                    ("area", 500 + 50 * spot_index + 20 * component_index + 30 * voltage),
+                    ("fwhm_cm1", 4 + 0.2 * spot_index + component_index + voltage),
+                )
+                error = None if record_index == 1 else 0.2
+                for series, value in quantities:
+                    rows.append(api.AFigureRow(
+                        series, "region-2", record_id,
+                        f"pseudo_voigt/{max(component_indices) + 1}",
+                        component_index, voltage, voltage, value + 0.025 * record_index,
+                        error, "unavailable" if error is None else "conditional_local_1se",
+                        "no_covariance" if error is None else None,
+                        "fit_success", f"{spot}|component-{component_index}",
+                    ))
+    selection = api.AFigureSelection(
+        figure_id, "region-2", f"pseudo_voigt/{max(component_indices) + 1}",
+        tuple(dict.fromkeys(row.record_id for row in rows)), tuple(component_indices),
+    )
+    return selection, tuple(rows)
+
+
+@pytest.mark.parametrize("figure_id", ["potential_position_intensity", "area_fwhm"])
+@pytest.mark.parametrize("component_indices", [(0,), (0, 1, 2)])
+@pytest.mark.parametrize("width_mm", [85, 180])
+def test_reviewed_trends_identify_spots_and_components_without_changing_points(
+    figure_id, component_indices, width_mm,
+):
+    from dataclasses import replace
+    from matplotlib.colors import to_rgba
+    from sers_core.visuals import PublicationStyle, publication_rc_context
+
+    # Given: five SPOTs, missing SE, and distinct records at the same voltage.
+    api = _api()
+    selection, rows = _five_spot_reviewed_rows(figure_id, component_indices)
+    spots = ("SPOTA1", "SPOTB1", "SPOTC1", "SPOTD1", "SPOTE1")
+    expected_ids = {
+        f"track:{index}:{spot}|component-{index}"
+        for index in component_indices for spot in spots
+    }
+    figures = []
+    signatures = []
+    try:
+        with publication_rc_context(PublicationStyle(font_size=8.0)):
+            # When: render both ordinary and reversed input/component order.
+            for selected, supplied in (
+                (selection, rows),
+                (replace(selection, component_indices=tuple(reversed(component_indices))),
+                 tuple(reversed(rows))),
+            ):
+                figure = api._render_figure(selected, supplied, FixedPageSpec(width_mm, 100))
+                figures.append(figure)
+                axis_signatures = []
+                for axis, series in zip(
+                    figure.axes, tuple(dict.fromkeys(row.series for row in rows)), strict=True,
+                ):
+                    tracks = {
+                        line.get_gid(): line for line in axis.lines
+                        if (line.get_gid() or "").startswith("track:")
+                    }
+                    # Then: every point and every available SE belongs to its actual track.
+                    assert set(tracks) == expected_ids
+                    errors = {container.get_label(): container for container in axis.containers}
+                    assert set(errors) == {
+                        identity.replace("track:", "se:", 1) for identity in expected_ids
+                    }
+                    for identity, line in tracks.items():
+                        _, component, track = identity.split(":", 2)
+                        expected = sorted(
+                            (row for row in rows if row.series == series
+                             and row.component_index == int(component) and row.track_id == track),
+                            key=lambda row: (row.x, row.record_id),
+                        )
+                        np.testing.assert_array_equal(line.get_xdata(), [row.x for row in expected])
+                        np.testing.assert_array_equal(line.get_ydata(), [row.y for row in expected])
+                        available = [row for row in expected if row.standard_error is not None]
+                        bars = errors[identity.replace("track:", "se:", 1)].lines[2][0]
+                        np.testing.assert_array_equal(
+                            bars.get_segments(),
+                            [[[row.x, row.y - row.standard_error],
+                              [row.x, row.y + row.standard_error]] for row in available],
+                        )
+                        np.testing.assert_allclose(
+                            bars.get_colors(), np.atleast_2d(to_rgba(line.get_color())),
+                        )
+                    axis_signatures.append({
+                        identity: (line.get_color(), line.get_marker(), line.get_linestyle())
+                        for identity, line in tracks.items()
+                    })
+                    bounds = axis.get_tightbbox(figure.canvas.get_renderer()).transformed(
+                        figure.transFigure.inverted(),
+                    )
+                    assert bounds.x0 >= -1e-6 and bounds.y0 >= -1e-6
+                    assert bounds.x1 <= 1 + 1e-6 and bounds.y1 <= 1 + 1e-6
+                assert axis_signatures[0] == axis_signatures[1]
+                signatures.append(axis_signatures[0])
+                spot_styles = {}
+                for spot in spots:
+                    styles = {
+                        axis_signatures[0][f"track:{index}:{spot}|component-{index}"][:2]
+                        for index in component_indices
+                    }
+                    assert len(styles) == 1
+                    spot_styles[spot] = next(iter(styles))
+                assert len({color for color, _marker in spot_styles.values()}) == 5
+                assert len({marker for _color, marker in spot_styles.values()}) == 5
+                assert len({
+                    axis_signatures[0][f"track:{index}:SPOTA1|component-{index}"][2]
+                    for index in component_indices
+                }) == len(component_indices)
+                legend = figure.axes[0].get_legend()
+                assert legend is not None
+                assert figure.axes[1].get_legend() is None
+                handles = dict(zip(
+                    (text.get_text() for text in legend.get_texts()),
+                    legend.legend_handles, strict=True,
+                ))
+                assert set(spots) <= set(handles)
+                for spot in spots:
+                    handle = handles[spot]
+                    assert (handle.get_color(), handle.get_marker()) == spot_styles[spot]
+                if len(component_indices) > 1:
+                    for index in component_indices:
+                        assert handles[f"component {index + 1}"].get_linestyle() == (
+                            axis_signatures[0][f"track:{index}:SPOTA1|component-{index}"][2]
+                        )
+        assert signatures[0] == signatures[1]
+    finally:
+        for figure in figures:
+            figure.clear()
+            figure.set_canvas(None)
+
+
+@pytest.mark.parametrize("family", [
+    "native_fit_residual", "potential_position_intensity", "area_fwhm",
+])
+@pytest.mark.parametrize("units", [None, "counts", "normalized units"])
+def test_reviewed_axes_use_explicit_units_or_unknown_without_rescaling(family, units):
+    from sers_core.visuals import PublicationStyle, publication_rc_context
+
+    # Given: existing synthetic resolved quantities and an explicit presentation unit.
+    api = _api()
+    result = _a_reference_result("source.asc")
+    selection = _selection(api, result, family)
+    rows = api._resolved_rows(result, selection)
+    arguments = {} if units is None else {"intensity_units": units}
+    with publication_rc_context(PublicationStyle(font_size=8.0)):
+        # When: draw the actual reviewed renderer.
+        figure = api._render_figure(selection, rows, FixedPageSpec(85, 100), **arguments)
+    try:
+        # Then: dimensioned axes identify the supplied unit, never an inferred count scale.
+        expected = units or "units unknown"
+        axes = figure.axes if family == "native_fit_residual" else (
+            figure.axes[1] if family == "potential_position_intensity" else figure.axes[0],
+        )
+        for axis in axes:
+            label = " ".join(axis.get_ylabel().split())
+            assert expected in label
+            if units is None:
+                assert "counts" not in label
+        if family == "area_fwhm":
+            assert "cm$^{-1}$" in figure.axes[0].get_ylabel()
+        assert rows == api._resolved_rows(result, selection)
+    finally:
+        figure.clear()
+        figure.set_canvas(None)
+
+
+@pytest.mark.parametrize("family", [
+    "native_fit_residual", "potential_position_intensity", "area_fwhm",
+])
+def test_preparation_forwards_shared_result_units_and_preserves_sealed_rows(
+    tmp_path, monkeypatch, family,
+):
+    from sers_core.plotting import _result_intensity_units
+
+    # Given: the existing normalized synthetic result and the shared unit projection.
+    api = _api()
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    selection = _selection(api, result, family)
+    expected_rows = api._resolved_rows(result, selection)
+    expected_units = _result_intensity_units(result)
+    assert expected_units is not None
+    renderer = api._render_figure
+    seen = []
+
+    def capture(selected, rows, spec, **kwargs):
+        seen.append(kwargs.get("intensity_units"))
+        return renderer(selected, rows, spec, **kwargs)
+
+    monkeypatch.setattr(api, "_render_figure", capture)
+    # When: prepare through the real publication boundary.
+    prepared = api.prepare_a_figure(
+        result, build_a_references(result), selection, FixedPageSpec(85, 100),
+    )
+    # Then: labels receive the shared projection while all machine rows remain exact.
+    assert seen == [expected_units]
+    assert prepared.rows == expected_rows
+
+
+@pytest.mark.parametrize("family", [
+    "native_fit_residual", "potential_position_intensity", "area_fwhm",
+])
+def test_sealed_summary_does_not_certify_counts_without_a_unit_field(family):
+    # Given: serialized numerical rows, whose closed schema has no certified unit field.
+    api = _api()
+    result = _a_reference_result("source.asc")
+    rows = api._resolved_rows(result, _selection(api, result, family))
+    # When: project the display-only companion.
+    records = list(csv.DictReader(
+        api._summary_ko_bytes(rows).decode("utf-8-sig").splitlines(),
+    ))
+    # Then: machine series keys still select the display rows without a false count claim.
+    assert len(records) == len(rows)
+    for row, record in zip(rows, records, strict=True):
+        assert record["계열"] == api._A_SUMMARY_SERIES[row.series][0]
+        assert "counts" not in record["계열"]
+        assert record["기록"] == row.record_id
+        assert record["영역"] == row.region_id

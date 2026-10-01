@@ -1660,8 +1660,9 @@ class PotentialResponseSection:
 
         def uncertainty(key: str, value: float) -> str:
             formatted = ux.format_number_ko(value, "uncertainty")
-            if formatted != "불확도 없음" and key in ("height", "area"):
-                unit = intensity_unit if key == "height" else f"{intensity_unit}·cm⁻¹"
+            quantity = key.rsplit(".", 1)[-1]
+            if formatted != "불확도 없음" and quantity in ("height", "area"):
+                unit = intensity_unit if quantity == "height" else f"{intensity_unit}·cm⁻¹"
                 formatted = f"{formatted} {unit}"
             return f"{key}: {formatted}"
 
@@ -1717,10 +1718,11 @@ class PotentialResponseSection:
         self.summary_plot.object = ""
         if not self._resolved_a() or region_id is None:
             return
-        from sers_core.plotting import MATPLOTLIB_LOCK
+        from sers_core.plotting import MATPLOTLIB_LOCK, _result_intensity_units
         from sers_core.reviewed_a_publication import (
             AFigureSelection, _render_figure, _resolved_rows,
         )
+        from sers_core.visuals import PublicationStyle, publication_rc_context
 
         rows = [row for row in workflow.potential_summary_rows if row.region_id == region_id]
         if not rows:
@@ -1730,9 +1732,10 @@ class PotentialResponseSection:
             tuple(dict.fromkeys(row.filepath for row in rows)),
             tuple(range(rows[0].component_count)),
         )
-        with MATPLOTLIB_LOCK:
+        with MATPLOTLIB_LOCK, publication_rc_context(PublicationStyle(font_size=8.0)):
             figure = _render_figure(
                 selection, _resolved_rows(result, selection), FixedPageSpec(180, 180),
+                intensity_units=_result_intensity_units(result),
             )
             buffer = io.BytesIO()
             figure.savefig(buffer, format="png", dpi=120)

@@ -111,6 +111,42 @@ def test_manifest_path_is_not_a_package_root(published):
         api.load_reviewed_a_package(published[0])
 
 
+def test_historical_v2_summary_unit_labels_are_read_without_reprojection(package, monkeypatch):
+    # Given: the historical v2 count-labelled display companion, with its original binding.
+    summary_path = package / "summary_ko.csv"
+    payload = summary_path.read_bytes()
+    historical_labels = {
+        "observed": "관측 (counts)",
+        "model": "모델 (counts)",
+        "residual": "잔차 (counts)",
+        "component": "성분 신호 (counts)",
+    }
+    for series, historical_label in historical_labels.items():
+        payload = payload.replace(
+            api._A_SUMMARY_SERIES[series][0].encode("utf-8"),
+            historical_label.encode("utf-8"),
+        )
+    summary_path.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    def rebind(manifest):
+        summary = next(asset for asset in manifest["assets"] if asset["path"] == "summary_ko.csv")
+        summary.update(sha256=digest, byte_length=len(payload))
+
+    rewrite_manifest(package, rebind)
+    before = snapshot(package)
+    monkeypatch.setattr(
+        api, "_summary_ko_bytes",
+        lambda *_args: pytest.fail("A historical package must not be relabelled"),
+    )
+    # When: read through the actual closed package reader.
+    view = api.load_reviewed_a_package(package)
+    # Then: historical bytes remain valid and immutable; no new archive schema is needed.
+    assert view.schema_version == "sers-reviewed-a-package/v2"
+    assert view.assets["summary_ko.csv"].sha256 == digest
+    assert snapshot(package) == before
+
+
 @pytest.mark.parametrize("name", ["figure.png", "figure.pdf", "plotted-data.csv", "summary_ko.csv"])
 def test_asset_byte_flip_is_rejected_by_name(package, name):
     payload = bytearray((package / name).read_bytes())

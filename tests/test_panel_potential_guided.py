@@ -248,7 +248,64 @@ def test_potential_summary_counts_full_source_records_separately_from_component_
     assert 'data-component-row-count="4"' in section.summary_note.object
 
 
+@pytest.mark.parametrize(("unit", "expected"), [(None, "단위 미상"), ("photons", "photons")])
+def test_component_height_uncertainty_keeps_shared_intensity_units(
+    session, section, monkeypatch, unit, expected,
+):
+    from types import SimpleNamespace
+    from sers_core.staged_result_projection import StagedResultRow
+    from sers_core.workspace_ux import format_number_ko
+
+    errors = (("component_0.height", 1.25), ("area", 3.5))
+    row = StagedResultRow(
+        "r1", "r1", "SPOTA/source.asc", "SPOTA", -0.6, "PV", 1,
+        "component-0", 2224.0, 100.0, None, 4.0, 1.0, (), errors,
+    )
+    monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: (row,)))
+    record = SimpleNamespace(filepath=row.filepath, metadata={} if unit is None else {"intensity_units": unit})
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None, raw_records=(record,))
+
+    section._render_summary()
+
+    displayed = dict(part.split(": ", 1) for part in section.summary_table.value.iloc[0]["불확도"].split(", "))
+    assert displayed["component_0.height"] == f"{format_number_ko(1.25, 'uncertainty')} {expected}"
+    assert displayed["area"] == f"{format_number_ko(3.5, 'uncertainty')} {expected}·cm⁻¹"
+    assert row.standard_errors == errors
+
+
 # -- order of operations -----------------------------------------------
+
+
+def test_live_summary_plot_forwards_shared_result_units(session, section, monkeypatch):
+    from sers_core import reviewed_a_publication as api
+    from sers_core.plotting import _result_intensity_units
+    from tests.test_reporting import _a_reference_result
+
+    # Given: a resolved A result presented through the real stage-5 section.
+    result = _a_reference_result("SPOTA1/source.asc")
+    session.workflow._state.result = result
+    expected_units = _result_intensity_units(result)
+    assert expected_units is not None
+    renderer = api._render_figure
+    seen = []
+
+    def capture(selection, rows, spec, **kwargs):
+        figure = renderer(selection, rows, spec, **kwargs)
+        seen.append((
+            kwargs.get("intensity_units"),
+            " ".join(figure.axes[1].get_ylabel().split()),
+        ))
+        return figure
+
+    monkeypatch.setattr(api, "_render_figure", capture)
+    section._render_summary()
+    # When: select the confirmed region through its actual widget watcher.
+    section.summary_region.value = "region-a"
+    # Then: the live image and publication preparation use the same unit projection.
+    assert len(seen) == 1
+    assert seen[0][0] == expected_units
+    assert expected_units in seen[0][1]
+    assert "data:image/png;base64," in section.summary_plot.object
 
 
 def test_review_needs_loaded_records_and_a_chosen_experiment(session, section, tmp_path):

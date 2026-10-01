@@ -19,6 +19,7 @@ from typing import Literal
 from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.lines import Line2D
 from matplotlib import __version__ as matplotlib_version
 import numpy as np
 
@@ -45,7 +46,9 @@ from ._reviewed_package_io import (
     verify_inventory,
 )
 from .nir_publication_quantities import publication_quantities
-from .plotting import MATPLOTLIB_LOCK, component_curve
+from .plotting import (
+    COMPONENT_LINESTYLES, MATPLOTLIB_LOCK, _result_intensity_units, component_curve,
+)
 from .publication_export import FixedPageSpec, export_fixed_page_figure
 from .reporting import (
     AReference,
@@ -104,13 +107,13 @@ _A_SUMMARY_COLUMNS = (
     "상태", "기록", "영역", "성분", "가로축 (cm⁻¹ 또는 V)",
 )
 _A_SUMMARY_SERIES = {
-    "observed": ("관측 (counts)", 0),
-    "model": ("모델 (counts)", 0),
-    "residual": ("잔차 (counts)", 0),
-    "component": ("성분 신호 (counts)", 0),
+    "observed": ("관측 (단위 미확인)", 0),
+    "model": ("모델 (단위 미확인)", 0),
+    "residual": ("잔차 (단위 미확인)", 0),
+    "component": ("성분 신호 (단위 미확인)", 0),
     "center_cm1": ("중심 (cm⁻¹)", 2),
-    "height": ("높이 (counts)", 0),
-    "area": ("면적 (counts·cm⁻¹)", 1),
+    "height": ("높이 (단위 미확인)", 0),
+    "area": ("면적 (단위 미확인·cm⁻¹)", 1),
     "fwhm_cm1": ("반치폭 (cm⁻¹)", 2),
 }
 
@@ -501,7 +504,10 @@ def _render_figure(
     selection: AFigureSelection,
     rows: Sequence[AFigureRow],
     spec: FixedPageSpec,
+    *,
+    intensity_units: str | None = None,
 ) -> Figure:
+    unit_label = (intensity_units or "units unknown").replace(" ", "\n")
     figure = Figure(figsize=spec.figsize, constrained_layout=True, facecolor="white")
     figure.get_layout_engine().set(rect=(0.0, 0.14, 1.0, 0.80))
     if selection.figure_id == "native_fit_residual":
@@ -545,8 +551,8 @@ def _render_figure(
             linewidth=0.8,
         )
         residual_axis.axhline(0, color="#666666", linewidth=0.8, linestyle=":")
-        fit_axis.set_ylabel("Intensity")
-        residual_axis.set_ylabel("Residual")
+        fit_axis.set_ylabel(f"Intensity\n({unit_label})")
+        residual_axis.set_ylabel(f"Residual\n({unit_label})")
         residual_axis.set_xlabel("Raman shift (cm$^{-1}$)")
         fit_axis.legend(fontsize=7)
     else:
@@ -554,11 +560,24 @@ def _render_figure(
         # neighbouring panel on narrow single-column pages.
         series_names = (
             ("center_cm1", "Center\n(cm$^{-1}$)"),
-            ("height", "Height"),
+            ("height", f"Height\n({unit_label})"),
         ) if selection.figure_id == "potential_position_intensity" else (
-            ("area", "ROI area"),
+            ("area", f"ROI area\n({unit_label}$\\cdot$\ncm$^{{-1}}$)"),
             ("fwhm_cm1", "FWHM\n(cm$^{-1}$)"),
         )
+        publication_style = PublicationStyle(font_size=8.0)
+        markers = ("o", "s", "^", "D", "v", "P", "X", "<", ">")
+        line_styles = ("-", *COMPONENT_LINESTYLES)
+        spot_ids = sorted({
+            (row.track_id or row.record_id).rsplit("|", 1)[0] for row in rows
+        })
+        spot_styles = {
+            spot: (
+                publication_style.palette[index % len(publication_style.palette)],
+                markers[index % len(markers)],
+            )
+            for index, spot in enumerate(spot_ids)
+        }
         axes = figure.subplots(2, 1, sharex=True)
         for axis, (series, label) in zip(axes, series_names, strict=True):
             selected = [row for row in rows if row.series == series]
@@ -568,52 +587,72 @@ def _render_figure(
                     for row in selected
                     if row.component_index == component_index
                 ]
-                axis.scatter(
-                    [row.x for row in component_rows],
-                    [row.y for row in component_rows],
-                    s=18,
-                    label=f"component {component_index + 1}",
-                )
                 tracks = sorted({
-                    row.track_id
-                    for row in component_rows
-                    if row.track_id is not None
+                    row.track_id or row.record_id for row in component_rows
                 })
                 for track in tracks:
                     tracked = sorted(
                         (
                             row
                             for row in component_rows
-                            if row.track_id == track
+                            if (row.track_id or row.record_id) == track
                         ),
                         key=lambda row: (row.x, row.record_id),
                     )
+                    color, marker = spot_styles[track.rsplit("|", 1)[0]]
                     axis.plot(
                         [row.x for row in tracked],
                         [row.y for row in tracked],
                         linewidth=0.8,
+                        color=color,
+                        marker=marker,
+                        markersize=4,
+                        linestyle=line_styles[component_index % len(line_styles)],
+                        gid=f"track:{component_index}:{track}",
                     )
-                uncertain = [
-                    row
-                    for row in component_rows
-                    if row.standard_error is not None
-                ]
-                if uncertain:
-                    axis.errorbar(
-                        [row.x for row in uncertain],
-                        [row.y for row in uncertain],
-                        yerr=[row.standard_error for row in uncertain],
-                        fmt="none",
-                        capsize=2,
-                        linewidth=0.8,
-                    )
+                    uncertain = [
+                        row for row in tracked if row.standard_error is not None
+                    ]
+                    if uncertain:
+                        axis.errorbar(
+                            [row.x for row in uncertain],
+                            [row.y for row in uncertain],
+                            yerr=[row.standard_error for row in uncertain],
+                            fmt="none",
+                            capsize=2,
+                            linewidth=0.8,
+                            color=color,
+                            label=f"se:{component_index}:{track}",
+                        )
             axis.set_ylabel(label)
             axis.ticklabel_format(axis="y", useOffset=False, style="plain")
             axis.grid(color="#d9e2ec", linewidth=0.8)
-        # Both panels share the component markers, so one legend suffices.
+        # Colour/marker identify SPOT; line style identifies component.
+        # Factor the keys instead of repeating every SPOT/component pair.
+        handles = [
+            Line2D(
+                [], [], color=color, marker=marker, markersize=4, linewidth=0.8,
+                linestyle=(
+                    line_styles[selection.component_indices[0] % len(line_styles)]
+                    if len(selection.component_indices) == 1 else "None"
+                ),
+                label=spot,
+            )
+            for spot, (color, marker) in spot_styles.items()
+        ]
+        if len(selection.component_indices) > 1:
+            handles.extend(
+                Line2D(
+                    [], [], color=publication_style.edge, linewidth=0.8,
+                    linestyle=line_styles[index % len(line_styles)],
+                    label=f"component {index + 1}",
+                )
+                for index in sorted(selection.component_indices)
+            )
         axes[0].legend(
+            handles=handles,
             fontsize=7, loc="lower left", bbox_to_anchor=(0, 1.01),
-            ncol=min(2, len(selection.component_indices)),
+            ncol=min(2 if spec.width_mm < 100 else 3, len(handles)),
             frameon=False, borderaxespad=0,
         )
         figure.align_ylabels(axes)
@@ -701,7 +740,9 @@ def prepare_a_figure(
     _check_cancel(cancel_check)
     assets: list[PreparedAFigureAsset] = []
     with MATPLOTLIB_LOCK, publication_rc_context(PublicationStyle(font_size=8.0)):
-        figure = _render_figure(selection, rows, spec)
+        figure = _render_figure(
+            selection, rows, spec, intensity_units=_result_intensity_units(result),
+        )
         try:
             with tempfile.TemporaryDirectory(
                 prefix=".reviewed-a-figure-"

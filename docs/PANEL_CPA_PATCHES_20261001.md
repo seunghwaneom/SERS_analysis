@@ -67,6 +67,20 @@ Evidence root: `.omc/state/panel-cpa-patches-20261001/`.
 - A clean archive of the staged tree, without inherited changes, passed all
   **35 new F04/F07 cases** (`B1/staged-tree-tests.log`).
 
+## F06 and reviewed F07 - identifiable SPOTs and honest units
+
+- Color and marker identify SPOT consistently across panels/components; line
+  style identifies components. Duplicate-voltage observations and available
+  conditional SE remain attached to their exact tracks.
+- Live plots and reviewed preparation receive shared units. Frozen-row-only
+  labels remain unknown; existing v2 packages retain their original bytes.
+- Reviewed publication/package/Panel tests: **162 passed**. The actual browser
+  exposed an additional prefixed height-SE unit omission; its two-case regression
+  failed first, then both affected Panel modules passed **45 tests**.
+- Lead inspected five-SPOT and narrow three-component rendered examples with
+  complete legends, units and caveats. Receipts: `B2/report.md`, `B2/green.log`,
+  `B2/se-unit-green.log`, and `B2/*-85mm.png` / `B2/*-180mm.png`.
+
 ## Status
 
 - `software_status`: F01/F02/F03/F05/F08/F11 scoped checks pass. Lead totals:
