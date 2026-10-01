@@ -10,6 +10,7 @@ from pathlib import Path
 from html import unescape
 import json
 import re
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import numpy as np
@@ -222,6 +223,153 @@ def test_center_in_manual_region_is_assigned_without_explicit_id(session):
     assert session.workflow.draft.selected_regions[0].candidate_ids == ()
     assert "R1" in section._rows[0]["영역"]
     assert 0 not in section.table.selectable_rows(section.table.value)
+
+
+def _f09_candidate_section(session, tmp_path):
+    from tests.test_explorer_staged import _candidate_set
+
+    workflow = session.workflow
+    workflow.configure(str(tmp_path), 2200, 2280)
+    workflow.controller._discover_candidates = lambda _paths, profile: _candidate_set(profile)
+    workflow.controller.preview((str(tmp_path),))
+    session.refresh(force=True)
+    return CandidateSection(session)
+
+
+@pytest.mark.parametrize(
+    ("action_name", "retain_region"),
+    (("_on_select", False), ("_on_add", False), ("_on_add", True)),
+)
+def test_f09_proposed_overlap_has_local_grouping_recovery(
+    session, tmp_path, action_name, retain_region,
+):
+    section = _f09_candidate_section(session, tmp_path)
+    if retain_region:
+        session.workflow.select_manual_region(2268.0, 2278.0)
+        session.refresh(force=True)
+    section.table.selection = [0, 1, 2]
+    ids = section.selected_ids()
+    before = session.workflow.draft
+    retained = before.selected_regions
+    action = getattr(section, action_name)
+
+    action(None)
+
+    assert session.last_conflict.reason_code == "overlap"
+    assert session.last_conflict.overlap_scope == "proposed"
+    assert session.workflow.draft is before
+    assert session.workflow.draft.content_sha256 == before.content_sha256
+    assert section.selected_ids() == ids
+    assert section.merge_checkbox.value is False
+    assert section.merge_checkbox.disabled is False
+    assert section.merge_overlap_button.disabled is True
+    feedback = ET.fromstring(section.region_feedback.object)
+    assert feedback.get("role") == "alert"
+    assert feedback.get("data-conflict") == "overlap"
+    assert feedback.get("data-recovery") == "group-selected"
+    text = "".join(feedback.itertext())
+    button = section.add_button if action_name == "_on_add" else section.select_button
+    assert button.disabled is False
+    assert section.merge_checkbox.label in text
+    assert button.label in text
+    assert section.region_feedback in section.layout().objects
+
+    # Even a direct callback cannot use the wrong short recovery.
+    section._on_merge_overlap(None)
+    assert session.workflow.draft is before
+
+    section.merge_checkbox.value = True
+    action(None)
+
+    assert session.last_conflict is None
+    assert section.region_feedback.object == ""
+    assert session.workflow.draft.selected_regions[:len(retained)] == retained
+    assert len(session.workflow.draft.selected_regions) == len(retained) + 1
+    assert session.workflow.draft.selected_regions[-1].candidate_ids == ids
+    assert session.workflow.draft.selected_regions[-1].bounds_cm1 == (2200.0, 2260.0)
+
+
+def test_f09_retained_overlap_offers_only_current_explicit_merge(
+    session,
+):
+    from sers_core.config import candidate_region_bounds
+
+    section = _discovered_two_peak_section(session)
+    draft = session.workflow.draft
+    search = draft.candidates.search_range_cm1
+    lower = candidate_region_bounds(
+        draft.acquisition_profile, draft.candidates.candidates, search,
+    )[0]
+    assert lower > search[0], "The fixture must leave an unrelated lower interval."
+    session.workflow.select_manual_region(search[0], (search[0] + lower) / 2)
+    session.refresh(force=True)
+    unrelated = session.workflow.draft.selected_regions[0]
+    first, second = (row["candidate_id"] for row in section._rows[:2])
+    section.table.selection = [0]
+    section._on_add(None)
+    section.table.selection = [1]
+    before = session.workflow.draft
+
+    section._on_add(None)
+
+    assert session.workflow.draft is before
+    assert session.last_conflict.overlap_scope == "retained"
+    assert session.last_conflict.proposal == RegionProposal("candidates", (second,))
+    assert section.merge_overlap_button.disabled is False
+    feedback = ET.fromstring(section.region_feedback.object)
+    assert feedback.get("data-recovery") == "merge-overlap"
+    assert section.merge_overlap_button.label in "".join(feedback.itertext())
+
+    section.merge_overlap_button.clicks += 1
+
+    assert session.last_conflict is None
+    assert section.region_feedback.object == ""
+    assert section.merge_overlap_button.disabled is True
+    regions = session.workflow.draft.selected_regions
+    assert len(regions) == 2
+    assert regions[0] == unrelated
+    assert regions[1].candidate_ids == (first, second)
+
+
+def test_f10_candidate_details_retain_identity_membership_and_warnings(
+    session, tmp_path,
+):
+    from sers_core import workspace_ux as ux
+
+    section = _f09_candidate_section(session, tmp_path)
+    section.table.selection = [0, 1, 2]
+    section.merge_checkbox.value = True
+    section._on_select(None)
+
+    assert "후보" in section.table.frozen_columns
+    assert section.table.formatters["영역"] == "textarea"
+    root = ET.fromstring(section.warning_details.object)
+    details = {
+        item.get("data-candidate-id"): item
+        for item in root.findall(".//details[@data-candidate-id]")
+    }
+    candidates = session.workflow.draft.candidates.candidates
+    assert set(details) == {candidate.candidate_id for candidate in candidates}
+    rows = {row["candidate_id"]: row for row in section._rows}
+    for candidate in candidates:
+        item = details[candidate.candidate_id]
+        summary = item.find("summary")
+        original = item.find("pre")
+        assert summary is not None and original is not None
+        payload = json.loads(original.text)
+        row = rows[candidate.candidate_id]
+        assert payload["candidate_id"] == candidate.candidate_id
+        assert payload["center_cm1"] == candidate.center_cm1
+        assert payload["flags"] == list(candidate.flags)
+        assert payload["영역"] == row["영역"]
+        assert row["영역"] in "".join(summary.itertext())
+        assert payload["검출 기록 수"] == candidate.support_record_count
+        assert payload["전체 기록 수"] == candidate.total_record_count
+        assert payload["warning_details"] == [
+            ux.format_warning_ko(flag).detail_ko if ":" in flag
+            else ux.format_candidate_flag_ko(flag)
+            for flag in candidate.flags
+        ]
 
 
 def test_overlap_refusal_offers_merge_of_retained_proposal(session):

@@ -62,16 +62,24 @@ class RegionSelectionConflict(ValueError):
         proposal: RegionProposal | None = None,
         candidate_ids: tuple[str, ...] = (),
         region_ids: tuple[str, ...] = (),
+        overlap_scope: Literal["retained", "proposed"] | None = None,
     ) -> None:
         self.reason_code = reason_code
         self.proposal = proposal
         self.candidate_ids = candidate_ids
         self.region_ids = region_ids
-        message = (
-            "선택한 후보는 이미 피팅 영역에 들어 있습니다."
-            if reason_code == "duplicate"
-            else "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 한 영역으로 묶기를 선택하세요."
-        )
+        self.overlap_scope = overlap_scope
+        if reason_code == "duplicate":
+            message = "선택한 후보는 이미 피팅 영역에 들어 있습니다."
+        elif overlap_scope == "proposed":
+            message = (
+                "새로 지정하려는 피팅 영역끼리 겹칩니다. "
+                "선택한 후보를 하나의 다중 피크 영역으로 묶기를 체크한 뒤 다시 지정하세요."
+            )
+        elif proposal is not None:
+            message = "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 한 영역으로 묶기를 선택하세요."
+        else:
+            message = "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 영역 경계를 다시 지정하세요."
         super().__init__(message)
 
 
@@ -132,6 +140,7 @@ def assert_region_selection_allowed(
             if _regions_touch(region, other):
                 raise RegionSelectionConflict(
                     "overlap", proposal=proposal,
+                    overlap_scope="retained" if other in retained else "proposed",
                     region_ids=((other.region_id,) if other in retained
                                 else (other.region_id, region.region_id)),
                 )

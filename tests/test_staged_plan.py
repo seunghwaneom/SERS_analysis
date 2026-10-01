@@ -112,6 +112,36 @@ def test_candidate_bounds_reject_an_empty_selection() -> None:
         candidate_region_bounds(profile(), (), (2200.0, 2280.0))
 
 
+@pytest.mark.parametrize("overlap_scope", ("retained", "proposed"))
+def test_f09_region_overlap_scope_preserves_closed_interval_guard(overlap_scope) -> None:
+    from sers_core.config import (
+        RegionProposal, RegionSelectionConflict, assert_region_selection_allowed,
+    )
+
+    first = SelectedRegion(
+        "region-first", (2210.0, 2230.0), ("candidate-a",), "automatic", "test",
+    )
+    second = SelectedRegion(
+        "region-second", (2230.0, 2250.0), ("candidate-b",), "automatic", "test",
+    )
+    retained = (first,) if overlap_scope == "retained" else ()
+    proposed = (second,) if retained else (first, second)
+    proposal = RegionProposal(
+        "candidates", tuple(key for item in proposed for key in item.candidate_ids),
+    )
+
+    with pytest.raises(RegionSelectionConflict) as error:
+        assert_region_selection_allowed(retained, proposed, proposal=proposal)
+
+    assert error.value.reason_code == "overlap"
+    assert error.value.overlap_scope == overlap_scope
+    assert error.value.proposal is proposal
+    assert error.value.region_ids == (
+        ("region-first",) if retained else ("region-first", "region-second")
+    )
+    assert first.bounds_cm1[1] == second.bounds_cm1[0]
+
+
 def test_builder_still_rejects_explicit_noncanonical_provenance() -> None:
     with pytest.raises(ValueError):
         build_analysis_plan_draft(

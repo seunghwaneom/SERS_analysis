@@ -4,6 +4,8 @@ from concurrent.futures import CancelledError
 from dataclasses import replace
 from pathlib import Path
 import re
+import json
+import xml.etree.ElementTree as ET
 from typing import Callable
 
 import matplotlib
@@ -738,6 +740,98 @@ def test_assessment_table_signal_reflects_aicc_bic_consensus_not_reduced_chi2() 
     # Residual flags likewise.
     assert "residual_lag1_autocorrelation" in rendered
     assert "residual_std" in rendered
+
+
+def test_f10_assessment_compacts_catalog_warnings_without_losing_reasons() -> None:
+    from sers_core.workspace_ux import format_rejection_ko
+
+    choice = ModelChoice("asymmetric_pseudo_voigt", 3)
+    codes = (
+        "active_parameter_bound",
+        "covariance_unavailable",
+        "multi_start_no_common_basin",
+        "baseline_sensitive",
+        "aicc_undefined",
+        "residual_std",
+        "unknown:<script>unsafe</script>",
+    )
+    assessment = replace(
+        _assessment(choice, eligible=True),
+        warning_codes=codes,
+        rejection_reasons=("active_parameter_bound",),
+        residuals=(
+            ResidualDiagnostics(
+                mean_standardized=0.0,
+                std_standardized=1.0,
+                lag1_autocorrelation=0.1,
+                max_abs_standardized=2.0,
+                unresolved_peak_count=0,
+                flags=("white_residuals", "residual_std"),
+            ),
+        ),
+    )
+    card = StagedAssessmentCard(
+        "region-<unsafe>", "recommended", choice, (assessment,),
+        "raw:<rationale>", (), ("baseline_sensitive",),
+    )
+    rendered = build_staged_assessment_table_html((card,))
+    root = ET.fromstring("<root>" + rendered + "</root>")
+    row, = root.findall(".//tr[@data-recommended]")
+    identity = row.find("th")
+    warnings = row.find("td[@class='sers-assessment__warnings']")
+    status = row.find("td[@class='sers-assessment__status-cell']")
+    assert identity is not None and warnings is not None and status is not None
+    assert identity.get("scope") == "row"
+    assert identity.get("data-model-family") == choice.family
+    assert identity.get("data-component-count") == str(choice.component_count)
+    assert identity.find("span[@class='sers-assessment__model']") is not None
+    assert status.get("data-fit-status") == "fit_success"
+    assert status.find("details") is None
+    assert int(warnings.get("data-warning-count")) == len(codes)
+    categories = {
+        item.get("data-warning-category"): int(item.get("data-warning-count"))
+        for item in warnings.findall("span[@data-warning-category]")
+    }
+    assert categories == {
+        "quality": 2, "numerical": 1, "data": 1,
+        "structural": 1, "residual": 1, "unknown": 1,
+    }
+    fold = warnings.find("details")
+    assert fold is not None and fold.find("summary") is not None
+    reasons = {
+        item.get("data-warning-code"): "".join(item.itertext())
+        for item in fold.findall("ul/li")
+    }
+    assert set(reasons) == set(codes)
+    for code in codes:
+        assert format_rejection_ko(code).detail_ko in reasons[code]
+    original = fold.find("pre")
+    assert original is not None
+    payload = json.loads(original.text)
+    assert payload["warnings"] == list(codes)
+    assert payload["rationale"] == card.rationale
+    assert payload["recommendation_warnings"] == list(card.warning_codes)
+    readable = "".join(
+        "".join(item.itertext()) for item in warnings.findall("span")
+    )
+    assert all(code not in readable for code in codes)
+    assert "<script>" not in rendered
+
+    style = root.find("style")
+    assert style is not None and style.text is not None
+    rules = {}
+    for selectors, declarations in re.findall(r"([^{}]+)\{([^{}]*)\}", style.text):
+        properties = dict(
+            declaration.strip().split(":", 1)
+            for declaration in declarations.split(";") if declaration.strip()
+        )
+        for selector in selectors.split(","):
+            rules[selector.strip()] = properties
+    assert rules[".sers-assessment__model"]["white-space"] == "nowrap"
+    assert rules[".sers-assessment__status-cell"]["white-space"] == "nowrap"
+    assert rules[".sers-assessment__table"]["overflow-x"] == "auto"
+    assert rules[".sers-assessment pre"]["white-space"] == "pre-wrap"
+    assert rules[".sers-assessment pre"]["overflow-wrap"] == "anywhere"
 
 
 def test_assessment_table_explains_unavailable_aicc_point_requirement() -> None:

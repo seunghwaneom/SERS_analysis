@@ -9,6 +9,7 @@ was fixed; this keeps the browser surface from repeating it.
 from __future__ import annotations
 
 from html import escape
+import json
 from typing import Any
 
 import pandas as pd
@@ -40,6 +41,8 @@ class CandidateSection:
                 index for index, row in frame.iterrows() if not row["영역"]
             ],
             hidden_columns=["candidate_id"],
+            frozen_columns=["후보"],
+            formatters={"영역": "textarea"},
             show_index=False,
             page_size=10,
             disabled=True,
@@ -86,6 +89,7 @@ class CandidateSection:
 
         self.regions = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.warning_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.region_feedback = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         # Region edits retire the A result; SessionState asks before an unsaved one.
         self.region_discard_notice = state.register_discard_notice(
             pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
@@ -176,7 +180,7 @@ class CandidateSection:
 
     def _on_merge_overlap(self, _event: Any) -> None:
         conflict = self.state.overlap_conflict
-        if conflict is None:
+        if conflict is None or conflict.overlap_scope != "retained":
             return
         proposal = conflict.proposal
         if not self.state.confirm_discard(
@@ -218,9 +222,7 @@ class CandidateSection:
                     f"영역 R{ordinals[region_id]}에 포함"
                     for region_id in membership.get(card.candidate_id, ())
                 ),
-                "경고": " ".join(ux.format_warning_ko(flag).detail_ko
-                                   if ":" in flag else ux.format_candidate_flag_ko(flag)
-                                   for flag in card.flags),
+                "경고": f"경고 {len(card.flags)}개" if card.flags else "없음",
             }
             for index, card in enumerate(cards)
         ]
@@ -231,9 +233,23 @@ class CandidateSection:
         flags = (draft_for_flags.candidates.candidates if draft_for_flags is not None
                  and draft_for_flags.candidates is not None else ())
         self.warning_details.object = (
-            '<details><summary>상세 · 후보 경고 원본 코드</summary><pre>'
-            + escape(repr([(candidate.candidate_id, candidate.flags)
-                           for candidate in flags])) + '</pre></details>' if flags else "")
+            '<details><summary>상세 · 후보와 영역 정보</summary>'
+            + "".join(
+                f'<details data-candidate-id="{escape(candidate.candidate_id)}">'
+                f'<summary>{escape(row["후보"])} · {escape(row["영역"] or "미지정")}</summary>'
+                '<pre class="sers-evidence">'
+                + escape(json.dumps({
+                    **row,
+                    "center_cm1": candidate.center_cm1,
+                    "flags": candidate.flags,
+                    "warning_details": [
+                        ux.format_warning_ko(flag).detail_ko if ":" in flag
+                        else ux.format_candidate_flag_ko(flag)
+                        for flag in candidate.flags
+                    ],
+                }, ensure_ascii=False, indent=2)) + '</pre></details>'
+                for row, candidate in zip(rows, flags)
+            ) + '</details>' if flags else "")
         if rows != self._rows:
             self.tracker.discard([row["candidate_id"] for row in rows if row["영역"]])
             self._updating_table = True
@@ -279,7 +295,30 @@ class CandidateSection:
         self.manual_button.disabled = (
             self.manual_form.value is None or workflow.busy or workflow.draft is None
         )
-        self.merge_overlap_button.disabled = workflow.busy or self.state.overlap_conflict is None
+        conflict = self.state.last_conflict
+        merge_conflict = self.state.overlap_conflict
+        self.merge_checkbox.disabled = workflow.busy
+        self.merge_overlap_button.disabled = (
+            workflow.busy or merge_conflict is None
+            or merge_conflict.overlap_scope != "retained"
+        )
+        if conflict is None:
+            self.region_feedback.object = ""
+        else:
+            recovery, hint = "", ""
+            if conflict.reason_code == "overlap" and conflict.overlap_scope == "proposed":
+                recovery = "group-selected"
+                action = self.add_button if conflict.proposal is not None else self.select_button
+                hint = f'"{self.merge_checkbox.label}" 체크 후 "{action.label}"를 다시 누르세요.'
+            elif not self.merge_overlap_button.disabled:
+                recovery = "merge-overlap"
+                hint = f'"{self.merge_overlap_button.label}"로 겹친 영역을 명시적으로 합칠 수 있습니다.'
+            self.region_feedback.object = (
+                '<div class="sers-error" role="alert" '
+                f'data-conflict="{escape(conflict.reason_code)}" '
+                f'data-recovery="{recovery}">{escape(str(conflict))}'
+                + (f'<p>{escape(hint)}</p>' if hint else "") + '</div>'
+            )
 
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
@@ -291,6 +330,7 @@ class CandidateSection:
             self.merge_checkbox,
             pn.Row(self.select_button, self.add_button, stylesheets=css),
             self.region_discard_notice,
+            self.region_feedback,
             pn.pane.HTML(
                 '<p class="sers-muted-note">영역 지정은 지금 체크한 후보로 영역을 새로 만듭니다(기존 '
                 '영역 대체). "기존 피팅 영역에 추가", 넓은 영역, 수동 영역은 기존 영역에 '

@@ -82,6 +82,7 @@ from .config import (
 )
 from .candidate_discovery import BaselineMethodEvidence, decode_baseline_execution
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
+from .rejection_catalog import CATEGORY_LABEL_KO, RejectionCategory, describe_rejection
 from .workspace_ux import format_number_ko, format_rejection_ko, format_status_ko
 from .types import (
     AcquisitionProfile,
@@ -1085,6 +1086,33 @@ def build_staged_assessment_table_html(
             # Unknown machine codes belong in the fold, never the visible warning.
             return warning.detail_ko
 
+        def warning_summary(codes: tuple[str, ...]) -> str:
+            counts: dict[RejectionCategory, int] = {}
+            for code in codes:
+                category = describe_rejection(code).category
+                counts[category] = counts.get(category, 0) + 1
+            return "".join(
+                '<span class="sers-assessment__warning-category" '
+                f'data-warning-category="{category}" data-warning-count="{count}">'
+                f'{html.escape(CATEGORY_LABEL_KO[category])} {count}</span>'
+                for category, count in counts.items()
+            ) or "없음"
+
+        def warning_details(codes: tuple[str, ...]) -> str:
+            reasons = "".join(
+                f'<li data-warning-code="{html.escape(code)}">'
+                f'<strong>{html.escape(format_rejection_ko(code).headline_ko)}</strong>: '
+                f'{html.escape(warning_text(code))}</li>' for code in codes
+            )
+            return (
+                f'<details><summary>경고 {len(codes)}개 · 상세</summary><ul>{reasons}</ul><pre>'
+                + html.escape(json.dumps({
+                    "warnings": codes,
+                    "rationale": card.rationale,
+                    "recommendation_warnings": card.warning_codes,
+                }, ensure_ascii=False)) + '</pre></details>'
+            )
+
         def rank_key(assessment: ModelAssessment) -> tuple[object, ...]:
             return (
                 assessment.choice != card.recommendation,
@@ -1114,26 +1142,25 @@ def build_staged_assessment_table_html(
             ):
                 aicc_text += (f" · ROI {assessment.n_points}점, "
                               f"최소 {assessment.n_parameters + 2}점 필요")
-            details = (
-                '<details><summary>상세</summary><pre>'
-                + html.escape(json.dumps({
-                    "warnings": warnings,
-                    "rationale": card.rationale,
-                    "recommendation_warnings": card.warning_codes,
-                }, ensure_ascii=False)) + '</pre></details>'
-            )
+            details = warning_details(warnings)
             rows.append(
                 '<tr data-recommended="' + ("true" if recommended else "false")
-                + '"><th scope="row">' + html.escape(_model_choice_label(assessment.choice))
-                + (" · 권장 (AICc 최소)" if recommended else "")
+                + '"><th scope="row" data-model-family="' + assessment.choice.family
+                + '" data-component-count="' + str(assessment.choice.component_count) + '">'
+                + '<span class="sers-assessment__model">'
+                + html.escape(_model_choice_label(assessment.choice)) + '</span>'
+                + ('<span class="sers-assessment__badge">권장 (AICc 최소)</span>' if recommended else "")
                 + "</th><td>" + html.escape(format_number_ko(assessment.reduced_chi2, "chi2"))
                 + "</td><td>" + html.escape(aicc_text)
                 + "</td><td>" + html.escape(format_number_ko(assessment.bic, "ic"))
                 + "</td><td>" + html.escape(format_number_ko(delta, "delta_ic"))
-                + "</td><td>" + html.escape(" · ".join(warning_text(code) for code in warnings) or "없음")
-                + "</td><td>" + html.escape(format_status_ko(
+                + '</td><td class="sers-assessment__warnings" data-warning-count="'
+                + str(len(warnings)) + '">' + warning_summary(warnings) + details
+                + '</td><td class="sers-assessment__status-cell" data-fit-status="'
+                + ("fit_success" if assessment in fitted else "fit_failed") + '">'
+                + html.escape(format_status_ko(
                     "fit", "fit_success" if assessment in fitted else "fit_failed"))
-                + details + "</td></tr>"
+                + "</td></tr>"
             )
 
         decision_card = decisions.get(card.region_id)
@@ -1149,24 +1176,24 @@ def build_staged_assessment_table_html(
             )
         else:
             decision_summary = "<strong>모델 확정 대기 중</strong>"
-        sensitivity = " · ".join(
-            warning_text(code) for code in (*card.sensitivity_reasons, *card.warning_codes)
-        ) or "경고 없음"
+        sensitivity_codes = tuple(dict.fromkeys((*card.sensitivity_reasons, *card.warning_codes)))
+        sensitivity = warning_summary(sensitivity_codes)
         section_id = f"sers-assessment-{index}"
         sections.append(
             f'<section class="sers-assessment" aria-labelledby="{section_id}">'
             f'<div class="sers-assessment__heading"><div><p class="sers-assessment__eyebrow">모델 비교</p>'
             f'<h4 id="{section_id}">{html.escape(card.region_id)}</h4></div>'
             f'<span class="sers-assessment__status">{html.escape(format_status_ko("recommendation", card.status))}</span></div>'
-            '<table aria-label="모델 비교">'
-            f'<caption>모델별 비교 · {html.escape(sensitivity)}</caption>'
+            '<div class="sers-assessment__table"><table aria-label="모델 비교">'
+            f'<caption>모델별 비교 · {sensitivity}</caption>'
             '<thead><tr><th scope="col">모델</th><th scope="col">축소 χ²</th>'
             '<th scope="col">AICc</th><th scope="col">BIC</th>'
             '<th scope="col">ΔAICc</th><th scope="col">경고</th>'
             '<th scope="col">상태</th></tr></thead><tbody>'
             + "".join(rows)
-            + "</tbody></table>"
-            '<p class="sers-assessment__rationale">모델 비교의 이유와 원본 경고는 각 행의 상세에서 확인하세요.</p>'
+            + "</tbody></table></div>"
+            + (warning_details(sensitivity_codes) if sensitivity_codes else "")
+            + '<p class="sers-assessment__rationale">모델 비교의 이유와 원본 경고는 각 행의 상세에서 확인하세요.</p>'
             f'<div class="sers-assessment__decision">{decision_summary}</div></section>'
         )
     if not sections:
@@ -1175,6 +1202,13 @@ def build_staged_assessment_table_html(
 <style>
 .sers-assessment{border:1px solid #cbd5e1;border-radius:10px;padding:14px;margin:10px 0;background:#f8fafc;color:#172033;font:13px/1.45 system-ui,sans-serif}
 .sers-assessment__heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.sers-assessment__eyebrow{margin:0;color:#526274;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.sers-assessment h4{margin:2px 0 8px;font-size:16px}.sers-assessment__status,.sers-assessment__badge{display:inline-block;border-radius:999px;padding:2px 7px;background:#dbeafe;color:#174ea6;font-size:11px;font-weight:700}.sers-assessment table{width:100%;border-collapse:collapse;background:#fff}.sers-assessment caption{text-align:left;padding:6px 0;color:#526274}.sers-assessment th,.sers-assessment td{border-top:1px solid #e2e8f0;padding:8px;text-align:left;vertical-align:top}.sers-assessment thead th{color:#526274;font-size:11px;text-transform:uppercase}.sers-assessment tbody tr[data-recommended="true"]{background:#eef7ff}.sers-assessment__eligible{color:#166534;font-weight:700}.sers-assessment__excluded{color:#9f1239;font-weight:700}.sers-assessment__rationale,.sers-assessment__decision{margin:9px 0 0}.sers-assessment__decision{border-left:3px solid #2563eb;padding-left:9px}@media(max-width:720px){.sers-assessment{overflow-x:auto}.sers-assessment table{min-width:680px}}
+.sers-assessment__table{overflow-x:auto}
+.sers-assessment__model{display:block;white-space:nowrap}
+.sers-assessment__status-cell,.sers-assessment__warning-category{white-space:nowrap}
+.sers-assessment__warning-category{display:block}
+.sers-assessment__warnings{overflow-wrap:anywhere}
+.sers-assessment details{white-space:normal}
+.sers-assessment pre{white-space:pre-wrap;overflow-wrap:anywhere}
 </style>
 """
     return style + "".join(sections)

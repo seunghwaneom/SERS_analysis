@@ -81,6 +81,23 @@ Evidence root: `.omc/state/panel-cpa-patches-20261001/`.
   complete legends, units and caveats. Receipts: `B2/report.md`, `B2/green.log`,
   `B2/se-unit-green.log`, and `B2/*-85mm.png` / `B2/*-180mm.png`.
 
+## F09/F10 - local overlap recovery and readable comparison evidence
+
+- Overlap errors distinguish new proposed regions from existing regions without
+  changing closed-interval rejection. Local feedback names an available explicit
+  grouping/merge action; unrelated regions remain intact.
+- Candidate membership wraps and full identity/warnings stay in accessible
+  details. Model tables protect identity/status and summarize warning categories,
+  retaining full explanations and original codes. Existing palette/fonts remain.
+- Three affected modules: **196 passed**, two existing warnings. New fixture
+  defects were corrected without dropping substantive assertions.
+- Receipts: `B3/report.md`, `B3/final.log`, and the real local-recovery capture
+  `31-final-overlap.html`. The required patch tool normalized the previously
+  CRLF `explorer_redesign.py`; AST review isolates its semantic changes to
+  the warning-catalog import and HTML table renderer.
+- Independent B audit passed; the lead replayed its 21-test selection successfully
+  (`B-check.md`, `B-lead-audit-replay.log`).
+
 ## Status
 
 - `software_status`: F01/F02/F03/F05/F08/F11 scoped checks pass. Lead totals:
