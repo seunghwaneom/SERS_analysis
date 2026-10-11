@@ -264,6 +264,29 @@ All spacing derives from 4 px.
 - **Emphasis**: only the button of the current part is primary.
 - **Motion**: none.
 
+### Approve and Save (Panel step 6)
+
+- **Lanes**: the A result lane is shown by default. A segmented `A result` /
+  `Joint fit` switch appears only when a linked joint result exists; without
+  one, a line says so. Each lane keeps its own approvals.
+- **Progress**: a 6.1-6.3 strip (prepare figure and CSV, final approval with
+  a new folder, save the approved package) with the lane's next action as a
+  status line under it.
+- **Two columns**: the left column (`flex: 1.3 1 460px`) holds the three
+  numbered parts; the right (`flex: 1 1 320px`) holds the prepared figure at
+  its own aspect, the prepared files (figure ID, files, CSV rows) with the
+  exact-CSV download, and "If you change something, where do you restart?".
+- **Folding**: a prepared, current 6.1 folds to one line (figure, region,
+  components, records, size; files) with a quiet "Edit figure or size";
+  reopening changes nothing.
+- **Approval**: 6.2 states the folder rule (new, outside the input folder,
+  never overwritten) and lists what the approval binds. Disabled approve and
+  save buttons carry their reason as text beneath them.
+- **Emphasis**: only the current part's button is primary. Ordinary and
+  sensitivity exports sit in "Other save options", folded.
+- **Footer**: the last step says the status bar shows where the package went.
+- **Motion**: none.
+
 ### Card
 
 - **Structure**: `ttk.LabelFrame` with a concise overline label and grouped

@@ -382,6 +382,60 @@ class ReviewProgress:
         return self.pane
 
 
+class SaveLanes:
+    """Step 6's A and joint save lanes, one shown at a time. Presentation only.
+
+    The joint lane keeps its own availability (a linked joint result); the
+    switch only chooses which available lane is on screen.
+    """
+
+    def __init__(self, state: SessionState, a_lane: Any, c_lane: Any) -> None:
+        self.state = state
+        css = [theme.component_css()]
+        self.switch = pn.widgets.RadioButtonGroup(
+            options={tr("A result", "A 결과"): "a", tr("Joint fit", "joint 피팅"): "c"},
+            value="a", color="primary", variant="outline",
+            stylesheets=css)
+        self.note = pn.pane.HTML(stylesheets=css)
+        self.a = pn.Column(a_lane, sizing_mode="stretch_width", stylesheets=css)
+        self.c = pn.Column(c_lane, sizing_mode="stretch_width", stylesheets=css)
+        self.switch.param.watch(lambda _event: self.render(), "value")
+        state.subscribe(self.render)
+        self.render()
+
+    def joint_available(self) -> bool:
+        workflow = self.state.workflow
+        return (getattr(workflow, "potential_result", None) is not None
+                and bool(getattr(workflow, "joint_role_proposals", ())))
+
+    def render(self) -> None:
+        available = self.joint_available()
+        if not available and self.switch.value == "c":
+            self.switch.value = "a"
+            return
+        self.switch.visible = available
+        self.note.object = (
+            '<p class="sers-gate-note">' + escape(tr(
+                "Each result is approved and saved on its own; the A approval never "
+                "covers the joint fit.",
+                "결과마다 따로 승인하고 저장합니다. A 승인이 joint 피팅을 대신하지 않습니다."))
+            + "</p>" if available else
+            '<p class="sers-gate-note">' + escape(tr(
+                "Saving the A result. Joint fit: no result to save.",
+                "A 결과를 저장합니다. joint 피팅: 저장할 결과가 없습니다.")) + "</p>"
+        )
+        self.a.visible = self.switch.value == "a"
+        self.c.visible = self.switch.value == "c"
+
+    def layout(self) -> pn.Column:
+        css = [theme.component_css()]
+        return pn.Column(
+            pn.FlexBox(self.switch, self.note, flex_wrap="wrap", gap="12px",
+                       align_items="center", stylesheets=css),
+            self.a, self.c, sizing_mode="stretch_width", stylesheets=css,
+        )
+
+
 #: Which published flag opens each step. ``None`` is always open; the index
 #: points into ``unified_progress_flags``. Steps 5 and 6 open with a resolved
 #: final A result, which is what flag 4 reports.
@@ -606,6 +660,15 @@ class StepNavigator:
                 )
                 return tr(f"{done} · {count_noun(potentials, 'potential')} · {joint}",
                           f"{done} · 전위 {potentials} · {joint}")
+            if key == "save":
+                saved = workflow.a_reviewed_export
+                # The workflow publishes the manifest path; name its folder.
+                folder = Path(str(saved)).parent.name if saved is not None else ""
+                return (
+                    tr(f"{done} · saved to {folder}", f"{done} · 저장됨: {folder}")
+                    if saved is not None else
+                    tr(f"{done} · approved · not saved yet", f"{done} · 승인됨 · 저장 전")
+                )
         except (AttributeError, TypeError, ValueError):
             # Partially published or placeholder state: the plain word is true.
             return done
@@ -719,6 +782,10 @@ class StepNavigator:
                     f"{labels[following]} is locked. ",
                     f"{labels[following]}은(는) 아직 잠겨 있습니다. ",
                 ) + self._unlock_hint(following)
+        elif following is None:
+            gate = tr("This is the last step. After saving, the status bar shows where "
+                      "the package was saved.",
+                      "마지막 단계입니다. 저장하면 상태줄에 저장 위치가 표시됩니다.")
         else:
             gate = ""
         self.gate_note.object = (
@@ -795,6 +862,8 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         )
 
     review_progress = ReviewProgress(session)
+    save_lanes = SaveLanes(session, sections["results"].save_layout(),
+                           sections["potential"].save_layout())
 
     # The section entry points are composed once in analyst order. Every step
     # stays in the document; no presentation control changes workflow state.
@@ -825,8 +894,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
             stylesheets=css,
         ),
         "save": pn.Column(
-            sections["results"].save_layout(),
-            sections["potential"].save_layout(),
+            save_lanes.layout(),
             sizing_mode="stretch_width",
             stylesheets=css,
         ),
@@ -1113,6 +1181,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.steps = steps  # type: ignore[attr-defined]
     layout.progress = progress  # type: ignore[attr-defined]
     layout.review_progress = review_progress  # type: ignore[attr-defined]
+    layout.save_lanes = save_lanes  # type: ignore[attr-defined]
     layout.navigator = navigator  # type: ignore[attr-defined]
     layout.advanced_rows = advanced_rows  # type: ignore[attr-defined]
     layout.advanced = advanced  # type: ignore[attr-defined]

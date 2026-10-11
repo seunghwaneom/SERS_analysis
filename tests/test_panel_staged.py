@@ -710,10 +710,11 @@ def test_result_review_and_save_have_separate_controls(session):
     assert section.result_review_evidence in review.objects
     assert section.per_record_table in review.objects
     assert section.failed_fit_ledger in review.objects
-    assert section.export_path in save.objects
-    assert section.reviewed_export_button in save.objects
-    assert section.export_path not in review.objects
-    assert section.final_button not in save.objects
+    saved = tuple(_descendants(save))
+    assert section.export_path in saved
+    assert section.reviewed_export_button in saved
+    assert section.export_path not in tuple(_descendants(review))
+    assert section.final_button not in saved
 
 
 def test_per_record_table_projects_workflow_rows_without_fitting(session, tmp_path, monkeypatch):
@@ -995,8 +996,8 @@ def test_candidate_model_and_result_controls_belong_to_their_review_steps(sessio
     assert candidates.create_button in tuple(_descendants(candidate_layout))
     assert models.assess_button in tuple(_descendants(model_layout))
     assert results.final_button in review.objects
-    assert results.reviewed_export_button in save.objects
-    assert results.reviewed_export_button not in review.objects
+    assert results.reviewed_export_button in tuple(_descendants(save))
+    assert results.reviewed_export_button not in tuple(_descendants(review))
 
 
 # -- an unsaved A result is not discarded by a region or model edit ------

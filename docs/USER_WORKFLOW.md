@@ -119,18 +119,26 @@ joint 피팅은 아래 **Optional · joint fit across potentials**(선택 · 전
 
 ## 6 · 그림·데이터 승인·저장
 
-A lane에서 다음 순서를 지킨다.
+맨 위의 6.1–6.3 진행 표시와 그 아래 한 줄이 지금 할 일을 알려 준다. 4단계의
+결과·근거 검토(4.4)를 승인해야 그림을 준비할 수 있다.
 
-1. 그림 종류, 영역, record/component와 물리 크기를 선택해 **Prepare selected figure ·
-   CSV (no refit)**(선택 그림·CSV 준비)로 그림과 정확한 CSV를 준비한다.
-2. 준비된 PNG와 CSV를 검토하고 새 저장 폴더를 포함해 **Approve figure · CSV · new
-   folder (final approval)**(그림·CSV·새 폴더 최종 승인)로 최종 승인한다.
-3. **Save approved PDF · PNG · CSV package**(승인한 PDF·PNG·CSV 패키지 저장)로
-   승인한 A 패키지를 저장한다.
+1. **6.1 · Prepare figure and CSV**(그림·CSV 준비): 그림 종류, 영역, record/component와
+   물리 크기를 선택해 **Prepare selected figure · CSV (no refit)**(선택 그림·CSV 준비)를
+   누른다. 준비가 끝나면 이 부분은 한 줄 요약으로 접히고, **Edit figure or size**(그림·
+   크기 수정)로 다시 연다. 오른쪽에 준비된 그림과 그림 ID, 파일, CSV 행 수가 나온다.
+2. **6.2 · Final approval**(최종 승인): 아직 없는 새 저장 폴더(입력 자료 폴더 밖)를
+   적고, "This approval binds"(이 승인에 묶이는 것)에 적힌 그림·정확한 CSV·폴더를
+   확인한 뒤 **Approve figure · CSV · new folder (final approval)**(그림·CSV·새 폴더 최종
+   승인)를 누른다.
+3. **6.3 · Save**(저장): **Save approved PDF · PNG · CSV package**(승인한 PDF·PNG·CSV
+   패키지 저장)로 저장한다. 저장 위치는 상태줄에 나온다.
 
 저장은 다시 피팅하거나 다시 렌더링하지 않으며, 기존 출력 폴더를 덮어쓰지 않는다.
-joint 결과가 있을 때만 C lane이 별도로 나타난다. C도 결과·근거 검토, 그림/CSV
-준비, 새 목적지 승인, 저장을 독립적으로 거친다. A 승인은 C 저장 승인이 아니다.
+그림 종류·영역·기록·크기를 바꾸면 6.1부터, 저장 폴더만 바꾸면 6.2부터 다시 한다.
+joint 결과가 있을 때만 **A result** / **Joint fit** 전환이 나타난다. C도 결과·근거
+검토, 그림/CSV 준비, 새 목적지 승인, 저장을 독립적으로 거친다. A 승인은 C 저장
+승인이 아니다. 일반 결과 저장과 민감도 분석은 **Other save options**(다른 저장 방식)
+접기에 있으며 검토 승인 경로를 대신하지 않는다.
 
 ## 상태와 오류
 

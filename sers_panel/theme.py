@@ -304,6 +304,14 @@ _COMPONENT_CLASSES = """
   border: 1px solid var(--sers-border);
   border-radius: 6px;
 }
+.sers-facts--stack {
+  flex-direction: column;
+  align-items: flex-start;
+}
+.sers-restart {
+  padding-left: 18px;
+}
+.sers-restart li { margin: 2px 0; }
 .sers-fact__value {
   font-family: var(--sers-font-data);
   font-weight: bold;
@@ -374,6 +382,7 @@ _COMPONENT_CLASSES = """
 .sers-figure-fold > summary { cursor: pointer; }
 .sers-checklist p { margin: 0; }
 .sers-checklist ul { margin: var(--sers-space-1) 0 0 0; padding-left: 20px; }
+.sers-checklist ul + p { margin-top: var(--sers-space-2); }
 .sers-checklist[data-ready="false"] { border: 2px solid var(--sers-signal); }
 .sers-checklist[data-ready="true"] {
   background: var(--sers-accent-soft);

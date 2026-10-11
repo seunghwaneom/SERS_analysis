@@ -19,7 +19,9 @@ import panel as pn
 
 from .. import theme, workspace_root
 from ..state import SessionState, SubmitForm
-from ..display import model_label, region_names, short_record_names
+from ..display import (
+    model_label, progress_items, region_names, short_record_names, substeps_html,
+)
 from ..widgets import AccessibleCheckbox
 from sers_core import workspace_ux as ux
 from sers_core.ui_text import count_noun, tr
@@ -28,6 +30,16 @@ from sers_core.workspace_ux import (
     format_review_binding_ko, format_status_ko, format_warning_ko,
     result_intensity_unit,
 )
+
+
+def _csv_rows(data: bytes | None) -> int | None:
+    """Data rows in a prepared CSV (header excluded), or None without one."""
+    if data is None:
+        return None
+    import csv
+
+    rows = list(csv.reader(io.StringIO(data.decode("utf-8-sig"))))
+    return max(len(rows) - 1, 0)
 
 
 def default_export_dir() -> str:
@@ -240,6 +252,19 @@ class ResultSection:
             disabled=True, stylesheets=css)
         self.reviewed_export_button.on_click(self._on_save_reviewed)
         self.reviewed_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: Step 6's own three parts, and the words under each gated button.
+        self.save_progress = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.approve_gate = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.save_gate = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: A prepared, current figure folds to one line until "Edit" reopens it.
+        self._editing_figure = False
+        self.prepared_summary = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.edit_figure_button = pn.widgets.Button(
+            label=tr("Edit figure or size", "그림·크기 수정"), stylesheets=css)
+        self.edit_figure_button.on_click(self._on_edit_figure)
+        self.binding_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.prepared_files = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.figure_inputs = pn.Column(sizing_mode="stretch_width", stylesheets=css)
         self.prepared_figure_pane = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css)
         self.data_download = pn.widgets.FileDownload(
@@ -405,7 +430,13 @@ class ResultSection:
             workflow.clear_a_figure_review()
         self._render_reviewed()
 
+    def _on_edit_figure(self, _event: Any) -> None:
+        """Reopen the prepared figure's inputs. Presentation only."""
+        self._editing_figure = True
+        self._render_save_parts()
+
     def _on_prepare_reviewed_figure(self, values: dict[str, Any]) -> None:
+        self._editing_figure = False
         try:
             selection, spec = self._figure_snapshot(values)
         except (TypeError, ValueError) as error:
@@ -502,7 +533,10 @@ class ResultSection:
         self.data_download.disabled = workflow.busy or data is None
         if prepared is None:
             self._prepared_key = None
-            self.prepared_figure_pane.object = ""
+            self.prepared_figure_pane.object = (
+                '<p class="sers-muted-note">' + escape(tr(
+                    "The prepared figure appears here after 6.1, at its own aspect.",
+                    "6.1을 마치면 준비한 그림이 원래 비율로 여기에 나타납니다.")) + "</p>")
         elif prepared.prepared_sha256 != self._prepared_key:
             encoded = base64.b64encode(prepared.asset("png")).decode("ascii")
             metadata = {"prepared": prepared.to_dict(), "data": data.to_dict() if data else None}
@@ -533,7 +567,111 @@ class ResultSection:
             tr("Only the approved bytes are saved. No refit, re-rendering or overwriting.",
                "승인된 바이트만 저장합니다. 재피팅·재렌더링·덮어쓰기는 없습니다.")
         )
-        self.reviewed_reason.object = f'<p class="sers-muted-note">{escape(reason)}</p>'
+        self.reviewed_reason.object = (
+            f'<p class="sers-gate-note" role="status">{escape(reason)}</p>')
+        self._render_save_parts()
+
+    def save_substeps(self) -> list[dict[str, Any]]:
+        """Step 6's three parts for the A result, from published state only."""
+        workflow = self.state.workflow
+        current = self._prepared_matches_submission()
+        approved = (current and workflow.a_figure_review is not None
+                    and self.figure_approval_form.value is not None)
+        return progress_items([
+            ("6.1", tr("Prepare figure and CSV", "그림·CSV 준비"), current, ""),
+            ("6.2", tr("Final approval with a new folder", "새 폴더와 함께 최종 승인"),
+             approved, ""),
+            ("6.3", tr("Save the approved package", "승인한 패키지 저장"),
+             approved and workflow.a_reviewed_export is not None, ""),
+        ])
+
+    def _prepared_line(self, prepared: Any) -> str:
+        """The prepared figure in one line: what, where, which records and size."""
+        selection, spec = prepared.selection, prepared.spec
+        families = {value: label for label, value in self.figure_type_select.options.items()}
+        result = self.state.workflow.result
+        regions = getattr(result, "region_results", ()) or ()
+        names = region_names(item.region.region_id for item in regions)
+        components = ", ".join(str(index + 1) for index in selection.component_indices)
+        records = len(selection.record_ids)
+        parts = [
+            families.get(selection.figure_id, selection.figure_id),
+            names.get(selection.region_id, selection.region_id),
+            tr(f"Component {components}" if len(selection.component_indices) == 1
+               else f"Components {components}", f"성분 {components}"),
+            tr(count_noun(records, "record"), f"기록 {records}개"),
+            f"{spec.width_mm:g} × {spec.height_mm:g} mm",
+        ]
+        return " · ".join(parts)
+
+    def _render_save_parts(self) -> None:
+        workflow = self.state.workflow
+        items = self.save_substeps()
+        self.save_progress.object = substeps_html(
+            items, tr("Step 6 progress · A result", "6단계 진행 · A 결과"))
+        now = next((item["number"] for item in items if item["status"] == "current"), None)
+        reviewed = workflow.a_result_review is not None
+        for button, part in ((self.prepare_figure_button, "6.1"),
+                             (self.approve_figure_button, "6.2"),
+                             (self.reviewed_export_button, "6.3")):
+            button.color = "primary" if reviewed and now == part else "default"
+
+        prepared, data = workflow.a_prepared_figure, workflow.a_prepared_data
+        current = self._prepared_matches_submission()
+        folded = current and not self._editing_figure and prepared is not None
+        self.figure_inputs.visible = not folded
+        self.prepared_summary.visible = folded
+        self.edit_figure_button.visible = folded
+        formats = tuple(getattr(getattr(prepared, "spec", None), "formats", ()) or ())
+        files = " + ".join(
+            [*(["PDF"] if "pdf" in formats else []),
+             *(["600 dpi PNG"] if "png" in formats else []),
+             *(["SVG"] if "svg" in formats else []),
+             tr("the figure's exact CSV", "그림에 쓰인 정확한 CSV")])
+        self.prepared_summary.object = (
+            f'<p class="sers-gate-note"><b>{escape(self._prepared_line(prepared))}</b></p>'
+            f'<p class="sers-muted-note">{escape(files)} · '
+            f'{escape(tr("no refit", "재피팅 없음"))}</p>'
+            if folded else ""
+        )
+        rows = _csv_rows(getattr(data, "csv_bytes", None))
+        row_text = (tr(count_noun(rows, "row"), f"{rows}행") if rows is not None
+                    else tr("its rows after 6.1", "행 수는 6.1 뒤에"))
+        self.binding_note.object = (
+            '<div class="sers-checklist sers-binding"><p><b>'
+            + escape(tr("This approval binds", "이 승인에 묶이는 것")) + "</b></p><ul>"
+            + f'<li>{escape(tr("The prepared figure (preview on the right)", "준비된 그림 (오른쪽 미리보기)"))}</li>'
+            + f'<li>{escape(tr("The exact CSV used by the figure", "그림에 쓰인 정확한 CSV"))} · {escape(row_text)}</li>'
+            + f'<li>{escape(tr("The new output folder above", "위의 새 저장 폴더"))}</li></ul>'
+            + '<p>' + escape(tr(
+                "The result and evidence review (4.4) is approved separately. This "
+                "approval does not certify convergence or scientific validity.",
+                "결과·근거 검토(4.4)는 따로 승인합니다. 이 승인은 수렴이나 과학적 타당성을 "
+                "보증하지 않습니다.")) + "</p></div>"
+        )
+        self.approve_gate.object = (
+            "" if not self.approve_figure_button.disabled else
+            f'<p class="sers-gate-note">{escape(tr("Prepare the figure and CSV first (6.1).", "그림·CSV를 먼저 준비하세요 (6.1)."))}</p>'
+        )
+        self.save_gate.object = (
+            "" if not self.reviewed_export_button.disabled else
+            f'<p class="sers-gate-note">{escape(tr("Available after the final approval (6.2).", "최종 승인(6.2) 뒤에 저장할 수 있습니다."))}</p>'
+        )
+        if prepared is None:
+            self.prepared_files.object = (
+                '<p class="sers-muted-note">' + escape(tr(
+                    "Figure ID, files and the exact CSV appear after 6.1.",
+                    "그림 ID, 파일, 정확한 CSV는 6.1 뒤에 나타납니다.")) + "</p>")
+        else:
+            self.prepared_files.object = (
+                '<ul class="sers-facts sers-facts--stack">'
+                f'<li class="sers-fact">{escape(tr("Figure ID", "그림 ID"))} '
+                f'<span class="sers-fact__value">{escape(prepared.prepared_sha256[:12])}</span></li>'
+                f'<li class="sers-fact">{escape(tr("Files", "파일"))}: '
+                f'{escape(files)} · manifest</li>'
+                f'<li class="sers-fact">CSV · {escape(row_text)} · '
+                f'{escape(tr("the values the figure uses", "그림에 쓰인 값 그대로"))}</li></ul>'
+            )
 
     # -- gates ---------------------------------------------------------
 
@@ -922,33 +1060,89 @@ class ResultSection:
         )
 
     def save_layout(self) -> pn.Column:
+        """Step 6, A result: prepare, approve with a new folder, save."""
         css = [theme.component_css()]
-        return pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">'
-                         + tr("Prepare figure and numeric data", "그림과 수치 데이터 준비")
-                         + '</h3>', stylesheets=css),
+        action_css = [*css, theme.ACTION_BUTTON_CSS]
+        for button in (self.prepare_figure_button, self.approve_figure_button,
+                       self.reviewed_export_button):
+            button.stylesheets = action_css
+
+        def part(text: str) -> pn.pane.HTML:
+            return pn.pane.HTML(f'<h4 class="sers-part-heading">{escape(text)}</h4>',
+                                stylesheets=css)
+
+        self.figure_inputs.objects = [
             pn.Row(self.figure_type_select, self.figure_region_select, stylesheets=css),
             self.figure_record_select, self.figure_records_select,
             self.figure_components_select,
             pn.Row(self.figure_width_input, self.figure_height_input, stylesheets=css),
             self.figure_svg_checkbox, self.prepare_figure_button,
-            self.prepared_figure_pane, self.data_download,
+        ]
+        left = pn.Column(
+            part(tr("6.1 · Prepare figure and CSV", "6.1 · 그림·CSV 준비")),
+            self.prepared_summary, self.edit_figure_button, self.figure_inputs,
+            part(tr("6.2 · Final approval", "6.2 · 최종 승인")),
             self.export_path,
-            self.approve_figure_button, self.reviewed_export_button, self.reviewed_reason,
-            pn.Accordion((tr("Optional · separate full report / sensitivity analysis",
-                             "선택 · 별도 전체 보고서 / 민감도 분석"), pn.Column(
-            pn.pane.HTML(
-                '<p class="sers-muted-note">' + tr(
-                    "Give each export a new folder name. The existing publication "
-                    "package below includes a separate sensitivity refit. It is a "
-                    "different action from saving the approved figure and CSV above.",
-                    "각 내보내기에는 새 폴더 이름을 "
-                    "지정하세요. 아래 기존 출판 패키지는 별도 민감도 재피팅을 포함합니다. "
-                    "위의 승인된 그림·CSV 저장과 다른 작업입니다.",
-                ) + '</p>', stylesheets=css),
-            pn.Row(self.export_button, self.publication_button, stylesheets=css),
-            )), sizing_mode="stretch_width", stylesheets=css),
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "A new folder that does not exist yet, outside the input data folder. "
+                "Existing folders are never overwritten.",
+                "아직 없는 새 폴더여야 하며 입력 자료 폴더 밖에 있어야 합니다. 기존 폴더는 "
+                "덮어쓰지 않습니다.")) + "</p>", stylesheets=css),
+            self.binding_note,
+            self.approve_figure_button, self.approve_gate,
+            part(tr("6.3 · Save", "6.3 · 저장")),
+            self.reviewed_export_button, self.save_gate,
             self.export_paths,
+            pn.Accordion((tr("Other save options · optional · not the reviewed path",
+                             "다른 저장 방식 · 선택 · 검토 승인 경로가 아님"), pn.Column(
+                pn.pane.HTML(
+                    '<p class="sers-muted-note">' + tr(
+                        "Give each export a new folder name. The existing publication "
+                        "package below includes a separate sensitivity refit. It is a "
+                        "different action from saving the approved figure and CSV above.",
+                        "각 내보내기에는 새 폴더 이름을 "
+                        "지정하세요. 아래 기존 출판 패키지는 별도 민감도 재피팅을 포함합니다. "
+                        "위의 승인된 그림·CSV 저장과 다른 작업입니다.",
+                    ) + '</p>', stylesheets=css),
+                pn.Row(self.export_button, self.publication_button, stylesheets=css),
+            )), sizing_mode="stretch_width", stylesheets=css),
+            styles={"flex": "1.3 1 460px", "min-width": "0"},
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        right = pn.Column(
+            pn.pane.HTML('<h4 class="sers-heading">'
+                         + escape(tr("Prepared figure · original aspect",
+                                     "준비된 그림 · 원래 비율")) + "</h4>", stylesheets=css),
+            self.prepared_figure_pane,
+            pn.pane.HTML('<h4 class="sers-heading">'
+                         + escape(tr("Prepared files", "준비된 파일")) + "</h4>",
+                         stylesheets=css),
+            self.prepared_files, self.data_download,
+            pn.pane.HTML(
+                '<h4 class="sers-heading">'
+                + escape(tr("If you change something, where do you restart?",
+                            "바꾸면 어디부터 다시 하나요?")) + "</h4>"
+                '<ul class="sers-muted-note sers-restart">'
+                + "".join(
+                    f"<li><b>{escape(what)}</b> → {escape(where)}</li>"
+                    for what, where in (
+                        (tr("Figure type, region, records or size", "그림 종류·영역·기록·크기"),
+                         tr("prepare again (6.1)", "6.1 준비부터")),
+                        (tr("Only the output folder", "저장 폴더만"),
+                         tr("approve again (6.2)", "6.2 승인만")),
+                        (tr("Raw data, regions, models or the result", "원자료·영역·모델·결과"),
+                         tr("from that step", "해당 단계부터")),
+                    ))
+                + "</ul>", stylesheets=css),
+            styles={"flex": "1 1 320px", "min-width": "0"},
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self._render_save_parts()
+        return pn.Column(
+            self.save_progress, self.reviewed_reason,
+            pn.FlexBox(left, right, flex_wrap="wrap", gap="24px",
+                       align_items="flex-start", sizing_mode="stretch_width",
+                       stylesheets=css),
             sizing_mode="stretch_width",
             stylesheets=css,
         )

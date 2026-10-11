@@ -854,3 +854,38 @@ def test_summary_opens_with_the_first_region_figure_and_facts(session, section, 
     note = section.summary_note.object
     assert 'class="sers-facts"' in note
     assert "Read-only: the confirmed fit is not recomputed." in note
+
+
+def test_step_six_shows_one_save_lane_at_a_time(session, monkeypatch):
+    from sers_core.session_workflow import JointRegionProposal
+    from sers_panel.app import build_app
+
+    monkeypatch.setattr(SessionWorkflow, "potential_summary_rows", property(lambda _self: ()))
+    app = build_app(session)
+    lanes = app.save_lanes
+    assert lanes.switch.visible is False
+    assert "Joint fit: no result to save." in lanes.note.object
+    assert lanes.a.visible is True and lanes.c.visible is False
+    session.workflow._state.potential_result = _PublishedFigurePayload({"groups": []})
+    session.workflow._state.joint_role_proposals = (
+        JointRegionProposal("region-1", "region-1", (2200.0, 2280.0), ()),
+    )
+    session.workflow.busy = True  # Do not build numerical figures from an empty result.
+    session.refresh(force=True)
+    assert lanes.switch.visible is True
+    lanes.switch.value = "c"
+    assert lanes.c.visible is True and lanes.a.visible is False
+    session.workflow._state.potential_result = None
+    session.refresh(force=True)
+    assert lanes.switch.value == "a" and lanes.a.visible is True
+
+
+def test_step_six_rail_and_footer_say_where_the_package_went(session):
+    from pathlib import Path
+    from sers_panel.app import build_app
+
+    app = build_app(session)
+    session.workflow._state.a_reviewed_export = Path("/data/out/reviewed-a/manifest.json")
+    assert app.navigator._done_note("save") == "Done · saved to reviewed-a"
+    app.navigator.show("save")
+    assert "This is the last step." in app.navigator.gate_note.object

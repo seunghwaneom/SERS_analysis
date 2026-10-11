@@ -22,6 +22,12 @@ def _publish(state):
     assert not state.notice, state.notice
 
 
+def _descendants(container):
+    for child in getattr(container, "objects", ()):
+        yield child
+        yield from _descendants(child)
+
+
 def test_a_result_review_is_explicit_and_final_save_starts_disabled(tmp_path):
     workflow = resolved_a_workflow(tmp_path)
     state = SessionState(workflow)
@@ -38,10 +44,11 @@ def test_a_result_review_is_explicit_and_final_save_starts_disabled(tmp_path):
         review_controls = next(item for item in review.objects
                                if section.prepare_result_review_button in getattr(item, "objects", ()))
         assert section.approve_result_review_button in review_controls.objects
-        assert section.prepare_figure_button in save.objects
-        assert section.approve_figure_button in save.objects
-        assert section.reviewed_export_button in save.objects
-        assert section.reviewed_export_button not in review.objects
+        saved = tuple(_descendants(save))
+        assert section.prepare_figure_button in saved
+        assert section.approve_figure_button in saved
+        assert section.reviewed_export_button in saved
+        assert section.reviewed_export_button not in tuple(_descendants(review))
         assert not section.prepare_result_review_button.disabled
         assert workflow.a_result_references is None
         assert section.reviewed_export_button.disabled
@@ -84,6 +91,12 @@ def test_a_controls_prepare_review_and_save_exact_selected_snapshot(tmp_path):
         assert not re.search(r"[0-9a-f]{64}", readable)
         assert "result_sha256" in section.result_review_evidence.object
         region = workflow.result.region_results[0]
+        # Step 6 opens on 6.1; its button is the one next action.
+        assert [item["status"] for item in section.save_substeps()] == [
+            "current", "waiting", "waiting"]
+        assert section.prepare_figure_button.color == "primary"
+        assert "Prepare the figure and CSV first (6.1)." in section.approve_gate.object
+        assert "Available after the final approval (6.2)." in section.save_gate.object
         # An incomplete figure cannot be submitted, and the page names what is missing.
         assert section.prepare_figure_button.disabled
         assert "Figure type" in section.reviewed_reason.object
@@ -103,11 +116,28 @@ def test_a_controls_prepare_review_and_save_exact_selected_snapshot(tmp_path):
         data = workflow.a_prepared_data
         assert prepared is not None and data is not None
         assert section.reviewed_export_button.disabled
+        # 6.1 folds to one line; "Edit" reopens it without changing anything.
+        assert [item["status"] for item in section.save_substeps()] == [
+            "done", "current", "waiting"]
+        assert section.figure_inputs.visible is False
+        assert section.edit_figure_button.visible is True
+        assert "Raw-data fit and residual · R1 · Component 1 · 1 record · 180 × 180 mm" \
+            in section.prepared_summary.object
+        assert prepared.prepared_sha256[:12] in section.prepared_files.object
+        assert section.approve_figure_button.color == "primary"
+        assert section.approve_gate.object == ""
+        section.edit_figure_button.clicks += 1
+        assert section.figure_inputs.visible is True
+        assert workflow.a_prepared_figure is prepared
         destination = tmp_path / "reviewed-a"
         section.export_path.value = str(destination)
         section.figure_approval_form._submit()
         _publish(state)
         assert not section.reviewed_export_button.disabled
+        assert [item["status"] for item in section.save_substeps()] == [
+            "done", "done", "current"]
+        assert section.reviewed_export_button.color == "primary"
+        assert section.save_gate.object == ""
         section.figure_height_input.value = 200.0
         assert section.reviewed_export_button.disabled
         assert workflow.a_figure_review is None
@@ -123,6 +153,7 @@ def test_a_controls_prepare_review_and_save_exact_selected_snapshot(tmp_path):
         assert manifest["receipt"]["prepared_sha256"] == workflow.a_prepared_figure.prepared_sha256
         assert (destination / "figure.png").read_bytes() == workflow.a_prepared_figure.asset("png")
         assert (destination / "plotted-data.csv").read_bytes() == data.csv_bytes
+        assert {item["status"] for item in section.save_substeps()} == {"done"}
         assert str(workflow.a_reviewed_export) in section.export_paths.object
         assert str(workflow.a_reviewed_export) not in section.export_paths.object.split("<details", 1)[0]
     finally:
@@ -149,6 +180,10 @@ def test_c_controls_require_final_approval_and_capture_destination(tmp_path):
         prepared = workflow.potential_prepared_figure
         data = workflow.potential_prepared_data
         assert prepared is not None and data is not None
+        assert [item["status"] for item in section.save_substeps()] == [
+            "done", "current", "waiting"]
+        assert section.figure_inputs.visible is False
+        assert section.approve_figure_button.color == "primary"
         destination = tmp_path / "reviewed-c"
         section.export_path.value = str(destination)
         assert section.reviewed_export_button.disabled
@@ -166,6 +201,7 @@ def test_c_controls_require_final_approval_and_capture_destination(tmp_path):
         section.reviewed_export_button.clicks += 1
         _publish(state)
         assert workflow.potential_reviewed_export == destination / "manifest.json"
+        assert {item["status"] for item in section.save_substeps()} == {"done"}
         assert not (tmp_path / "changed").exists()
         assert (destination / "figure.png").read_bytes() == prepared.asset("png")
         assert (destination / "plotted-data.csv").read_bytes() == data.csv_bytes
