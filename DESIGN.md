@@ -201,6 +201,38 @@ All spacing derives from 4 px.
   (single-peak, multi-peak, manual range), members and stable region ID.
 - **Motion**: none.
 
+### Model Review (Panel step 4)
+
+- **Progress**: a four-part strip above the step (4.1 assess, 4.2 confirm a
+  model per region, 4.3 run the final analysis, 4.4 approve the result and
+  evidence review). Each part says Done, Now or Waiting in words; Now carries
+  `aria-current="step"` and a `signal` top border, Done an `accent` one,
+  Waiting a dashed `border` one. 4.2 adds "n of m confirmed". It reads
+  published state only.
+- **Region cards**: one card per selected region, in region order. The header
+  gives the name chip (R1 …), range and candidate count, and a status pill in
+  words: "Needs a confirmed model" (white, `signal` border), "Confirmed ·
+  model" (`accent_soft`, `accent_dark` text) or "No finite fit"
+  (`danger_soft`). The body is that region's compact comparison table and,
+  directly under it, the model select and "Confirm model · R1". The first
+  undecided card is white with a 2 px `signal` border; the others are
+  `surface` with a 1 px `border`.
+- **Model options**: model name and component count, then "· recommended" and
+  "· n warning types" when they apply. The types are the table's warning
+  categories (`assessment_warning_categories`), so both always agree; the table
+  carries every warning in full.
+- **Folding**: a confirmed card folds to its header and one line (accepted the
+  recommendation, or chosen instead of it) with "Change model · R1". Reopening
+  is presentation only and changes no decision.
+- **Gates**: "Assess models" is enabled only while regions await assessment,
+  which is the only state the core accepts. "Run final analysis" has its
+  reason as visible text under it:
+  regions still to select, which regions still need a model (by name), the
+  running operation, or the scope it will fit. The result and evidence review
+  states its next action (run the final analysis, prepare the evidence, check
+  and approve, approved).
+- **Motion**: none.
+
 ### Card
 
 - **Structure**: `ttk.LabelFrame` with a concise overline label and grouped

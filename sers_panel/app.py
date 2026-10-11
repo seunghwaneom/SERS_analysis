@@ -344,6 +344,64 @@ class UnifiedProgress:
         return self.pane
 
 
+def review_substeps(workflow: Any) -> list[dict[str, Any]]:
+    """Step 4's four parts and their state, read from published state only."""
+    flags = unified_progress_flags(workflow)
+    final_done, review_done = flags[4], flags[3]
+    draft = getattr(workflow, "draft", None)
+    regions = tuple(getattr(draft, "selected_regions", ()) or ())
+    decided = len(tuple(getattr(draft, "partial_decisions", ()) or ()))
+    assessed = final_done or bool(tuple(getattr(draft, "recommendations", ()) or ()))
+    confirmed = final_done or (bool(regions) and decided >= len(regions))
+    parts = [
+        ("4.1", tr("Assess models", "모델 평가"), assessed, ""),
+        ("4.2", tr("Confirm a model per region", "영역별 모델 확정"), confirmed,
+         tr(f"{decided} of {len(regions)} confirmed", f"{decided}/{len(regions)} 확정")
+         if regions and not confirmed else ""),
+        ("4.3", tr("Run the final analysis", "최종 분석"), final_done, ""),
+        ("4.4", tr("Approve result and evidence review", "결과·근거 검토 승인"),
+         review_done, ""),
+    ]
+    current = next((index for index, part in enumerate(parts) if not part[2]), None)
+    items = []
+    for index, (number, name, done, note) in enumerate(parts):
+        status = "done" if done else "current" if index == current else "waiting"
+        word = {"done": tr("Done", "완료"), "current": tr("Now", "지금"),
+                "waiting": tr("Waiting", "대기")}[status]
+        items.append({"number": number, "name": name, "status": status,
+                      "state": word + (f" · {note}" if note else "")})
+    return items
+
+
+class ReviewProgress:
+    """Step 4's own four-part progress, so the analyst sees what comes next."""
+
+    def __init__(self, state: SessionState) -> None:
+        self.state = state
+        self.pane = pn.pane.HTML(sizing_mode="stretch_width",
+                                 stylesheets=[theme.component_css()])
+        self.state.subscribe(self.render)
+        self.render()
+
+    def render(self) -> None:
+        items = review_substeps(self.state.workflow)
+        self.pane.object = (
+            f'<ol class="sers-substeps" aria-label="{escape(tr("Step 4 progress", "4단계 진행"))}">'
+            + "".join(
+                f'<li class="sers-substep" data-status="{item["status"]}"'
+                + (' aria-current="step"' if item["status"] == "current" else "") + ">"
+                f'<span class="sers-substep__id">{item["number"]}</span>'
+                f'<span class="sers-substep__name">{escape(item["name"])}</span>'
+                f'<span class="sers-substep__state">{escape(item["state"])}</span></li>'
+                for item in items
+            )
+            + "</ol>"
+        )
+
+    def layout(self) -> pn.pane.HTML:
+        return self.pane
+
+
 #: Which published flag opens each step. ``None`` is always open; the index
 #: points into ``unified_progress_flags``. Steps 5 and 6 open with a resolved
 #: final A result, which is what flag 4 reports.
@@ -741,6 +799,8 @@ def build_app(state: SessionState | None = None) -> pn.Column:
             f'<h2 class="sers-heading">{escape(label)}</h2>', stylesheets=css
         )
 
+    review_progress = ReviewProgress(session)
+
     # The section entry points are composed once in analyst order. Every step
     # stays in the document; no presentation control changes workflow state.
     # The shell prints each step's title, so sections bring sub-headings only.
@@ -758,6 +818,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
             stylesheets=css,
         ),
         "review": pn.Column(
+            review_progress.layout(),
             sections["models"].layout(),
             sections["results"].review_layout(),
             sizing_mode="stretch_width",
@@ -1058,6 +1119,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.sections = sections  # type: ignore[attr-defined]
     layout.steps = steps  # type: ignore[attr-defined]
     layout.progress = progress  # type: ignore[attr-defined]
+    layout.review_progress = review_progress  # type: ignore[attr-defined]
     layout.navigator = navigator  # type: ignore[attr-defined]
     layout.advanced_rows = advanced_rows  # type: ignore[attr-defined]
     layout.advanced = advanced  # type: ignore[attr-defined]

@@ -22,7 +22,7 @@ from ..state import SessionState, SubmitForm
 from ..display import model_label, region_names, short_record_names
 from ..widgets import AccessibleCheckbox
 from sers_core import workspace_ux as ux
-from sers_core.ui_text import tr
+from sers_core.ui_text import count_noun, tr
 from sers_core.workspace_ux import (
     format_number_ko, format_path_notice_ko, format_rejection_ko,
     format_review_binding_ko, format_status_ko, format_warning_ko,
@@ -96,6 +96,8 @@ class ResultSection:
         self.final_button.on_click(lambda _e: self.state.execute(
             self.state.workflow.run_final,
             tr("Final fit · slope analysis", "최종 피팅 · 기울기 분석")))
+        #: Why the final analysis cannot run yet, or what it will cover.
+        self.final_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         self.summary = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         titles = _column_titles()
@@ -178,6 +180,8 @@ class ResultSection:
             background=False, defer=True))
         self.result_review_evidence = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css)
+        #: The next action in the result and evidence review, in words.
+        self.review_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.reference_download = pn.widgets.FileDownload(
             label=tr("Check result and evidence JSON", "결과·근거 JSON 확인"),
             filename="a-result-evidence.json",
@@ -472,6 +476,9 @@ class ResultSection:
             "result_review": result_review.to_dict() if result_review else None,
         }
         conclusion = format_review_binding_ko(binding)["conclusion_ko"]
+        self.review_reason.object = (
+            f'<p class="sers-gate-note" role="status">{escape(self.review_gate_text())}</p>'
+        )
         self.result_review_evidence.object = (
             f'<p class="sers-evidence">{escape(conclusion)}</p>'
             '<details><summary>'
@@ -530,6 +537,56 @@ class ResultSection:
 
     # -- gates ---------------------------------------------------------
 
+    def final_gate_text(self) -> str:
+        """What stands between the analyst and the final analysis, in words."""
+        workflow = self.state.workflow
+        draft = workflow.draft
+        regions = tuple(draft.selected_regions) if draft is not None else ()
+        if workflow.busy:
+            return tr("Available after the running operation finishes.",
+                      "진행 중인 작업이 끝나면 실행할 수 있습니다.")
+        if not regions:
+            return tr("Select fitting regions in step 3 first.",
+                      "3단계에서 피팅 영역을 먼저 지정하세요.")
+        names = region_names(region.region_id for region in regions)
+        decided = {item.region_id for item in draft.partial_decisions}
+        missing = [names[region.region_id] for region in regions
+                   if region.region_id not in decided]
+        if missing:
+            listed = ", ".join(missing)
+            return tr(f"Confirm a model for {listed} first.",
+                      f"{listed}의 모델을 먼저 확정하세요.")
+        result = workflow.result
+        if result is not None and result.plan is not None and result.draft is None:
+            return tr("Done; the result is below. Running it again replaces this result "
+                      "and its review approval.",
+                      "완료했습니다. 결과는 아래에 있습니다. 다시 실행하면 이 결과와 검토 "
+                      "승인이 교체됩니다.")
+        count = len(regions)
+        return tr(
+            f"Ready. Fits the confirmed models of {count_noun(count, 'region')} across "
+            "the records included in step 2.",
+            f"준비됨. 확정한 영역 {count}개의 모델을 2단계에 포함한 기록 전체에 피팅합니다.",
+        )
+
+    def review_gate_text(self) -> str:
+        """The next action in the result and evidence review, in words."""
+        workflow = self.state.workflow
+        if workflow.a_result_review is not None:
+            return tr("Approved. The result and its evidence are bound; continue to "
+                      "step 5 to prepare figures.",
+                      "승인됨. 결과와 근거가 연결되었습니다. 5단계에서 그림을 준비하세요.")
+        if self._export_blocked():
+            if workflow.busy:
+                return tr("Available after the running operation finishes.",
+                          "진행 중인 작업이 끝나면 실행할 수 있습니다.")
+            return tr("Run the final analysis first.", "최종 분석을 먼저 실행하세요.")
+        if workflow.a_result_references is None:
+            return tr("Prepare the review evidence, then check it and approve.",
+                      "검토 근거를 준비한 뒤 확인하고 승인하세요.")
+        return tr("Check the result and evidence below, then approve.",
+                  "아래 결과와 근거를 확인한 뒤 승인하세요.")
+
     def _export_blocked(self) -> bool:
         workflow = self.state.workflow
         result = workflow.result
@@ -548,6 +605,9 @@ class ResultSection:
             and len(draft.partial_decisions) == len(draft.selected_regions)
         )
         self.final_button.disabled = workflow.busy or not ready
+        self.final_reason.object = (
+            f'<p class="sers-gate-note" role="status">{escape(self.final_gate_text())}</p>'
+        )
 
         self._refresh_registry()
         blocked = self._export_blocked()
@@ -832,12 +892,11 @@ class ResultSection:
     def review_layout(self) -> pn.Column:
         css = [theme.component_css()]
         return pn.Column(
+            pn.pane.HTML('<h3 class="sers-heading">'
+                         + tr("Final analysis", "최종 분석")
+                         + '</h3>', stylesheets=css),
             self.final_button,
-            pn.pane.HTML(
-                '<p class="sers-muted-note">' + tr(
-                    "Runs only after every selected region's fitting model is confirmed.",
-                    "선택한 모든 영역의 피팅 모델을 확정해야 실행할 수 있습니다.",
-                ) + '</p>', stylesheets=css),
+            self.final_reason,
             self.summary,
             pn.Row(self.region_select, self.category_select, stylesheets=css),
             pn.Row(self.figure_select, self.spot_select, self.voltage_select,
@@ -854,6 +913,7 @@ class ResultSection:
             pn.pane.HTML('<h3 class="sers-heading">'
                          + tr("Result and evidence review", "결과·근거 검토")
                          + '</h3>', stylesheets=css),
+            self.review_reason,
             pn.Row(self.prepare_result_review_button, self.approve_result_review_button,
                    self.reference_download, stylesheets=css),
             self.result_review_evidence,

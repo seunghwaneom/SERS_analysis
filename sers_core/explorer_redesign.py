@@ -1079,11 +1079,36 @@ def _assessment_residual_flags(assessment: ModelAssessment) -> tuple[str, ...]:
     )
 
 
+def assessment_warning_codes(assessment: ModelAssessment) -> tuple[str, ...]:
+    """Every warning the comparison table lists for one fitted model, in order."""
+    return tuple(dict.fromkeys((
+        *assessment.warning_codes, *assessment.rejection_reasons,
+        *_assessment_residual_flags(assessment),
+    )))
+
+
+def assessment_warning_categories(assessment: ModelAssessment) -> tuple[str, ...]:
+    """The warning categories the comparison table counts for one fitted model."""
+    return tuple(dict.fromkeys(
+        describe_rejection(code).category for code in assessment_warning_codes(assessment)
+    ))
+
+
 def build_staged_assessment_table_html(
     cards: tuple[StagedAssessmentCard, ...],
     decision_cards: tuple[StagedDecisionCard, ...] = (),
+    *,
+    region_names: Mapping[str, str] | None = None,
+    compact: bool = False,
 ) -> str:
+    """The model comparison of each region as readable HTML.
+
+    ``region_names`` maps region IDs to the names the page shows (``R1`` …).
+    ``compact`` leaves out the heading and the decision summary, for a surface
+    that shows both in its own region card around the table.
+    """
     decisions = {card.region_id: card for card in decision_cards}
+    names = dict(region_names or {})
     sections: list[str] = []
     for index, card in enumerate(cards):
         def finite_metric(value: float | None) -> float:
@@ -1146,10 +1171,7 @@ def build_staged_assessment_table_html(
         rows: list[str] = []
         for assessment in sorted(card.assessments, key=rank_key):
             recommended = assessment.choice == card.recommendation
-            warnings = tuple(dict.fromkeys((
-                *assessment.warning_codes, *assessment.rejection_reasons,
-                *_assessment_residual_flags(assessment),
-            )))
+            warnings = assessment_warning_codes(assessment)
             delta = (
                 finite_metric(assessment.aicc) - minimum_aicc
                 if isfinite(minimum_aicc) and isfinite(finite_metric(assessment.aicc))
@@ -1222,30 +1244,43 @@ def build_staged_assessment_table_html(
             "See each row's Details for the reasons behind the comparison and the raw warnings.",
             "모델 비교의 이유와 원본 경고는 각 행의 상세에서 확인하세요.",
         ))
-        sections.append(
-            f'<section class="sers-assessment" aria-labelledby="{section_id}">'
+        name = names.get(card.region_id, card.region_id)
+        heading = (
+            "" if compact else
             f'<div class="sers-assessment__heading"><div><p class="sers-assessment__eyebrow">{comparison}</p>'
-            f'<h4 id="{section_id}">{html.escape(card.region_id)}</h4></div>'
+            f'<h4 id="{section_id}">{html.escape(name)}</h4></div>'
             f'<span class="sers-assessment__status">{html.escape(format_status_ko("recommendation", card.status))}</span></div>'
-            f'<div class="sers-assessment__table"><table aria-label="{comparison}">'
-            f'<caption>{comparison_caption} · {sensitivity}</caption>'
+        )
+        label = (
+            f'aria-label="{html.escape(name)} · {comparison}"' if compact
+            else f'aria-labelledby="{section_id}"'
+        )
+        sections.append(
+            f'<section class="sers-assessment{" sers-assessment--compact" if compact else ""}" {label}>'
+            + heading
+            + f'<div class="sers-assessment__table"><table aria-label="{comparison}">'
+            f'<caption>{comparison_caption}{" · " + sensitivity if sensitivity else ""}</caption>'
             f'<thead><tr>{headers}</tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table></div>"
             + (warning_details(sensitivity_codes) if sensitivity_codes else "")
             + f'<p class="sers-assessment__rationale">{rationale_note}</p>'
-            f'<div class="sers-assessment__decision">{decision_summary}</div></section>'
+            + ("" if compact else f'<div class="sers-assessment__decision">{decision_summary}</div>')
+            + "</section>"
         )
     if not sections:
         return ""
     style = """
 <style>
-.sers-assessment{border:1px solid #cbd5e1;border-radius:10px;padding:14px;margin:10px 0;background:#f8fafc;color:#172033;font:13px/1.45 system-ui,sans-serif}
-.sers-assessment__heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.sers-assessment__eyebrow{margin:0;color:#526274;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.sers-assessment h4{margin:2px 0 8px;font-size:16px}.sers-assessment__status,.sers-assessment__badge{display:inline-block;border-radius:999px;padding:2px 7px;background:#dbeafe;color:#174ea6;font-size:11px;font-weight:700}.sers-assessment table{width:100%;border-collapse:collapse;background:#fff}.sers-assessment caption{text-align:left;padding:6px 0;color:#526274}.sers-assessment th,.sers-assessment td{border-top:1px solid #e2e8f0;padding:8px;text-align:left;vertical-align:top}.sers-assessment thead th{color:#526274;font-size:11px;text-transform:uppercase}.sers-assessment tbody tr[data-recommended="true"]{background:#eef7ff}.sers-assessment__eligible{color:#166534;font-weight:700}.sers-assessment__excluded{color:#9f1239;font-weight:700}.sers-assessment__rationale,.sers-assessment__decision{margin:9px 0 0}.sers-assessment__decision{border-left:3px solid #2563eb;padding-left:9px}@media(max-width:720px){.sers-assessment{overflow-x:auto}.sers-assessment table{min-width:680px}}
+.sers-assessment{border:1px solid var(--sers-border,#C8D0C8);border-radius:8px;padding:14px;margin:10px 0;background:var(--sers-surface,#FBFAF6);color:var(--sers-ink,#173034);font-size:13px;line-height:1.45}
+.sers-assessment--compact{border:none;padding:0;margin:0;background:transparent}
+.sers-assessment__heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.sers-assessment__eyebrow{margin:0;color:var(--sers-ink,#173034);font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.sers-assessment h4{margin:2px 0 8px;font-size:16px}.sers-assessment__status{display:inline-block;border-radius:999px;padding:2px 8px;background:var(--sers-accent-soft,#D6EAE6);color:var(--sers-accent-dark,#075F5B);font-size:11px;font-weight:700}.sers-assessment__badge{display:inline-block;margin-left:6px;border-radius:999px;padding:1px 8px;background:var(--sers-signal,#E4A13A);color:var(--sers-ink,#173034);font-size:11px;font-weight:700}.sers-assessment table{width:100%;border-collapse:collapse;background:var(--sers-white,#FFFFFF)}.sers-assessment caption{text-align:left;padding:6px 0;color:var(--sers-ink,#173034)}.sers-assessment th,.sers-assessment td{border-top:1px solid var(--sers-border,#C8D0C8);padding:8px;text-align:left;vertical-align:top}.sers-assessment thead th{color:var(--sers-ink,#173034);font-size:11px;text-transform:uppercase}.sers-assessment tbody tr[data-recommended="true"]{background:var(--sers-canvas,#F2F0E9)}.sers-assessment__eligible{color:var(--sers-accent-dark,#075F5B);font-weight:700}.sers-assessment__excluded{color:var(--sers-danger,#A9473F);font-weight:700}.sers-assessment__rationale,.sers-assessment__decision{margin:9px 0 0}.sers-assessment__decision{border-left:3px solid var(--sers-accent,#087F78);padding-left:9px}@media(max-width:720px){.sers-assessment{overflow-x:auto}.sers-assessment table{min-width:680px}}
 .sers-assessment__table{overflow-x:auto}
 .sers-assessment__model{display:block;white-space:nowrap}
 .sers-assessment__status-cell,.sers-assessment__warning-category{white-space:nowrap}
 .sers-assessment__warning-category{display:block}
+.sers-assessment caption .sers-assessment__warning-category{display:inline}
+.sers-assessment caption .sers-assessment__warning-category+.sers-assessment__warning-category::before{content:" · "}
 .sers-assessment__warnings{overflow-wrap:anywhere}
 .sers-assessment details{white-space:normal}
 .sers-assessment pre{white-space:pre-wrap;overflow-wrap:anywhere}

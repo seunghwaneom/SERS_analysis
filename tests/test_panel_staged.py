@@ -661,7 +661,7 @@ def test_model_section_allows_fitted_choices_without_finite_aicc(session, tmp_pa
     section = _assessed_model_section(session, tmp_path, status="review_required_no_finite_aicc")
     card, = build_staged_decision_cards(session.workflow.draft)
     assert len(card.choices) == 2
-    row, = section.decisions.objects
+    row, = section.decision_rows
     selector, confirm, explanation = row.objects
     assert tuple(selector.options.values()) == card.choices
     assert confirm.disabled is False
@@ -674,7 +674,7 @@ def test_model_section_allows_fitted_choices_without_finite_aicc(session, tmp_pa
 
 def test_model_section_fit_failure_disables_confirmation_and_recovery(session, tmp_path):
     section = _assessed_model_section(session, tmp_path, status="fit_failed")
-    row, = section.decisions.objects
+    row, = section.decision_rows
     selector, confirm, explanation = row.objects
     assert selector.options == {}
     assert confirm.disabled is True
@@ -993,7 +993,7 @@ def test_candidate_model_and_result_controls_belong_to_their_review_steps(sessio
     review = results.review_layout()
     save = results.save_layout()
     assert candidates.create_button in tuple(_descendants(candidate_layout))
-    assert models.assess_button in model_layout.objects
+    assert models.assess_button in tuple(_descendants(model_layout))
     assert results.final_button in review.objects
     assert results.reviewed_export_button in save.objects
     assert results.reviewed_export_button not in review.objects
@@ -1084,7 +1084,7 @@ def test_an_assessment_result_does_not_ask_before_an_edit(session):
 
 
 def _confirm_button(models):
-    for row in models.decisions.objects:
+    for row in models.decision_rows:
         for widget in getattr(row, "objects", ()):
             if getattr(widget, "label", "").startswith("Confirm model"):
                 return widget
@@ -1132,3 +1132,145 @@ def test_the_region_builder_speaks_korean_when_selected(korean_interface, sessio
     assert section.create_button.label == "R1 만들기"
     assert "만들어질 영역" in "".join(_preview(section).itertext())
     assert "후보 2" in "".join(_preview(section).itertext())
+
+
+# -- step 4: region cards, sub-progress and visible gates ----------------
+
+
+def _card_text(card):
+    return "".join(
+        str(getattr(child, "object", "") or "") + str(getattr(child, "label", "") or "")
+        for child in _descendants(card)
+    )
+
+
+def _button(card, prefix):
+    return next(child for child in _descendants(card)
+                if str(getattr(child, "label", "")).startswith(prefix)
+                and isinstance(child, __import__("panel").widgets.Button))
+
+
+def test_model_cards_pair_each_region_with_its_comparison(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path, two_regions=True)
+    first, second = section.decisions.objects
+    assert [first.region_id, second.region_id] == [
+        region.region_id for region in session.workflow.draft.selected_regions]
+    assert section.decision_rows[0] in first.objects
+    first_text = _card_text(first)
+    assert 'class="sers-model-card__name">R1<' in first_text
+    assert 'data-tone="current">Needs a confirmed model<' in first_text
+    assert 'aria-label="R1 · Model comparison"' in first_text
+    assert "sers-assessment--compact" in first_text
+    # Only the first undecided region carries the signal border.
+    assert "#E4A13A" in first.styles["border"]
+    assert "#E4A13A" not in second.styles["border"]
+    selector = section.decision_rows[0].objects[0]
+    assert sum(label.endswith(" · recommended") for label in selector.options) == 1
+    assert section.decision_rows[0].objects[1].label == "Confirm model · R1"
+
+
+def test_confirmed_card_folds_until_the_analyst_reopens_it(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path, two_regions=True)
+    section.decision_rows[0].objects[1].clicks += 1
+    session.refresh(force=True)
+    first, second = section.decisions.objects
+    text = _card_text(first)
+    assert 'data-tone="done">Confirmed · ' in text
+    assert "The recommended model was accepted." in text
+    assert "sers-assessment" not in text
+    assert section.decision_rows[0].visible is False
+    assert "#E4A13A" in second.styles["border"]
+
+    _button(first, "Change model · R1").clicks += 1
+    first = section.decisions.objects[0]
+    assert section.decision_rows[0].visible is True
+    assert "sers-assessment--compact" in _card_text(first)
+    # Reopening is presentation only: the decision stays recorded.
+    assert len(session.workflow.draft.partial_decisions) == 1
+
+
+def test_review_substeps_follow_published_state_only():
+    from sers_panel.app import review_substeps
+
+    draft = SimpleNamespace(candidates=(), selected_regions=("r1", "r2"),
+                            recommendations=("rec",), partial_decisions=("d1",))
+    workflow = SimpleNamespace(records=("a",), native_cohort_id="c", background=object(),
+                               draft=draft, result=None, a_result_review=None,
+                               a_figure_review=None, a_reviewed_export=None)
+    items = review_substeps(workflow)
+    assert [item["number"] for item in items] == ["4.1", "4.2", "4.3", "4.4"]
+    assert [item["status"] for item in items] == ["done", "current", "waiting", "waiting"]
+    assert items[1]["state"] == "Now · 1 of 2 confirmed"
+
+    workflow.result = SimpleNamespace(plan=object(), draft=None)
+    assert [item["status"] for item in review_substeps(workflow)] == [
+        "done", "done", "done", "current"]
+    workflow.a_result_review = object()
+    assert {item["status"] for item in review_substeps(workflow)} == {"done"}
+
+
+def test_review_progress_marks_the_current_part(session):
+    app = build_app(session)
+    root = ET.fromstring(app.review_progress.pane.object)
+    assert root.get("aria-label") == "Step 4 progress"
+    current = [item for item in root if item.get("aria-current") == "step"]
+    assert len(current) == 1
+    assert "Assess models" in "".join(current[0].itertext())
+    assert app.review_progress.layout() in app.steps["review"].objects
+
+
+def test_final_analysis_says_which_regions_still_need_a_model(session, tmp_path):
+    results = ResultSection(session)
+    assert results.final_gate_text() == "Select fitting regions in step 3 first."
+    assert results.review_gate_text() == "Run the final analysis first."
+    assert results.final_reason in results.review_layout().objects
+    assert results.review_reason in results.review_layout().objects
+
+    models = _assessed_model_section(session, tmp_path, two_regions=True)
+    session.refresh(force=True)
+    assert results.final_gate_text() == "Confirm a model for R1, R2 first."
+    assert "Confirm a model for R1, R2 first." in results.final_reason.object
+    assert results.final_button.disabled is True
+
+    models.decision_rows[0].objects[1].clicks += 1
+    session.refresh(force=True)
+    assert results.final_gate_text() == "Confirm a model for R2 first."
+
+    models.decision_rows[1].objects[1].clicks += 1
+    session.refresh(force=True)
+    assert results.final_gate_text().startswith("Ready. Fits the confirmed models of 2 regions")
+    assert results.final_button.disabled is False
+
+
+def test_step_four_speaks_korean_when_selected(korean_interface, session, tmp_path):
+    models = _assessed_model_section(session, tmp_path, two_regions=True)
+    results = ResultSection(session)
+    first = models.decisions.objects[0]
+    assert 'data-tone="current">모델 확정 필요<' in _card_text(first)
+    assert models.decision_rows[0].objects[1].label == "모델 확정 · R1"
+    assert results.final_gate_text() == "R1, R2의 모델을 먼저 확정하세요."
+    assert results.review_gate_text() == "최종 분석을 먼저 실행하세요."
+
+
+def test_assess_is_offered_only_while_regions_await_assessment(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path)
+    assert session.workflow.draft.lifecycle != "regions_selected"
+    assert section.assess_button.disabled is True
+    assert section.assess_button.color == "default"
+    assert "already assessed" in section.assess_button.description
+
+
+def test_option_warning_types_match_the_table_categories(session, tmp_path):
+    from sers_core.explorer_redesign import (
+        assessment_warning_categories,
+        build_staged_assessment_cards,
+    )
+
+    section = _assessed_model_section(session, tmp_path)
+    card, = build_staged_assessment_cards(session.workflow.draft)
+    selector = section.decision_rows[0].objects[0]
+    for label, choice in selector.options.items():
+        assessment = next(item for item in card.assessments if item.choice == choice)
+        kinds = len(assessment_warning_categories(assessment))
+        match = re.search(r"· (\d+) warning types?$", label)
+        assert (int(match.group(1)) if match else 0) == kinds

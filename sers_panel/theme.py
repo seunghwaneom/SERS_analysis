@@ -127,6 +127,8 @@ _COMPONENT_CLASSES = """
   font-family: var(--sers-font-ui);
   font-size: 13px;
   color: var(--sers-ink);
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 .sers-preview {
   font-family: var(--sers-font-ui);
@@ -193,6 +195,100 @@ _COMPONENT_CLASSES = """
   /* muted is only legible on surface (4.67:1), which this card is. */
   color: var(--sers-muted);
 }
+.sers-model-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sers-space-2) var(--sers-space-3);
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
+  color: var(--sers-ink);
+  word-break: keep-all;
+}
+.sers-model-card__name {
+  flex: 0 0 auto;
+  padding: 2px 10px;
+  border-radius: 6px;
+  background: var(--sers-accent);
+  color: var(--sers-white);
+  font-family: var(--sers-font-data);
+  font-weight: bold;
+}
+.sers-model-card__extent {
+  font-family: var(--sers-font-data);
+  font-weight: bold;
+}
+.sers-model-card__status {
+  margin-left: auto;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--sers-border);
+  font-weight: bold;
+}
+/* The status word carries the state; colour only repeats it. Every fill keeps
+   ink (or accent_dark) at or above 4.5:1. */
+.sers-model-card__status[data-tone="done"] {
+  background: var(--sers-accent-soft);
+  border-color: var(--sers-accent);
+  color: var(--sers-accent-dark);
+}
+.sers-model-card__status[data-tone="current"] {
+  background: var(--sers-white);
+  border: 2px solid var(--sers-signal);
+}
+.sers-model-card__status[data-tone="blocked"] {
+  background: var(--sers-danger-soft);
+  border-color: var(--sers-danger);
+}
+.sers-substeps {
+  list-style: none;
+  margin: 0 0 var(--sers-space-3) 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sers-space-2);
+  font-family: var(--sers-font-ui);
+  color: var(--sers-ink);
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+.sers-substep {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--sers-space-2) var(--sers-space-3);
+  background: var(--sers-surface);
+  border: 1px solid var(--sers-border);
+  border-top: 4px solid var(--sers-border);
+  border-radius: 6px;
+  font-size: 13px;
+}
+.sers-substep[data-status="done"] {
+  border-top-color: var(--sers-accent);
+}
+.sers-substep[data-status="current"] {
+  background: var(--sers-white);
+  border-color: var(--sers-signal);
+  border-top-color: var(--sers-signal);
+}
+.sers-substep[data-status="waiting"] {
+  border-top-style: dashed;
+}
+.sers-substep__id {
+  font-family: var(--sers-font-data);
+  font-size: 12px;
+  font-weight: bold;
+}
+.sers-substep__name {
+  font-weight: bold;
+}
+.sers-substep__state {
+  font-family: var(--sers-font-data);
+  font-size: 12px;
+}
+@media (max-width: 720px) {
+  .sers-substeps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .sers-blocked-step {
   margin: 0;
   padding: var(--sers-space-3) var(--sers-space-4);
@@ -237,6 +333,8 @@ _COMPONENT_CLASSES = """
      copy stays on ink and relies on size rather than colour to recede. */
   color: var(--sers-ink);
   margin: var(--sers-space-2) 0;
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 .sers-evidence {
   font-family: var(--sers-font-data);
