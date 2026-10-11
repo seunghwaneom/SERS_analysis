@@ -128,6 +128,71 @@ _COMPONENT_CLASSES = """
   font-size: 13px;
   color: var(--sers-ink);
 }
+.sers-preview {
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
+  color: var(--sers-ink);
+  padding: var(--sers-space-2) var(--sers-space-3);
+  border-radius: 6px;
+  background: var(--sers-canvas);
+  border: 1px solid var(--sers-border);
+}
+.sers-preview p, .sers-preview ul {
+  margin: var(--sers-space-1) 0;
+}
+.sers-preview[data-preview="blocked"] {
+  background: var(--sers-danger-soft);
+  border-color: var(--sers-danger);
+}
+.sers-preview__check {
+  color: var(--sers-accent-dark);
+  font-weight: bold;
+}
+.sers-region-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sers-space-2);
+  font-family: var(--sers-font-ui);
+  color: var(--sers-ink);
+}
+.sers-region-card {
+  display: flex;
+  gap: var(--sers-space-3);
+  align-items: flex-start;
+  padding: var(--sers-space-3);
+  background: var(--sers-surface);
+  border: 1px solid var(--sers-accent);
+  border-radius: 8px;
+}
+.sers-region-card__name {
+  flex: 0 0 auto;
+  padding: 2px 10px;
+  border-radius: 6px;
+  background: var(--sers-accent);
+  color: var(--sers-white);
+  font-family: var(--sers-font-data);
+  font-weight: bold;
+}
+.sers-region-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+}
+.sers-region-card__range {
+  font-family: var(--sers-font-data);
+  font-weight: bold;
+}
+.sers-region-card__id {
+  font-family: var(--sers-font-data);
+  font-size: 12px;
+  /* muted is only legible on surface (4.67:1), which this card is. */
+  color: var(--sers-muted);
+}
 .sers-blocked-step {
   margin: 0;
   padding: var(--sers-space-3) var(--sers-space-4);
@@ -303,9 +368,9 @@ RAIL_CSS = """
 }
 """
 
-#: Previous/next in the step footer: a locked next step must not look
+#: Step actions and previous/next: an unavailable action must not look
 #: clickable, so a disabled button drops its colour instead of fading it.
-FOOTER_BUTTON_CSS = """
+ACTION_BUTTON_CSS = """
 :host .bk-btn {
   min-height: 40px;
   padding: 6px 16px;

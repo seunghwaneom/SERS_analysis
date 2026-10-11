@@ -160,15 +160,28 @@ def test_selection_never_slides_onto_another_candidate(session):
     assert section.tracker.selected_ids(rebuilt) == ("c",)
 
 
-def test_region_actions_need_a_selection(session):
+def test_region_actions_need_candidates_and_a_selection(session, tmp_path):
     section = CandidateSection(session)
-    assert section.select_button.disabled is True
-    assert section.padded_button.disabled is True
-    section._rows = _rows("a")
-    section.tracker.remember(section._rows, [0])
-    section._sync_buttons()
-    assert section.select_button.disabled is False
-    assert section.padded_button.disabled is False
+    assert section.create_button.disabled is True
+    assert section.create_blocked_reason() == "Find candidates first."
+    assert "Find candidates first." in section.create_reason.object
+
+    section = _f09_candidate_section(session, tmp_path)
+    assert section.create_button.disabled is True
+    assert "Check at least one candidate" in section.create_reason.object
+    section.table.selection = [1]
+    assert section.create_button.disabled is False
+    assert section.create_button.label == "Create R1"
+    assert section.create_reason.object == ""
+
+    section.mode.value = "wide"
+    assert section.padding_input.visible and not section.merge_checkbox.visible
+    assert section.create_button.label == "Add wide region R1"
+    section.mode.value = "manual"
+    assert section.manual_bounds.visible and not section.padding_input.visible
+    section.table.selection = []
+    # A manual range needs no candidate.
+    assert section.create_button.disabled is False
 
 
 def _discovered_two_peak_section(session):
@@ -268,11 +281,14 @@ def test_f09_proposed_overlap_has_local_grouping_recovery(
     assert feedback.get("data-conflict") == "overlap"
     assert feedback.get("data-recovery") == "group-selected"
     text = "".join(feedback.itertext())
-    button = section.add_button if action_name == "_on_add" else section.select_button
-    assert button.disabled is False
+    # The preview predicts the same refusal, so the plain create stays off and
+    # grouping is offered right beside it.
+    assert section.create_button.disabled is True
+    assert section.group_button.visible and not section.group_button.disabled
     assert section.merge_checkbox.label in text
-    assert button.label in text
-    assert section.region_feedback in section.layout().objects
+    assert section.create_button.label in text
+    assert section.group_button.label in text
+    assert section.region_feedback in tuple(_descendants(section.layout()))
 
     # Even a direct callback cannot use the wrong short recovery.
     section._on_merge_overlap(None)
@@ -444,12 +460,139 @@ def test_overlapping_addition_retains_region_and_replacement_still_works(session
     ]
 
 
-def test_manual_region_is_gated_until_prepared_and_a_draft_exists(session):
+def test_manual_range_is_gated_until_candidates_exist(session):
     section = CandidateSection(session)
-    assert section.manual_button.disabled is True
-    section.manual_form._submit()
+    section.mode.value = "manual"
+    assert section.manual_bounds.visible
+    assert section.create_button.disabled is True
+    section.manual_form.submit()
     # Still gated: there is no draft to apply the bounds to.
-    assert section.manual_button.disabled is True
+    assert section.create_button.disabled is True
+
+
+def _descendants(container):
+    for child in getattr(container, "objects", ()):
+        yield child
+        yield from _descendants(child)
+
+
+def _preview(section):
+    return ET.fromstring(section.preview.object)
+
+
+def test_the_preview_names_the_region_before_it_is_created(session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    section.table.selection = [1]
+    preview = _preview(section)
+
+    assert preview.get("data-preview") == "allowed"
+    assert "R1 · 2210–2250 cm⁻¹ · Candidate 2" in "".join(preview.itertext())
+    revision = session.workflow.revision
+    section.create_button.clicks += 1
+
+    assert session.workflow.revision != revision
+    assert [region.bounds_cm1 for region in session.workflow.draft.selected_regions] == [
+        (2210.0, 2250.0)
+    ]
+    assert "R1" in section.regions.object and "Candidate 2" in section.regions.object
+
+
+def test_grouping_recovers_a_self_overlapping_selection(session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    section.table.selection = [0, 1, 2]
+    preview = _preview(section)
+
+    assert preview.get("data-preview") == "blocked"
+    assert preview.get("data-scope") == "proposed"
+    assert section.create_button.disabled is True
+    before = session.workflow.draft
+    section.group_button.clicks += 1
+
+    assert section.merge_checkbox.value is True
+    regions = session.workflow.draft.selected_regions
+    assert session.workflow.draft is not before
+    assert [region.candidate_ids for region in regions] == [
+        ("candidate-a", "candidate-b", "candidate-c")
+    ]
+    assert regions[0].bounds_cm1 == (2200.0, 2260.0)
+
+
+def test_a_predicted_overlap_with_an_existing_region_offers_merge_first(session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    session.workflow.select_manual_region(2235.0, 2245.0)
+    session.refresh(force=True)
+    section.table.selection = [1]
+    preview = _preview(section)
+
+    assert preview.get("data-scope") == "retained"
+    assert "would overlap R1" in "".join(preview.itertext())
+    assert session.last_conflict is None
+    assert section.merge_overlap_button.disabled is False
+    section.merge_overlap_button.clicks += 1
+
+    regions = session.workflow.draft.selected_regions
+    assert len(regions) == 1
+    assert regions[0].bounds_cm1 == (2210.0, 2250.0)
+    assert regions[0].candidate_ids == ("candidate-b",)
+
+
+def test_a_wide_region_is_added_with_its_margin(session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    section.mode.value = "wide"
+    section.padding_input.value = 5.0
+    section.table.selection = [1]
+    expected = session.workflow.preview_region_proposal(
+        RegionProposal("padded", ("candidate-b",), padding_cm1=5.0)
+    ).proposed
+
+    assert _preview(section).get("data-preview") == "allowed"
+    section.create_button.clicks += 1
+
+    assert session.workflow.draft.selected_regions == expected
+
+
+def test_a_manual_range_is_added_from_the_previewed_bounds(session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    section.mode.value = "manual"
+    section.manual_form.widgets["low"].value = 2268.0
+    section.manual_form.widgets["high"].value = 2278.0
+
+    assert "manual range" in "".join(_preview(section).itertext())
+    assert section.create_button.label == "Add manual region R1"
+    section.create_button.clicks += 1
+
+    assert section.manual_form.value == {"low": 2268.0, "high": 2278.0}
+    assert [region.bounds_cm1 for region in session.workflow.draft.selected_regions] == [
+        (2268.0, 2278.0)
+    ]
+
+
+def test_replacing_regions_asks_once_before_removing_them(session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    session.workflow.select_manual_region(2268.0, 2278.0)
+    session.refresh(force=True)
+    retained = session.workflow.draft.selected_regions
+    section.mode.value = "replace"
+    section.table.selection = [1]
+
+    assert section.create_button.label == "Replace all regions"
+    assert "Replaces R1 with:" in "".join(_preview(section).itertext())
+    section.create_button.clicks += 1
+    assert session.workflow.draft.selected_regions == retained
+    assert 'role="alert"' in section.replace_notice.object
+    assert "removes R1" in section.replace_notice.object
+
+    # Changing what would be replaced forgets the first press.
+    section.mode.value = "add"
+    assert section.replace_notice.object == ""
+    section.mode.value = "replace"
+    section.create_button.clicks += 1
+    assert session.workflow.draft.selected_regions == retained
+    section.create_button.clicks += 1
+
+    regions = session.workflow.draft.selected_regions
+    assert [region.candidate_ids for region in regions] == [("candidate-b",)]
+    assert section.replace_notice.object == ""
 
 
 # -- stage 3: assessment and decisions ---------------------------------
@@ -813,8 +956,7 @@ def test_every_stage_is_gated_while_busy(session, tmp_path):
     session.refresh(force=True)
 
     for button in (source.discover_button, source.cohort_button,
-                   candidates.select_button,
-                   candidates.padded_button, models.assess_button,
+                   candidates.create_button, models.assess_button,
                    models.accept_button, results.final_button,
                    results.export_button, results.publication_button):
         assert button.disabled is True, button.label
@@ -850,8 +992,7 @@ def test_candidate_model_and_result_controls_belong_to_their_review_steps(sessio
     model_layout = models.layout()
     review = results.review_layout()
     save = results.save_layout()
-    assert any(candidates.select_button in getattr(item, "objects", ())
-               for item in candidate_layout.objects)
+    assert candidates.create_button in tuple(_descendants(candidate_layout))
     assert models.assess_button in model_layout.objects
     assert results.final_button in review.objects
     assert results.reviewed_export_button in save.objects
@@ -980,3 +1121,14 @@ def test_legacy_cpa_batch_export_does_not_save_unified_a(session, tmp_path):
         session.workflow._state.cpa_batch, last_export=tmp_path / "batch"
     )
     assert session.unsaved_result_warning() is not None
+
+
+def test_the_region_builder_speaks_korean_when_selected(korean_interface, session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    section.table.selection = [1]
+
+    assert "새 영역으로 추가" in section.mode.options
+    assert section.mode.value == "add"
+    assert section.create_button.label == "R1 만들기"
+    assert "만들어질 영역" in "".join(_preview(section).itertext())
+    assert "후보 2" in "".join(_preview(section).itertext())

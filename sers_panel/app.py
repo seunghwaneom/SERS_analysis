@@ -476,7 +476,7 @@ class StepNavigator:
         self.header = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.locked_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.gate_note = pn.pane.HTML(stylesheets=css)
-        footer_css = [*css, theme.FOOTER_BUTTON_CSS]
+        footer_css = [*css, theme.ACTION_BUTTON_CSS]
         self.previous_button = pn.widgets.Button(
             label=tr("← Previous step", "← 이전 단계"), stylesheets=footer_css)
         self.next_button = pn.widgets.Button(
@@ -825,7 +825,6 @@ def build_app(state: SessionState | None = None) -> pn.Column:
 
     none_unit = tr("none", "없음")
     source = sections["source"]
-    candidate = sections["candidates"]
     summary = sections["summary"]
     potential = sections["potential"]
     source_widgets = source.form.widgets
@@ -849,22 +848,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
                      1200, tr("function evaluations", "함수 평가")),
         stylesheets=css)
 
-    owner["step"] = "discovery"
+    # Step 3 keeps the wide-region margin and the manual bounds in its region
+    # builder, beside the choice that uses them, so it has no advanced card.
     cm1 = "cm⁻¹"
-    stage_regions = pn.Column(
-        advanced_row(candidate.manual_form.widgets["low"],
-                     tr("Start wavenumber of a region entered directly instead of from candidates.",
-                        "후보 대신 직접 지정할 영역 시작 파수입니다."),
-                     2200.0, cm1),
-        advanced_row(candidate.manual_form.widgets["high"],
-                     tr("End wavenumber of a region entered directly instead of from candidates.",
-                        "후보 대신 직접 지정할 영역 끝 파수입니다."),
-                     2240.0, cm1),
-        advanced_row(candidate.padding_input,
-                     tr("Fitting margin added on both sides of the selected peaks.",
-                        "선택 피크 양쪽에 더할 피팅 여유 폭입니다."),
-                     200.0, cm1),
-        stylesheets=css)
 
     owner["step"] = "potential"
     defaults = ux.settings_form_values(None)
@@ -1029,7 +1015,6 @@ def build_app(state: SessionState | None = None) -> pn.Column:
                               "모델 피팅 평가 한도 (설정 적용 시 반영)")),
                    stage_fit),
         "background": (stage_display,),
-        "discovery": (stage_regions,),
         "potential": (stage_joint,),
     }
     for key, parts in parts_by_step.items():

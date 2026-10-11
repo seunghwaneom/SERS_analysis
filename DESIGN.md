@@ -174,6 +174,33 @@ All spacing derives from 4 px.
   targets are at least 40 px high.
 - **Motion**: none.
 
+### Region Builder (Panel step 3)
+
+- **Structure**: the candidate table, then a wrapping row of the builder
+  (`flex: 1.3 1 460px`, white with a 2 px `signal` border because it holds the
+  step's next action) and the region list (`flex: 1 1 300px`). The builder
+  shows what is selected, one "how" choice, only the inputs that choice uses,
+  a preview, one create button and its recovery buttons.
+- **Modes**: add as new regions (existing regions stay), add one wide region
+  (selected peaks + margin), add a manual range (no candidates), start over
+  (replace all regions). The margin input appears only for the wide region and
+  the bounds only for the manual range; grouping applies to add and start over.
+- **Preview**: computed by `SessionWorkflow.preview_region_proposal`, the same
+  materialization and guards as the selection, publishing nothing. Allowed:
+  "Will create:" with each region's name (R1 …), range and candidates, plus
+  "No overlap with the existing regions". Blocked: `danger_soft` box naming the
+  reason; the create button is disabled with its reason as visible text.
+- **Recovery**: a self-overlapping selection offers "Group the selected
+  candidates into one region and create"; an overlap with an existing region
+  offers "Merge into one region" before any refusal. Recovery buttons are the
+  primary action while the plain create is blocked.
+- **Confirmation**: starting over with existing regions asks once in place
+  ("This removes R1 … press again"); changing the selection, mode or regions
+  forgets the first press.
+- **Region list**: one card per region with its name, range, kind
+  (single-peak, multi-peak, manual range), members and stable region ID.
+- **Motion**: none.
+
 ### Card
 
 - **Structure**: `ttk.LabelFrame` with a concise overline label and grouped

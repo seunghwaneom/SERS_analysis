@@ -50,13 +50,24 @@ cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 
 ## 3 · 후보·영역
 
 1. **Find candidates in the selected cohort**(선택 코호트에서 후보 탐색)를 실행한다.
-2. 후보 표에서 후보를 선택해 **Add the selected candidates as new regions**(기존
-   영역에 추가)로 영역을 더하거나, **Start over · replace all regions with the
-   selection**(선택 후보로 영역 지정)으로 기존 영역을 바꾼다.
-3. 이미 영역에 속한 후보는 다시 선택할 수 없다. 새 수동/여유 영역이 기존
-   영역과 겹치면 제안은 거절된다. 필요할 때만 **Merge into one region**(한 영역으로
-   묶기)으로 겹친 범위를 하나의 다중 피크 영역으로 합친다.
-4. 수동 범위 또는 후보 바깥 여유 범위는 실제 관측 범위를 검토한 뒤 사용한다.
+2. 후보 표에서 후보를 체크하고 **Make regions**(영역 만들기) 상자에서 방법을 고른다.
+   - **Add as new regions**(새 영역으로 추가): 기존 영역은 두고, 묶지 않으면 후보마다
+     영역이 하나씩 생긴다.
+   - **Add one wide region · selected peaks + margin**(넓은 영역 하나로 추가): 선택
+     피크의 관측 FWHM 구간에 여유를 더한 global fitting 영역 하나. 여유 폭 칸은 이
+     방법을 고를 때만 보인다.
+   - **Add a manual range (no candidates)**(직접 범위로 추가): 후보 없이 시작·끝
+     파수로 정한다.
+   - **Start over · replace all regions**(처음부터 다시 · 모든 영역 교체): 기존 영역을
+     지우고 새로 만든다. 지우기 전에 한 번 더 누르도록 묻는다.
+3. 미리보기에서 만들어질 영역 이름(R1 …), 범위, 포함 후보와 기존 영역과의 겹침
+   여부를 확인한 뒤 **Create R…**(… 만들기)를 누른다. 미리보기는 실제 선택과 같은
+   규칙으로 계산된다.
+4. 겹치면 만들기 버튼이 꺼지고 해결 방법이 그 자리에 나온다. 체크한 후보끼리 겹치면
+   **Group the selected candidates into one region and create**(선택 후보를 한 영역으로
+   묶어 만들기), 기존 영역과 겹치면 **Merge into one region**(한 영역으로 묶기)을 쓴다.
+   이미 영역에 속한 후보는 다시 선택할 수 없다.
+5. 직접 범위나 넓은 영역의 여유 폭은 실제 관측 범위를 검토한 뒤 사용한다.
 
 ## 4 · 모델 피팅·결과 검토
 

@@ -180,7 +180,7 @@ def test_each_step_owns_its_advanced_settings(session):
     app = build_app(session)
     advanced = [item for item in app.select(pn.Card)
                 if item.title.startswith("Advanced settings")]
-    assert set(app.advanced) == {"source", "background", "discovery", "potential"}
+    assert set(app.advanced) == {"source", "background", "potential"}
     assert len(advanced) == len(app.advanced)
     def descendants(container):
         for child in getattr(container, "objects", ()):
@@ -196,7 +196,11 @@ def test_each_step_owns_its_advanced_settings(session):
     step_children = {key: tuple(descendants(panel)) for key, panel in app.advanced.items()}
     assert source.form.widgets["endpoint_leveling"] in step_children["source"]
     assert source.form.widgets["assessment_fit_attempts"] in step_children["source"]
-    assert candidate.padding_input in step_children["discovery"]
+    # Step 3 keeps its margin and manual bounds beside the region choice.
+    step3 = tuple(descendants(app.steps["discovery"]))
+    assert candidate.padding_input in step3
+    assert all(widget in step3 for widget in candidate.manual_form.widgets.values())
+    assert candidate.padding_input not in children
     assert app.sections["summary"].display_select in step_children["background"]
     assert app.sections["potential"].replicates in step_children["potential"]
     summary, potential = app.sections["summary"], app.sections["potential"]
@@ -204,7 +208,6 @@ def test_each_step_owns_its_advanced_settings(session):
         source.form.widgets["endpoint_leveling"],
         source.form.widgets["assessment_fit_attempts"],
         source.form.widgets["assessment_fit_maxfev"],
-        candidate.padding_input, *candidate.manual_form.widgets.values(),
         summary.display_select, summary.low_target, summary.high_target,
         summary.edge_width, potential.form.widgets["window_low"],
         potential.form.widgets["window_high"],
@@ -227,7 +230,7 @@ def test_each_step_owns_its_advanced_settings(session):
     ) for widget in inherited)
     assert potential.form.widgets["settings_path"].disabled is False
     assert not app.select(pn.widgets.TextAreaInput)
-    assert candidate.manual_form.submit_button in tuple(descendants(app.steps["discovery"]))
+    assert candidate.create_button in tuple(descendants(app.steps["discovery"]))
     assert potential.validate_button in tuple(descendants(app.steps["potential"]))
 
     row = next(row for row in app.advanced_rows

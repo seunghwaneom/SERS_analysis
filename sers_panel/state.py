@@ -373,6 +373,10 @@ class SubmitForm:
         for callback in self._subscribers:
             callback()
 
+    def submit(self) -> None:
+        """Take the snapshot now, exactly as pressing the submit button does."""
+        self._submit()
+
     def adopt(self, values: dict[str, Any]) -> None:
         """Record values an action applied on the analyst's behalf.
 

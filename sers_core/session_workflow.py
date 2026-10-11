@@ -40,7 +40,11 @@ from .config import (
 )
 from .cpa_preset import P0CPAPreset
 from .frozen_export import BandResultPayload, assemble_frozen_export, make_band_result_payload, write_frozen_export
-from .explorer_redesign import StagedExplorerController, _analysis_config
+from .explorer_redesign import (
+    StagedExplorerController,
+    _analysis_config,
+    validate_proposed_regions,
+)
 from .fit_window_review import padded_peak_region
 from .io import (
     AdmissionEntry,
@@ -254,6 +258,25 @@ class ReviewedFigureApprovalReceipt:
             "reviewer": self.reviewer,
             "reviewed_at": self.reviewed_at,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class RegionPreview:
+    """What a region proposal would select, computed without selecting it.
+
+    ``retained`` are the regions the proposal would keep, ``proposed`` the
+    regions it would add. ``conflict`` or ``error`` is the refusal the same
+    selection would raise; both ``None`` means it would be accepted.
+    """
+
+    retained: tuple[SelectedRegion, ...]
+    proposed: tuple[SelectedRegion, ...]
+    conflict: RegionSelectionConflict | None = None
+    error: str | None = None
+
+    @property
+    def allowed(self) -> bool:
+        return self.conflict is None and self.error is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4022,6 +4045,36 @@ class SessionWorkflow:
             for index, group in enumerate(groups)
         )
         return regions, candidates, provenance
+
+    def preview_region_proposal(
+        self, proposal: RegionProposal, *, replace_existing: bool = False,
+    ) -> RegionPreview | None:
+        """The regions a proposal would select, and why it would be refused.
+
+        Read-only: it runs the materialization and guards of the additive
+        actions (or, with ``replace_existing``, of ``select_candidates``) and
+        publishes nothing. A replacement publishes the same region identities,
+        bounds and members with the controller's own rationale wording.
+        ``None`` while busy or before a published draft can take regions.
+        """
+        draft = self.draft
+        if self.busy or draft is None or draft.lifecycle not in {"discovered", "regions_selected"}:
+            return None
+        retained = () if replace_existing else self._retained_regions()
+        try:
+            proposed, candidates, _provenance = self._materialize_region_proposal(proposal, retained)
+        except ValueError as error:
+            return RegionPreview(retained, (), error=str(error))
+        try:
+            validate_proposed_regions(proposed, candidates)
+            assert_region_selection_allowed(
+                retained, proposed, candidates=candidates.candidates, proposal=proposal,
+            )
+        except RegionSelectionConflict as conflict:
+            return RegionPreview(retained, proposed, conflict=conflict)
+        except ValueError as error:
+            return RegionPreview(retained, proposed, error=str(error))
+        return RegionPreview(retained, proposed)
 
     def _add_proposal(self, proposal: RegionProposal):
         controller = self._require_controller()

@@ -222,6 +222,25 @@ def _manual_region_in_candidate_domain(
     return domain_low <= start and end <= domain_high
 
 
+def validate_proposed_regions(
+    proposed: tuple[SelectedRegion, ...], candidate_set: CandidateSet,
+) -> None:
+    """Refuse an empty proposal or manual bounds outside the candidate domain.
+
+    The guarded selection and the read-only region preview share this check,
+    so a preview never promises a region the selection would refuse.
+    """
+    if not proposed:
+        raise ValueError("Select at least one candidate or manual region.")
+    for region in proposed:
+        if region.selection_origin == "manual" and (
+            not all(isfinite(value) for value in region.bounds_cm1)
+            or region.bounds_cm1[0] >= region.bounds_cm1[1]
+            or not _manual_region_in_candidate_domain(candidate_set, region.bounds_cm1)
+        ):
+            raise ValueError("Manual region bounds must be finite, ordered, and fully inside the discovered candidate domain.")
+
+
 DiscoveryRunner = Callable[
     [tuple[str, ...], "AcquisitionProfile"],
     "CandidateSet | AnalysisPlanDraft",
@@ -606,15 +625,7 @@ class StagedExplorerController:
         candidate_set = candidates or self.draft.candidates
         if candidate_set is None:
             raise ValueError("Candidate evidence is required for staged region selection.")
-        if not proposed:
-            raise ValueError("Select at least one candidate or manual region.")
-        for region in proposed:
-            if region.selection_origin == "manual" and (
-                not all(isfinite(value) for value in region.bounds_cm1)
-                or region.bounds_cm1[0] >= region.bounds_cm1[1]
-                or not _manual_region_in_candidate_domain(candidate_set, region.bounds_cm1)
-            ):
-                raise ValueError("Manual region bounds must be finite, ordered, and fully inside the discovered candidate domain.")
+        validate_proposed_regions(proposed, candidate_set)
         assert_region_selection_allowed(
             retained, proposed, candidates=candidate_set.candidates, proposal=proposal,
         )
