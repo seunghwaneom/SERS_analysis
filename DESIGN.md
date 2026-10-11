@@ -233,6 +233,37 @@ All spacing derives from 4 px.
   and approve, approved).
 - **Motion**: none.
 
+### Potential Summary and Joint Fit (Panel step 5)
+
+- **Summary first**: "Summary by potential" opens with a facts row (raw
+  records, potentials, regions, component rows as `surface` chips with the
+  number in the data font), a read-only note, the first region's figure (the
+  region select defaults to it; changing it is presentation only), then the
+  per-record component table. A figure that cannot be drawn says why in an
+  error box instead of breaking the step.
+- **Optional card**: the joint fit lives in its own white card with a 1 px
+  `border`, a sentence on what it does and does not do, a default-colour start
+  button (the footer's "Next" stays the primary action) and its gate as
+  visible text.
+- **Progress**: once started, a 5.1–5.5 strip (review raw data and
+  candidates, confirm roles and apply settings, approve the inputs, run the
+  joint fit, approve result and evidence review) using the step 4 strip
+  markup; 5.2 adds "n of m roles complete".
+- **Parts**: numbered `h4` headings group the lane. Hashes, raw tables, the
+  per-model table and audits sit in collapsed folds; each result figure family
+  is its own `<details>` fold with only the first open.
+- **Role cards**: one `surface` card per role, titled "R1 · Component 1" in an
+  `accent` chip, an origin pill ("Reviewed candidate" in `accent_soft`, "Manual
+  role" in `surface_alt`) and the role ID in the data font. Every field stays
+  visible whatever the origin, so no hidden value reaches the payload.
+- **Role check**: a box above "Apply" runs the same builder as the apply (no
+  side effects) and lists what still stops it: missing reviewers or manual
+  rationales by role, then a settings refusal in plain words (the CC window
+  outside the observed window). Ready shows `accent_soft`; not ready a 2 px
+  `signal` border. It also says when the values are applied, or changed since.
+- **Emphasis**: only the button of the current part is primary.
+- **Motion**: none.
+
 ### Card
 
 - **Structure**: `ttk.LabelFrame` with a concise overline label and grouped

@@ -57,10 +57,10 @@ from sers_core.potential_response_reporting import (
     PotentialFigureSpec,
 )
 from sers_core.publication_export import FixedPageSpec
-from sers_core.ui_text import tr
+from sers_core.ui_text import count_noun, tr
 
 from .. import theme, workspace_root
-from ..display import region_names, short_record_names
+from ..display import progress_items, region_names, short_record_names, substeps_html
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -130,6 +130,19 @@ def preparable_figures() -> dict[str, str]:
                                    "저장된 중심 궤적·registration"),
         "component_metrics": tr("Position · height · area · FWHM by potential",
                                 "전위별 위치·높이·면적·FWHM"),
+    }
+
+
+def result_figure_titles() -> dict[str, str]:
+    """Readable names for the joint result's figure families; ids stay visible."""
+    return {
+        "native_fit_residual": tr("Native fit and residual", "원자료 피팅과 잔차"),
+        "voltage_trajectories": tr("Center trajectories by potential", "전위별 중심 궤적"),
+        "envelope_shift": tr("CC envelope shift", "CC envelope 이동"),
+        "area_widths": tr("Area ratios and widths", "면적 비와 폭"),
+        "component_slopes": tr("Component slopes", "성분 기울기"),
+        "counterfactual_shapley": tr("Shapley decomposition", "Shapley 분해"),
+        "injection_recovery": tr("Injection recovery", "주입 회복"),
     }
 
 
@@ -694,6 +707,65 @@ class RoleRow:
             self.center_mode, self.width_mode, stylesheets=css,
         )
 
+    def fields(self) -> tuple[Any, ...]:
+        """The controls whose values make up this role's payload."""
+        return (self.use, self.candidate, self.use_candidate_bounds, self.low,
+                self.high, self.confirmed_by, self.origin, self.manual_candidate,
+                self.rationale)
+
+    def joint_layout(self, css: list[str], title: str) -> pn.Column:
+        """One joint-fit role as a card: its name, origin and what a reviewer sets.
+
+        Every field stays visible whatever the origin, so no hidden value can
+        reach the payload unseen.
+        """
+        self.use.label = tr("Include in the joint fit", "joint 피팅에 포함")
+        self.origin.label = tr("Candidate origin", "후보 출처")
+        self.candidate.label = tr("Reviewed candidate (ID · center cm⁻¹)",
+                                  "검토 후보 (ID · 중심 cm⁻¹)")
+        self.manual_candidate.label = tr("Manual candidate ID (manual origin only)",
+                                         "수동 후보 ID (수동 출처일 때만)")
+        self.use_candidate_bounds.label = tr("Use the candidate's reviewed bounds",
+                                             "후보의 검토된 경계 사용")
+        self.confirmed_by.label = tr("Reviewer (required)", "검토자 (필수)")
+        self.rationale.label = tr("Rationale (required for a manual role)",
+                                  "근거 (수동 역할은 필수)")
+        header = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+
+        def sync(_event: Any = None) -> None:
+            manual = str(self.origin.value).strip().casefold() == "manual"
+            origin = (tr("Manual role", "수동 역할") if manual
+                      else tr("Reviewed candidate", "검토 후보"))
+            header.object = (
+                '<div class="sers-role-card__head">'
+                f'<span class="sers-role-card__name">{escape(title)}</span>'
+                f'<span class="sers-role-card__origin" '
+                f'data-origin="{"manual" if manual else "automatic"}">{escape(origin)}</span>'
+                f'<span class="sers-role-card__id">{escape(self.role)}</span></div>'
+            )
+
+        self.origin.param.watch(sync, "value")
+        sync()
+        return pn.Column(
+            header,
+            pn.Row(self.use, self.origin, self.confirmed_by,
+                   sizing_mode="stretch_width", stylesheets=css),
+            pn.Row(self.candidate, self.manual_candidate,
+                   sizing_mode="stretch_width", stylesheets=css),
+            pn.Row(self.low, self.high, self.use_candidate_bounds,
+                   sizing_mode="stretch_width", stylesheets=css),
+            self.rationale,
+            styles={
+                "background": theme.COLORS["surface"],
+                "border": f"1px solid {theme.COLORS['border']}",
+                "border-radius": "8px",
+                "padding": theme.SPACE["space-3"],
+                "margin-bottom": theme.SPACE["space-2"],
+                "box-sizing": "border-box",
+            },
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+
 
 class CustomRoleRow(RoleRow):
     """Repeatable typed role with the same validated guided payload."""
@@ -782,12 +854,22 @@ class PotentialResponseSection:
         self._summary_plot_key: tuple[Any, ...] | None = None
         for widget in (self.summary_region, self.summary_family):
             widget.param.watch(lambda _event: self.render_summary_plot(), "value")
+        # Optional, so never the step's primary action: "Next" is.
         self.joint_button = pn.widgets.Button(
-            label=tr("Optional · start joint fit from confirmed regions",
-                     "선택 · 확인된 영역으로 joint 피팅 시작"), color="primary",
-            disabled=True, stylesheets=css)
+            label=tr("Start joint fit from the confirmed regions",
+                     "확정한 영역으로 joint 피팅 시작"),
+            disabled=True, stylesheets=[*css, theme.ACTION_BUTTON_CSS])
         self.joint_button.on_click(self._on_joint)
+        #: Why the joint fit cannot start, or what starting it means.
+        self.joint_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: The joint fit's own five parts, shown once it has started.
+        self.joint_progress = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: One card per role, grouped by confirmed region.
         self.joint_groups = pn.Column(sizing_mode="stretch_width", stylesheets=css)
+        #: What still stops "Apply", from the same path the apply runs.
+        self.role_check = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self._joint_role_names: dict[str, str] = {}
+        self._role_issue_count = 0
 
         # -- intake -----------------------------------------------------
         metadata_widgets = {
@@ -889,6 +971,10 @@ class PotentialResponseSection:
             label=tr("Add role", "역할 추가"), stylesheets=css)
         self.add_role_button.on_click(lambda _event: self._add_custom_role())
         self.settings_controls = self._build_settings_controls(css)
+        # A changed setting (the CC window above all) can lift or cause the
+        # apply refusal, so the role check follows the settings too.
+        for widget in self.settings_controls.values():
+            widget.param.watch(lambda _event: self._render_role_check(), "value")
         self.settings_import_path = pn.widgets.TextInput(
             label=tr("Settings JSON file path (existing settings or form/v1)",
                      "설정 JSON 파일 경로 (기존 settings 또는 form/v1)"), value="",
@@ -1326,21 +1412,29 @@ class PotentialResponseSection:
                                 "역할을 최소 하나 선택하거나 추가 역할 행을 입력하세요."))
         return rows
 
+    def _build_settings(self) -> Any:
+        """The settings "Apply" would submit, validated by the core parsers.
+
+        Pure: the role check calls it to show, before the click, exactly the
+        refusal the apply would raise.
+        """
+        workflow = self.state.workflow
+        review = workflow.potential_review
+        settings_payload = ux.settings_payload_from_values(
+            self._settings_values(), retained=workflow.potential_settings,
+            window_cm1=review.get("window_cm1"))
+        payload = ux.band_rows_to_form(
+            settings_payload, self._role_rows(), schema=POTENTIAL_RESPONSE_FORM_SCHEMA)
+        return parse_potential_response_form(
+            payload, review_input_sha256=self._review_hash())
+
     def _on_apply_roles(self, _event: Any) -> None:
         if self.apply_blocked_reason() is not None:
             return
         workflow = self.state.workflow
-        review = workflow.potential_review
 
         def action() -> None:
-            settings_payload = ux.settings_payload_from_values(
-                self._settings_values(), retained=workflow.potential_settings,
-                window_cm1=review.get("window_cm1"))
-            payload = ux.band_rows_to_form(
-                settings_payload, self._role_rows(), schema=POTENTIAL_RESPONSE_FORM_SCHEMA)
-            settings = parse_potential_response_form(
-                payload, review_input_sha256=self._review_hash())
-            workflow.apply_reviewed_potential_response_settings(settings)
+            workflow.apply_reviewed_potential_response_settings(self._build_settings())
 
         self.state.execute(action, tr("Apply roles · settings", "역할·설정 적용"),
                            background=False)
@@ -1848,6 +1942,8 @@ class PotentialResponseSection:
         self._render_figure_controls()
         self._sync_validation()
         self._sync_buttons()
+        # The role check ends by redrawing the joint progress and emphasis.
+        self._render_role_check()
         if self._save_lane is not None:
             self._save_lane.visible = (
                 self.state.workflow.potential_result is not None
@@ -1855,6 +1951,160 @@ class PotentialResponseSection:
             )
         if self._joint_lane is not None:
             self._joint_lane.visible = bool(self.state.workflow.joint_role_proposals)
+
+    def joint_gate_text(self) -> str:
+        """Why the joint fit cannot start, or what to do with it, in words."""
+        workflow = self.state.workflow
+        if workflow.joint_role_proposals:
+            return tr("Started from the confirmed regions. Work through the parts below.",
+                      "확정한 영역으로 시작했습니다. 아래 순서대로 진행하세요.")
+        if workflow.busy:
+            return tr("Available after the running operation finishes.",
+                      "진행 중인 작업이 끝나면 시작할 수 있습니다.")
+        if not self._resolved_a():
+            return tr("Available after the final analysis in step 4.",
+                      "4단계 최종 분석을 마치면 시작할 수 있습니다.")
+        return tr("Optional. If the summary above is all you need, continue to step 6.",
+                  "선택 사항입니다. 위 요약만 필요하면 6단계로 넘어가세요.")
+
+    def joint_substeps(self) -> list[dict[str, Any]]:
+        """The joint fit's five parts and their state, from published state only."""
+        workflow = self.state.workflow
+        used = sum(1 for row in self.joint_roles.values() if row.use.value)
+        missing = self._role_issue_count
+        settings = workflow.potential_settings is not None
+        return progress_items([
+            ("5.1", tr("Review raw data and candidates", "원자료·후보 검토"),
+             workflow.potential_review is not None, ""),
+            ("5.2", tr("Confirm roles and apply settings", "역할 확인·설정 적용"), settings,
+             tr(f"{used - missing} of {used} roles complete",
+                f"역할 {used - missing}/{used} 완료")
+             if used and not settings else ""),
+            ("5.3", tr("Approve the inputs", "입력 승인"), bool(workflow.potential_approved), ""),
+            ("5.4", tr("Run the joint fit", "joint 피팅 실행"),
+             workflow.potential_result is not None, ""),
+            ("5.5", tr("Approve result and evidence review", "결과·근거 검토 승인"),
+             workflow.potential_result_review is not None, ""),
+        ])
+
+    def _render_joint_progress(self) -> None:
+        """The strip, and the one button that is the next action, in primary."""
+        workflow = self.state.workflow
+        if not workflow.joint_role_proposals:
+            self.joint_progress.object = ""
+            return
+        items = self.joint_substeps()
+        self.joint_progress.object = substeps_html(
+            items, tr("Joint fit progress", "joint 피팅 진행"))
+        current = next((item["number"] for item in items if item["status"] == "current"),
+                       None)
+        prepared = (workflow.potential_result_ref is not None
+                    and workflow.potential_evidence_ref is not None)
+        emphasis = {
+            self.apply_button: current == "5.2",
+            self.approve_button: current == "5.3",
+            self.run_button: current == "5.4",
+            self.prepare_result_review_button: current == "5.5" and not prepared,
+            self.approve_result_review_button: current == "5.5" and prepared,
+        }
+        for button, primary in emphasis.items():
+            button.color = "primary" if primary else "default"
+
+    def _role_issues(self) -> tuple[list[str], str | None, Any]:
+        """Per-role problems, the settings-level refusal, and the built settings."""
+        issues = []
+        used = [(role, row) for role, row in self.joint_roles.items() if row.use.value]
+        for role, row in used:
+            name = self._joint_role_names.get(role, role)
+            # The two fields a reviewer always types are named together; any
+            # other refusal is the core's own, from the same payload builder.
+            missing = []
+            if not str(row.confirmed_by.value).strip():
+                missing.append(tr("enter the reviewer", "검토자를 입력하세요"))
+            if (str(row.origin.value).strip().casefold() == "manual"
+                    and not str(row.rationale.value).strip()):
+                missing.append(tr("enter a rationale (manual role)",
+                                  "근거를 입력하세요 (수동 역할)"))
+            if missing:
+                issue = tr("; ", ", ").join(missing) + "."
+            else:
+                try:
+                    row.payload(self._candidate_bounds)
+                    issue = None
+                except (TypeError, ValueError) as error:
+                    text = str(error)
+                    issue = text[len(role) + 2:] if text.startswith(f"{role}: ") else text
+            if issue:
+                issues.append(f"{name} — {issue}")
+        if issues or not used or self.state.workflow.potential_review is None:
+            return issues, None, None
+        try:
+            built = self._build_settings()
+        except (TypeError, ValueError, KeyError) as error:
+            return issues, self._settings_issue(str(error)), None
+        return issues, None, built
+
+    def _settings_issue(self, message: str) -> str:
+        """A core settings refusal in plain words where it is a known one."""
+        workflow = self.state.workflow
+        window = (workflow.potential_review or {}).get("window_cm1")
+        low = self.settings_controls["cc_window_low"].value
+        high = self.settings_controls["cc_window_high"].value
+        if "cc_window_cm1 must be contained within window_cm1" in message and window:
+            return tr(
+                f"The CC window ({low:g}–{high:g} cm⁻¹) must lie inside the observed "
+                f"window ({window[0]:g}–{window[1]:g} cm⁻¹). Set CC window start and end "
+                "under Advanced settings below.",
+                f"CC 창({low:g}–{high:g} cm⁻¹)은 관측 창({window[0]:g}–{window[1]:g} cm⁻¹) "
+                "안에 있어야 합니다. 아래 고급 설정에서 CC 창 시작·끝을 정하세요.",
+            )
+        return message
+
+    def _render_role_check(self) -> None:
+        if not self.state.workflow.joint_role_proposals:
+            self.role_check.object = ""
+            self._role_issue_count = 0
+            self._render_joint_progress()
+            return
+        used = sum(1 for row in self.joint_roles.values() if row.use.value)
+        issues, settings_issue, built = self._role_issues()
+        self._role_issue_count = len(issues)
+        applied = self.state.workflow.potential_settings
+        if not used:
+            ready, lead, items = False, tr("Include at least one role in the joint fit.",
+                                           "joint 피팅에 포함할 역할을 하나 이상 고르세요."), []
+        elif issues:
+            ready = False
+            lead = tr(f"Roles complete: {used - len(issues)} of {used}. Before applying:",
+                      f"완료한 역할 {used - len(issues)}/{used}. 적용 전에:")
+            items = issues
+        elif settings_issue:
+            ready, lead, items = False, tr("All roles are complete. One setting stops the apply:",
+                                           "역할은 모두 완료했습니다. 적용을 막는 설정:"), [settings_issue]
+        # The same comparison the workflow makes before replacing settings.
+        elif applied is not None and built.to_dict() == applied.to_dict():
+            ready, items = True, []
+            lead = tr(f"Applied: these {used} roles and the settings are the current ones.",
+                      f"적용됨: 이 역할 {used}개와 설정이 현재 값입니다.")
+        elif applied is not None:
+            ready, items = False, []
+            lead = tr("Changed since the last apply. Apply again to use these values; "
+                      "that clears the input approval and any joint result.",
+                      "마지막 적용 이후 바뀌었습니다. 이 값을 쓰려면 다시 적용하세요. "
+                      "입력 승인과 joint 결과는 해제됩니다.")
+        else:
+            ready = True
+            lead = tr(f"All {used} roles are complete. Apply them together with the settings.",
+                      f"역할 {used}개를 모두 완료했습니다. 설정과 함께 적용하세요.")
+            items = []
+        self.role_check.object = (
+            f'<div class="sers-checklist" role="status" data-ready="{str(ready).lower()}">'
+            f'<p>{escape(lead)}</p>'
+            + ("<ul>" + "".join(f"<li>{escape(item)}</li>" for item in items) + "</ul>"
+               if items else "")
+            + "</div>"
+        )
+        self._render_joint_progress()
 
     def _region_names(self, rows: Any) -> dict[str, str]:
         result = self.state.workflow.result
@@ -1912,16 +2162,29 @@ class PotentialResponseSection:
             + tr("Details · source file paths and warnings", "상세 · 원본 파일 경로와 경고")
             + '</summary><pre>'
             + escape(repr([asdict(row) for row in rows])) + '</pre></details>' if rows else "")
+        potentials = len({row.potential_v for row in rows if row.potential_v is not None})
+        regions_count = len({row.region_id for row in rows})
+
+        def fact(value: int, en: str, ko: str) -> str:
+            return (f'<li class="sers-fact"><span class="sers-fact__value">{value}</span> '
+                    f'{escape(tr(en, ko))}</li>')
+
         self.summary_note.object = (
-            f'<p class="sers-evidence" data-source-record-count="{source_record_count}" '
+            f'<ul class="sers-facts" aria-label="{escape(tr("Summary", "요약"))}" '
+            f'data-source-record-count="{source_record_count}" '
             f'data-component-row-count="{len(rows)}">'
-            + tr(f"{source_record_count} raw records with an applied potential · "
-                 f"{len(rows)} component rows · "
-                 "duplicate potential records stay separate and OCV is excluded from "
-                 "the trajectories. The A fit results are not recomputed.",
-                 f"적용 전위 원자료 기록 {source_record_count}개 · 성분 행 {len(rows)}개 · "
-                 "중복 전위 기록은 별개로 유지하며 OCV는 궤적에서 제외합니다. "
-                 "A 피팅 결과를 다시 계산하지 않습니다.")
+            + fact(source_record_count,
+                   "raw record" if source_record_count == 1 else "raw records", "원자료 기록")
+            + fact(potentials, "potential" if potentials == 1 else "potentials", "전위")
+            + fact(regions_count, "region" if regions_count == 1 else "regions", "영역")
+            + fact(len(rows), "component row" if len(rows) == 1 else "component rows",
+                   "성분 행")
+            + '</ul><p class="sers-muted-note">'
+            + escape(tr("Read-only: the confirmed fit is not recomputed. Records at the "
+                        "same potential stay separate, and OCV is left out of the "
+                        "trajectories.",
+                        "읽기 전용: 확정한 피팅을 다시 계산하지 않습니다. 같은 전위의 "
+                        "기록은 따로 유지하고, OCV는 궤적에서 제외합니다."))
             + '</p>'
             if self._resolved_a() else
             '<p class="sers-muted-note">'
@@ -1935,10 +2198,18 @@ class PotentialResponseSection:
         })
         if regions != self.summary_region.options:
             self.summary_region.options = regions
-            if self.summary_region.value not in regions.values():
-                self.summary_region.value = None
+            if self.summary_region.value is None or (
+                self.summary_region.value not in regions.values()
+            ):
+                # Show the first region's figure at once; choosing another
+                # region is presentation only.
+                self.summary_region.value = next(
+                    (value for value in regions.values() if value is not None), None)
         self.joint_button.disabled = workflow.busy or not self._resolved_a() or bool(
             workflow.joint_role_proposals)
+        self.joint_reason.object = (
+            f'<p class="sers-gate-note" role="status">{escape(self.joint_gate_text())}</p>'
+        )
         if not workflow.busy:
             self.render_summary_plot()
 
@@ -1969,17 +2240,28 @@ class PotentialResponseSection:
             tuple(dict.fromkeys(row.filepath for row in rows)),
             tuple(range(rows[0].component_count)),
         )
-        with MATPLOTLIB_LOCK, publication_rc_context(PublicationStyle(font_size=8.0)):
-            figure = _render_figure(
-                selection, _resolved_rows(result, selection), FixedPageSpec(180, 180),
-                intensity_units=_result_intensity_units(result),
+        try:
+            with MATPLOTLIB_LOCK, publication_rc_context(PublicationStyle(font_size=8.0)):
+                figure = _render_figure(
+                    selection, _resolved_rows(result, selection), FixedPageSpec(180, 180),
+                    intensity_units=_result_intensity_units(result),
+                )
+                buffer = io.BytesIO()
+                figure.savefig(buffer, format="png", dpi=120)
+                figure.clear()
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            # The figure now opens with the first region, so a result that
+            # cannot be drawn says why instead of breaking the whole step.
+            self.summary_plot.object = (
+                '<div class="sers-error" role="alert">'
+                + escape(tr("This figure could not be drawn: ", "이 그림을 그릴 수 없습니다: "))
+                + escape(str(error)) + "</div>"
             )
-            buffer = io.BytesIO()
-            figure.savefig(buffer, format="png", dpi=120)
-            figure.clear()
+            return
         self.summary_plot.object = (
             f'<img alt="{escape(tr("Confirmed A result by potential", "A 확정 결과 전위별 그림"))}" '
-            'style="width:100%;height:auto;" '
+            # A 180 mm square page: capped so the table below stays in reach.
+            'style="width:100%;max-width:720px;height:auto;" '
             f'src="data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode("ascii")}">'
         )
 
@@ -1989,11 +2271,14 @@ class PotentialResponseSection:
             return
         self._joint_proposals_key = proposals
         self.joint_roles = {}
+        self._joint_role_names = {}
         css = [theme.component_css()]
         groups = []
         labels = ux.candidate_choice_labels(self._candidate_rows)
+        names = self._region_names(())
         for group in proposals:
-            controls = []
+            region = names.get(group.region_id, group.region_label)
+            cards = []
             for proposal in group.rows:
                 row = RoleRow(proposal.role, group.region_label, css)
                 row.set_candidates(labels)
@@ -2009,26 +2294,35 @@ class PotentialResponseSection:
                     "center_mode": proposal.center_mode, "width_mode": proposal.width_mode,
                 })
                 self.joint_roles[proposal.role] = row
-                controls.append(row.basic_layout(css, getattr(self, "advanced_control_factory", None)))
+                title = tr(f"{region} · Component {proposal.component_index + 1}",
+                           f"{region} · 성분 {proposal.component_index + 1}")
+                self._joint_role_names[proposal.role] = title
+                cards.append(row.joint_layout(css, title))
+                for widget in row.fields():
+                    widget.param.watch(lambda _event: self._render_role_check(), "value")
+            low, high = group.bounds_cm1
+            count = len(group.rows)
             groups.append(pn.Column(
-                pn.pane.HTML(f'<h4>{escape(group.region_label)} · '
-                             + escape(tr(f"{len(group.rows)} components",
-                                         f"{len(group.rows)}개 성분"))
-                             + '</h4>', stylesheets=css),
-                *controls, stylesheets=css, sizing_mode="stretch_width"))
+                pn.pane.HTML(
+                    f'<h5 class="sers-heading">{escape(region)} · {low:g}–{high:g} cm⁻¹ · '
+                    + escape(tr(f"{count} component{'' if count == 1 else 's'}",
+                                f"성분 {count}개"))
+                    + '</h5>', stylesheets=css),
+                *cards, stylesheets=css, sizing_mode="stretch_width"))
+        # The joint roles are the step's own decision, so they sit in the lane;
+        # only how centre and width follow potential stays under Advanced.
+        self.joint_groups.objects = groups
         factory = getattr(self, "advanced_row_factory", None)
         if factory:
-            self.advanced_role_rows.objects = groups if proposals else [
+            self.advanced_role_rows.objects = [] if proposals else [
                 row.basic_layout(css, getattr(self, "advanced_control_factory", None))
                 for row in self.roles.values()
             ]
-            self.joint_groups.objects = []
-        else:
-            self.joint_groups.objects = groups
         self.advanced_role_modes.objects = [
             factory(row) if factory else row.advanced_layout(css)
             for row in (self.joint_roles.values() if proposals else self.roles.values())
         ]
+        self._render_role_check()
 
     def _sync_figure_button(self) -> None:
         reason = self.prepare_figure_blocked_reason()
@@ -2130,12 +2424,16 @@ class PotentialResponseSection:
         experiment = escape(workflow.potential_experiment_id or none)
         count = len(workflow.potential_records)
         self.intake_evidence.object = (
-            '<p class="sers-evidence">'
-            + tr(f"source: {source} · observed window {window[0]:g}–{window[1]:g} cm⁻¹ · "
-                 f"selected experiment {experiment} · {count} selected records",
-                 f"source: {source} · 관측 창 {window[0]:g}–{window[1]:g} cm⁻¹ · "
-                 f"선택 실험 {experiment} · 선택 기록 {count}개")
-            + "</p>"
+            '<p class="sers-muted-note">'
+            + tr(f"{count_noun(count, 'raw record')} · observed window "
+                 f"{window[0]:g}–{window[1]:g} cm⁻¹",
+                 f"원자료 기록 {count}개 · 관측 창 {window[0]:g}–{window[1]:g} cm⁻¹")
+            + '</p><details><summary>' + escape(tr("Details · source and experiment",
+                                                   "상세 · source와 실험"))
+            + '</summary><p class="sers-evidence">'
+            + tr(f"source: {source} · selected experiment {experiment}",
+                 f"source: {source} · 선택 실험 {experiment}")
+            + "</p></details>"
         )
         options = {
             f"{index + 1} · {os.path.basename(record.filepath)}": index
@@ -2239,10 +2537,13 @@ class PotentialResponseSection:
         review = self.state.workflow.potential_review
         window = review.get("window_cm1") if review else None
         self.window_evidence.object = (
-            '<p class="sers-evidence">'
-            + tr("Current observed window: ", "현재 관측 창: ")
+            '<p class="sers-muted-note">'
+            + tr("Observed window: ", "관측 창: ")
             + (f"{window[0]:g}–{window[1]:g} cm⁻¹" if window else tr("no review", "review 없음"))
-            + f" · review_input_sha256: {escape(str(self._review_hash()))}</p>"
+            + '</p><details><summary>' + escape(tr("Details · review identity",
+                                                   "상세 · 검토 식별값"))
+            + f'</summary><pre class="sers-evidence">review_input_sha256: '
+            f'{escape(str(self._review_hash()))}</pre></details>'
         )
 
     def _render_approval(self) -> None:
@@ -2251,6 +2552,8 @@ class PotentialResponseSection:
         rows = ux.applied_settings_rows(settings)
         self.applied_table.value = _frame(rows, APPLIED_COLUMNS)
         self.applied_table.visible = bool(rows)
+        if getattr(self, "applied_fold", None) is not None:
+            self.applied_fold.visible = bool(rows)
         self.applied_note.object = (
             "" if rows else '<p class="sers-muted-note">'
             + tr("No roles · settings applied yet.", "아직 적용된 역할·설정이 없습니다.")
@@ -2408,6 +2711,7 @@ class PotentialResponseSection:
         )
 
         parts = []
+        titles = result_figure_titles()
         with MATPLOTLIB_LOCK:
             built = build_potential_response_figures(payload)
             for name in dict.fromkeys((*FIGURE_ORDER, *built)):
@@ -2418,10 +2722,14 @@ class PotentialResponseSection:
                 figure.savefig(buffer, format="png", dpi=120, bbox_inches="tight")
                 figure.clear()
                 encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+                # One figure family per fold, the first open: the families
+                # stay one click away instead of one long scroll.
                 parts.append(
-                    f'<p class="sers-muted-note"><b>{escape(name)}</b></p>'
+                    f'<details class="sers-figure-fold"{" open" if not parts else ""}>'
+                    f'<summary><b>{escape(titles.get(name, name))}</b> · '
+                    f'<span class="sers-role-card__id">{escape(name)}</span></summary>'
                     f'<img src="data:image/png;base64,{encoded}" alt="{escape(name)}" '
-                    'style="width:100%;height:auto;">'
+                    'style="width:100%;height:auto;"></details>'
                 )
         self.result_figures.object = "".join(parts)
         self._result_figures_key = key
@@ -2557,44 +2865,121 @@ class PotentialResponseSection:
     # -- layout --------------------------------------------------------
 
     def summary_layout(self) -> pn.Column:
-        """Step 5: no-fit A projection and opt-in raw C review/fit."""
+        """Step 5: the no-fit summary by potential, then the optional joint fit."""
         css = [theme.component_css()]
-        self._joint_lane = pn.Column(
-            pn.pane.HTML('<p class="sers-muted-note">' + tr(
-                "The optional joint fit uses the confirmed A raw data and cohort for the "
-                "C raw data review. The analyst confirms component roles and models "
-                "separately. This is not a calibrated chemical-species assignment.",
-                "선택 joint 피팅은 확인된 A의 원자료와 "
-                "코호트를 C 원자료 검토에 사용합니다. 성분 역할과 모형은 분석자가 "
-                "별도로 확인합니다. 보정된 화학종 판정이 아닙니다.",
-            ) + '</p>', stylesheets=css),
-            self.intake_evidence,
-            self.record_select, self.preview,
-            self.review_evidence, self.source_table, self.review_warnings,
-            self.review_table,
-            self.joint_groups,
-            self.window_evidence,
-            self.import_button,
-            pn.Row(self.apply_button, self.hydrate_button, stylesheets=css),
-            self.apply_reason, self.applied_note, self.applied_table,
+        action_css = [*css, theme.ACTION_BUTTON_CSS]
+        for button in (self.apply_button, self.approve_button, self.run_button,
+                       self.prepare_result_review_button,
+                       self.approve_result_review_button):
+            button.stylesheets = action_css
+
+        def part(text: str) -> pn.pane.HTML:
+            return pn.pane.HTML(f'<h4 class="sers-part-heading">{escape(text)}</h4>',
+                                stylesheets=css)
+
+        def heading(text: str) -> pn.pane.HTML:
+            return pn.pane.HTML(f'<h3 class="sers-heading">{escape(text)}</h3>',
+                                stylesheets=css)
+
+        self.lane_details = pn.Card(
+            self.review_evidence, self.source_table, self.review_table,
+            title=tr("Details · source records, candidates and review identity",
+                     "상세 · 원자료 기록, 후보, 검토 식별값"),
+            collapsed=True, sizing_mode="stretch_width", stylesheets=css)
+        self.applied_fold = pn.Card(
+            self.applied_table,
+            title=tr("Applied roles and settings", "적용한 역할과 설정"),
+            collapsed=True, visible=self.applied_table.visible,
+            sizing_mode="stretch_width", stylesheets=css)
+        self.result_folds = pn.Card(
+            self.model_table, self.result_details,
+            title=tr("Details · per-model table, audits and diagnostics",
+                     "상세 · 모형별 표, 감사 기록, 진단"),
+            collapsed=True, sizing_mode="stretch_width", stylesheets=css)
+        self.settings_files = pn.Card(
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "Optional: apply a saved settings file instead of the form, refill the "
+                "form from the applied settings, or download them.",
+                "선택: 폼 대신 저장한 설정 파일을 적용하거나, 적용한 설정으로 폼을 다시 "
+                "채우거나, 설정을 내려받습니다.")) + '</p>', stylesheets=css),
+            self.settings_import_path,
+            pn.Row(self.import_button, self.hydrate_button, stylesheets=css),
             pn.Row(self.form_download, self.settings_download, self.template_download,
                    stylesheets=css),
+            title=tr("Settings files", "설정 파일"),
+            collapsed=True, sizing_mode="stretch_width", stylesheets=css)
+        self._joint_lane = pn.Column(
+            self.joint_progress,
+            part(tr("1 · Raw data and candidates", "1 · 원자료와 후보")),
+            self.intake_evidence,
+            self.record_select, self.preview,
+            self.review_warnings,
+            self.lane_details,
+            part(tr("2 · Component roles", "2 · 성분 역할")),
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "Each component of a confirmed region becomes a role. Check its candidate "
+                "and bounds, then enter the reviewer; a manual role also needs a "
+                "rationale. How centre and width follow potential is under Advanced "
+                "settings.",
+                "확정한 영역의 성분마다 역할이 하나씩 만들어집니다. 후보와 경계를 확인한 "
+                "뒤 검토자를 입력하세요. 수동 역할에는 근거도 필요합니다. 중심과 폭이 "
+                "전위에 따라 변하는 방식은 고급 설정에 있습니다.")) + '</p>',
+                stylesheets=css),
+            self.joint_groups,
+            self.window_evidence,
+            self.role_check,
+            self.apply_button, self.apply_reason, self.applied_note, self.applied_fold,
+            self.settings_files,
+            part(tr("3 · Approve and run", "3 · 승인과 실행")),
             self.approve_button, self.approval_evidence,
             self.run_button, self.run_reason,
-            self.result_summary, self.model_table, self.result_warnings,
-            self.result_figures, self.result_details,
+            part(tr("4 · Joint result", "4 · joint 결과")),
+            self.result_summary, self.result_warnings, self.result_figures,
+            self.result_folds,
+            part(tr("5 · Result and evidence review", "5 · 결과·근거 검토")),
+            self.result_review_reason,
             pn.Row(self.prepare_result_review_button,
                    self.approve_result_review_button, stylesheets=css),
-            self.result_review_reason, self.result_review_evidence,
+            self.result_review_evidence,
+            part(tr("Optional · bootstrap validation", "선택 · bootstrap 검증")),
             self.model_hint, self.validate_button,
             visible=bool(self.state.workflow.joint_role_proposals),
             sizing_mode="stretch_width", stylesheets=css,
         )
+        joint_card = pn.Column(
+            heading(tr("Optional · joint fit across potentials", "선택 · 전위 전체 joint 피팅")),
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "Fits each confirmed region across all potentials together, with "
+                "component roles that you confirm. It reuses the confirmed raw records "
+                "and leaves the summary above unchanged. It is not a calibrated "
+                "chemical-species assignment.",
+                "확정한 영역마다 모든 전위를 한꺼번에 피팅하며, 성분 역할은 분석자가 "
+                "확인합니다. 확정한 원자료를 그대로 쓰고 위 요약은 바꾸지 않습니다. "
+                "보정된 화학종 판정이 아닙니다.")) + '</p>', stylesheets=css),
+            pn.FlexBox(self.joint_button, self.joint_reason, flex_wrap="wrap",
+                       gap="12px", align_items="center", stylesheets=css),
+            self._joint_lane,
+            styles={
+                "background": theme.COLORS["white"],
+                "border": f"1px solid {theme.COLORS['border']}",
+                "border-radius": "8px",
+                "padding": theme.SPACE["space-4"],
+                "margin-top": theme.SPACE["space-5"],
+                "box-sizing": "border-box",
+            },
+            sizing_mode="stretch_width", stylesheets=css,
+        )
         # The shell prints the step title above this column.
         return pn.Column(
-            self.summary_note, self.summary_table, self.summary_details,
+            heading(tr("Summary by potential", "전위별 요약")),
+            self.summary_note,
             pn.Row(self.summary_region, self.summary_family, stylesheets=css),
-            self.summary_plot, self.joint_button, self._joint_lane,
+            self.summary_plot,
+            pn.pane.HTML('<h4 class="sers-heading">'
+                         + escape(tr("Component rows by record", "기록별 성분 행"))
+                         + '</h4>', stylesheets=css),
+            self.summary_table, self.summary_details,
+            joint_card,
             sizing_mode="stretch_width", stylesheets=css,
         )
 

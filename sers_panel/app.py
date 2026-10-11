@@ -35,7 +35,7 @@ from sers_core import workspace_ux as ux
 from sers_core.ui_text import count_noun, tr
 
 from . import theme
-from .display import format_status_text
+from .display import format_status_text, progress_items, substeps_html
 from .state import SessionState
 
 #: DESIGN.md section 6: no decorative animation, deterministic redraws.
@@ -353,7 +353,7 @@ def review_substeps(workflow: Any) -> list[dict[str, Any]]:
     decided = len(tuple(getattr(draft, "partial_decisions", ()) or ()))
     assessed = final_done or bool(tuple(getattr(draft, "recommendations", ()) or ()))
     confirmed = final_done or (bool(regions) and decided >= len(regions))
-    parts = [
+    return progress_items([
         ("4.1", tr("Assess models", "모델 평가"), assessed, ""),
         ("4.2", tr("Confirm a model per region", "영역별 모델 확정"), confirmed,
          tr(f"{decided} of {len(regions)} confirmed", f"{decided}/{len(regions)} 확정")
@@ -361,16 +361,7 @@ def review_substeps(workflow: Any) -> list[dict[str, Any]]:
         ("4.3", tr("Run the final analysis", "최종 분석"), final_done, ""),
         ("4.4", tr("Approve result and evidence review", "결과·근거 검토 승인"),
          review_done, ""),
-    ]
-    current = next((index for index, part in enumerate(parts) if not part[2]), None)
-    items = []
-    for index, (number, name, done, note) in enumerate(parts):
-        status = "done" if done else "current" if index == current else "waiting"
-        word = {"done": tr("Done", "완료"), "current": tr("Now", "지금"),
-                "waiting": tr("Waiting", "대기")}[status]
-        items.append({"number": number, "name": name, "status": status,
-                      "state": word + (f" · {note}" if note else "")})
-    return items
+    ])
 
 
 class ReviewProgress:
@@ -384,19 +375,8 @@ class ReviewProgress:
         self.render()
 
     def render(self) -> None:
-        items = review_substeps(self.state.workflow)
-        self.pane.object = (
-            f'<ol class="sers-substeps" aria-label="{escape(tr("Step 4 progress", "4단계 진행"))}">'
-            + "".join(
-                f'<li class="sers-substep" data-status="{item["status"]}"'
-                + (' aria-current="step"' if item["status"] == "current" else "") + ">"
-                f'<span class="sers-substep__id">{item["number"]}</span>'
-                f'<span class="sers-substep__name">{escape(item["name"])}</span>'
-                f'<span class="sers-substep__state">{escape(item["state"])}</span></li>'
-                for item in items
-            )
-            + "</ol>"
-        )
+        self.pane.object = substeps_html(
+            review_substeps(self.state.workflow), tr("Step 4 progress", "4단계 진행"))
 
     def layout(self) -> pn.pane.HTML:
         return self.pane
@@ -611,6 +591,21 @@ class StepNavigator:
                     f"{count_noun(regions, 'region')}",
                     f"{done} · 후보 {candidates} · 영역 {regions}",
                 )
+            if key == "potential":
+                rows = tuple(workflow.potential_summary_rows)
+                potentials = len({row.potential_v for row in rows
+                                  if row.potential_v is not None})
+                joint = (
+                    tr("joint fit reviewed", "joint 피팅 검토됨")
+                    if workflow.potential_result_review is not None else
+                    tr("joint fit run", "joint 피팅 실행됨")
+                    if workflow.potential_result is not None else
+                    tr("joint fit started", "joint 피팅 시작됨")
+                    if workflow.joint_role_proposals else
+                    tr("no joint fit", "joint 피팅 안 함")
+                )
+                return tr(f"{done} · {count_noun(potentials, 'potential')} · {joint}",
+                          f"{done} · 전위 {potentials} · {joint}")
         except (AttributeError, TypeError, ValueError):
             # Partially published or placeholder state: the plain word is true.
             return done
@@ -1026,11 +1021,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         potential.advanced_role_rows, potential.advanced_role_modes,
         pn.pane.HTML(f'<h4>{escape(tr("Additional roles", "추가 역할"))}</h4>',
                      stylesheets=css),
-        potential.custom_role_layout, potential.add_role_button,
-        advanced_row(potential.settings_import_path,
-                     tr("Validates the settings or form/v1 block of a UTF-8 settings file.",
-                        "UTF-8 설정 파일의 settings 또는 form/v1을 검증합니다."),
-                     "", path_unit)))
+        potential.custom_role_layout, potential.add_role_button))
+    # The settings-file path sits with its apply button in step 5's
+    # "Settings files" fold, not here.
     for widget, description, default, unit in (
         (potential.replicates,
          tr("Bootstrap replicates; 0 turns it off.", "bootstrap 반복 수이며 0은 사용 안 함입니다."),

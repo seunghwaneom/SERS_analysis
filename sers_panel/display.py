@@ -6,8 +6,9 @@ that uses them keeps its full source path in its own details cell.
 
 from __future__ import annotations
 
+from html import escape
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Sequence
 
 from sers_core.ui_text import is_korean, tr
 
@@ -192,3 +193,36 @@ def spot_column_titles() -> dict[str, str]:
         "원 스펙트럼 수": tr("Raw spectra", "원 스펙트럼 수"),
         "전위 수": tr("Potentials", "전위 수"),
     }
+
+
+def progress_items(parts: Sequence[tuple[str, str, bool, str]]) -> list[dict[str, Any]]:
+    """Done, Now or Waiting for ordered ``(number, name, done, note)`` parts.
+
+    The first part that is not done is the current one. A note is appended to
+    the state word, so the state never depends on colour alone.
+    """
+    current = next((index for index, part in enumerate(parts) if not part[2]), None)
+    words = {"done": tr("Done", "완료"), "current": tr("Now", "지금"),
+             "waiting": tr("Waiting", "대기")}
+    items = []
+    for index, (number, name, done, note) in enumerate(parts):
+        status = "done" if done else "current" if index == current else "waiting"
+        items.append({"number": number, "name": name, "status": status,
+                      "state": words[status] + (f" · {note}" if note else "")})
+    return items
+
+
+def substeps_html(items: Sequence[dict[str, Any]], label: str) -> str:
+    """An ordered strip of sub-steps; the current one carries ``aria-current``."""
+    return (
+        f'<ol class="sers-substeps" aria-label="{escape(label)}">'
+        + "".join(
+            f'<li class="sers-substep" data-status="{item["status"]}"'
+            + (' aria-current="step"' if item["status"] == "current" else "") + ">"
+            f'<span class="sers-substep__id">{escape(item["number"])}</span>'
+            f'<span class="sers-substep__name">{escape(item["name"])}</span>'
+            f'<span class="sers-substep__state">{escape(item["state"])}</span></li>'
+            for item in items
+        )
+        + "</ol>"
+    )

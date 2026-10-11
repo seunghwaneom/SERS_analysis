@@ -841,3 +841,16 @@ def test_the_optional_path_does_not_touch_the_staged_draft(session, section, tmp
 def test_the_console_offers_the_optional_path_last(session):
     app = build_app(session)
     assert list(app.sections)[-1] == "potential"
+
+
+def test_summary_opens_with_the_first_region_figure_and_facts(session, section, tmp_path):
+    from tests.test_reporting import _staged_reporting_result
+
+    result = _staged_reporting_result(str(tmp_path / "source.asc"))
+    session.workflow._state.result = result
+    section.render()
+    assert section.summary_region.value == result.region_results[0].region.region_id
+    assert "data:image/png;base64," in section.summary_plot.object
+    note = section.summary_note.object
+    assert 'class="sers-facts"' in note
+    assert "Read-only: the confirmed fit is not recomputed." in note
