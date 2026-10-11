@@ -118,6 +118,34 @@ def find_first_asc_parent(root: Path, max_scan: int = 20000) -> Path | None:
     return None
 
 
+def find_asc_parent_counts(root: Path, max_scan: int = 20000) -> dict[Path, int]:
+    """Count ASC files by direct parent while bounding all inspected files."""
+    if not root.exists() or max_scan <= 0:
+        return {}
+    pending = [root]
+    scanned = 0
+    counts: dict[Path, int] = {}
+    while pending:
+        directory = pending.pop(0)
+        try:
+            entries = sorted(os.scandir(directory), key=lambda item: item.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(Path(entry.path))
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            scanned += 1
+            if entry.name.lower().endswith(".asc"):
+                parent = Path(entry.path).parent
+                counts[parent] = counts.get(parent, 0) + 1
+            if scanned >= max_scan:
+                return counts
+    return counts
+
+
 def resolve_base_dir(base_dir: str | None, data_root: Path) -> Path:
     if base_dir:
         return Path(base_dir).expanduser().resolve()
@@ -991,10 +1019,34 @@ def selected_base_dirs(args: argparse.Namespace) -> list[Path]:
     ]
 
 
+def _raise_for_implicit_nested_asc_scope(data_root: Path) -> None:
+    root = data_root.resolve()
+    folders = sorted(
+        find_asc_parent_counts(root).items(),
+        key=lambda item: str(item[0]).casefold(),
+    )
+    listed = [
+        f"{folder.relative_to(root).as_posix()} ({count} .asc)"
+        for folder, count in folders[:20]
+    ]
+    if len(folders) > 20:
+        listed.append(f"... ({len(folders) - 20} more folders)")
+    raise CLIUsageError(
+        "Detected nested .asc folders under --data-root: "
+        + "; ".join(listed)
+        + ". Pass --base-dir <folder> to choose a source folder, or pass "
+        "--base-dir <data_root> to analyze the whole tree recursively."
+    )
+
+
 def resolve_analysis_dirs(args: argparse.Namespace, data_root: Path) -> list[Path]:
     selected = selected_base_dirs(args)
     if not selected:
-        selected = [resolve_base_dir(getattr(args, "base_dir", None), data_root)]
+        base_dir = getattr(args, "base_dir", None)
+        selected = [resolve_base_dir(base_dir, data_root)]
+        if not base_dir and selected[0] != data_root.resolve():
+            if len(find_asc_parent_counts(data_root)) > 1:
+                _raise_for_implicit_nested_asc_scope(data_root)
     return dedupe_paths(selected)
 
 
@@ -1065,6 +1117,39 @@ def load_records_from_dirs(
     for warning in partial_parse_warnings(records):
         print(warning)
     return records, counts
+
+
+def _staged_nir_scope_summary(
+    records: Sequence[Any],
+    source_paths: Sequence[str],
+) -> dict[str, object]:
+    spot_counts: dict[str, int] = {}
+    voltage_counts: dict[str, int] = {}
+    for record in records:
+        spot_folder = getattr(record, "spot_folder", None)
+        if spot_folder is not None:
+            spot_key = str(spot_folder)
+            spot_counts[spot_key] = spot_counts.get(spot_key, 0) + 1
+        metadata = getattr(record, "metadata", {})
+        voltage_label = (
+            metadata.get("voltage_label")
+            if isinstance(metadata, Mapping)
+            else None
+        )
+        voltage = voltage_label or getattr(record, "voltage", None)
+        if voltage is not None:
+            voltage_key = str(voltage)
+            voltage_counts[voltage_key] = voltage_counts.get(voltage_key, 0) + 1
+    selected_records = len(records)
+    return {
+        "discovered_asc": selected_records,
+        "selected_records": selected_records,
+        "excluded_asc": 0,
+        "spot_count": len(spot_counts),
+        "spot_counts": dict(sorted(spot_counts.items())),
+        "voltage_counts": dict(sorted(voltage_counts.items())),
+        "source_paths": list(source_paths),
+    }
 
 
 def run_cc_comparison(
@@ -1326,6 +1411,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--fit-attempts", type=int, default=None)
     parser.add_argument("--fit-maxfev", type=int, default=None)
+    parser.add_argument(
+        "--voltage-solver",
+        choices=("lsmr", "dense-exact"),
+        default="lsmr",
+        help=(
+            "Voltage-set least-squares solver; dense-exact is opt-in and recorded "
+            "in diagnostics (default: lsmr)."
+        ),
+    )
     parser.add_argument("--random-seed", type=int, default=None)
     parser.add_argument("--refinement-iterations", type=int, default=None)
     parser.add_argument(
@@ -1999,6 +2093,33 @@ def _print_staged_summary(args: argparse.Namespace, outcome: CLIOutcome) -> None
                 requested_count=0, completed_count=0, usable_count=0, failure_count=0,
             )
 
+    if lifecycle == "awaiting_decisions":
+        from sers_core.pipeline import auto_confirm_blocking_codes
+
+        for region in regions:
+            recommendation = recommendations.get(region.region_id)
+            if recommendation is None:
+                continue
+            blocking_codes = auto_confirm_blocking_codes(recommendation)
+            if not blocking_codes:
+                continue
+            choice = recommendation.recommendation
+            print(
+                "STAGED_AUTO_CONFIRM_BLOCKED: "
+                + json.dumps(
+                    {
+                        "region_id": region.region_id,
+                        "recommended_family": getattr(choice, "family", None),
+                        "recommended_component_count": getattr(
+                            choice, "component_count", None
+                        ),
+                        "blocking_codes": list(blocking_codes),
+                    },
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                )
+            )
+
     def next_action(
         action: str,
         reason: str,
@@ -2575,6 +2696,14 @@ def run_from_args(
         f"STAGED_NIR_SOURCES: {len(analysis_dirs)} | "
         f"loaded records: {len(records)} | counts: {dir_counts}"
     )
+    print(
+        "STAGED_NIR_SCOPE: "
+        + json.dumps(
+            _staged_nir_scope_summary(records, actual_sources),
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    )
 
     active_plan = requested_plan
     if active_plan is None:
@@ -2583,12 +2712,16 @@ def run_from_args(
             acquisition_profile=run_spec.acquisition_profile,
             preprocessing_provenance=_staged_provenance_for_spec(run_spec),
         )
+    voltage_solver = args.voltage_solver.replace("-", "_")
+    if voltage_solver != "lsmr":
+        print(f"STAGED_VOLTAGE_SOLVER: {voltage_solver}")
     result = run_analysis_on_records(
         records,
         config,
         active_plan,
         progress_callback=progress_callback,
         cancel_check=cancel_check,
+        voltage_solver=voltage_solver,
     )
     if cancel_check is not None:
         cancel_check()
@@ -2607,6 +2740,7 @@ def run_from_args(
                 selected,
                 progress_callback=progress_callback,
                 cancel_check=cancel_check,
+                voltage_solver=voltage_solver,
             )
             if cancel_check is not None:
                 cancel_check()

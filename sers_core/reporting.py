@@ -2393,7 +2393,22 @@ def _a_validate_optimization_audit(
                     else {"record_id", "events"}
                 )
                 run_fields |= {"matrix_input_sha256", "termination"} & run.keys()
+                if run["scope"] == "matrix" and "voltage_solver" in run:
+                    run_fields.add("voltage_solver")
                 run = _a_closed(run, f"{location}.run", frozenset(run_fields))
+                if "voltage_solver" in run:
+                    solver = _a_closed(
+                        run["voltage_solver"], f"{location}.voltage_solver",
+                        frozenset({"requested", "applied", "reason"}),
+                    )
+                    if (
+                        solver["requested"] != "dense_exact"
+                        or solver["applied"] not in {"dense_exact", "lsmr_fallback"}
+                        or solver["reason"] != (
+                            "size_cutoff" if solver["applied"] == "lsmr_fallback" else None
+                        )
+                    ):
+                        raise ValueError(f"{location}.voltage_solver is unsupported.")
                 if run["schema"] != audit["schema"]:
                     raise ValueError(f"{location}.run schema is unsupported.")
                 if run["region_id"] != row["region_id"] or run["choice_id"] != choice["choice_id"]:

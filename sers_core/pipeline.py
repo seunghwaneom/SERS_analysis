@@ -23,9 +23,11 @@ from .config import (
     validate_resolved_analysis_plan,
 )
 from .fitters import (
+    DEFAULT_VOLTAGE_SOLVER,
     GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     LEGACY_FIT_POLICY,
     STAGED_FIT_POLICY,
+    VOLTAGE_SOLVERS,
     RegionModelInput,
     StagedRegionFitter,
     assessment_policy_for_selected_peaks,
@@ -69,6 +71,19 @@ from .types import (
     VoltageSetMatrix,
     canonical_sha256,
     freeze_json_mapping,
+)
+
+
+AUTO_CONFIRM_BLOCKING_WARNING_CODES = frozenset(
+    {
+        "multi_start_no_common_basin",
+        "multi_start_excess_center_spread",
+        "multi_start_excess_fwhm_spread",
+        "component_identity_ambiguous",
+        "ill_conditioned_covariance",
+        "active_parameter_bound",
+        "near_crossing",
+    }
 )
 
 
@@ -1203,6 +1218,26 @@ def _policy_draft(fit_policy: str, **kwargs) -> AnalysisPlanDraft:
     )
 
 
+def _voltage_solver_option(voltage_solver: str) -> dict[str, str]:
+    return {} if voltage_solver == DEFAULT_VOLTAGE_SOLVER else {"voltage_solver": voltage_solver}
+
+
+def auto_confirm_blocking_codes(
+    recommendation: ComponentRecommendation,
+) -> tuple[str, ...]:
+    """Return blocking warnings attached to the recommended model."""
+    choice = recommendation.recommendation
+    if choice is None:
+        return ()
+    warning_codes = set(recommendation.warning_codes)
+    for assessment in recommendation.assessments:
+        if assessment.choice == choice:
+            warning_codes.update(assessment.warning_codes)
+    return tuple(sorted(
+        warning_codes & AUTO_CONFIRM_BLOCKING_WARNING_CODES
+    ))
+
+
 def _advance_staged_decisions(
     draft: AnalysisPlanDraft,
     fit_policy: str = STAGED_FIT_POLICY,
@@ -1220,6 +1255,10 @@ def _advance_staged_decisions(
             if (
                 recommendation.status == "recommended"
                 and recommendation.recommendation is not None
+                and (
+                    fit_policy == LEGACY_FIT_POLICY
+                    or not auto_confirm_blocking_codes(recommendation)
+                )
             ):
                 decisions[region.region_id] = FinalRegionDecision(
                     region_id=region.region_id,
@@ -1300,6 +1339,7 @@ def _run_staged_final_fits(
     progress_callback: Callable[[str, int, int], None] | None,
     cancel_check: CancelCheck | None,
     fit_policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
 ) -> AnalysisResult:
     recommendation_by_id = {
         item.region_id: item
@@ -1327,11 +1367,13 @@ def _run_staged_final_fits(
             fit_maxfev=config.fit_maxfev,
             fit_tolerance=1e-12,
             random_seed=config.random_seed,
+            **_voltage_solver_option(voltage_solver),
             **({"policy": fit_policy} if fit_policy == LEGACY_FIT_POLICY else {}),
         )
         if recommendation.assessment_input_sha256 is not None:
             if not _assessment_bundle_matches_current_inputs(
-                plan, region_inputs, working_records, config, fit_policy=fit_policy
+                plan, region_inputs, working_records, config, fit_policy=fit_policy,
+                voltage_solver=voltage_solver,
             ):
                 raise ValueError("assessment reuse mismatch: screening inputs changed")
         fitted_by_region[region.region_id] = [
@@ -1463,6 +1505,7 @@ def _assessment_evidence_matches_current_inputs(
     working_records: list[SpectralRecord],
     config: AnalysisConfig,
     fit_policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
 ) -> bool:
     recommendations = {item.region_id: item for item in plan.recommendations}
     records_by_id = {record.filepath: record for record in working_records}
@@ -1478,6 +1521,7 @@ def _assessment_evidence_matches_current_inputs(
                 fit_maxfev=config.assessment_fit_maxfev,
                 assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
                 policy=fit_policy,
+                voltage_solver=voltage_solver,
             )
         except (KeyError, TypeError, ValueError):
             return False
@@ -1517,9 +1561,11 @@ def _assessment_bundle_matches_current_inputs(
     working_records: list[SpectralRecord],
     config: AnalysisConfig,
     fit_policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
 ) -> bool:
     if not _assessment_evidence_matches_current_inputs(
         plan, region_inputs, working_records, config, fit_policy=fit_policy,
+        voltage_solver=voltage_solver,
     ):
         return False
     recommendations = {item.region_id: item for item in plan.recommendations}
@@ -1573,6 +1619,7 @@ def _assessment_bundle_matches_current_inputs(
                 fit_maxfev=config.assessment_fit_maxfev,
                 assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
                 policy=fit_policy,
+                voltage_solver=voltage_solver,
             )
         except (KeyError, TypeError, ValueError):
             logging.getLogger(__name__).warning(
@@ -1943,6 +1990,7 @@ def run_analysis_on_records(
     cancel_check: CancelCheck | None = None,
     input_admission: AdmissionResult | None = None,
     fit_policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     """Run staged analysis and optionally retain the complete intake ledger.
@@ -1954,6 +2002,8 @@ def run_analysis_on_records(
     """
     if fit_policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
         raise ValueError("Unknown staged fit policy.")
+    if voltage_solver not in VOLTAGE_SOLVERS:
+        raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
     stage_timings: dict[str, float] = {}
     started = perf_counter()
     sources = tuple(records)
@@ -1994,6 +2044,7 @@ def run_analysis_on_records(
         cancel_check=cancel_check,
         stage_timings=stage_timings,
         fit_policy=fit_policy,
+        voltage_solver=voltage_solver,
         discovery_background=discovery_background if combination is None else None,
     )
     stage_timings["total"] = perf_counter() - started
@@ -2015,6 +2066,7 @@ def _run_analysis_on_records(
     cancel_check: CancelCheck | None = None,
     stage_timings: dict[str, float],
     fit_policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     _validate_input_records(records)
@@ -2261,6 +2313,7 @@ def _run_analysis_on_records(
     }:
         current_assessment = _assessment_evidence_matches_current_inputs(
             active, region_inputs, working, config, fit_policy=fit_policy,
+            voltage_solver=voltage_solver,
         )
         if current_assessment:
             if assessment_only:
@@ -2361,6 +2414,7 @@ def _run_analysis_on_records(
                 progress_callback=publish_assessment_progress,
                 assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
                 optimization_audit=optimization_audit,
+                **_voltage_solver_option(voltage_solver),
                 **({"policy": fit_policy} if fit_policy == LEGACY_FIT_POLICY else {}),
             )
             recommendations.append(recommendation)
@@ -2448,6 +2502,7 @@ def _run_analysis_on_records(
         working,
         config,
         fit_policy=fit_policy,
+        voltage_solver=voltage_solver,
     ):
         reassessment_draft = _policy_draft(
             fit_policy, lifecycle="regions_selected",
@@ -2477,6 +2532,7 @@ def _run_analysis_on_records(
         progress_callback=progress_callback,
         cancel_check=cancel_check,
         fit_policy=fit_policy,
+        voltage_solver=voltage_solver,
     )
     stage_timings["final_fitting"] = perf_counter() - started
     return result

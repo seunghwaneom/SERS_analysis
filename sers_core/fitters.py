@@ -175,6 +175,10 @@ _ELIGIBILITY_PROMINENCE_RATIO_FACTOR = 0.5
 RESOLVED_COMPONENT_SEPARATION_FWHM_FACTOR: Final = 2.0
 GLOBAL_VOLTAGE_FIT_MAX_POINTS_PER_RECORD = 601
 GLOBAL_VOLTAGE_LSMR_TOLERANCE = 1e-12
+VOLTAGE_SOLVERS = ("lsmr", "dense_exact")
+DEFAULT_VOLTAGE_SOLVER = "lsmr"
+GLOBAL_VOLTAGE_DENSE_SOLVER_PARAMETER_LIMIT = 1000
+GLOBAL_VOLTAGE_DENSE_SOLVER_ELEMENT_LIMIT = 4_000_000
 GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT = 48
 GLOBAL_VOLTAGE_COMMON_BASIN_DELTA_CHI2 = 1.0
 GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS = 3
@@ -281,9 +285,12 @@ def _region_assessment_input_digest(
     fit_maxfev: int,
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
 ) -> str:
     if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
         raise ValueError("Unknown staged fit policy.")
+    if voltage_solver not in VOLTAGE_SOLVERS:
+        raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
     domain = "sers-region-assessment/v1" if policy == LEGACY_FIT_POLICY else "sers-region-assessment/v2"
     selected_candidate_ids = list(region.candidate_ids)
     _, choices, _ = assessment_policy_for_selected_peaks(region)
@@ -357,6 +364,8 @@ def _region_assessment_input_digest(
             "final_grid": "all_active_native_points",
         },
     }
+    if voltage_solver != DEFAULT_VOLTAGE_SOLVER:
+        payload["optimizer"]["voltage_solver"] = voltage_solver
     return sha256(
         domain.encode("ascii") + b"\0" + _canonical_json_bytes(payload)
     ).hexdigest()
@@ -374,6 +383,7 @@ def build_region_assessment_scope(
     fit_maxfev: int,
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
 ) -> tuple[tuple[VoltageSetMatrix, ...], tuple[VoltageSetMatrix, ...], str]:
     matrices = build_voltage_matrices(region, inputs, records_by_id)
     assessment_input_sha256 = _region_assessment_input_digest(
@@ -387,6 +397,7 @@ def build_region_assessment_scope(
         fit_maxfev=fit_maxfev,
         assessment_max_rounds=assessment_max_rounds,
         policy=policy,
+        voltage_solver=voltage_solver,
     )
     eligible = tuple(
         matrix for matrix in matrices if matrix.status == "global_eligible"
@@ -1404,9 +1415,11 @@ def _voltage_audit_payload(
     execution: str = "executed",
     nonexecution_reason: str | None = None,
     policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    dense_exact_applied: bool = True,
 ) -> dict[str, object]:
     """Build a JSON-safe matrix audit without introducing solver work."""
-    return {
+    payload = {
         "schema": "sers-a-optimization-audit/v1" if policy == LEGACY_FIT_POLICY else "sers-a-optimization-audit/v2",
         "scope": "matrix",
         "matrix_id": matrix_id,
@@ -1424,6 +1437,13 @@ def _voltage_audit_payload(
         },
         "rounds": deepcopy(rounds),
     }
+    if voltage_solver != DEFAULT_VOLTAGE_SOLVER:
+        payload["voltage_solver"] = {
+            "requested": voltage_solver,
+            "applied": "dense_exact" if dense_exact_applied else "lsmr_fallback",
+            "reason": None if dense_exact_applied else "size_cutoff",
+        }
+    return payload
 
 
 def estimated_noise_information_criteria(
@@ -2129,10 +2149,14 @@ class StagedRegionFitter:
         random_seed: int = 0,
         assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
         policy: str = STAGED_FIT_POLICY,
+        voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     ) -> None:
         if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
             raise ValueError("Unknown staged fit policy.")
+        if voltage_solver not in VOLTAGE_SOLVERS:
+            raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
         self.policy = policy
+        self.voltage_solver = voltage_solver
         if fit_attempts <= 0 or fit_maxfev <= 0:
             raise ValueError("fit_attempts and fit_maxfev must be positive.")
         if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
@@ -2288,6 +2312,7 @@ class StagedRegionFitter:
                     execution="not_executed",
                     nonexecution_reason=f"matrix_status:{matrix.status}",
                     policy=self.policy,
+                    voltage_solver=self.voltage_solver,
                 )
             for row in matrix.rows:
                 index = index_by_identity[(row.record_id, row.canonical_filepath)]
@@ -2368,6 +2393,7 @@ class StagedRegionFitter:
             fit_maxfev=self.fit_maxfev,
             assessment_max_rounds=self.assessment_max_rounds,
             policy=self.policy,
+            voltage_solver=self.voltage_solver,
         )
         choice_id = f"{choice.family}_{choice.component_count}"
         selected_choice_id = choice_id
@@ -3167,6 +3193,13 @@ class StagedRegionFitter:
         block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
         shared_size = block_size - 2
         local_size = 2 * choice.component_count
+        n_parameters = len(indices) * local_size + choice.component_count * shared_size
+        n_residuals = int(sum(np.count_nonzero(inputs.fit_masks[index]) for index in indices))
+        use_dense_exact = bool(
+            self.voltage_solver == "dense_exact"
+            and n_parameters <= GLOBAL_VOLTAGE_DENSE_SOLVER_PARAMETER_LIMIT
+            and n_residuals * n_parameters <= GLOBAL_VOLTAGE_DENSE_SOLVER_ELEMENT_LIMIT
+        )
         x_fit: list[np.ndarray] = []
         y_fit: list[np.ndarray] = []
         sigma_fit: list[np.ndarray] = []
@@ -3224,6 +3257,8 @@ class StagedRegionFitter:
                     execution="not_executed",
                     nonexecution_reason=reason,
                     policy=self.policy,
+                    voltage_solver=self.voltage_solver,
+                    dense_exact_applied=use_dense_exact,
                 ),
             }
 
@@ -3355,6 +3390,30 @@ class StagedRegionFitter:
         full_residual_sizes = tuple(values.size for values in x_metric)
         warm_jacobian_sparsity = warm_evaluation.sparsity
         full_jacobian_sparsity = full_evaluation.sparsity
+
+        def warm_dense_jacobian(vector: np.ndarray) -> np.ndarray:
+            return warm_evaluation.jacobian(vector).toarray()
+
+        def full_dense_jacobian(vector: np.ndarray) -> np.ndarray:
+            return full_evaluation.jacobian(vector).toarray()
+
+        def dense_exact_solve(
+            residuals: Callable[[np.ndarray], np.ndarray],
+            start: np.ndarray,
+            jacobian: Callable[[np.ndarray], np.ndarray] | None,
+        ) -> OptimizeResult:
+            if jacobian is None:
+                return least_squares(
+                    residuals, start, bounds=(lower, upper), max_nfev=evaluation_budget,
+                    ftol=self.fit_tolerance, xtol=self.fit_tolerance, gtol=self.fit_tolerance,
+                    jac="2-point", tr_solver="exact", x_scale="jac",
+                )
+            return least_squares(
+                residuals, start, bounds=(lower, upper), max_nfev=evaluation_budget,
+                ftol=self.fit_tolerance, xtol=self.fit_tolerance, gtol=self.fit_tolerance,
+                jac=jacobian, tr_solver="exact", x_scale="jac",
+            )
+
         optimizer_calls = 0
         reused_warm_results = 0
         optimization_started = perf_counter()
@@ -3447,22 +3506,29 @@ class StagedRegionFitter:
                 round_audit["solver_call_count"] = int(
                     round_audit["solver_call_count"]
                 ) + 1
-                warmed = least_squares(
-                    warm_residuals,
-                    candidate,
-                    bounds=(lower, upper),
-                    max_nfev=evaluation_budget,
-                    ftol=self.fit_tolerance,
-                    xtol=self.fit_tolerance,
-                    gtol=self.fit_tolerance,
-                    jac=warm_evaluation.jacobian if analytic else "2-point",
-                    jac_sparsity=warm_jacobian_sparsity,
-                    x_scale="jac",
-                    tr_options={
-                        "atol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
-                        "btol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
-                    },
-                )
+                if use_dense_exact:
+                    warmed = dense_exact_solve(
+                        warm_residuals,
+                        candidate,
+                        warm_dense_jacobian if analytic else None,
+                    )
+                else:
+                    warmed = least_squares(
+                        warm_residuals,
+                        candidate,
+                        bounds=(lower, upper),
+                        max_nfev=evaluation_budget,
+                        ftol=self.fit_tolerance,
+                        xtol=self.fit_tolerance,
+                        gtol=self.fit_tolerance,
+                        jac=warm_evaluation.jacobian if analytic else "2-point",
+                        jac_sparsity=warm_jacobian_sparsity,
+                        x_scale="jac",
+                        tr_options={
+                            "atol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                            "btol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                        },
+                    )
                 # A budget-limited solve still supplies a valid warm iterate.
                 # Restarting from the original seed repeats the same failure
                 # when the warm and native grids are identical.
@@ -3552,25 +3618,32 @@ class StagedRegionFitter:
                     round_audit["solver_call_count"] = int(
                         round_audit["solver_call_count"]
                     ) + 1
-                    optimized = least_squares(
-                        full_residuals,
-                        full_candidate,
-                        bounds=(lower, upper),
-                        max_nfev=evaluation_budget,
-                        ftol=self.fit_tolerance,
-                        xtol=self.fit_tolerance,
-                        gtol=self.fit_tolerance,
-                        jac=full_evaluation.jacobian if analytic else "2-point",
-                        jac_sparsity=full_jacobian_sparsity,
-                        # Normalized heights and absolute Raman centers have very
-                        # different scales. Loose inner solves can trigger xtol
-                        # before centers reach the chi-square minimum.
-                        x_scale="jac",
-                        tr_options={
-                            "atol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
-                            "btol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
-                        },
-                    )
+                    if use_dense_exact:
+                        optimized = dense_exact_solve(
+                            full_residuals,
+                            full_candidate,
+                            full_dense_jacobian if analytic else None,
+                        )
+                    else:
+                        optimized = least_squares(
+                            full_residuals,
+                            full_candidate,
+                            bounds=(lower, upper),
+                            max_nfev=evaluation_budget,
+                            ftol=self.fit_tolerance,
+                            xtol=self.fit_tolerance,
+                            gtol=self.fit_tolerance,
+                            jac=full_evaluation.jacobian if analytic else "2-point",
+                            jac_sparsity=full_jacobian_sparsity,
+                            # Normalized heights and absolute Raman centers have very
+                            # different scales. Loose inner solves can trigger xtol
+                            # before centers reach the chi-square minimum.
+                            x_scale="jac",
+                            tr_options={
+                                "atol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                                "btol": GLOBAL_VOLTAGE_LSMR_TOLERANCE,
+                            },
+                        )
                 except (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
                     full_exception = exc
                     expected_failures.append(
@@ -3665,6 +3738,8 @@ class StagedRegionFitter:
                     random_seed=state.audit_rng_seed,
                     rounds=state.audit_rounds,
                     policy=self.policy,
+                    voltage_solver=self.voltage_solver,
+                    dense_exact_applied=use_dense_exact,
                 ),
             }
             counts: dict[tuple[str, str], int] = {}
@@ -3863,6 +3938,8 @@ class StagedRegionFitter:
                 random_seed=state.audit_rng_seed,
                 rounds=state.audit_rounds,
                 policy=self.policy,
+                voltage_solver=self.voltage_solver,
+                dense_exact_applied=use_dense_exact,
             ),
         }
 
@@ -4996,6 +5073,7 @@ def assess_region_models(
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     optimization_audit: dict[str, dict[str, dict[str, object]]] | None = None,
     policy: str = STAGED_FIT_POLICY,
+    voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
 ) -> ComponentRecommendation:
     """Compare both families for counts 1..N in the selected candidate pool.
 
@@ -5032,6 +5110,7 @@ def assess_region_models(
         random_seed=random_seed,
         assessment_max_rounds=assessment_max_rounds,
         policy=policy,
+        voltage_solver=voltage_solver,
     )
     assessments: list[ModelAssessment] = []
     identity_ambiguous = False
@@ -5057,6 +5136,7 @@ def assess_region_models(
                 fit_maxfev=fit_maxfev,
                 assessment_max_rounds=assessment_max_rounds,
                 policy=policy,
+                voltage_solver=voltage_solver,
             )
         )
         pooled_assessments: list[ModelAssessment] = []
@@ -5182,6 +5262,7 @@ def assess_region_models(
                                     execution="not_executed",
                                     nonexecution_reason="solver_exception",
                                     policy=policy,
+                                    voltage_solver=voltage_solver,
                                 ),
                             }
                     matrix_runs.append(
@@ -5219,6 +5300,7 @@ def assess_region_models(
                             execution="not_executed",
                             nonexecution_reason=reason,
                             policy=policy,
+                            voltage_solver=voltage_solver,
                         ),
                     }
             assessment, choice_near_crossing = _pooled_global_assessment(
