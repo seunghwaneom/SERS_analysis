@@ -109,6 +109,8 @@ Panel은 워커의 private snapshot을 읽지 않는다. 워커 결과는
 
 ## 검증
 
+2026-10-11 UX 개편의 검증 결과와 확인이 필요한 점, 남은 과제는 [PANEL_UX_REVIEW_20261011.md](PANEL_UX_REVIEW_20261011.md)에 있다.
+
 ```powershell
 .\.venv-panel\Scripts\python.exe -m pytest -q tests/test_panel_workspaces.py tests/test_panel_app.py tests/test_panel_human_ux.py
 uvx ruff check sers_panel/app.py docs/PANEL.md docs/USER_WORKFLOW.md tests/test_panel_workspaces.py tests/test_panel_app.py
