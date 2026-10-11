@@ -86,7 +86,7 @@ def test_switching_steps_is_presentation_only(session):
     assert navigator.current == "review"
     # A step whose prerequisite is unpublished shows its reason, not its controls.
     assert not any(step.visible for step in app.steps.values())
-    assert "3 · 후보·영역" in navigator.locked_notice.object
+    assert "3 · Candidates &amp; regions" in navigator.locked_notice.object
     assert navigator.next_button.disabled
     navigator.previous_button.clicks += 1
     assert navigator.current == "discovery"
@@ -126,7 +126,7 @@ def test_completing_the_viewed_step_moves_the_view_on(session):
     assert navigator.current == "background"
     assert app.steps["background"].visible
 
-    # Region selection can take several actions, so it waits for "다음 단계".
+    # Region selection can take several actions, so it waits for "Next".
     navigator.show("discovery")
     workflow._state.controller = SimpleNamespace(
         draft=SimpleNamespace(candidates=object(), selected_regions=(object(),)),
@@ -178,8 +178,8 @@ def test_each_step_owns_its_advanced_settings(session):
     import panel as pn
 
     app = build_app(session)
-    advanced = [item for item in app.select(pn.Accordion)
-                if "고급 설정" in item._names]
+    advanced = [item for item in app.select(pn.Card)
+                if item.title.startswith("Advanced settings")]
     assert set(app.advanced) == {"source", "background", "discovery", "potential"}
     assert len(advanced) == len(app.advanced)
     def descendants(container):
@@ -190,7 +190,7 @@ def test_each_step_owns_its_advanced_settings(session):
     # Each collapsed area sits inside the step whose action uses its values.
     for key, panel in app.advanced.items():
         assert panel in tuple(descendants(app.steps[key]))
-        assert panel.active == []
+        assert panel.collapsed is True
     children = tuple(child for panel in advanced for child in descendants(panel))
     source, candidate = app.sections["source"], app.sections["candidates"]
     step_children = {key: tuple(descendants(panel)) for key, panel in app.advanced.items()}
@@ -222,7 +222,7 @@ def test_each_step_owns_its_advanced_settings(session):
         *[w for key, w in potential.form.widgets.items() if key.startswith("meta_")],
     )
     assert all(widget.disabled for widget in inherited)
-    assert all("확인된 A 원자료 코호트" in next(
+    assert all("confirmed A raw cohort" in next(
         row["pane"].object for row in app.advanced_rows if row["widget"] is widget
     ) for widget in inherited)
     assert potential.form.widgets["settings_path"].disabled is False
@@ -232,11 +232,11 @@ def test_each_step_owns_its_advanced_settings(session):
 
     row = next(row for row in app.advanced_rows
                if row["widget"] is source.form.widgets["endpoint_leveling"])
-    assert row["default"] is False and row["unit"] == "없음"
+    assert row["default"] is False and row["unit"] == "none"
     assert row["changed"] is False
     source.form.widgets["endpoint_leveling"].value = True
     assert row["changed"] is True
-    assert "기본값에서 변경됨" in row["pane"].object
+    assert "changed from default" in row["pane"].object
 
 
 def test_candidate_warning_is_localized_with_raw_detail(session, monkeypatch):
@@ -245,7 +245,7 @@ def test_candidate_warning_is_localized_with_raw_detail(session, monkeypatch):
 
     draft = SimpleNamespace(
         selected_regions=(), candidates=SimpleNamespace(candidates=(
-            SimpleNamespace(candidate_id="peak-1",
+            SimpleNamespace(candidate_id="peak-1", center_cm1=2200.0,
                             flags=("suspected_overlap", "irregular_grid")),
         )))
     monkeypatch.setattr(SessionWorkflow, "draft", property(lambda _self: draft))
@@ -256,7 +256,7 @@ def test_candidate_warning_is_localized_with_raw_detail(session, monkeypatch):
                             total_record_count=3,
                             flags=("suspected_overlap", "irregular_grid")),))
     section = CandidateSection(session)
-    warning = section.table.value["경고"].iloc[0]
+    warning = section.table.value["Warnings"].iloc[0]
     assert "suspected_overlap" not in warning
     assert "irregular_grid" not in warning
     assert "suspected_overlap" in section.warning_details.object
@@ -310,7 +310,7 @@ def test_mixed_cohorts_require_an_explicit_choice(session, tmp_path):
     # The sibling experiment stays listed in the ledger; it was never pooled.
     assert len(section.ledger.value) == 6
     assert {first.parent.name, second.parent.name} <= {
-        row["코호트"]
+        row["Cohort"]
         for row in section.ledger.value.to_dict("records")
     }
 
@@ -324,9 +324,9 @@ def test_the_ledger_lists_excluded_files_with_their_reason(session, tmp_path):
     session.workflow._worker.join(timeout=20)
     session.refresh(force=True)
     ledger = section.ledger.value
-    excluded = ledger[ledger["상태"] == "제외됨"]
-    assert list(excluded["파일"]) == ["broken.asc"]
-    assert excluded["제외 사유"].iloc[0]
+    excluded = ledger[ledger["Status"] == "Excluded"]
+    assert list(excluded["File"]) == ["broken.asc"]
+    assert excluded["Exclusion reason"].iloc[0]
     assert "excluded 1" in section.intake_evidence.object
     assert "broken.asc" in section.ledger_details.object
     assert 'role="alert"' in section.warnings.object
@@ -447,7 +447,7 @@ def test_pending_edits_are_shown_as_not_yet_applied(session, tmp_path):
     write_spot(tmp_path, "SPOT A1")
     section = SourceSection(session)
     load_and_apply(session, section, tmp_path)
-    assert "적용됨" in section.intake_state.object
+    assert "Applied:" in section.intake_state.object
     section.form.widgets["source"].value = str(tmp_path / "elsewhere")
     section.form._submit()
     # Submission refresh may already publish a fast failure and release its worker.
@@ -458,7 +458,7 @@ def test_pending_edits_are_shown_as_not_yet_applied(session, tmp_path):
     # The worker refused the missing path, so the applied source is unchanged
     # and the submitted one is reported as pending rather than applied.
     session.refresh(force=True)
-    assert "적용 대기" in section.intake_state.object
+    assert "Pending" in section.intake_state.object
 
 
 # -- workspace B: descriptive only ----------------------------------------
@@ -688,7 +688,7 @@ def test_prepared_background_mean_never_fits_and_offers_the_archive(session, tmp
     assert section._summary is not None
     assert section.download.disabled is False
     assert session.notice == ""
-    assert "포함 SPOT 2" in section.evidence.object
+    assert "included SPOTs 2" in section.evidence.object
     assert section._archive().getvalue()[:2] == b"PK"
     assert session.workflow.result is None
     assert session.workflow.draft is None or session.workflow.draft.candidates is None
@@ -714,7 +714,7 @@ def test_unchecking_a_spot_excludes_it_by_identity(session, tmp_path):
     section.table.selection = [1]
     assert section.selected_ids() == (section._rows[1]["spot_id"],)
     section._on_build(None)
-    assert "포함 SPOT 1 · 제외 SPOT 1" in section.evidence.object
+    assert "included SPOTs 1 · excluded SPOTs 1" in section.evidence.object
 
 
 def test_the_background_mean_is_refreshed_when_records_change(session, tmp_path):
@@ -777,7 +777,7 @@ def test_changing_selected_spots_refreshes_the_prepared_background_mean(session,
 
     assert section.download.disabled is False
     assert section.stale_notice.object == ""
-    assert "포함 SPOT 1 · 제외 SPOT 1" in section.evidence.object
+    assert "included SPOTs 1 · excluded SPOTs 1" in section.evidence.object
     # Endpoint targets are irrelevant to raw mode and must not mark it stale.
     section.low_target.value = 999.0
     assert section.download.disabled is False
@@ -1008,3 +1008,38 @@ def test_rediscovery_over_an_unsaved_result_needs_a_second_press(session, tmp_pa
     session.refresh(force=True)
     assert section.discover_discard_notice.object == ""
     assert session.workflow.result is None
+
+
+# -- interface language ---------------------------------------------------
+
+
+def test_english_loading_names_the_step_summary_from_published_state(session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    write_spot(tmp_path, "SPOT B1")
+    app = build_app(session)
+    load_and_apply(session, app.sections["source"], tmp_path)
+    app.navigator.render()
+    steps = {step["key"]: step for step in app.navigator.selector.steps}
+
+    assert steps["source"]["note"] == "Done · 6 records · 2 SPOTs"
+    assert "Cohort · " in app.shell.session_info.object
+    assert "6 records" in app.shell.session_info.object
+    assert app.sections["source"].spot_table.titles["원 스펙트럼 수"] == "Raw spectra"
+
+
+def test_korean_interface_runs_the_same_load(korean_interface, session, tmp_path):
+    write_spot(tmp_path, "SPOT A1")
+    app = build_app(session)
+    source = app.sections["source"]
+    load_and_apply(session, source, tmp_path)
+    app.navigator.render()
+    steps = {step["key"]: step for step in app.navigator.selector.steps}
+
+    assert source.form.submit_button.label == "설정 적용 · 자료 불러오기"
+    assert "적용됨" in source.intake_state.object
+    assert source.ledger.titles["File"] == "파일"
+    assert steps["source"]["note"] == "완료 · 기록 3 · SPOT 1"
+    assert "기록 3개" in app.shell.session_info.object
+    # Identities and data keys do not follow the language.
+    assert list(source.ledger.value.columns)[0] == "File"
+    assert session.workflow.native_cohort_id

@@ -12,24 +12,38 @@ import panel as pn
 
 from sers_core import workspace_ux as ux
 from sers_core.spot_combination import spot_record_id
+from sers_core.ui_text import count_noun, is_korean, tr
 
 from .. import theme, workspace_root
+from ..display import spot_column_titles
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
-BASELINES = {"arPLS (기본)": "arpls", "Endpoint": "endpoint"}
+def baselines() -> dict[str, str]:
+    return {tr("arPLS (default)", "arPLS (기본)"): "arpls", "Endpoint": "endpoint"}
 
+
+#: Stable column keys; the Korean interface shows ``_LEDGER_TITLES_KO``.
 LEDGER_COLUMNS = [
-    "파일",
-    "상태",
-    "코호트",
+    "File",
+    "Status",
+    "Cohort",
     "SPOT",
-    "전위 (V)",
-    "관측 범위 (cm⁻¹)",
-    "측정 정보",
-    "제외 사유",
+    "Potential (V)",
+    "Observed range (cm⁻¹)",
+    "Measurement",
+    "Exclusion reason",
     "path",
 ]
+_LEDGER_TITLES_KO = {
+    "File": "파일",
+    "Status": "상태",
+    "Cohort": "코호트",
+    "Potential (V)": "전위 (V)",
+    "Observed range (cm⁻¹)": "관측 범위 (cm⁻¹)",
+    "Measurement": "측정 정보",
+    "Exclusion reason": "제외 사유",
+}
 SPOT_COLUMNS = ["spot_id", "SPOT", "원 스펙트럼 수", "전위 수"]
 PROCESSING_RECORD_PREFIXES = (
     "baseline_execution:",
@@ -66,10 +80,23 @@ def browse_roots() -> list[str]:
     return roots
 
 
+def column_titles(korean: dict[str, str]) -> dict[str, str]:
+    """Korean column titles for stable column keys; English shows the keys."""
+    return dict(korean) if is_korean() else {}
+
+
 def _frame(rows: list[dict[str, Any]], columns: list[str]) -> pd.DataFrame:
     return (
         pd.DataFrame(rows, columns=columns) if rows else pd.DataFrame(columns=columns)
     )
+
+
+def _load_label() -> str:
+    return tr("Load data (admission ledger)", "자료 불러오기 (admission ledger)")
+
+
+def _background_label() -> str:
+    return tr("Background removal preparation", "배경 제거 준비")
 
 
 class SourceSection:
@@ -84,13 +111,16 @@ class SourceSection:
             directory=browse_root(),
             only_files=False,
             show_hidden=False,
-            label="서버 로컬 ASC 파일/폴더 선택 (하나만 · 업로드 아님)",
+            label=tr(
+                "Server-local ASC file or folder (one only · not an upload)",
+                "서버 로컬 ASC 파일/폴더 선택 (하나만 · 업로드 아님)",
+            ),
             sizing_mode="stretch_width",
             stylesheets=css,
         )
         roots = browse_roots()
         self.browse_root_select = pn.widgets.Select(
-            label="탐색 허용 루트",
+            label=tr("Browse root", "탐색 허용 루트"),
             options=roots,
             value=self.browser.root_directory
             if self.browser.root_directory in roots
@@ -103,56 +133,75 @@ class SourceSection:
         self.browser._directory.param.watch(self._on_browse_path, "value")
         # FileSelector can only select list entries, never the folder it shows.
         self.use_folder_button = pn.widgets.Button(
-            label="이 폴더 사용",
+            label=tr("Use this folder", "이 폴더 사용"),
             color="primary",
             stylesheets=css,
-            description="파일 브라우저의 Directory 칸에 보이는 폴더를 자료 경로로 지정합니다.",
+            description=tr(
+                "Uses the folder shown in the browser's Directory field as the data path.",
+                "파일 브라우저의 Directory 칸에 보이는 폴더를 자료 경로로 지정합니다.",
+            ),
         )
         self.use_folder_button.on_click(self._on_use_folder)
         self._render_browse_notice()
         self.form = SubmitForm(
             {
                 "source_mode": pn.widgets.RadioButtonGroup(
-                    label="source 입력 방식",
-                    options=ux.SOURCE_MODES,
+                    label=tr("Source input", "source 입력 방식"),
+                    options=ux.source_modes(),
                     value="text",
                     color="default",
                     stylesheets=css,
                 ),
                 "source": pn.widgets.TextInput(
-                    label="ASC 파일 또는 폴더 경로 (서버 로컬)",
+                    label=tr(
+                        "ASC file or folder path (server-local)",
+                        "ASC 파일 또는 폴더 경로 (서버 로컬)",
+                    ),
                     value=default_source(),
                     sizing_mode="stretch_width",
                     stylesheets=css,
                 ),
                 "browse": self.browser,
                 "low": pn.widgets.FloatInput(
-                    label="탐색 시작 (cm⁻¹)", value=2200.0, stylesheets=css
+                    label=tr("Search start (cm⁻¹)", "탐색 시작 (cm⁻¹)"),
+                    value=2200.0, stylesheets=css,
                 ),
                 "high": pn.widgets.FloatInput(
-                    label="탐색 끝 (cm⁻¹)", value=2280.0, stylesheets=css
+                    label=tr("Search end (cm⁻¹)", "탐색 끝 (cm⁻¹)"),
+                    value=2280.0, stylesheets=css,
                 ),
                 "auto_range": AccessibleCheckbox(
-                    label="전체 파수 범위 자동 (선택 코호트의 공통 관측 범위 · 직접 고치면 해제)",
+                    label=tr(
+                        "Automatic full range (the selected cohort's shared observed "
+                        "range · editing a bound turns this off)",
+                        "전체 파수 범위 자동 (선택 코호트의 공통 관측 범위 · 직접 고치면 해제)",
+                    ),
                     value=True,
                     stylesheets=css,
                 ),
                 "baseline": pn.widgets.Select(
-                    label="배경 보정", options=BASELINES, value="arpls", stylesheets=css
+                    label=tr("Baseline correction", "배경 보정"),
+                    options=baselines(), value="arpls", stylesheets=css,
                 ),
                 "endpoint_leveling": AccessibleCheckbox(
-                    label="끝점 기반 선형 기울기 제거 (선택사항 · 강도 정규화 아님)",
+                    label=tr(
+                        "Remove the linear endpoint slope (optional · not an "
+                        "intensity normalization)",
+                        "끝점 기반 선형 기울기 제거 (선택사항 · 강도 정규화 아님)",
+                    ),
                     value=False,
                     stylesheets=css,
                 ),
                 "assessment_fit_attempts": pn.widgets.IntInput(
-                    label="선별 시작점 수", value=2, start=1, step=1, stylesheets=css
+                    label=tr("Screening starts", "선별 시작점 수"),
+                    value=2, start=1, step=1, stylesheets=css,
                 ),
                 "assessment_fit_maxfev": pn.widgets.IntInput(
-                    label="선별 평가 한도", value=1200, start=1, step=1, stylesheets=css
+                    label=tr("Screening evaluation limit", "선별 평가 한도"),
+                    value=1200, start=1, step=1, stylesheets=css,
                 ),
             },
-            submit_label="설정 적용 · 자료 불러오기",
+            submit_label=tr("Apply settings · load data", "설정 적용 · 자료 불러오기"),
             on_submit=self._on_apply,
             before_submit=self._before_apply,
             stylesheets=css,
@@ -173,6 +222,7 @@ class SourceSection:
         self.ledger = pn.widgets.Tabulator(
             _frame([], LEDGER_COLUMNS),
             hidden_columns=["path"],
+            titles=column_titles(_LEDGER_TITLES_KO),
             show_index=False,
             page_size=10,
             pagination="local",
@@ -186,7 +236,11 @@ class SourceSection:
         )
         self.ledger_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.exclusion_acknowledgement = AccessibleCheckbox(
-            label="현재 exclusion ledger의 제외 경로와 사유를 검토하고 인정",
+            label=tr(
+                "I reviewed the excluded paths and reasons in the current exclusion "
+                "ledger and acknowledge them",
+                "현재 exclusion ledger의 제외 경로와 사유를 검토하고 인정",
+            ),
             value=False,
             disabled=True,
             stylesheets=css,
@@ -196,18 +250,21 @@ class SourceSection:
         )
 
         self.cohort_select = pn.widgets.Select(
-            label="실험 폴더(cohort) 선택",
+            label=tr("Experiment folder (cohort)", "실험 폴더(cohort) 선택"),
             options={},
             sizing_mode="stretch_width",
             stylesheets=css,
         )
         self.cohort_select.param.watch(lambda _e: self._sync_buttons(), "value")
         self.cohort_button = pn.widgets.Button(
-            label="선택한 코호트 적용",
+            label=tr("Apply selected cohort", "선택한 코호트 적용"),
             color="success",
             disabled=True,
             stylesheets=css,
-            description="자료를 불러온 뒤 코호트를 고르면 활성화됩니다.",
+            description=tr(
+                "Enabled after the data are loaded and a cohort is chosen.",
+                "자료를 불러온 뒤 코호트를 고르면 활성화됩니다.",
+            ),
         )
         self.cohort_button.on_click(self._on_cohort)
         self.cohort_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -231,7 +288,7 @@ class SourceSection:
         self.range_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.range_proposal = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.range_confirm_button = pn.widgets.Button(
-            label="범위 확정",
+            label=tr("Confirm range", "범위 확정"),
             color="primary",
             disabled=True,
             stylesheets=css,
@@ -241,6 +298,7 @@ class SourceSection:
         self.spot_table = pn.widgets.Tabulator(
             _frame([], SPOT_COLUMNS),
             hidden_columns=["spot_id"],
+            titles=spot_column_titles(),
             show_index=False,
             page_size=8,
             pagination="local",
@@ -252,11 +310,15 @@ class SourceSection:
         self.metal_table = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         self.discover_button = pn.widgets.Button(
-            label="3 · 선택 코호트에서 후보 탐색",
+            label=tr("Find candidates in the selected cohort",
+                     "선택 코호트에서 후보 탐색"),
             color="success",
             disabled=True,
             stylesheets=css,
-            description="자료를 불러오고 코호트를 적용해야 활성화됩니다.",
+            description=tr(
+                "Enabled after the data are loaded and a cohort is applied.",
+                "자료를 불러오고 코호트를 적용해야 활성화됩니다.",
+            ),
         )
         self.discover_button.on_click(self._on_discover)
         self.discover_reason = pn.pane.HTML(
@@ -288,11 +350,12 @@ class SourceSection:
         if self.state.workflow.busy:
 
             def refuse() -> None:
-                raise RuntimeError("계산 중인 작업이 끝난 뒤 설정을 적용하세요.")
+                raise RuntimeError(tr(
+                    "Apply the settings after the running operation has finished.",
+                    "계산 중인 작업이 끝난 뒤 설정을 적용하세요.",
+                ))
 
-            self.state.execute(
-                refuse, "자료 불러오기 (admission ledger)", background=False
-            )
+            self.state.execute(refuse, _load_label(), background=False)
             return False
         selection = self.selection_of(values)
         if selection is None or selection["error"] is not None:
@@ -326,7 +389,7 @@ class SourceSection:
             workflow.configure(**settings)
             workflow.load_native_records()
 
-        self.state.execute(action, "자료 불러오기 (admission ledger)")
+        self.state.execute(action, _load_label())
 
     def _on_cohort(self, _event: Any) -> None:
         cohort = self.cohort_select.value
@@ -341,7 +404,7 @@ class SourceSection:
                 cohort,
                 acknowledge_exclusions=bool(self.exclusion_acknowledgement.value),
             ),
-            "코호트 선택",
+            tr("Cohort selection", "코호트 선택"),
             background=False,
         )
         if (
@@ -350,7 +413,7 @@ class SourceSection:
             and self.state.workflow.native_range_status.code == "ready"
         ):
             self.state.execute(
-                self.state.workflow.prepare_background_view, "배경 제거 준비"
+                self.state.workflow.prepare_background_view, _background_label()
             )
 
     def _on_confirm_range(self, _event: Any) -> None:
@@ -372,7 +435,7 @@ class SourceSection:
             return
         self.state.execute(
             lambda: workflow.confirm_native_range(digest),
-            "탐색 범위 확정",
+            tr("Search range confirmation", "탐색 범위 확정"),
             background=False,
         )
         if (
@@ -381,14 +444,16 @@ class SourceSection:
             and workflow.native_range_status.code == "ready"
             and workflow.native_range_status.proposal_digest == digest
         ):
-            self.state.execute(workflow.prepare_background_view, "배경 제거 준비")
+            self.state.execute(workflow.prepare_background_view, _background_label())
 
     def _on_discover(self, _event: Any) -> None:
         if self.discover_blocked_reason() is not None:
             return
         if not self.state.confirm_discard(("discover",), self.discover_discard_notice):
             return
-        self.state.execute(self.state.workflow.discover, "후보 탐색")
+        self.state.execute(
+            self.state.workflow.discover, tr("Candidate search", "후보 탐색")
+        )
 
     # -- gates ---------------------------------------------------------
 
@@ -407,24 +472,37 @@ class SourceSection:
         if not self.state.workflow.native_cohort_id or status.code == "ready":
             return None
         if status.code == "confirmation_required":
-            return "선택 기록의 공통 범위를 확정해야 배경 제거와 후보 탐색을 시작할 수 있습니다."
+            return tr(
+                "Confirm the shared range of the selected records to start "
+                "background removal and candidate search.",
+                "선택 기록의 공통 범위를 확정해야 배경 제거와 후보 탐색을 시작할 수 있습니다.",
+            )
         requested = (
             f"{status.requested_low:g}–{status.requested_high:g} cm⁻¹"
             if status.requested_low is not None and status.requested_high is not None
-            else "자동 범위"
+            else tr("automatic range", "자동 범위")
         )
         shared = f"{status.shared_low:g}–{status.shared_high:g} cm⁻¹"
         if status.code == "no_common_coverage":
-            return (
+            return tr(
+                f"The selected cohort has no shared observed range ({shared}). "
+                f"The requested range {requested} cannot be searched. Choose "
+                "another cohort.",
                 f"선택 코호트에 공통 관측 범위가 없습니다 ({shared}). "
-                f"요청 범위 {requested}에서 탐색할 수 없습니다. 다른 코호트를 선택하세요."
+                f"요청 범위 {requested}에서 탐색할 수 없습니다. 다른 코호트를 선택하세요.",
             )
         if status.code == "manual_outside_coverage":
-            return (
+            return tr(
+                f"The requested range {requested} lies outside the selected "
+                f"cohort's shared observed range {shared}. Correct the range, "
+                "apply the settings again and reselect the cohort.",
                 f"요청 범위 {requested}가 선택 코호트의 공통 관측 범위 "
-                f"{shared}를 벗어납니다. 범위를 고쳐 설정을 다시 적용하고 코호트를 재선택하세요."
+                f"{shared}를 벗어납니다. 범위를 고쳐 설정을 다시 적용하고 코호트를 재선택하세요.",
             )
-        return f"탐색 범위를 적용할 수 없습니다 ({status.code})."
+        return tr(
+            f"The search range cannot be applied ({status.code}).",
+            f"탐색 범위를 적용할 수 없습니다 ({status.code}).",
+        )
 
     @staticmethod
     def _unknown_voltage_warning(ledger: dict[str, Any]) -> str:
@@ -434,7 +512,7 @@ class SourceSection:
             return ""
         names = [Path(record_id).name for record_id in ids]
         detail = (
-            "<details><summary>동일 파일명 · 전체 기록 ID</summary><pre>"
+            f"<details><summary>{escape(tr('Same file names · full record IDs', '동일 파일명 · 전체 기록 ID'))}</summary><pre>"
             + escape("\n".join(ids))
             + "</pre></details>"
             if len(set(names)) != len(names)
@@ -442,24 +520,36 @@ class SourceSection:
         )
         return (
             f'<div class="sers-error" role="alert" data-voltage-category="unknown" '
-            f'data-count="{len(ids)}">전위 미상·모호 {len(ids)}개: '
-            f"{escape(', '.join(names))}. 이 기록은 포함되지만 전위 계열 해석의 "
-            f"수치 전위를 입증하지 않습니다.</div>{detail}"
+            f'data-count="{len(ids)}">'
+            + escape(tr(
+                f"{len(ids)} records with an unknown or ambiguous potential: "
+                f"{', '.join(names)}. These records are included, but they do "
+                "not establish a numerical potential for interpreting a "
+                "potential series.",
+                f"전위 미상·모호 {len(ids)}개: {', '.join(names)}. 이 기록은 "
+                "포함되지만 전위 계열 해석의 수치 전위를 입증하지 않습니다.",
+            ))
+            + f"</div>{detail}"
         )
 
     def cohort_blocked_reason(self) -> str | None:
         workflow = self.state.workflow
         if workflow.busy:
-            return "계산이 끝난 뒤 선택할 수 있습니다."
+            return tr("Available after the running operation finishes.",
+                      "계산이 끝난 뒤 선택할 수 있습니다.")
         if workflow.native_admission is None:
-            return "먼저 자료를 불러오세요."
+            return tr("Load the data first.", "먼저 자료를 불러오세요.")
         if not self.cohort_select.value:
-            return "코호트를 고르세요."
+            return tr("Choose a cohort.", "코호트를 고르세요.")
         if (
             workflow.native_admission.has_skipped
             and not self.exclusion_acknowledgement.value
         ):
-            return "제외된 파일의 경로와 사유를 검토하고 명시적으로 인정하세요."
+            return tr(
+                "Review the paths and reasons of the excluded files and "
+                "acknowledge them explicitly.",
+                "제외된 파일의 경로와 사유를 검토하고 명시적으로 인정하세요.",
+            )
         return None
 
     # -- rendering -----------------------------------------------------
@@ -497,17 +587,22 @@ class SourceSection:
             settings_state = "invalid"
         elif pending:
             state, klass = (
-                "적용 대기: 제출한 경로가 아직 반영되지 않았습니다.",
+                tr("Pending: the submitted path has not been applied yet.",
+                   "적용 대기: 제출한 경로가 아직 반영되지 않았습니다."),
                 "sers-muted-note",
             )
             settings_state = "pending"
         elif not loaded:
-            state, klass = "불러온 자료 없음", "sers-muted-note"
+            state, klass = tr("No data loaded", "불러온 자료 없음"), "sers-muted-note"
             settings_state = "empty"
         else:
-            state = f"적용됨: {loaded} · 배경 보정: {applied_baseline}"
+            state = tr(
+                f"Applied: {loaded} · baseline correction: {applied_baseline}",
+                f"적용됨: {loaded} · 배경 보정: {applied_baseline}",
+            )
             if edited:
-                state += " · 현재 입력 변경은 적용 대기입니다."
+                state += tr(" · current input changes are pending.",
+                            " · 현재 입력 변경은 적용 대기입니다.")
             klass = "sers-muted-note"
             settings_state = "pending" if edited else "applied"
         self.intake_state.object = (
@@ -517,24 +612,33 @@ class SourceSection:
 
         counts = ux.admission_counts(admission)
         origin = (
-            f"입력 방식: {escape(selection['origin'])} · 제출 경로: "
-            f"{escape(submitted) or '없음'} · "
+            f"{escape(tr('Input', '입력 방식'))}: {escape(selection['origin'])} · "
+            f"{escape(tr('submitted path', '제출 경로'))}: "
+            f"{escape(submitted) or escape(tr('none', '없음'))} · "
             if selection
             else ""
         )
         # A plain sentence first; the audit line stays one click away.
         summary = (
-            f"파일 {counts['discovered']}개 중 {counts['admitted']}개를 불러왔고 "
-            f"{counts['excluded']}개를 제외했습니다."
-            if counts["discovered"] else "아직 불러온 파일이 없습니다."
+            tr(
+                f"{counts['admitted']} of {counts['discovered']} files loaded; "
+                f"{counts['excluded']} excluded.",
+                f"파일 {counts['discovered']}개 중 {counts['admitted']}개를 불러왔고 "
+                f"{counts['excluded']}개를 제외했습니다.",
+            )
+            if counts["discovered"]
+            else tr("No files loaded yet.", "아직 불러온 파일이 없습니다.")
         )
+        complete = tr("yes", "예") if counts["complete"] else tr("no", "아니오")
         self.intake_evidence.object = (
-            f'<p class="sers-muted-note">{summary}</p>'
-            '<details><summary>상세 · 불러오기 기록</summary>'
+            f'<p class="sers-muted-note">{escape(summary)}</p>'
+            f'<details><summary>{escape(tr("Details · load record", "상세 · 불러오기 기록"))}'
+            '</summary>'
             f'<p class="sers-evidence">{origin}'
             f"discovered {counts['discovered']} · admitted {counts['admitted']} · "
-            f"excluded {counts['excluded']} · 완전 admission "
-            f"{'예' if counts['complete'] else '아니오'}</p></details>"
+            f"excluded {counts['excluded']} · "
+            f"{escape(tr('complete admission', '완전 admission'))} "
+            f"{escape(complete)}</p></details>"
         )
         # Acknowledging exclusions only means something when there are any.
         self.exclusion_acknowledgement.visible = bool(counts["excluded"])
@@ -545,19 +649,24 @@ class SourceSection:
             self.ledger.value = _frame(
                 [
                     {
-                        "파일": row["file"],
-                        "상태": ux.format_status_ko("admission", row["status"]),
-                        "코호트": Path(str(row["cohort"])).name,
+                        "File": row["file"],
+                        "Status": ux.format_status_ko("admission", row["status"]),
+                        "Cohort": Path(str(row["cohort"])).name,
                         "SPOT": row["spot"],
-                        "전위 (V)": row["voltage"],
-                        "관측 범위 (cm⁻¹)": row["coverage_cm1"],
-                        "측정 정보": row["metadata"],
-                        "제외 사유": (
-                            "허용 폴더 밖을 가리키는 링크라 제외했습니다."
+                        "Potential (V)": row["voltage"],
+                        "Observed range (cm⁻¹)": row["coverage_cm1"],
+                        "Measurement": row["metadata"],
+                        "Exclusion reason": (
+                            tr("Excluded: a link that points outside the allowed folder.",
+                               "허용 폴더 밖을 가리키는 링크라 제외했습니다.")
                             if str(row["reason"]).startswith("out_of_root_link:")
-                            else "파일을 읽을 수 없어 제외했습니다. 원본 오류는 상세에 있습니다."
+                            else tr(
+                                "Excluded: the file could not be read. The original "
+                                "error is in the details.",
+                                "파일을 읽을 수 없어 제외했습니다. 원본 오류는 상세에 있습니다.",
+                            )
                             if row["reason"]
-                            else "없음"
+                            else tr("none", "없음")
                         ),
                         "path": row["path"],
                     }
@@ -566,7 +675,7 @@ class SourceSection:
                 LEDGER_COLUMNS,
             )
             self.ledger_details.object = (
-                "<details><summary>상세 · 원본 제외 사유와 경로</summary><pre>"
+                f"<details><summary>{escape(tr('Details · original exclusion reasons and paths', '상세 · 원본 제외 사유와 경로'))}</summary><pre>"
                 + escape(repr(rows))
                 + "</pre></details>"
                 if rows
@@ -612,20 +721,25 @@ class SourceSection:
             kinds: dict[str, int] = {}
             for warning in rendered:
                 kinds[warning.headline_ko] = kinds.get(warning.headline_ko, 0) + 1
-            kind_text = " · ".join(f"{escape(name)} {count}건" for name, count in kinds.items())
+            kind_text = " · ".join(
+                f"{escape(name)} {tr(f'×{count}', f'{count}건')}"
+                for name, count in kinds.items()
+            )
             alert = (
-                f'<div class="sers-error" role="alert">경고 {len(real_warnings)}건 · '
+                f'<div class="sers-error" role="alert">'
+                f"{escape(tr(count_noun(len(real_warnings), 'warning'), f'경고 {len(real_warnings)}건'))} · "
                 f"{kind_text}</div>"
-                f"<details><summary>경고 목록 · 기록별</summary><ul>{warning_rows}</ul>"
-                "</details>"
-                "<details><summary>상세 · 원본 경고 코드</summary><pre>"
+                f"<details><summary>{escape(tr('Warnings by record', '경고 목록 · 기록별'))}"
+                f"</summary><ul>{warning_rows}</ul></details>"
+                f"<details><summary>{escape(tr('Details · original warning codes', '상세 · 원본 경고 코드'))}"
+                "</summary><pre>"
                 + escape("\n".join(real_warnings))
                 + "</pre></details>"
             )
         processing_detail = ""
         if processing_records:
             processing_detail = (
-                f"<details><summary>처리 기록 {len(processing_records)}건</summary>"
+                f"<details><summary>{escape(tr(count_noun(len(processing_records), 'processing record'), f'처리 기록 {len(processing_records)}건'))}</summary>"
                 f'<pre class="sers-evidence">'
                 f"{escape(chr(10).join(processing_records))}</pre></details>"
             )
@@ -658,8 +772,14 @@ class SourceSection:
 
         mixed = len(labels) > 1 and workflow.native_cohort_id is None
         self.cohort_notice.object = (
-            '<div class="sers-error" role="alert">여러 실험 폴더가 섞여 있습니다. '
-            "하나를 명시적으로 선택해야 하며 자동으로 합치지 않습니다.</div>"
+            '<div class="sers-error" role="alert">'
+            + escape(tr(
+                "Several experiment folders are mixed. Choose one explicitly; "
+                "they are never merged automatically.",
+                "여러 실험 폴더가 섞여 있습니다. "
+                "하나를 명시적으로 선택해야 하며 자동으로 합치지 않습니다.",
+            ))
+            + "</div>"
             if mixed
             else ""
         )
@@ -669,37 +789,62 @@ class SourceSection:
         voltages = ux.voltage_ledger(records)
         coverage = ux.common_coverage(records)
         if coverage:
-            coverage_text = f"공통 관측 범위 {coverage[0]:g}–{coverage[1]:g} cm⁻¹"
+            coverage_text = tr(
+                f"shared observed range {coverage[0]:g}–{coverage[1]:g} cm⁻¹",
+                f"공통 관측 범위 {coverage[0]:g}–{coverage[1]:g} cm⁻¹",
+            )
         elif records:
-            coverage_text = "공통 관측 범위 없음 (파일마다 측정 구간이 다릅니다)"
+            coverage_text = tr(
+                "no shared observed range (the files cover different intervals)",
+                "공통 관측 범위 없음 (파일마다 측정 구간이 다릅니다)",
+            )
         else:
-            coverage_text = "공통 관측 범위: 코호트 적용 전"
+            coverage_text = tr("shared observed range: before a cohort is applied",
+                               "공통 관측 범위: 코호트 적용 전")
+        none = tr("none", "없음")
         if records:
             extras = [
-                f"{label} {count}개"
-                for label, count in (
-                    ("OCV 기록", voltages["ocv_records"]),
-                    ("전위 미인가 기록", voltages["non_applied_records"]),
-                    ("전위 미상 기록", voltages["unknown_records"]),
+                tr(f"{count} {label_en}", f"{label_ko} {count}개")
+                for label_en, label_ko, count in (
+                    ("OCV records", "OCV 기록", voltages["ocv_records"]),
+                    ("records without an applied potential", "전위 미인가 기록",
+                     voltages["non_applied_records"]),
+                    ("records with an unknown potential", "전위 미상 기록",
+                     voltages["unknown_records"]),
                 )
                 if count
             ]
             summary = " · ".join([
-                f"스펙트럼 {len(records)}개", f"SPOT {len(spot_rows)}개",
-                f"인가 전위 {len(voltages['applied'])}개", *extras, coverage_text,
+                tr(count_noun(len(records), "spectrum", "spectra"), f"스펙트럼 {len(records)}개"),
+                tr(count_noun(len(spot_rows), "SPOT"), f"SPOT {len(spot_rows)}개"),
+                tr(f"{len(voltages['applied'])} applied potentials",
+                   f"인가 전위 {len(voltages['applied'])}개"),
+                *extras, coverage_text,
             ])
         else:
-            summary = f"코호트를 아직 적용하지 않았습니다 · {coverage_text}"
+            summary = tr(f"No cohort applied yet · {coverage_text}",
+                         f"코호트를 아직 적용하지 않았습니다 · {coverage_text}")
+        applied = ", ".join(voltages["applied"]) or none
+        ocv = ", ".join(voltages["ocv"]) or none
+        cohort_id = workflow.native_cohort_id or none
+        audit = tr(
+            f"selected cohort: {cohort_id} · {len(records)} records · "
+            f"{len(spot_rows)} SPOTs · applied potentials {applied} "
+            f"({voltages['applied_records']} records) · OCV {ocv} "
+            f"({voltages['ocv_records']} records) · explicitly not applied "
+            f"{voltages['non_applied_records']} records · unknown or ambiguous "
+            f"potential {voltages['unknown_records']} records · {coverage_text}",
+            f"선택된 cohort: {cohort_id} · 기록 {len(records)}개 · "
+            f"SPOT {len(spot_rows)}개 · 인가 전위 {applied} "
+            f"({voltages['applied_records']}개 기록) · OCV {ocv} "
+            f"({voltages['ocv_records']}개 기록) · 명시적 미인가 "
+            f"{voltages['non_applied_records']}개 기록 · 전위 미상·모호 "
+            f"{voltages['unknown_records']}개 기록 · {coverage_text}",
+        )
         self.cohort_evidence.object = (
             f'<p class="sers-muted-note">{escape(summary)}</p>'
-            '<details><summary>상세 · 코호트 기록</summary>'
-            f'<p class="sers-evidence">선택된 cohort: {escape(workflow.native_cohort_id or "없음")} · '
-            f"기록 {len(records)}개 · SPOT {len(spot_rows)}개 · "
-            f"인가 전위 {escape(', '.join(voltages['applied']) or '없음')} "
-            f"({voltages['applied_records']}개 기록) · OCV "
-            f"{escape(', '.join(voltages['ocv']) or '없음')} ({voltages['ocv_records']}개 기록) · "
-            f"명시적 미인가 {voltages['non_applied_records']}개 기록 · "
-            f"전위 미상·모호 {voltages['unknown_records']}개 기록 · {coverage_text}</p></details>"
+            f'<details><summary>{escape(tr("Details · cohort record", "상세 · 코호트 기록"))}'
+            f'</summary><p class="sers-evidence">{escape(audit)}</p></details>'
         )
         self.cohort_voltage_warning.object = self._unknown_voltage_warning(voltages)
         status = workflow.native_range_status
@@ -718,10 +863,17 @@ class SourceSection:
             )
             self.range_proposal.object = (
                 f'<div class="sers-evidence" data-proposal-digest="{escape(status.proposal_digest or "")}">'
-                f"선택 기록의 전체 관측 범위 {status.envelope[0]:g}–{status.envelope[1]:g} cm⁻¹에서 "
-                f"공통 제안 범위 {status.interval[0]:g}–{status.interval[1]:g} cm⁻¹로 "
-                "좁아집니다. 이 범위를 확인한 뒤 확정하세요."
-                f"<details><summary>기록별 관측 범위</summary><ul>{coverage_rows}</ul></details></div>"
+                + escape(tr(
+                    f"The full observed range of the selected records, "
+                    f"{status.envelope[0]:g}–{status.envelope[1]:g} cm⁻¹, narrows to "
+                    f"the proposed shared range {status.interval[0]:g}–"
+                    f"{status.interval[1]:g} cm⁻¹. Check this range, then confirm it.",
+                    f"선택 기록의 전체 관측 범위 {status.envelope[0]:g}–{status.envelope[1]:g} cm⁻¹에서 "
+                    f"공통 제안 범위 {status.interval[0]:g}–{status.interval[1]:g} cm⁻¹로 "
+                    "좁아집니다. 이 범위를 확인한 뒤 확정하세요.",
+                ))
+                + f"<details><summary>{escape(tr('Observed range per record', '기록별 관측 범위'))}"
+                f"</summary><ul>{coverage_rows}</ul></details></div>"
             )
         elif (
             status.code == "awaiting_selection"
@@ -730,8 +882,14 @@ class SourceSection:
         ):
             self.range_proposal.object = (
                 '<p class="sers-evidence" data-range-status="awaiting_selection">'
-                "자동 탐색 범위는 아직 정해지지 않았습니다. 위 숫자는 적용된 범위가 아니며, "
-                "코호트를 적용하면 선택 기록의 공통 관측 범위로 정해집니다.</p>"
+                + escape(tr(
+                    "The automatic search range is not set yet. The numbers above "
+                    "are not an applied range; applying a cohort sets it to the "
+                    "selected records' shared observed range.",
+                    "자동 탐색 범위는 아직 정해지지 않았습니다. 위 숫자는 적용된 범위가 아니며, "
+                    "코호트를 적용하면 선택 기록의 공통 관측 범위로 정해집니다.",
+                ))
+                + "</p>"
             )
         else:
             self.range_proposal.object = ""
@@ -750,9 +908,15 @@ class SourceSection:
                 for group in metals
             )
             self.metal_table.object = (
-                '<table class="sers-evidence"><caption>금속(Au/Ag)별 기록 수와 관측 범위 '
-                "(cm⁻¹) · 섞어서 평균하지 않습니다</caption><thead><tr><th>금속</th>"
-                "<th>기록</th><th>관측 범위</th></tr></thead>"
+                '<table class="sers-evidence"><caption>'
+                + escape(tr(
+                    "Records and observed range (cm⁻¹) per metal (Au/Ag) · never "
+                    "averaged together",
+                    "금속(Au/Ag)별 기록 수와 관측 범위 (cm⁻¹) · 섞어서 평균하지 않습니다",
+                ))
+                + f"</caption><thead><tr><th>{escape(tr('Metal', '금속'))}</th>"
+                f"<th>{escape(tr('Records', '기록'))}</th>"
+                f"<th>{escape(tr('Observed range', '관측 범위'))}</th></tr></thead>"
                 f"<tbody>{body}</tbody></table>"
             )
         else:
@@ -828,7 +992,8 @@ class SourceSection:
         ).startswith(os.path.normcase(os.path.join(root, "")))
         if not os.path.isdir(path):
             self._render_browse_notice(
-                f"존재하지 않는 폴더라 이동하지 않았습니다: {path}"
+                tr(f"Not moved: the folder does not exist: {path}",
+                   f"존재하지 않는 폴더라 이동하지 않았습니다: {path}")
             )
             return
         if not inside:
@@ -848,7 +1013,8 @@ class SourceSection:
         path = os.path.abspath(os.path.expanduser(str(self.browser.directory or "")))
         if not os.path.isdir(path):
             self._render_browse_notice(
-                f"폴더가 없어 자료 경로로 지정하지 않았습니다: {path}"
+                tr(f"Not used as the data path: the folder does not exist: {path}",
+                   f"폴더가 없어 자료 경로로 지정하지 않았습니다: {path}")
             )
             return
         # The typed field is the visible source, so the chosen folder goes there.
@@ -859,17 +1025,34 @@ class SourceSection:
         self, reason: str | None = None, chosen: str | None = None
     ) -> None:
         root = self.browser.root_directory
+        use_label = self.use_folder_button.label
+        apply_label = self.form.submit_button.label if hasattr(self, "form") else tr(
+            "Apply settings · load data", "설정 적용 · 자료 불러오기")
         text = (
-            f'<p class="sers-muted-note">현재 탐색 루트: {escape(root)}. 폴더 안으로 '
-            "들어간 뒤(두 번 클릭) '이 폴더 사용'을 누르면 그 폴더가 자료 경로가 됩니다. "
-            "다른 폴더·드라이브는 아래 Directory 칸에 경로를 적고 Enter를 누르면 그 폴더로 "
-            "이동합니다. 자주 쓰는 위치는 SERS_BROWSE_ROOTS 환경변수(경로를 "
-            f"{escape(os.pathsep)}로 구분)에 넣으면 위 루트 목록에 미리 나타납니다.</p>"
+            '<p class="sers-muted-note">'
+            + escape(tr(
+                f"Current browse root: {root}. Open a folder (double-click), then "
+                f"press '{use_label}' to make it the data path. For another folder "
+                "or drive, type its path in the Directory field below and press "
+                "Enter. Frequently used locations listed in the SERS_BROWSE_ROOTS "
+                f"environment variable (paths separated by '{os.pathsep}') appear "
+                "in the root list above.",
+                f"현재 탐색 루트: {root}. 폴더 안으로 들어간 뒤(두 번 클릭) "
+                f"'{use_label}'을 누르면 그 폴더가 자료 경로가 됩니다. 다른 "
+                "폴더·드라이브는 아래 Directory 칸에 경로를 적고 Enter를 누르면 그 "
+                "폴더로 이동합니다. 자주 쓰는 위치는 SERS_BROWSE_ROOTS 환경변수(경로를 "
+                f"{os.pathsep}로 구분)에 넣으면 위 루트 목록에 미리 나타납니다.",
+            ))
+            + "</p>"
         )
         if chosen:
             text = (
-                f'<p class="sers-evidence">자료 경로로 지정한 폴더: {escape(chosen)} · '
-                "'설정 적용 · 자료 불러오기'를 누르면 불러옵니다.</p>" + text
+                '<p class="sers-evidence">'
+                + escape(tr(
+                    f"Data path set to: {chosen} · press '{apply_label}' to load it.",
+                    f"자료 경로로 지정한 폴더: {chosen} · '{apply_label}'를 누르면 불러옵니다.",
+                ))
+                + "</p>" + text
             )
         if reason:
             text = f'<div class="sers-error" role="alert">{escape(reason)}</div>' + text
@@ -882,14 +1065,11 @@ class SourceSection:
         css = [theme.component_css()]
         widgets = self.form.widgets
         return pn.Column(
-            pn.pane.HTML(
-                '<h2 class="sers-heading">1 · 자료·코호트</h2>', stylesheets=css
-            ),
             widgets["source_mode"],
             widgets["source"],
             pn.Accordion(
                 (
-                    "서버 로컬 파일 브라우저",
+                    tr("Server-local file browser", "서버 로컬 파일 브라우저"),
                     pn.Column(
                         self.browse_root_select,
                         self.browse_notice,
@@ -919,7 +1099,10 @@ class SourceSection:
             self.warnings,
             self.intake_voltage_warning,
             self.exclusion_acknowledgement,
-            pn.pane.HTML('<h3 class="sers-heading">코호트 선택</h3>', stylesheets=css),
+            pn.pane.HTML(
+                f'<h3 class="sers-heading">{escape(tr("Cohort selection", "코호트 선택"))}</h3>',
+                stylesheets=css,
+            ),
             self.cohort_select,
             self.cohort_button,
             self.cohort_discard_notice,
@@ -936,7 +1119,10 @@ class SourceSection:
         """Step 3 discovery action; preview lives in the preceding background step."""
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">후보 탐색</h3>', stylesheets=css),
+            pn.pane.HTML(
+                f'<h3 class="sers-heading">{escape(tr("Candidate search", "후보 탐색"))}</h3>',
+                stylesheets=css,
+            ),
             self.discover_button,
             self.discover_reason,
             self.discover_discard_notice,

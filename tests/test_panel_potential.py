@@ -61,14 +61,14 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
     summary = section.summary_layout()
     assert summary is not None
     assert len(section.summary_table.value) == 2
-    assert list(section.summary_table.value["파일"]) == ["a.asc", "b.asc"]
-    assert list(section.summary_table.value["전위 (V)"]) == ["0.100 V", "0.100 V"]
-    assert section.summary_table.value["면적"].iloc[0] == "20.0 단위 미상·cm⁻¹"
-    assert section.summary_table.value["면적"].iloc[1] == "계산 불가"
-    assert list(section.summary_table.value["불확도"]) == ["불확도 없음"] * 2
+    assert list(section.summary_table.value["File"]) == ["a.asc", "b.asc"]
+    assert list(section.summary_table.value["Potential (V)"]) == ["0.100 V", "0.100 V"]
+    assert section.summary_table.value["Area"].iloc[0] == "20.0 units unknown·cm⁻¹"
+    assert section.summary_table.value["Area"].iloc[1] == "not computable"
+    assert list(section.summary_table.value["Uncertainty"]) == ["no uncertainty"] * 2
     assert "spot/a.asc" in section.summary_details.object
     assert "spot/a.asc" not in section.summary_table.value.to_string()
-    assert list(section.summary_table.value["성분"]) == ["성분 1", "성분 2"]
+    assert list(section.summary_table.value["Component"]) == ["Component 1", "Component 2"]
     assert "a" * 64 not in section.summary_table.value.to_string()
     assert "a" * 64 in section.summary_details.object
     assert section.joint_button.disabled is False
@@ -78,8 +78,8 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
 
 @pytest.mark.parametrize(("source_units", "display_unit"), [
     (("photons", "photons"), "photons"),
-    ((None, None), "단위 미상"),
-    (("counts", "photons"), "단위 미상"),
+    ((None, None), "units unknown"),
+    (("counts", "photons"), "units unknown"),
 ])
 def test_potential_summary_intensities_and_uncertainties_follow_all_a_records(
         session, section, monkeypatch, source_units, display_unit):
@@ -103,20 +103,20 @@ def test_potential_summary_intensities_and_uncertainties_follow_all_a_records(
 
     section._render_summary()
     cells = section.summary_table.value.iloc[0]
-    assert cells["높이"] == format_number_ko(row.height, "counts", intensity_unit=display_unit)
-    assert cells["면적"] == format_number_ko(row.area, "area", intensity_unit=display_unit)
-    assert cells["불확도"] == (
+    assert cells["Height"] == format_number_ko(row.height, "counts", intensity_unit=display_unit)
+    assert cells["Area"] == format_number_ko(row.area, "area", intensity_unit=display_unit)
+    assert cells["Uncertainty"] == (
         f"center_cm1: {format_number_ko(0.123456, 'uncertainty')}, "
         f"height: {format_number_ko(0.234567, 'uncertainty')} {display_unit}, "
         f"area: {format_number_ko(1.234567, 'uncertainty')} {display_unit}·cm⁻¹, "
         f"fwhm_cm1: {format_number_ko(0.345678, 'uncertainty')}"
     )
-    assert cells["중심 (cm⁻¹)"] == format_number_ko(row.center_cm1, "cm1")
-    assert cells["전위 (V)"] == format_number_ko(row.potential_v, "voltage")
+    assert cells["Center (cm⁻¹)"] == format_number_ko(row.center_cm1, "cm1")
+    assert cells["Potential (V)"] == format_number_ko(row.potential_v, "voltage")
     assert cells["FWHM (cm⁻¹)"] == format_number_ko(row.fwhm_cm1, "cm1")
-    assert cells["축소 χ²"] == format_number_ko(row.reduced_chi2, "chi2")
-    if display_unit == "단위 미상":
-        assert "counts" not in " ".join(str(cells[name]) for name in ("높이", "면적", "불확도"))
+    assert cells["Reduced χ²"] == format_number_ko(row.reduced_chi2, "chi2")
+    if display_unit == "units unknown":
+        assert "counts" not in " ".join(str(cells[name]) for name in ("Height", "Area", "Uncertainty"))
 
 
 def test_default_a_plot_families_use_resolved_values_without_joint_fit(
@@ -135,11 +135,11 @@ def test_default_a_plot_families_use_resolved_values_without_joint_fit(
     section.summary_family.value = "area_fwhm"
     assert "data:image/png;base64," in section.summary_plot.object
     assert len(session.workflow.potential_summary_rows) == 2
-    assert section.summary_table.value["높이"].tolist() == [
-        "100 단위 미상", "70 단위 미상"
+    assert section.summary_table.value["Height"].tolist() == [
+        "100 units unknown", "70 units unknown"
     ]
-    assert all(value.endswith(" 단위 미상·cm⁻¹")
-               for value in section.summary_table.value["면적"])
+    assert all(value.endswith(" units unknown·cm⁻¹")
+               for value in section.summary_table.value["Area"])
     assert session.workflow.potential_result is None
     assert numerical_runs == []
 
@@ -235,7 +235,8 @@ def test_the_run_is_refused_without_current_approval(session, section):
 def test_the_form_carries_no_approval_control(section):
     """Approval follows applied roles; it is never a box on the intake form."""
     assert "confirm" not in section.form.widgets
-    assert not any("승인" in getattr(w, "label", "") for w in section.form.widgets.values())
+    assert not any("pprov" in (getattr(w, "label", "") or "")
+                   for w in section.form.widgets.values())
 
 
 def test_the_run_stays_gated_until_review_settings_and_approval_exist(
@@ -248,7 +249,7 @@ def test_the_run_stays_gated_until_review_settings_and_approval_exist(
     assert section.apply_button.disabled is True
     assert section.approve_button.disabled is True
     assert section.run_button.disabled is True
-    assert "검토" in section.run_reason.object
+    assert "review" in section.run_reason.object
 
 
 # -- explicit result review --------------------------------------------
@@ -259,9 +260,9 @@ def test_result_review_handlers_guard_missing_approval_and_result(session, secti
     assert section.approve_result_review_button.disabled is True
 
     section._on_prepare_result_review(None)
-    assert "승인" in session.notice
+    assert "Approve" in session.notice
     section._on_approve_result_review(None)
-    assert "승인" in session.notice
+    assert "Approve" in session.notice
     assert session.workflow.potential_result_ref is None
     assert session.workflow.potential_evidence_ref is None
     assert session.workflow.potential_result_review is None
@@ -297,7 +298,7 @@ def test_result_review_preparation_uses_poll_publication_without_a_second_run(
 
         summary = section.result_summary.object
         visible = re.sub(r"<details\b[^>]*>.*?</details>", "", summary, flags=re.S)
-        assert "<details>" in summary and "<summary>상세</summary>" in summary
+        assert "<details>" in summary and "<summary>Details</summary>" in summary
         assert workflow.potential_settings.settings_hash in summary
         assert not re.search(r"[0-9a-f]{64}|\{&quot;|input_sha256", visible)
         assert section.prepare_result_review_button.disabled is False
@@ -387,7 +388,7 @@ def test_result_review_approval_is_owner_thread_action_and_receipt_is_published(
 
         markup = section.result_review_evidence.object
         visible = re.sub(r"<details\b[^>]*>.*?</details>", "", markup, flags=re.S)
-        assert "<details>" in markup and "<summary>상세</summary>" in markup
+        assert "<details>" in markup and "<summary>Details</summary>" in markup
         assert "potential_result_review" in markup
         assert receipt.pre_run_approval_identity in markup
         assert not re.search(r"[0-9a-f]{64}|\{&quot;|result_ref.sha256", visible)
@@ -512,13 +513,13 @@ def test_figure_prepare_guard_requires_current_stage2_and_explicit_geometry(
     workflow.busy = True
     section._render_figure_controls()
     workflow.busy = False
-    assert "승인" in section.prepare_figure_blocked_reason()
+    assert "Approve" in section.prepare_figure_blocked_reason()
 
     section.figure_type_select.value = "native_fit_residual"
     section.figure_group_select.value = "group-first"
     section.figure_model_select.value = "model-R"
     section.figure_record_select.value = "record-a"
-    assert "승인" in section.prepare_figure_blocked_reason()
+    assert "Approve" in section.prepare_figure_blocked_reason()
     assert section.prepare_figure_button.disabled is True
 
 
@@ -609,7 +610,7 @@ def test_figure_snapshot_captures_geometry_and_publishes_only_after_poll(
         section._on_prepare_figure(None)
         assert entered.wait(5)
         assert workflow.potential_prepared_figure is None
-        assert "계산 중에는 결과 그림을 잠시 쉽니다." in section.result_figures.object
+        assert "Result figures pause while busy." in section.result_figures.object
         assert section.result_figures.object != ordinary_figures_before
         # Draft edits after start cannot alter the worker's immutable snapshot.
         section.figure_width_input.value = 180.0

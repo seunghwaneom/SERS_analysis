@@ -59,12 +59,12 @@ def test_source_warnings_separate_processing_receipts_from_real_alerts(session):
         flags=re.DOTALL,
     )
     assert alert is not None
-    assert "경고 2건" in alert.group(1)
+    assert "2 warnings" in alert.group(1)
     assert all(receipt not in alert.group(1) for receipt in receipts)
     assert all(warning not in alert.group(1) for warning in real_warnings)
     assert all(warning in section.warnings.object for warning in real_warnings)
     assert "<details>" in section.warnings.object
-    assert "처리 기록 3건" in section.warnings.object
+    assert "3 processing records" in section.warnings.object
     assert all(receipt in section.warnings.object for receipt in receipts)
 
     session.workflow._state.warnings = receipts
@@ -103,8 +103,8 @@ def test_pre_cohort_summary_does_not_claim_ranges_differ(session, tmp_path):
 
     assert session.workflow.native_admission is not None
     assert not session.workflow.records
-    assert "다릅니다" not in section.cohort_evidence.object
-    assert "코호트 적용 전" in section.cohort_evidence.object
+    assert "different intervals" not in section.cohort_evidence.object
+    assert "before a cohort is applied" in section.cohort_evidence.object
 
 
 def test_outside_range_blocks_background_and_discovery_until_resubmitted(

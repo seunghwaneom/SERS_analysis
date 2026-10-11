@@ -60,7 +60,7 @@ def test_the_refit_audit_is_downloadable_from_the_browser_surface():
     state = SessionState(SessionWorkflow())
     try:
         section = ModelSection(state)
-        assert section.audit_download.label == "반복 피팅 이력 JSON 저장"
+        assert section.audit_download.label == "Save iterative refit history (JSON)"
         assert section.audit_download.filename == "sers-iterative-refit-audit.json"
         # No retry has happened, so there is nothing to offer yet.
         assert section.audit_download.disabled is True

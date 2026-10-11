@@ -32,7 +32,7 @@ def test_failed_action_status_names_the_failed_action_then_clears(session):
 
     assert "테스트 작업" not in app.shell.status.object
     assert "테스트 작업" in app.shell.error.object
-    assert '<span class="sers-state-word">오류</span>' not in app.shell.status.object
+    assert '<span class="sers-state-word">Error</span>' not in app.shell.status.object
     assert format_status_text(previous_status) in app.shell.status.object
     assert "boom" not in app.shell.status.object
     assert "<details>" in app.shell.error.object
@@ -63,7 +63,8 @@ def test_saved_cpa_export_does_not_hide_unsaved_bound_result_lanes(session, tmp_
     assert session.unsaved_result_lanes == ("a_result", "joint_fit_c_result")
     assert not session.confirm_discard(("source", "replacement"), notice)
     assert 'role="alert"' in notice.object
-    assert "A 최종 결과" not in notice.object
+    assert "A final result" not in notice.object
+    assert "step 4 final result" in notice.object
     assert "joint-fit C" not in notice.object
     assert workflow.result is a_result
     assert workflow.potential_result is c_result

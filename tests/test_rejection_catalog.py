@@ -51,6 +51,30 @@ def test_every_entry_has_korean_label_explanation_and_action() -> None:
         assert info.explanation_ko.strip()
         assert info.suggested_action_ko.strip()
         assert info.label_en.strip()
+        assert info.explanation_en.strip()
+        assert info.suggested_action_en.strip()
+
+
+def test_language_aware_properties_follow_the_active_language(request) -> None:
+    from sers_core.rejection_catalog import (
+        CATEGORY_LABEL_KO,
+        category_label,
+    )
+
+    info = describe_rejection("width_out_of_bounds")
+    assert info.label == info.label_en == "Width out of bounds"
+    assert info.explanation == info.explanation_en
+    assert info.suggested_action == info.suggested_action_en
+    assert category_label("quality") == "Parameter quality"
+    assert set(CATEGORY_LABEL_KO) == {
+        "numerical", "quality", "downstream", "structural", "data", "residual", "unknown",
+    }
+    assert all(category_label(category) for category in CATEGORY_LABEL_KO)
+    request.getfixturevalue("korean_interface")
+    assert info.label == info.label_ko
+    assert info.explanation == info.explanation_ko
+    assert info.suggested_action == info.suggested_action_ko
+    assert category_label("quality") == CATEGORY_LABEL_KO["quality"] == "매개변수 품질"
 
 
 def test_v2_recommendation_and_record_warnings_have_korean_catalog_entries() -> None:
@@ -81,3 +105,5 @@ def test_unknown_code_degrades_to_visible_raw_code() -> None:
     assert info.category == "unknown"
     assert "fixture_ineligible" in info.label_en
     assert "fixture_ineligible" in info.label_ko
+    assert "fixture_ineligible" in info.label
+    assert info.explanation_en.strip() and info.suggested_action_en.strip()

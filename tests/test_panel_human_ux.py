@@ -63,19 +63,19 @@ def test_deferred_action_publishes_busy_state_before_it_runs(session, monkeypatc
     shell = ConsoleShell(session)
     calls = []
 
-    session.execute(lambda: calls.append("ran"), "결과 검토 승인",
+    session.execute(lambda: calls.append("ran"), "Result review approval",
                     background=False, defer=True)
 
     assert calls == []
     assert session.busy
-    assert "계산 중" in shell.status.object
-    assert "결과 검토 승인 처리 중" in shell.status.object
+    assert "Busy" in shell.status.object
+    assert "Result review approval in progress" in shell.status.object
     assert shell.reset_button.disabled
 
     # A second press while pending is refused, not queued behind the first.
-    session.execute(lambda: calls.append("again"), "결과 검토 승인",
+    session.execute(lambda: calls.append("again"), "Result review approval",
                     background=False, defer=True)
-    assert "처리가 끝난 뒤" in session.notice
+    assert "has finished" in session.notice
     assert len(document.callbacks) == 1
 
     callback, delay = document.callbacks[0]
@@ -84,12 +84,12 @@ def test_deferred_action_publishes_busy_state_before_it_runs(session, monkeypatc
     assert calls == ["ran"]
     assert not session.busy
     assert session.notice == ""
-    assert "준비됨" in shell.status.object
+    assert "Ready" in shell.status.object
 
 
 def test_deferred_action_runs_at_once_without_a_served_document(session):
     calls = []
-    session.execute(lambda: calls.append("ran"), "승인", background=False, defer=True)
+    session.execute(lambda: calls.append("ran"), "Approval", background=False, defer=True)
     assert calls == ["ran"]
     assert not session.busy
 
@@ -101,9 +101,9 @@ def test_deferred_refusal_is_still_reported(session, monkeypatch):
     def refuse():
         raise ValueError("Prepare the current A result references before approval.")
 
-    session.execute(refuse, "결과 검토 승인", background=False, defer=True)
+    session.execute(refuse, "Result review approval", background=False, defer=True)
     document.callbacks[0][0]()
-    assert session.notice_label == "결과 검토 승인"
+    assert session.notice_label == "Result review approval"
     assert "references" in session.notice
     assert not session.busy
 
@@ -114,7 +114,9 @@ def test_result_tables_page_their_rows(session):
     assert section.failed_fit_ledger.pagination == "local"
 
 
-def test_workflow_status_is_shown_in_korean_and_unknown_text_passes_through():
+def test_workflow_status_is_shown_in_korean_and_unknown_text_passes_through(
+    korean_interface,
+):
     from sers_panel.display import format_status_text
 
     assert format_status_text("Discovered candidates in 35 native spectra.") == (
@@ -132,5 +134,11 @@ def test_regions_and_models_use_the_names_the_page_already_uses():
 
     assert region_names(["region-2", "region-1", "region-2"]) == {
         "region-2": "R1", "region-1": "R2"}
+    assert model_label("asymmetric_pseudo_voigt", 3) == "asymmetric pseudo-Voigt · 3 components"
+    assert model_label("unknown_family", 1) == "unknown_family · 1 component"
+
+
+def test_korean_model_labels_keep_their_wording(korean_interface):
+    from sers_panel.display import model_label
+
     assert model_label("asymmetric_pseudo_voigt", 3) == "asymmetric pseudo-Voigt · 3개 성분"
-    assert model_label("unknown_family", 1) == "unknown_family · 1개 성분"

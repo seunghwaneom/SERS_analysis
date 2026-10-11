@@ -128,7 +128,7 @@ def test_a_synchronous_refusal_lands_in_the_notice(session):
     shell = ConsoleShell(session)
     session.execute(
         lambda: session.workflow.select_candidates(("nope",)),
-        "영역 선택", background=False,
+        "Region selection", background=False,
     )
     assert session.notice
     assert shell.error.visible is True
@@ -139,7 +139,7 @@ def test_a_synchronous_refusal_lands_in_the_notice(session):
 
 
 def _rows(*ids):
-    return [{"candidate_id": name, "후보": name} for name in ids]
+    return [{"candidate_id": name, "Candidate": name} for name in ids]
 
 
 def test_selection_is_remembered_by_candidate_id(session):
@@ -205,7 +205,7 @@ def test_assigned_rows_are_visible_but_not_selectable(session):
     section._on_add(None)
 
     assert section._rows[0]["candidate_id"] == first
-    assert "R1" in section._rows[0]["영역"]
+    assert "R1" in section._rows[0]["Region"]
     assert "R1" in section.regions.object
     assert 0 not in section.table.selectable_rows(section.table.value)
     assert 1 in section.table.selectable_rows(section.table.value)
@@ -215,13 +215,13 @@ def test_assigned_rows_are_visible_but_not_selectable(session):
 
 def test_center_in_manual_region_is_assigned_without_explicit_id(session):
     section = _discovered_two_peak_section(session)
-    center = section._rows[0]["중심 (cm⁻¹)"]
+    center = section._rows[0]["Center (cm⁻¹)"]
     session.execute(
         lambda: session.workflow.select_manual_region(center - 1, center + 1),
-        "수동 영역", background=False,
+        "Manual region", background=False,
     )
     assert session.workflow.draft.selected_regions[0].candidate_ids == ()
-    assert "R1" in section._rows[0]["영역"]
+    assert "R1" in section._rows[0]["Region"]
     assert 0 not in section.table.selectable_rows(section.table.value)
 
 
@@ -341,8 +341,8 @@ def test_f10_candidate_details_retain_identity_membership_and_warnings(
     section.merge_checkbox.value = True
     section._on_select(None)
 
-    assert "후보" in section.table.frozen_columns
-    assert section.table.formatters["영역"] == "textarea"
+    assert "Candidate" in section.table.frozen_columns
+    assert section.table.formatters["Region"] == "textarea"
     root = ET.fromstring(section.warning_details.object)
     details = {
         item.get("data-candidate-id"): item
@@ -361,10 +361,10 @@ def test_f10_candidate_details_retain_identity_membership_and_warnings(
         assert payload["candidate_id"] == candidate.candidate_id
         assert payload["center_cm1"] == candidate.center_cm1
         assert payload["flags"] == list(candidate.flags)
-        assert payload["영역"] == row["영역"]
-        assert row["영역"] in "".join(summary.itertext())
-        assert payload["검출 기록 수"] == candidate.support_record_count
-        assert payload["전체 기록 수"] == candidate.total_record_count
+        assert payload["Region"] == row["Region"]
+        assert row["Region"] in "".join(summary.itertext())
+        assert payload["Detected in"] == candidate.support_record_count
+        assert payload["Total records"] == candidate.total_record_count
         assert payload["warning_details"] == [
             ux.format_warning_ko(flag).detail_ko if ":" in flag
             else ux.format_candidate_flag_ko(flag)
@@ -398,7 +398,7 @@ def test_duplicate_refusal_does_not_offer_merge(session):
     section._on_add(None)
     session.execute(
         lambda: session.workflow.add_candidate_regions((first,)),
-        "영역 추가", background=False,
+        "Region addition", background=False,
     )
     assert session.last_conflict.reason_code == "duplicate"
     assert section.merge_overlap_button.disabled is True
@@ -412,7 +412,7 @@ def test_published_draft_change_retires_overlap_intent(session):
     first = session.workflow.draft.selected_regions[0]
     session.execute(
         lambda: session.workflow.select_manual_region(*first.bounds_cm1),
-        "수동 영역", background=False,
+        "Manual region", background=False,
     )
     assert section.merge_overlap_button.disabled is False
     session.workflow.select_candidates((section._rows[1]["candidate_id"],))
@@ -550,7 +550,7 @@ def test_bulk_button_accepts_remaining_after_explicit_decision(session, tmp_path
     original = session.workflow.draft.partial_decisions[0]
     session.refresh(force=True)
     assert section.accept_button.disabled is False
-    assert section.accept_button.label == "남은 영역의 권장 모델 수락"
+    assert section.accept_button.label == "Accept recommended models for the remaining regions"
     section.accept_button.clicks += 1
     assert session.workflow.draft.partial_decisions[0] is original
     assert session.workflow.draft.partial_decisions[1].choice == second.recommendation
@@ -593,20 +593,20 @@ def test_per_record_table_projects_workflow_rows_without_fitting(session, tmp_pa
     rows = session.workflow.staged_result_rows
     columns = section.per_record_table.value
     assert len(columns) == len(rows) == 4
-    assert {"영역", "기록", "SPOT", "전위 (V)", "모델", "성분", "중심 (cm⁻¹)",
-            "높이", "면적", "FWHM (cm⁻¹)", "축소 χ²", "경고"} <= set(columns.columns)
-    assert columns["중심 (cm⁻¹)"].tolist() == ["2,228.00 cm⁻¹", "2,240.00 cm⁻¹"] * 2
-    assert columns["기록"].tolist() == [Path(row.filepath).name for row in rows]
-    assert set(columns["중심 불확도"]) == {"불확도 없음"}
-    assert "0" not in set(columns["높이 불확도"])
-    assert "budget_limit" not in columns["경고"].iloc[-1]
-    detail = re.search(r"<pre[^>]*>(.*?)</pre>", columns["상세"].iloc[0], re.S)
+    assert {"region", "record", "spot", "potential_v", "model", "component", "center_cm1",
+            "height", "area", "fwhm_cm1", "reduced_chi2", "warnings"} <= set(columns.columns)
+    assert columns["center_cm1"].tolist() == ["2,228.00 cm⁻¹", "2,240.00 cm⁻¹"] * 2
+    assert columns["record"].tolist() == [Path(row.filepath).name for row in rows]
+    assert set(columns["center_uncertainty"]) == {"no uncertainty"}
+    assert "0" not in set(columns["height_uncertainty"])
+    assert "budget_limit" not in columns["warnings"].iloc[-1]
+    detail = re.search(r"<pre[^>]*>(.*?)</pre>", columns["details"].iloc[0], re.S)
     assert detail is not None
     assert json.loads(unescape(detail.group(1)))["filepath"] == rows[0].filepath
     assert len(section.failed_fit_ledger.value) == 1
-    assert section.failed_fit_ledger.value.iloc[0]["기록"] == "failed.asc"
-    assert section.failed_fit_ledger.value.iloc[0]["사유"] != "fit_failed"
-    assert "fit_failed" in section.failed_fit_ledger.value.iloc[0]["상세"]
+    assert section.failed_fit_ledger.value.iloc[0]["record"] == "failed.asc"
+    assert section.failed_fit_ledger.value.iloc[0]["reason"] != "fit_failed"
+    assert "fit_failed" in section.failed_fit_ledger.value.iloc[0]["details"]
 
     session.workflow._state.result = None
     session.refresh(force=True)
@@ -643,25 +643,25 @@ def test_result_table_reads_component_parameter_uncertainties(session, monkeypat
 
     displayed = section.per_record_table.value
     unavailable = format_number_ko(None, "uncertainty")
-    assert displayed["중심 불확도"].tolist() == [
+    assert displayed["center_uncertainty"].tolist() == [
         f"{format_number_ko(0.0818, 'uncertainty')} cm⁻¹",
         f"{format_number_ko(0.205, 'uncertainty')} cm⁻¹",
         unavailable,
     ]
-    assert displayed["높이 불확도"].tolist() == [
-        f"{format_number_ko(184.0, 'uncertainty')} 단위 미상",
+    assert displayed["height_uncertainty"].tolist() == [
+        f"{format_number_ko(184.0, 'uncertainty')} units unknown",
         unavailable,
         unavailable,
     ]
-    assert displayed["FWHM 불확도"].tolist() == [unavailable, unavailable, unavailable]
+    assert displayed["fwhm_uncertainty"].tolist() == [unavailable, unavailable, unavailable]
 
 
 @pytest.mark.parametrize(("source_units", "display_unit"), [
     (("counts", "counts"), "counts"),
     (("photons", "photons"), "photons"),
-    ((None, None), "단위 미상"),
-    (("counts", None), "단위 미상"),
-    (("counts", "photons"), "단위 미상"),
+    ((None, None), "units unknown"),
+    (("counts", None), "units unknown"),
+    (("counts", "photons"), "units unknown"),
 ])
 def test_result_table_units_follow_all_published_records(
     session, tmp_path, source_units, display_unit,
@@ -704,23 +704,23 @@ def test_result_table_units_follow_all_published_records(
         height_key = f"component_{component_indices[row.component_id]}.height"
         assert errors[height_key] == 0.123456
         assert errors["area"] is not None
-        assert cell["높이"] == (
+        assert cell["height"] == (
             f"{format_number_ko(row.height, 'counts').removesuffix(' counts')} {display_unit}"
         )
-        assert cell["면적"] == (
+        assert cell["area"] == (
             f"{format_number_ko(row.area, 'area').removesuffix(' counts·cm⁻¹')} "
             f"{display_unit}·cm⁻¹"
         )
-        assert cell["높이 불확도"] == (
+        assert cell["height_uncertainty"] == (
             f"{format_number_ko(errors[height_key], 'uncertainty')} {display_unit}"
         )
-        assert cell["면적 불확도"] == (
+        assert cell["area_uncertainty"] == (
             f"{format_number_ko(errors['area'], 'uncertainty')} {display_unit}·cm⁻¹"
         )
-        assert cell["중심 (cm⁻¹)"] == format_number_ko(row.center_cm1, "cm1")
-        assert cell["FWHM (cm⁻¹)"] == format_number_ko(row.fwhm_cm1, "cm1")
-        assert cell["전위 (V)"] == format_number_ko(row.potential_v, "voltage")
-        assert cell["축소 χ²"] == format_number_ko(row.reduced_chi2, "chi2")
+        assert cell["center_cm1"] == format_number_ko(row.center_cm1, "cm1")
+        assert cell["fwhm_cm1"] == format_number_ko(row.fwhm_cm1, "cm1")
+        assert cell["potential_v"] == format_number_ko(row.potential_v, "voltage")
+        assert cell["reduced_chi2"] == format_number_ko(row.reduced_chi2, "chi2")
 
 
 def test_model_evidence_separates_readable_table_from_raw_reasons(session, tmp_path):
@@ -741,8 +741,8 @@ def test_model_evidence_separates_readable_table_from_raw_reasons(session, tmp_p
     rendered = build_staged_assessment_table_html((card,))
     readable = re.sub(r"<details\b[^>]*>.*?</details>", "", rendered, flags=re.S)
     assert all(f"<th scope=\"col\">{name}</th>" in readable for name in
-               ("모델", "축소 χ²", "AICc", "BIC", "ΔAICc", "경고", "상태"))
-    assert "권장 (AICc 최소)" in readable
+               ("Model", "Reduced χ²", "AICc", "BIC", "ΔAICc", "Warnings", "Status"))
+    assert "Recommended (lowest AICc)" in readable
     assert "2.23" in readable and "2.22998" not in readable
     assert "active_parameter_bound" not in readable
     assert "aicc_near_tie" not in readable
@@ -828,7 +828,7 @@ def test_previews_are_suppressed_while_busy(session, tmp_path):
     results = ResultSection(session)
     session.workflow.busy = True
     results.render_preview()
-    assert "잠시 쉽니다" in results.preview.object
+    assert "pauses while" in results.preview.object
 
 
 # -- assembly ----------------------------------------------------------
@@ -945,7 +945,7 @@ def test_an_assessment_result_does_not_ask_before_an_edit(session):
 def _confirm_button(models):
     for row in models.decisions.objects:
         for widget in getattr(row, "objects", ()):
-            if getattr(widget, "label", "").startswith("모델 확정"):
+            if getattr(widget, "label", "").startswith("Confirm model"):
                 return widget
     raise AssertionError("no model confirm button")
 

@@ -8,6 +8,7 @@ from typing import Any, Iterable, Literal, Mapping, Sequence, Tuple
 import numpy as np
 from scipy.special import gammaincc
 
+from .ui_text import tr
 from .types import (
     AcquisitionProfile,
     AcquisitionProfileSourceKind,
@@ -70,16 +71,29 @@ class RegionSelectionConflict(ValueError):
         self.region_ids = region_ids
         self.overlap_scope = overlap_scope
         if reason_code == "duplicate":
-            message = "선택한 후보는 이미 피팅 영역에 들어 있습니다."
+            message = tr(
+                "The selected candidate is already in a fitting region.",
+                "선택한 후보는 이미 피팅 영역에 들어 있습니다.",
+            )
         elif overlap_scope == "proposed":
-            message = (
+            message = tr(
+                "The new fitting regions overlap each other. Check 'Group selected "
+                "candidates into one multi-peak region' and assign again.",
                 "새로 지정하려는 피팅 영역끼리 겹칩니다. "
-                "선택한 후보를 하나의 다중 피크 영역으로 묶기를 체크한 뒤 다시 지정하세요."
+                "선택한 후보를 하나의 다중 피크 영역으로 묶기를 체크한 뒤 다시 지정하세요.",
             )
         elif proposal is not None:
-            message = "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 한 영역으로 묶기를 선택하세요."
+            message = tr(
+                "The new fitting region overlaps an existing fitting region. "
+                "Choose to merge them into one region.",
+                "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 한 영역으로 묶기를 선택하세요.",
+            )
         else:
-            message = "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 영역 경계를 다시 지정하세요."
+            message = tr(
+                "The new fitting region overlaps an existing fitting region. "
+                "Set the region bounds again.",
+                "새 피팅 영역이 기존 피팅 영역과 겹칩니다. 영역 경계를 다시 지정하세요.",
+            )
         super().__init__(message)
 
 

@@ -5,9 +5,12 @@ The core owns the fit policy; this section presents its published choices.
 
 from __future__ import annotations
 
+from html import escape
 from typing import Any
 
 import panel as pn
+
+from sers_core.ui_text import tr
 
 from .. import theme
 from ..display import model_label, region_names
@@ -22,8 +25,8 @@ class ModelSection:
         css = [theme.component_css()]
 
         self.assess_button = pn.widgets.Button(
-            label="4 · 모델 피팅 평가", disabled=True, stylesheets=css,
-            description="피팅 영역을 먼저 지정해야 합니다.")
+            label=tr("Assess models", "모델 피팅 평가"), disabled=True, stylesheets=css,
+            description=tr("Select fitting regions first.", "피팅 영역을 먼저 지정해야 합니다."))
         self.assess_button.on_click(self._on_assess)
         # Model edits retire the A result; SessionState asks before an unsaved one.
         self.assess_discard_notice = state.register_discard_notice(
@@ -41,15 +44,17 @@ class ModelSection:
         self.audit_summary = pn.pane.HTML(sizing_mode="stretch_width",
                                           stylesheets=css)
         self.audit_download = pn.widgets.FileDownload(
-            label="반복 피팅 이력 JSON 저장",
+            label=tr("Save iterative refit history (JSON)", "반복 피팅 이력 JSON 저장"),
             filename="sers-iterative-refit-audit.json",
             callback=self._audit_bytes,
             disabled=True, stylesheets=css,
         )
 
         self.accept_button = pn.widgets.Button(
-            label="권장 모델 모두 수락", disabled=True, stylesheets=css,
-            description="권장 모델이 있는 영역이 있어야 합니다.")
+            label=tr("Accept all recommended models", "권장 모델 모두 수락"),
+            disabled=True, stylesheets=css,
+            description=tr("Needs at least one region with a recommended model.",
+                           "권장 모델이 있는 영역이 있어야 합니다."))
         self.accept_button.on_click(self._on_accept)
 
         self.state.subscribe(self.render)
@@ -67,14 +72,14 @@ class ModelSection:
             and not self.state.confirm_discard(("assess",), self.assess_discard_notice)
         ):
             return
-        self.state.execute(self.state.workflow.assess, "모델 평가")
+        self.state.execute(self.state.workflow.assess, tr("Model assessment", "모델 평가"))
 
     def _on_accept(self, _event: Any) -> None:
         if not self.state.confirm_discard(("accept",), self.accept_discard_notice):
             return
         self.state.execute(
             self.state.workflow.accept_recommendations,
-            "권장 모델 수락", background=False)
+            tr("Accepting recommended models", "권장 모델 수락"), background=False)
 
     def _on_decide(self, region_id: str, choice: Any) -> None:
         if not self.state.confirm_discard(
@@ -83,7 +88,7 @@ class ModelSection:
             return
         self.state.execute(
             lambda: self.state.workflow.decide(region_id, choice),
-            "모델 선택", background=False)
+            tr("Model decision", "모델 선택"), background=False)
 
     # -- rendering -----------------------------------------------------
 
@@ -105,8 +110,10 @@ class ModelSection:
         self.evidence.object = (
             build_staged_assessment_table_html(assessments, decision_cards)
             if assessments else
-            '<p class="sers-muted-note">모델 피팅 평가를 실행하면 '
-            'AICc·BIC와 피팅 경고가 표로 표시됩니다.</p>'
+            '<p class="sers-muted-note">' + escape(tr(
+                "Run the model assessment to see AICc, BIC and fit warnings in a table.",
+                "모델 피팅 평가를 실행하면 AICc·BIC와 피팅 경고가 표로 표시됩니다.",
+            )) + "</p>"
         )
 
         names = region_names(card.region_id for card in decision_cards)
@@ -120,9 +127,10 @@ class ModelSection:
             or len(draft.partial_decisions) == len(draft.selected_regions)
         )
         self.accept_button.label = (
-            "남은 영역의 권장 모델 수락"
+            tr("Accept recommended models for the remaining regions",
+               "남은 영역의 권장 모델 수락")
             if draft is not None and draft.partial_decisions
-            else "권장 모델 모두 수락"
+            else tr("Accept all recommended models", "권장 모델 모두 수락")
         )
         self._render_audit(draft)
 
@@ -145,11 +153,12 @@ class ModelSection:
             self.audit_download.disabled = True
             return
         self.audit_download.disabled = bool(self.state.workflow.busy)
-        from html import escape
-
         self.audit_summary.object = (
-            '<p class="sers-evidence">반복 피팅 이력이 있습니다.</p>'
-            "<details><summary>상세 · 반복 피팅 전체 이력</summary>"
+            '<p class="sers-evidence">'
+            + escape(tr("An iterative refit history exists.", "반복 피팅 이력이 있습니다."))
+            + "</p><details><summary>"
+            + escape(tr("Details · full iterative refit history", "상세 · 반복 피팅 전체 이력"))
+            + "</summary>"
             f'<pre class="sers-evidence">{escape(summarize(audit))}\n'
             f'{escape(to_json_bytes(audit).decode("utf-8"))}</pre>'
             "</details>"
@@ -162,7 +171,7 @@ class ModelSection:
         workflow = self.state.workflow
         choices = {
             model_label(choice.family, choice.component_count)
-            + (" · 경고: " + ", ".join(
+            + (" · " + tr("warnings", "경고") + ": " + ", ".join(
                 item.detail_ko
                 for code in warnings for item in (format_rejection_ko(code),)
             ) if warnings else ""): choice
@@ -172,14 +181,18 @@ class ModelSection:
         default = next((c for c in choices.values() if c == chosen), None)
 
         select = pn.widgets.Select(
-            label=f"{name or card.region_id} · 피팅된 모델", options=choices,
+            label=tr(f"{name or card.region_id} · fitted model",
+                     f"{name or card.region_id} · 피팅된 모델"),
+            options=choices,
             value=default, sizing_mode="stretch_width", stylesheets=css,
         )
 
         confirm = pn.widgets.Button(
-            label=f"모델 확정 · {name or card.region_id}",
+            label=tr(f"Confirm model · {name or card.region_id}",
+                     f"모델 확정 · {name or card.region_id}"),
             disabled=workflow.busy or not choices, stylesheets=css,
-            description="피팅된 모델 중에서 고른 모델을 확정합니다.")
+            description=tr("Confirms the model chosen among the fitted models.",
+                           "피팅된 모델 중에서 고른 모델을 확정합니다."))
 
         def on_confirm(_event: Any, control=select, region_id=card.region_id) -> None:
             if control.value is None:
@@ -191,12 +204,19 @@ class ModelSection:
         objects: list[Any] = [select, confirm]
         if card.status == "fit_failed":
             objects.append(pn.pane.HTML(
-                '<p role="status">유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.</p>',
+                '<p role="status">' + escape(tr(
+                    "No finite fit was found. Select the region again.",
+                    "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+                )) + "</p>",
                 stylesheets=css,
             ))
         elif card.status == "review_required_no_finite_aicc":
             objects.append(pn.pane.HTML(
-                '<p role="status">유한한 AICc가 없어 자동 권장이 없습니다. 피팅된 모델을 직접 검토하세요.</p>',
+                '<p role="status">' + escape(tr(
+                    "No finite AICc, so there is no automatic recommendation. Review "
+                    "the fitted models directly.",
+                    "유한한 AICc가 없어 자동 권장이 없습니다. 피팅된 모델을 직접 검토하세요.",
+                )) + "</p>",
                 stylesheets=css,
             ))
         return pn.Row(*objects, sizing_mode="stretch_width", stylesheets=css)
@@ -204,14 +224,18 @@ class ModelSection:
     def layout(self) -> pn.Column:
         css = [theme.component_css()]
         return pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">모델 비교와 선택</h3>',
-                         stylesheets=css),
+            pn.pane.HTML(
+                f'<h3 class="sers-heading">{escape(tr("Model comparison and choice", "모델 비교와 선택"))}</h3>',
+                stylesheets=css),
             self.assess_button,
             self.assess_discard_notice,
             self.evidence,
             pn.pane.HTML(
-                '<p class="sers-muted-note">모델 확정 시 선택한 모델과 명시적 '
-                '사용자 선택 기록이 저장됩니다.</p>', stylesheets=css),
+                '<p class="sers-muted-note">' + escape(tr(
+                    "Confirming a model records the chosen model together with the "
+                    "explicit analyst decision.",
+                    "모델 확정 시 선택한 모델과 명시적 사용자 선택 기록이 저장됩니다.",
+                )) + "</p>", stylesheets=css),
             self.decisions,
             self.decision_discard_notice,
             self.audit_summary,

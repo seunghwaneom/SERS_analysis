@@ -16,7 +16,20 @@ SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에�
 ```
 
 또는 `SERS panel.cmd`를 사용한다. 기본 주소는 `http://127.0.0.1:5006`이다.
-포트는 `--port 5010`처럼 지정할 수 있다. 공백이 있는 루트 실행 파일은
+포트는 `--port 5010`처럼 지정할 수 있다.
+
+### 화면 언어
+
+화면의 기본 언어는 영어다. 한국어 화면은 `--lang ko`로 실행하거나
+`SERS_UI_LANGUAGE=ko` 환경변수를 지정한다. `--lang`이 환경변수보다 우선한다.
+
+```powershell
+.\.venv-panel\Scripts\python.exe "SERS data analysis panel.py" --lang ko
+& "./SERS panel.cmd" --port 5006 --lang ko
+```
+
+언어는 서버 프로세스 단위로 정해지며, 화면에 보이는 문구만 바뀐다. 기록 ID,
+기계 코드, 수치 결과와 저장되는 파일(그림, CSV, manifest)은 언어와 무관하다. 공백이 있는 루트 실행 파일은
 `panel serve`에 넘기지 말고 위의 직접 실행 경로를 사용한다.
 
 ### uv로 실행·배포
@@ -40,18 +53,27 @@ sers-panel                   # 설치본 실행
 지우므로 기존 `.venv`를 그대로 두려면 `UV_PROJECT_ENVIRONMENT`로 다른 폴더를
 지정한다.
 
-## 여섯 단계와 단계 전환
+## 화면 구성과 단계 전환
 
-페이지 상단의 단계 버튼은 이미 공개된 워크플로 상태로 각 단계를 완료(✓),
-열림, 잠김으로 표시하고, 현재 단계 하나만 보여 준다. 단계 버튼이나 아래쪽
-이전/다음 버튼으로 화면을 바꾸는 일은 보기 전환일 뿐이며 설정, 탐색, 피팅,
-승인 또는 저장을 실행하지 않는다. 전환해도 입력한 값은 그대로 남는다.
+- **머리 띠**: 제목, 적용된 코호트와 기록 수를 알려 주는 한 줄, 상태 표시
+  (`Ready`/`Busy`/`Error` 단어와 점), `Cancel`, `Reset…`이 항상 보인다. 계산
+  오류와 거부된 동작은 머리 띠 바로 아래에 상세와 함께 표시된다.
+- **왼쪽 단계 목록**: 여섯 단계를 완료(✓), 현재(주황 테두리), 열림, 잠김
+  ("Locked · after step N")으로 표시한다. 완료된 단계에는 공개된 상태의 요약
+  (기록·SPOT 수, 배경 보정 방식과 미수렴 수, 후보·영역 수)이 붙는다.
+- **현재 단계**: `Step N of 6`, 단계 제목과 목적 한 문장, 그 단계의 제어,
+  접혀 있는 `Advanced settings` 카드(기본값에서 바뀐 항목 수를 제목에 표시),
+  아래쪽 이전/다음 버튼이 차례로 놓인다. 다음 단계가 잠겨 있으면 버튼 옆에
+  무엇을 마쳐야 열리는지 적는다.
+
+단계 목록이나 이전/다음 버튼으로 화면을 바꾸는 일은 보기 전환일 뿐이며 설정,
+탐색, 피팅, 승인 또는 저장을 실행하지 않는다. 전환해도 입력한 값은 그대로 남는다.
 
 - 앞 단계가 아직 공개되지 않은 단계를 고르면 비활성 제어 대신 먼저 마쳐야 할
   단계를 한 줄로 알려 준다.
 - 코호트를 적용하면 2단계로, A 결과·근거 검토를 승인하면 5단계로 화면이
   넘어간다. 영역 지정처럼 여러 번 조작하는 단계와 자동으로 끝나는 2단계는
-  "다음 단계" 버튼으로 넘어간다.
+  다음 단계 버튼으로 넘어간다.
 - 초기화나 상위 입력 변경으로 보고 있던 단계가 다시 잠기면, 열려 있는 가장
   가까운 앞 단계로 돌아간다.
 
@@ -72,7 +94,8 @@ A 결과 또는 source/cohort/region/model 같은 상위 입력이 바뀌면 그
 
 | 경로 | 역할 |
 | --- | --- |
-| `sers_panel/app.py` | 콘솔 셸, 상태줄, 단계 전환, 여섯 단계 조립 |
+| `sers_panel/app.py` | 콘솔 셸(머리 띠, 단계 목록, 단계 머리말·바닥), 여섯 단계 조립 |
+| `sers_core/ui_text.py` | 화면 언어 선택과 `tr(영어, 한국어)` |
 | `sers_panel/state.py` | `SessionWorkflow` 하나와 공개 상태 폴링 |
 | `sers_panel/sections/source.py` | 자료 경로, ledger, cohort, 후보 탐색 |
 | `sers_panel/sections/summary.py` | 배경 제거 미리보기와 SPOT 평균 |
@@ -87,6 +110,6 @@ Panel은 워커의 private snapshot을 읽지 않는다. 워커 결과는
 ## 검증
 
 ```powershell
-.\.venv-panel\Scripts\python.exe -m pytest -q tests/test_panel_workspaces.py tests/test_panel_app.py
+.\.venv-panel\Scripts\python.exe -m pytest -q tests/test_panel_workspaces.py tests/test_panel_app.py tests/test_panel_human_ux.py
 uvx ruff check sers_panel/app.py docs/PANEL.md docs/USER_WORKFLOW.md tests/test_panel_workspaces.py tests/test_panel_app.py
 ```

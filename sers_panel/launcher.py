@@ -2,6 +2,9 @@
 
 sers-panel                      # serves on 127.0.0.1:5006 and opens it
 sers-panel --no-show --port 5010
+sers-panel --lang ko            # Korean interface; English is the default
+
+``SERS_UI_LANGUAGE=ko`` selects Korean as well; ``--lang`` wins over it.
 """
 
 from __future__ import annotations
@@ -11,13 +14,34 @@ import sys
 DEFAULT_PORT = 5006
 
 
+def _option(argv: list[str], name: str) -> str | None:
+    """The value of ``--name value`` or ``--name=value``, if given."""
+    for index, item in enumerate(argv):
+        if item == name and index + 1 < len(argv):
+            return argv[index + 1]
+        if item.startswith(name + "="):
+            return item.split("=", 1)[1]
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    from sers_core.ui_text import set_language
+
+    language = _option(argv, "--lang")
+    if language is not None:
+        try:
+            set_language(language)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
+
     import panel as pn
 
     from sers_panel import app
 
-    argv = list(sys.argv[1:] if argv is None else argv)
-    port = int(argv[argv.index("--port") + 1]) if "--port" in argv else DEFAULT_PORT
+    port = int(_option(argv, "--port") or DEFAULT_PORT)
 
     # The workflow owns its worker thread and the shared matplotlib lock is not
     # safe across concurrent renders, so the server stays single-threaded.

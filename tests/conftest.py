@@ -148,3 +148,27 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     reason = item.config.stash[_GUI_SKIP_REASON]
     if reason is not None:
         pytest.skip(reason)
+
+
+@pytest.fixture(autouse=True)
+def _english_interface():
+    """Every test starts in the default English interface and leaves it so.
+
+    A ``SERS_UI_LANGUAGE`` set in the developer's shell must not change which
+    wording the tests see; a test about Korean text selects it explicitly.
+    """
+    from sers_core.ui_text import set_language
+
+    set_language("en")
+    yield
+    set_language("en")
+
+
+@pytest.fixture
+def korean_interface():
+    """Select the Korean interface for one test."""
+    from sers_core.ui_text import set_language
+
+    set_language("ko")
+    yield
+    set_language("en")

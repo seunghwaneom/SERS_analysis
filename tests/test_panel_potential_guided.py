@@ -248,7 +248,7 @@ def test_potential_summary_counts_full_source_records_separately_from_component_
     assert 'data-component-row-count="4"' in section.summary_note.object
 
 
-@pytest.mark.parametrize(("unit", "expected"), [(None, "단위 미상"), ("photons", "photons")])
+@pytest.mark.parametrize(("unit", "expected"), [(None, "units unknown"), ("photons", "photons")])
 def test_component_height_uncertainty_keeps_shared_intensity_units(
     session, section, monkeypatch, unit, expected,
 ):
@@ -267,7 +267,7 @@ def test_component_height_uncertainty_keeps_shared_intensity_units(
 
     section._render_summary()
 
-    displayed = dict(part.split(": ", 1) for part in section.summary_table.value.iloc[0]["불확도"].split(", "))
+    displayed = dict(part.split(": ", 1) for part in section.summary_table.value.iloc[0]["Uncertainty"].split(", "))
     assert displayed["component_0.height"] == f"{format_number_ko(1.25, 'uncertainty')} {expected}"
     assert displayed["area"] == f"{format_number_ko(3.5, 'uncertainty')} {expected}·cm⁻¹"
     assert row.standard_errors == errors
@@ -316,7 +316,7 @@ def test_review_needs_loaded_records_and_a_chosen_experiment(session, section, t
     section.form._submit()
     assert section.load_button.disabled is False
     assert section.review_button.disabled is True
-    assert "실험" in section.review_reason.object
+    assert "experiment" in section.review_reason.object
     wait(session, lambda: setattr(
         section.load_button, "clicks", section.load_button.clicks + 1))
     assert section.experiment_button.disabled is False
@@ -386,7 +386,7 @@ def test_approval_binds_the_current_review_and_clears_on_change(session, section
 
     markup = section.approval_evidence.object
     visible = re.sub(r"<details\b[^>]*>.*?</details>", "", markup, flags=re.S)
-    assert "<details>" in markup and "<summary>상세</summary>" in markup
+    assert "<details>" in markup and "<summary>Details</summary>" in markup
     assert "approved&quot;: true" in markup
     assert session.workflow.potential_review["input_sha256"] in markup
     assert "approved&quot;" not in visible
@@ -455,7 +455,7 @@ def test_file_import_updates_advanced_row_marker(session, tmp_path):
     marker = next(row for row in app.advanced_rows
                   if row["widget"] is section.settings_controls["seed"])
     assert marker["changed"] is True
-    assert "기본값에서 변경됨" in marker["pane"].object
+    assert "changed from default" in marker["pane"].object
 
 
 def test_the_settings_json_import_uses_the_same_adapter(session, section, tmp_path):

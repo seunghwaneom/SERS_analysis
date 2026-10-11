@@ -62,16 +62,16 @@ def test_worker_result_reaches_the_view_only_through_a_poll(session, shell):
     session.workflow.start(operation, "Working")
     assert entered.wait(5)
     session.refresh(force=True)
-    assert '<span class="sers-state-word">계산 중</span>' in shell.status.object
+    assert '<span class="sers-state-word">Busy</span>' in shell.status.object
     assert shell.cancel_button.disabled is False
     assert shell.reset_button.disabled is True
 
     release.set()
     session.workflow._worker.join(5)
     # The thread has finished, but nothing may be shown until poll() runs.
-    assert '<span class="sers-state-word">계산 중</span>' in shell.status.object
+    assert '<span class="sers-state-word">Busy</span>' in shell.status.object
     session.refresh()
-    assert '<span class="sers-state-word">준비됨</span>' in shell.status.object
+    assert '<span class="sers-state-word">Ready</span>' in shell.status.object
 
 
 def test_refresh_reports_whether_anything_was_published(session):
@@ -113,7 +113,7 @@ def test_reset_restores_the_opening_status(session, shell):
     shell.render()
     assert "Something happened" in shell.status.object
     shell._on_reset(None)
-    assert "초기화했습니다" in shell.status.object
+    assert "Workflow reset" in shell.status.object
 
 
 def test_reset_requires_two_matching_clicks_for_current_unsaved_results(
@@ -308,7 +308,7 @@ def test_an_error_is_announced_not_merely_coloured(session, shell):
     assert 'role="alert"' in shell.error.object
     assert "Loader rejected the cohort" in shell.error.object
     assert "<details>" in shell.error.object
-    assert "<summary>상세</summary>" in shell.error.object
+    assert "<summary>Details</summary>" in shell.error.object
     assert "open=" not in shell.error.object
     assert "Loader rejected the cohort" not in shell.status.object
 
@@ -329,9 +329,9 @@ def test_error_text_is_never_truncated(session, shell):
 def test_state_is_carried_by_text_as_well_as_colour(session, shell):
     """Colour is never the sole carrier of a state."""
     for setter, word in (
-        (lambda: None, "준비됨"),
-        (lambda: setattr(session.workflow, "busy", True), "계산 중"),
-        (lambda: setattr(session.workflow, "error", "failed"), "오류"),
+        (lambda: None, "Ready"),
+        (lambda: setattr(session.workflow, "busy", True), "Busy"),
+        (lambda: setattr(session.workflow, "error", "failed"), "Error"),
     ):
         setter()
         shell.render()
@@ -408,3 +408,128 @@ def test_header_uses_the_design_classes(session, shell):
 def test_cancel_does_not_borrow_the_reserved_signal_colour(session, shell):
     """DESIGN.md reserves amber for the current step and the recommended model."""
     assert shell.cancel_button.color != "warning"
+
+
+# -- interface language -------------------------------------------------
+
+
+def test_interface_defaults_to_english(session, shell):
+    from sers_core.ui_text import language
+
+    assert language() == "en"
+    assert '<span class="sers-state-word">Ready</span>' in shell.status.object
+    assert shell.cancel_button.label == "Cancel"
+    assert shell.reset_button.label == "Reset…"
+
+
+def test_korean_interface_keeps_the_korean_wording(korean_interface, session):
+    shell = ConsoleShell(session)
+    assert '<span class="sers-state-word">준비됨</span>' in shell.status.object
+    assert shell.reset_button.label == "초기화…"
+    assert format_status_text("Workflow reset. Configure a source to begin again.") == (
+        "초기화했습니다. 자료 경로를 정하고 다시 시작하세요."
+    )
+    app = build_app(session)
+    assert "자료·코호트" in app.navigator.header.object
+    assert "1단계 / 6" in app.navigator.header.object
+
+
+def test_english_status_passes_through_unchanged():
+    message = "Assessment complete; confirm a fitted model for each region."
+    assert format_status_text(message) == message
+    assert format_status_text("publication_original_fit: 3/35") == (
+        "Publication original fit: 3/35"
+    )
+
+
+def test_language_codes_are_normalized_and_unknown_ones_refused():
+    from sers_core import ui_text
+
+    assert ui_text.set_language("KO-kr") == "ko"
+    assert ui_text.tr("Ready", "준비됨") == "준비됨"
+    assert ui_text.set_language("en_US") == "en"
+    with pytest.raises(ValueError, match="Unsupported interface language"):
+        ui_text.set_language("fr")
+    assert ui_text.language() == "en"
+
+
+def test_launcher_refuses_an_unknown_language_before_serving(capsys):
+    from sers_panel.launcher import main
+
+    assert main(["--lang", "fr", "--no-show"]) == 2
+    assert "Unsupported interface language" in capsys.readouterr().err
+
+
+# -- shell frame: header, step list, step header, footer ---------------
+
+
+def test_header_names_what_the_session_holds(session, shell):
+    assert "No data loaded" in shell.session_info.object
+    session.workflow._state.records = (object(),)
+    session.workflow._state.native_cohort_id = "D:/data/20260826/Ag/CPA"
+    shell.render()
+    assert "Cohort · CPA · 1 record" in shell.session_info.object
+    assert "aria-live" not in shell.session_info.object
+
+
+def test_step_list_names_every_state_in_words(session):
+    app = build_app(session)
+    steps = {step["key"]: step for step in app.navigator.selector.steps}
+
+    assert [step["number"] for step in app.navigator.selector.steps] == [1, 2, 3, 4, 5, 6]
+    assert steps["source"]["note"] == "Current step"
+    assert steps["source"]["status"] == "open"
+    assert steps["background"]["status"] == "locked"
+    assert steps["background"]["note"] == "Locked · after step 1"
+    # Steps 5 and 6 open with the final analysis of step 4.
+    assert steps["save"]["note"] == "Locked · after step 4"
+    assert app.navigator.selector.progress_text == "0 of 6 done"
+    assert app.navigator.selector.value == "source"
+
+
+def test_step_list_summarizes_a_finished_step_from_published_state(session):
+    app = build_app(session)
+    workflow = session.workflow
+    workflow._state.records = (object(),)
+    workflow._state.native_cohort_id = "cohort"
+    workflow._state.background = object()
+    app.navigator.render()
+    steps = {step["key"]: step for step in app.navigator.selector.steps}
+
+    # Placeholder records cannot be counted, so the note stays the plain word.
+    assert steps["source"]["status"] == "done"
+    assert steps["source"]["note"] == "Done"
+    assert steps["background"]["note"].startswith("Current step")
+    assert app.navigator.selector.progress_text == "2 of 6 done"
+
+
+def test_step_header_and_footer_explain_where_the_analyst_is(session):
+    app = build_app(session)
+    navigator = app.navigator
+
+    assert "Step 1 of 6" in navigator.header.object
+    assert "Data &amp; cohort" in navigator.header.object
+    assert "never merged automatically" in navigator.header.object
+    assert navigator.next_button.disabled
+    assert navigator.next_button.label == "Next: 2 · Background & SPOT mean →"
+    assert "Finish this step to open 2 · Background &amp; SPOT mean." in (
+        navigator.gate_note.object
+    )
+
+    navigator.show("discovery")
+    assert "Step 3 of 6" in navigator.header.object
+    assert "Finish 2 · Background &amp; SPOT mean first." in navigator.locked_notice.object
+    assert navigator.previous_button.label == "← 2 · Background & SPOT mean"
+
+
+def test_advanced_settings_title_counts_changed_values(session):
+    app = build_app(session)
+    card = app.advanced["source"]
+    widget = app.sections["source"].form.widgets["endpoint_leveling"]
+
+    assert card.title == "Advanced settings · all defaults"
+    assert card.collapsed is True
+    widget.value = True
+    assert card.title == "Advanced settings · 1 changed from default"
+    widget.value = False
+    assert card.title == "Advanced settings · all defaults"

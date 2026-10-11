@@ -294,8 +294,9 @@ def test_endpoint_matching_is_one_positive_display_scale() -> None:
     with pytest.raises(ValueError) as exc_info:
         match_endpoint_intensities(x, y, (300, 300), window_cm1=2)
     message = str(exc_info.value)
-    assert "비율 0.75" in message
-    assert "비율 1.5" in message
+    assert "ratio 0.75" in message
+    assert "ratio 1.5" in message
+    assert "unknown record" in message
 
 
 def test_endpoint_failure_names_record_observations_and_ratios() -> None:
@@ -306,13 +307,59 @@ def test_endpoint_failure_names_record_observations_and_ratios() -> None:
         summarize_spots([record], endpoint_targets=(300, 300), endpoint_window_cm1=2)
 
     message = str(exc_info.value)
+    assert "Endpoint ratios do not agree" in message
+    assert record.filepath in message
+    assert "low end observed 400 counts -> target 300, ratio 0.75" in message
+    assert "high end observed 200 counts -> target 300, ratio 1.5" in message
+
+
+def test_endpoint_failure_names_record_observations_and_ratios_in_korean(
+    korean_interface,
+) -> None:
+    from sers_core.spot_summary import match_endpoint_intensities, summarize_spots
+
+    record = _record("A", 0, [400, 400, 400, 300, 200, 200, 200])
+    with pytest.raises(ValueError) as exc_info:
+        summarize_spots([record], endpoint_targets=(300, 300), endpoint_window_cm1=2)
+
+    message = str(exc_info.value)
     assert "끝점 비율이 서로 맞지 않습니다" in message
     assert record.filepath in message
     assert "낮은 끝 관측 400 counts -> 목표 300, 비율 0.75" in message
     assert "높은 끝 관측 200 counts -> 목표 300, 비율 1.5" in message
+    x = np.arange(7, dtype=float)
+    y = np.array([400, 400, 400, 300, 200, 200, 200], dtype=float)
+    with pytest.raises(ValueError, match="알 수 없는 기록"):
+        match_endpoint_intensities(x, y, (300, 300), window_cm1=2)
 
 
-def test_baseline_failure_names_record_in_korean(monkeypatch: pytest.MonkeyPatch) -> None:
+def _nonconverged_baseline(monkeypatch: pytest.MonkeyPatch) -> BaselineSpec:
+    monkeypatch.setattr(
+        "sers_core.preprocess.estimate_baseline",
+        lambda *_args, **_kwargs: SimpleNamespace(converged=False),
+    )
+    return BaselineSpec(
+        method="endpoint", parameters=freeze_json_mapping({}), context_pad_cm1=0,
+        provider="project_endpoint", provider_version="project-endpoint/v1",
+        irregular_grid_policy="uniform_baseline_interpolation",
+    )
+
+
+def test_baseline_failure_names_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sers_core.spot_summary import summarize_spots
+
+    record = _record("A", 0, np.arange(7, dtype=float))
+    spec = _nonconverged_baseline(monkeypatch)
+
+    with pytest.raises(ValueError) as exc_info:
+        summarize_spots([record], baseline=spec)
+
+    assert str(exc_info.value) == f"Baseline correction did not converge: {record.filepath}"
+
+
+def test_baseline_failure_names_record_in_korean(
+    monkeypatch: pytest.MonkeyPatch, korean_interface,
+) -> None:
     from sers_core.spot_summary import summarize_spots
 
     record = _record("A", 0, np.arange(7, dtype=float))

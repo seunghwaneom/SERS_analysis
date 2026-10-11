@@ -4114,9 +4114,9 @@ class SessionWorkflow:
         self._invalidate_result()
         self._state.result = controller.result
         if any(item.status == "fit_failed" for item in self.draft.recommendations):
-            self._changed("유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.")
+            self._changed("No finite fit was found; select the region again.")
         elif any(item.status == "review_required_no_finite_aicc" for item in self.draft.recommendations):
-            self._changed("유한한 AICc 권장 모델이 없습니다. 피팅된 모델을 직접 확인하세요.")
+            self._changed("No model has a finite AICc to recommend; review the fitted models directly.")
         else:
             self._changed("Assessment complete; confirm a fitted model for each region.")
         return self.draft

@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sers_core.config import RegionSelectionConflict
 from sers_core.session_workflow import SessionWorkflow
+from sers_core.ui_text import is_korean, tr
 
 #: DESIGN.md section 6 requires redraws only after main-thread state
 #: publication.  One second matches the notebook surface this replaces.
@@ -125,19 +126,36 @@ class SessionState:
         lanes = self.unsaved_result_lanes
         if not lanes:
             return None
+        if is_korean():
+            lane_names = {
+                self._A_RESULT_LANE: "4단계 최종 결과",
+                self._JOINT_FIT_C_RESULT_LANE: "4단계에 연결된 5단계 추가 피팅 결과",
+            }
+            retirement_names = {
+                self._A_RESULT_LANE: "4단계 최종 결과·모델 결정·피팅 영역",
+                self._JOINT_FIT_C_RESULT_LANE: "5단계 추가 피팅 결과·검토·그림·저장 승인",
+            }
+            return (
+                f"저장하지 않은 {'와 '.join(lane_names[lane] for lane in lanes)}가 있습니다. "
+                f"계속하면 {' 및 '.join(retirement_names[lane] for lane in lanes)}이(가) "
+                "모두 폐기됩니다. 먼저 6단계에서 저장하거나, 그대로 진행하려면 이 버튼을 "
+                "한 번 더 누르세요."
+            )
         lane_names = {
-            self._A_RESULT_LANE: "4단계 최종 결과",
-            self._JOINT_FIT_C_RESULT_LANE: "4단계에 연결된 5단계 추가 피팅 결과",
+            self._A_RESULT_LANE: "the step 4 final result",
+            self._JOINT_FIT_C_RESULT_LANE: "the step 5 joint-fit result linked to step 4",
         }
         retirement_names = {
-            self._A_RESULT_LANE: "4단계 최종 결과·모델 결정·피팅 영역",
-            self._JOINT_FIT_C_RESULT_LANE: "5단계 추가 피팅 결과·검토·그림·저장 승인",
+            self._A_RESULT_LANE: "the step 4 final result, model decisions and fitting regions",
+            self._JOINT_FIT_C_RESULT_LANE: (
+                "the step 5 joint-fit result, its review, figure and save approvals"
+            ),
         }
         return (
-            f"저장하지 않은 {'와 '.join(lane_names[lane] for lane in lanes)}가 있습니다. "
-            f"계속하면 {' 및 '.join(retirement_names[lane] for lane in lanes)}이(가) "
-            "모두 폐기됩니다. 먼저 6단계에서 저장하거나, 그대로 진행하려면 이 버튼을 "
-            "한 번 더 누르세요."
+            f"{' and '.join(lane_names[lane] for lane in lanes).capitalize()} "
+            f"{'is' if len(lanes) == 1 else 'are'} not saved. Continuing discards "
+            f"{' and '.join(retirement_names[lane] for lane in lanes)}. Save in step 6 "
+            "first, or press this button once more to continue anyway."
         )
 
     def _unsaved_lane_result_objects(
@@ -222,7 +240,10 @@ class SessionState:
         Without a served document the action runs at once.
         """
         if self.pending_label:
-            self.notice = f"{self.pending_label} 처리가 끝난 뒤 다시 시도하세요."
+            self.notice = tr(
+                f"Try again after {self.pending_label} has finished.",
+                f"{self.pending_label} 처리가 끝난 뒤 다시 시도하세요.",
+            )
             self.notice_label = label
             self.refresh(force=True)
             return

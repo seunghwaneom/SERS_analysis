@@ -1,7 +1,7 @@
 """The server-local file browser can pick the folder it is showing.
 
 Panel's FileSelector only moves list entries into its selection, so the folder
-an analyst has navigated into could not itself be chosen. The '이 폴더 사용'
+an analyst has navigated into could not itself be chosen. The 'Use this folder'
 action makes the folder shown in the browser's Directory box the source that
 the next apply loads.
 """

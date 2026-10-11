@@ -128,6 +128,11 @@ python -m venv --system-site-packages .venv-panel
 [`requirements-panel-lock.txt`](requirements-panel-lock.txt) pins those direct
 dependencies exactly. The stack installs on Python 3.11 as well as 3.12. You can
 drop `--system-site-packages` if you'd rather the environment share nothing.
+
+The console speaks English by default. Start it with `--lang ko` (for example
+`& "./SERS panel.cmd" --port 5006 --lang ko`) or set `SERS_UI_LANGUAGE=ko` for
+the Korean interface; only display text changes, never identities, results or
+exported files.
 Setup details, the enabling conditions for each stage, and the design contract
 are in [`docs/PANEL.md`](docs/PANEL.md).
 

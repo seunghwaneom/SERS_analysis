@@ -146,6 +146,34 @@ All spacing derives from 4 px.
 - **Motion**: none; workflow changes are immediate and deterministic.
 - **Layout**: full-width cluster above the workspace.
 
+### Panel Console Shell
+
+- **Structure**: a full-width `header` band (title and overline, one session
+  line naming the applied cohort, the status pill, `Cancel` and `Reset…`), an
+  error/discard notice strip beneath it, then a wrapping two-column body: the
+  step list (`flex: 1 1 240px`, at most 320 px) and the current step
+  (`flex: 999 1 640px`). The current step shows `Step N of 6`, its title in the
+  display face, a one-sentence purpose, the step's controls, its collapsed
+  `Advanced settings` card and a footer with previous/next buttons.
+- **Step list states**: done (teal marker with a check), current (amber
+  2 px border, amber marker, `aria-current="step"`), open (teal outline
+  marker), locked (dashed border, muted text, "Locked · after step N"). A
+  finished step's note summarizes published state (records and SPOTs, the
+  baseline method and non-converged count, candidates and regions).
+- **Navigation**: choosing a step only changes the view. A locked step can
+  still be chosen and shows why it is locked instead of disabled controls. The
+  footer names the next step and, when it is locked, says what opens it.
+- **Advanced settings**: one collapsed card per step whose title counts the
+  values changed from their defaults (`Advanced settings · 2 changed from
+  default`); each row keeps its default, unit and changed marker.
+- **Language**: English by default; `--lang ko` or `SERS_UI_LANGUAGE=ko`
+  selects Korean. Only display text changes; identities, machine codes and
+  exported files do not depend on the language.
+- **Accessibility**: the status pill is the single polite live region; the step
+  list is a `<nav>` of real buttons; every state is named in words; touch
+  targets are at least 40 px high.
+- **Motion**: none.
+
 ### Card
 
 - **Structure**: `ttk.LabelFrame` with a concise overline label and grouped

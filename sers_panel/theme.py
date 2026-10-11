@@ -79,6 +79,63 @@ _COMPONENT_CLASSES = """
   gap: var(--sers-space-2);
   font-family: var(--sers-font-ui);
   color: var(--sers-ink);
+  /* A pill on the dark header band: surface keeps ink at full contrast. */
+  background: var(--sers-surface);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 13px;
+  min-height: 32px;
+  box-sizing: border-box;
+}
+.sers-session {
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
+  color: var(--sers-header-muted);
+}
+.sers-step-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sers-space-1);
+  margin: 0 0 var(--sers-space-2) 0;
+  /* Korean wraps between words, never inside one. */
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+.sers-step-overline {
+  margin: 0;
+  font-family: var(--sers-font-data);
+  font-size: 12px;
+  letter-spacing: .08em;
+  color: var(--sers-ink);
+}
+.sers-step-title {
+  margin: 0;
+  font-family: var(--sers-font-display);
+  font-size: 26px;
+  font-weight: bold;
+  color: var(--sers-ink);
+}
+.sers-step-purpose {
+  margin: 0;
+  max-width: 72ch;
+  font-family: var(--sers-font-ui);
+  font-size: 14px;
+  color: var(--sers-ink);
+}
+.sers-gate-note {
+  margin: 0;
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
+  color: var(--sers-ink);
+}
+.sers-blocked-step {
+  margin: 0;
+  padding: var(--sers-space-3) var(--sers-space-4);
+  background: var(--sers-surface);
+  border: 1px dashed var(--sers-border);
+  border-radius: 8px;
+  font-family: var(--sers-font-ui);
+  color: var(--sers-ink);
 }
 .sers-status-dot {
   width: 10px;
@@ -134,6 +191,159 @@ _COMPONENT_CLASSES = """
   white-space: pre-wrap;
 }
 """
+
+#: The step list. Every step is a real ``<button>``; the state is carried by
+#: the note text and the check/number marker as well as by colour. Notes use
+#: ``muted`` only on ``surface``/``white`` (4.67:1 and 4.88:1), never on the
+#: canvas where it measures 4.28:1.
+RAIL_CSS = """
+.sers-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sers-space-3);
+  font-family: var(--sers-font-ui);
+  color: var(--sers-ink);
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+.sers-rail__heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--sers-space-2);
+  font-size: 12px;
+  font-weight: bold;
+  letter-spacing: .08em;
+}
+.sers-rail__count {
+  font-family: var(--sers-font-data);
+  font-weight: normal;
+  letter-spacing: 0;
+}
+.sers-rail__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sers-space-2);
+}
+.sers-rail__step {
+  width: 100%;
+  min-height: 60px;
+  display: flex;
+  gap: var(--sers-space-3);
+  align-items: flex-start;
+  text-align: left;
+  padding: var(--sers-space-3);
+  border: 1px solid var(--sers-border);
+  border-radius: 8px;
+  background: var(--sers-surface);
+  color: var(--sers-ink);
+  font: inherit;
+  cursor: pointer;
+}
+.sers-rail__step:hover {
+  border-color: var(--sers-accent);
+}
+.sers-rail__step[data-status="locked"] {
+  border-style: dashed;
+  color: var(--sers-muted);
+}
+.sers-rail__step[aria-current="step"] {
+  border: 2px solid var(--sers-signal);
+  padding: 11px;
+  background: var(--sers-white);
+  color: var(--sers-ink);
+}
+.sers-rail__marker {
+  flex: 0 0 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border: 1.5px solid var(--sers-muted);
+  font-family: var(--sers-font-data);
+  font-weight: bold;
+}
+.sers-rail__step[data-status="open"] .sers-rail__marker {
+  border-color: var(--sers-accent);
+  color: var(--sers-accent-dark);
+}
+.sers-rail__step[data-status="done"] .sers-rail__marker {
+  background: var(--sers-accent);
+  border-color: var(--sers-accent);
+  color: var(--sers-white);
+}
+.sers-rail__step[aria-current="step"] .sers-rail__marker {
+  background: var(--sers-signal);
+  border-color: var(--sers-signal);
+  color: var(--sers-ink);
+}
+.sers-rail__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.sers-rail__name {
+  font-weight: 600;
+}
+.sers-rail__step[aria-current="step"] .sers-rail__name {
+  font-weight: bold;
+}
+.sers-rail__note {
+  font-size: 12px;
+  color: var(--sers-muted);
+}
+.sers-rail__step[aria-current="step"] .sers-rail__note {
+  color: var(--sers-ink);
+}
+"""
+
+#: Previous/next in the step footer: a locked next step must not look
+#: clickable, so a disabled button drops its colour instead of fading it.
+FOOTER_BUTTON_CSS = """
+:host .bk-btn {
+  min-height: 40px;
+  padding: 6px 16px;
+  font-family: var(--sers-font-ui);
+}
+:host .bk-btn:disabled {
+  background: var(--sers-surface-alt) !important;
+  color: var(--sers-muted) !important;
+  border: 1px solid var(--sers-border) !important;
+  opacity: 1 !important;
+  cursor: not-allowed;
+}
+"""
+
+#: Cancel and Reset sit on the dark header band. ``!important`` is needed
+#: because the bundled design styles the default button after these rules.
+HEADER_BUTTON_CSS = """
+:host .bk-btn.bk-btn-default {
+  min-height: 40px;
+  padding: 6px 16px;
+  background: transparent !important;
+  color: var(--sers-white) !important;
+  border: 1px solid var(--sers-header-muted) !important;
+  border-radius: 6px;
+  font-family: var(--sers-font-ui);
+  box-shadow: none !important;
+}
+:host .bk-btn.bk-btn-default:hover:not(:disabled) {
+  background: var(--sers-trace-grid) !important;
+}
+:host .bk-btn.bk-btn-default:disabled {
+  color: var(--sers-trace-muted) !important;
+  border-color: var(--sers-trace-grid) !important;
+  opacity: 1 !important;
+  cursor: not-allowed;
+}
+"""
+
 
 def _token_block() -> str:
     lines = [f"  --sers-{name.replace('_', '-')}: {value};" for name, value in COLORS.items()]

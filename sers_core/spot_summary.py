@@ -21,6 +21,7 @@ import numpy as np
 
 from .spot_combination import _condition, spot_record_id
 from .types import BaselineSpec, SpectralRecord, canonical_sha256
+from .ui_text import tr
 from .visuals import PublicationStyle, publication_rc_context
 
 
@@ -129,14 +130,17 @@ def match_endpoint_intensities(
     bounds: tuple[float, float] | None = None,
     window_cm1: float = 5.0,
     relative_tolerance: float = 0.05,
-    record_label: str = "알 수 없는 기록",
+    record_label: str | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Match low/high endpoint intensities with one positive display scale.
 
     A disagreement between endpoint ratios is rejected rather than hidden with
     a wavenumber-dependent transform. This is not axis calibration, baseline
-    correction, or an inference transform.
+    correction, or an inference transform. ``record_label`` names the record in
+    the error message; without one the record reads as unknown.
     """
+    if record_label is None:
+        record_label = tr("unknown record", "알 수 없는 기록")
     x_values = np.asarray(x, dtype=float)
     y_values = np.asarray(y, dtype=float)
     target_values = np.asarray(targets, dtype=float)
@@ -204,14 +208,20 @@ def match_endpoint_intensities(
         or not np.all(relative_errors <= relative_tolerance)
     ):
         endpoint_ratios = target_values / levels
-        raise ValueError(
+        raise ValueError(tr(
+            f"Endpoint ratios do not agree: {record_label} "
+            f"(low end observed {levels[0]:g} counts -> target {target_values[0]:g}, "
+            f"ratio {endpoint_ratios[0]:g}; high end observed {levels[1]:g} counts -> "
+            f"target {target_values[1]:g}, ratio {endpoint_ratios[1]:g}). "
+            "No single positive scale matches both targets. Check the background. "
+            "The spectrum is never bent to make it fit.",
             f"끝점 비율이 서로 맞지 않습니다: {record_label} "
             f"(낮은 끝 관측 {levels[0]:g} counts -> 목표 {target_values[0]:g}, "
             f"비율 {endpoint_ratios[0]:g}; 높은 끝 관측 {levels[1]:g} counts -> "
             f"목표 {target_values[1]:g}, 비율 {endpoint_ratios[1]:g}). "
             "하나의 양의 배율로 두 목표를 맞출 수 없습니다. 배경을 확인하세요. "
-            "스펙트럼을 휘게 만들어 맞추지 않습니다."
-        )
+            "스펙트럼을 휘게 만들어 맞추지 않습니다.",
+        ))
     output = scale * y_values
     if not np.isfinite(output).all():
         raise ValueError("Scaled intensities overflow.")
@@ -356,7 +366,10 @@ def summarize_spots(
 
             correction = estimate_baseline(x_values, displayed_native, baseline)
             if correction.converged is False:
-                raise ValueError(f"배경 보정이 수렴하지 않았습니다: {record.filepath}")
+                raise ValueError(tr(
+                    f"Baseline correction did not converge: {record.filepath}",
+                    f"배경 보정이 수렴하지 않았습니다: {record.filepath}",
+                ))
             displayed_native = np.asarray(correction.corrected, dtype=float).copy()
             processing = {
                 "mode": "baseline_corrected",

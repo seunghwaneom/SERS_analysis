@@ -61,6 +61,23 @@ def test_result_intensity_unit_requires_shared_provenance_and_row_paths(units, p
     assert workspace_ux.result_intensity_unit(records, paths) == expected
 
 
+def test_unknown_intensity_unit_is_a_stable_value_shown_in_the_active_language(
+    request,
+):
+    # The returned value is data other modules compare; it never follows the
+    # interface language.  Only its display does.
+    assert workspace_ux.UNKNOWN_INTENSITY_UNIT == "단위 미상"
+    assert workspace_ux.result_intensity_unit([], ()) == workspace_ux.UNKNOWN_INTENSITY_UNIT
+    for sentinel in (workspace_ux.UNKNOWN_INTENSITY_UNIT, "unknown", "units unknown"):
+        assert workspace_ux.display_intensity_unit(sentinel) == "units unknown"
+    assert workspace_ux.display_intensity_unit("counts") == "counts"
+    assert workspace_ux.display_intensity_unit("photons") == "photons"
+    request.getfixturevalue("korean_interface")
+    assert workspace_ux.result_intensity_unit([], ()) == "단위 미상"
+    assert workspace_ux.display_intensity_unit("units unknown") == "단위 미상"
+    assert workspace_ux.display_intensity_unit("counts") == "counts"
+
+
 def test_settings_field_defaults_come_from_the_installed_dataclass():
     defaults = workspace_ux.settings_field_defaults()
     installed = {
@@ -88,6 +105,16 @@ def test_model_catalog_covers_every_installed_model_id():
     assert list(workspace_ux.MODEL_CATALOG) == defaults["models"]
     for meaning in workspace_ux.MODEL_CATALOG.values():
         assert isinstance(meaning, str) and meaning.strip()
+    catalog = workspace_ux.model_catalog()
+    assert list(catalog) == defaults["models"]
+    assert all(meaning.strip() and meaning != workspace_ux.MODEL_CATALOG[model]
+               for model, meaning in catalog.items())
+
+
+def test_model_and_role_catalogs_follow_the_active_language(korean_interface):
+    assert workspace_ux.model_catalog() == workspace_ux.MODEL_CATALOG
+    assert workspace_ux.role_catalog() == workspace_ux.ROLE_CATALOG
+    assert workspace_ux.source_modes() == workspace_ux.SOURCE_MODES
 
 
 def test_role_catalog_is_canonical_and_marks_the_cc_triplet():
@@ -98,6 +125,9 @@ def test_role_catalog_is_canonical_and_marks_the_cc_triplet():
     assert set(workspace_ux.CC_ROLES) <= set(roles)
     assert {"CN", "band_2090", "band_2176", "auxiliary"} <= set(roles)
     assert set(workspace_ux.OPTIONAL_ROLES) == set(roles) - set(workspace_ux.CC_ROLES)
+    localized = workspace_ux.role_catalog()
+    assert [role for role, _ in localized] == [role for role, _ in workspace_ux.ROLE_CATALOG]
+    assert dict(localized)["CC_mid"] == "CC triplet · middle component (all three required)"
 
 
 def test_band_row_payload_retains_every_band_field():
@@ -459,6 +489,10 @@ def test_source_selection_never_lets_a_stale_browser_choice_win():
     assert blank_text["error"]
     assert blank_text["error"] != empty_browser["error"]
     assert set(workspace_ux.SOURCE_MODES.values()) == {"text", "browser"}
+    assert workspace_ux.source_modes() == {
+        "Typed path": "text",
+        "File browser selection (server-local)": "browser",
+    }
 
 
 def test_warning_headlines_keep_every_warning_and_fold_only_verbose_tails():
@@ -499,28 +533,45 @@ def test_korean_number_formatter_uses_display_units_and_rounding(kind, value, ex
     assert workspace_ux.format_number_ko(value, kind) == expected
 
 
-def test_korean_number_formatter_never_turns_missing_values_into_zero():
+def test_number_formatter_never_turns_missing_values_into_zero():
+    assert workspace_ux.format_number_ko(None, "cm1") == "not computable"
+    assert workspace_ux.format_number_ko(float("nan"), "counts") == "not computable"
+    assert workspace_ux.format_number_ko(float("inf"), "uncertainty") == "no uncertainty"
+
+
+def test_korean_number_formatter_never_turns_missing_values_into_zero(korean_interface):
     assert workspace_ux.format_number_ko(None, "cm1") == "계산 불가"
     assert workspace_ux.format_number_ko(float("nan"), "counts") == "계산 불가"
     assert workspace_ux.format_number_ko(float("inf"), "uncertainty") == "불확도 없음"
+    # Numeric formatting itself never depends on the language.
+    assert workspace_ux.format_number_ko(2221.3456, "cm1") == "2,221.35 cm⁻¹"
 
 
-@pytest.mark.parametrize(
-    ("domain", "code", "token"),
-    [
-        ("shell", "BUSY", "계산"),
-        ("admission", "admitted", "불러"),
-        ("recommendation", "recommended", "AICc"),
-        ("recommendation", "review_required_no_finite_aicc", "검토"),
-        ("recommendation", "fit_failed", "영역"),
-        ("recommendation", "ambiguous", "검토"),
-        ("recommendation", "no_eligible_model", "영역"),
-        ("batch", "completed_review_required", "검토"),
-        ("fit", "fit_success", "피팅"),
-        ("c_model", "not_attempted", "시도"),
-    ],
+_STATUS_CASES = (
+    ("shell", "BUSY", "Busy", "계산"),
+    ("admission", "admitted", "Loaded", "불러"),
+    ("recommendation", "recommended", "AICc", "AICc"),
+    ("recommendation", "review_required_no_finite_aicc", "Review", "검토"),
+    ("recommendation", "fit_failed", "region", "영역"),
+    ("recommendation", "ambiguous", "Review", "검토"),
+    ("recommendation", "no_eligible_model", "region", "영역"),
+    ("batch", "completed_review_required", "Review", "검토"),
+    ("fit", "fit_success", "Fit", "피팅"),
+    ("c_model", "not_attempted", "attempted", "시도"),
 )
-def test_korean_status_formatter_covers_the_published_domains(domain, code, token):
+
+
+@pytest.mark.parametrize(("domain", "code", "token", "_ko"), _STATUS_CASES)
+def test_status_formatter_covers_the_published_domains(domain, code, token, _ko):
+    assert token in workspace_ux.format_status_ko(domain, code)
+    unknown = workspace_ux.format_status_ko(domain, "raw-unknown-status")
+    assert "raw-unknown-status" in unknown
+
+
+@pytest.mark.parametrize(("domain", "code", "_en", "token"), _STATUS_CASES)
+def test_korean_status_formatter_covers_the_published_domains(
+    domain, code, _en, token, korean_interface,
+):
     assert token in workspace_ux.format_status_ko(domain, code)
     unknown = workspace_ux.format_status_ko(domain, "raw-unknown-status")
     assert "raw-unknown-status" in unknown
@@ -571,6 +622,22 @@ def test_korean_warning_formatter_parses_discovery_codes_without_losing_raw_data
 
     unknown = workspace_ux.format_warning_ko("raw-warning-code")
     assert unknown.raw == "raw-warning-code"
+    assert unknown.headline_ko == "Candidate search warning"
+
+
+def test_korean_warning_formatter_keeps_the_korean_wording(korean_interface):
+    names = {"record-1": r"D:\\data\\SPOT A1\\sample.asc"}
+    rendered = workspace_ux.format_warning_ko(
+        "baseline:arpls:record-1:nonconverged:iteration_limit",
+        record_name_by_id=names,
+    )
+    assert rendered.headline_ko == "sample.asc: arPLS 배경 보정 경고"
+    assert rendered.detail_ko == "배경 보정이 수렴하지 않았습니다 (종료: iteration_limit)."
+    ranges = workspace_ux.format_warning_ko(
+        "full_shared_spectral_range:lower=2200:upper=2280"
+    )
+    assert ranges.detail_ko == "후보 탐색에 사용한 공통 관측 범위는 2,200.00–2,280.00 cm⁻¹입니다."
+    assert workspace_ux.format_warning_ko("raw-warning-code").headline_ko == "후보 탐색 경고"
 
 
 def test_korean_candidate_and_rejection_formatters_keep_unknown_codes_visible():
@@ -587,6 +654,23 @@ def test_korean_candidate_and_rejection_formatters_keep_unknown_codes_visible():
     unknown = workspace_ux.format_rejection_ko("raw-rejection-code")
     assert unknown.raw == "raw-rejection-code"
     assert "raw-rejection-code" in unknown.headline_ko
+    assert known.headline_ko == "Width out of bounds"
+    assert workspace_ux.format_candidate_flag_ko("plateau") == "The peak top is flat."
+
+
+def test_korean_candidate_and_rejection_formatters_keep_the_korean_wording(
+    korean_interface,
+):
+    from sers_core.rejection_catalog import describe_rejection
+
+    info = describe_rejection("width_out_of_bounds")
+    known = workspace_ux.format_rejection_ko("width_out_of_bounds")
+    assert known.headline_ko == info.label_ko
+    assert known.detail_ko == f"{info.explanation_ko} {info.suggested_action_ko}"
+    unknown = workspace_ux.format_rejection_ko("raw-rejection-code")
+    assert unknown.headline_ko == "미분류 피팅 경고 (raw-rejection-code)"
+    assert workspace_ux.format_candidate_flag_ko("plateau") == "피크 정상부가 평평합니다."
+    assert "raw-flag" in workspace_ux.format_candidate_flag_ko("raw-flag")
 
 
 def test_korean_path_and_review_binding_formatters_keep_details_separate():
@@ -603,7 +687,16 @@ def test_korean_path_and_review_binding_formatters_keep_details_separate():
     binding = workspace_ux.format_review_binding_ko({**hashes, "domain": "A"})
     assert binding["details"] == hashes
     assert binding["hashes"] == hashes
+    assert "result" in binding["conclusion_ko"]
+    assert notice == "Saved: SPOT A1"
+
+
+def test_korean_path_and_review_binding_wording(korean_interface):
+    hashes = {"result_sha256": "a" * 64, "evidence_sha256": "b" * 64}
+    binding = workspace_ux.format_review_binding_ko({**hashes, "domain": "A"})
     assert "결과" in binding["conclusion_ko"]
+    assert workspace_ux.format_path_notice_ko(r"D:\\x\\SPOT A1") == "저장됨: SPOT A1"
+    assert workspace_ux.format_path_breadcrumb_ko("", "") == "경로 없음"
 
 
 def test_same_source_compares_resolved_paths_not_raw_text(tmp_path):
@@ -646,6 +739,20 @@ def test_model_choice_labels_follow_the_installed_default_ids():
     # An id the catalog does not describe still gets a usable option.
     extra = workspace_ux.model_choice_labels(["R", "Z9"])
     assert list(extra.values()) == ["R", "Z9"]
+    assert "Z9 · no description registered" in extra
+
+
+def test_blocked_reasons_and_analyst_errors_follow_the_active_language(request):
+    english = workspace_ux.export_blocked_reason(busy=False, result=None, destination="out")
+    assert english == "There is no result to save. Run the analysis first."
+    with pytest.raises(ValueError, match="must be a JSON array"):
+        workspace_ux.parse_extra_band_rows("{}")
+    request.getfixturevalue("korean_interface")
+    assert workspace_ux.export_blocked_reason(
+        busy=False, result=None, destination="out",
+    ) == "저장할 결과가 없습니다. 먼저 분석을 실행하세요."
+    with pytest.raises(ValueError, match="JSON 배열이어야"):
+        workspace_ux.parse_extra_band_rows("{}")
 
 
 def _nondefault_settings():

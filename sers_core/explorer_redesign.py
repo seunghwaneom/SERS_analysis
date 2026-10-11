@@ -82,7 +82,8 @@ from .config import (
 )
 from .candidate_discovery import BaselineMethodEvidence, decode_baseline_execution
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
-from .rejection_catalog import CATEGORY_LABEL_KO, RejectionCategory, describe_rejection
+from .rejection_catalog import RejectionCategory, category_label, describe_rejection
+from .ui_text import tr
 from .workspace_ux import format_number_ko, format_rejection_ko, format_status_ko
 from .types import (
     AcquisitionProfile,
@@ -1047,7 +1048,11 @@ def _model_choice_label(choice: ModelChoice) -> str:
         "pseudo_voigt": "pseudo-Voigt",
         "asymmetric_pseudo_voigt": "asymmetric pseudo-Voigt",
     }[choice.family]
-    return f"{family} · {choice.component_count}개 성분"
+    count = choice.component_count
+    return tr(
+        f"{family} · {count} component{'' if count == 1 else 's'}",
+        f"{family} · {count}개 성분",
+    )
 
 
 def _assessment_residual_flags(assessment: ModelAssessment) -> tuple[str, ...]:
@@ -1094,9 +1099,9 @@ def build_staged_assessment_table_html(
             return "".join(
                 '<span class="sers-assessment__warning-category" '
                 f'data-warning-category="{category}" data-warning-count="{count}">'
-                f'{html.escape(CATEGORY_LABEL_KO[category])} {count}</span>'
+                f'{html.escape(category_label(category))} {count}</span>'
                 for category, count in counts.items()
-            ) or "없음"
+            ) or tr("none", "없음")
 
         def warning_details(codes: tuple[str, ...]) -> str:
             reasons = "".join(
@@ -1104,8 +1109,12 @@ def build_staged_assessment_table_html(
                 f'<strong>{html.escape(format_rejection_ko(code).headline_ko)}</strong>: '
                 f'{html.escape(warning_text(code))}</li>' for code in codes
             )
+            summary = tr(
+                f"{len(codes)} warning{'' if len(codes) == 1 else 's'} · Details",
+                f"경고 {len(codes)}개 · 상세",
+            )
             return (
-                f'<details><summary>경고 {len(codes)}개 · 상세</summary><ul>{reasons}</ul><pre>'
+                f'<details><summary>{html.escape(summary)}</summary><ul>{reasons}</ul><pre>'
                 + html.escape(json.dumps({
                     "warnings": codes,
                     "rationale": card.rationale,
@@ -1140,8 +1149,12 @@ def build_staged_assessment_table_html(
                 "aicc_undefined" in warnings
                 and assessment.n_points <= assessment.n_parameters + 1
             ):
-                aicc_text += (f" · ROI {assessment.n_points}점, "
-                              f"최소 {assessment.n_parameters + 2}점 필요")
+                aicc_text += tr(
+                    f" · ROI {assessment.n_points} points, "
+                    f"at least {assessment.n_parameters + 2} needed",
+                    f" · ROI {assessment.n_points}점, "
+                    f"최소 {assessment.n_parameters + 2}점 필요",
+                )
             details = warning_details(warnings)
             rows.append(
                 '<tr data-recommended="' + ("true" if recommended else "false")
@@ -1149,7 +1162,9 @@ def build_staged_assessment_table_html(
                 + '" data-component-count="' + str(assessment.choice.component_count) + '">'
                 + '<span class="sers-assessment__model">'
                 + html.escape(_model_choice_label(assessment.choice)) + '</span>'
-                + ('<span class="sers-assessment__badge">권장 (AICc 최소)</span>' if recommended else "")
+                + ('<span class="sers-assessment__badge">'
+                   + html.escape(tr("Recommended (lowest AICc)", "권장 (AICc 최소)"))
+                   + '</span>' if recommended else "")
                 + "</th><td>" + html.escape(format_number_ko(assessment.reduced_chi2, "chi2"))
                 + "</td><td>" + html.escape(aicc_text)
                 + "</td><td>" + html.escape(format_number_ko(assessment.bic, "ic"))
@@ -1167,33 +1182,47 @@ def build_staged_assessment_table_html(
         if decision_card is not None and decision_card.decision is not None:
             decision = decision_card.decision
             decision_summary = (
-                '<strong>확정된 모델:</strong> '
+                '<strong>' + html.escape(tr("Confirmed model:", "확정된 모델:")) + '</strong> '
                 + html.escape(_model_choice_label(decision.choice))
-                + '<details><summary>상세</summary><pre>'
+                + '<details><summary>' + html.escape(tr("Details", "상세")) + '</summary><pre>'
                 + html.escape(json.dumps({
                     "origin": decision.origin, "override_reason": decision.override_reason,
                 }, ensure_ascii=False)) + '</pre></details>'
             )
         else:
-            decision_summary = "<strong>모델 확정 대기 중</strong>"
+            decision_summary = (
+                "<strong>"
+                + html.escape(tr("Awaiting model confirmation", "모델 확정 대기 중"))
+                + "</strong>"
+            )
         sensitivity_codes = tuple(dict.fromkeys((*card.sensitivity_reasons, *card.warning_codes)))
         sensitivity = warning_summary(sensitivity_codes)
         section_id = f"sers-assessment-{index}"
+        comparison = html.escape(tr("Model comparison", "모델 비교"))
+        comparison_caption = html.escape(tr("Comparison by model", "모델별 비교"))
+        headers = "".join(
+            f'<th scope="col">{html.escape(name)}</th>'
+            for name in (
+                tr("Model", "모델"), tr("Reduced χ²", "축소 χ²"), "AICc", "BIC",
+                "ΔAICc", tr("Warnings", "경고"), tr("Status", "상태"),
+            )
+        )
+        rationale_note = html.escape(tr(
+            "See each row's Details for the reasons behind the comparison and the raw warnings.",
+            "모델 비교의 이유와 원본 경고는 각 행의 상세에서 확인하세요.",
+        ))
         sections.append(
             f'<section class="sers-assessment" aria-labelledby="{section_id}">'
-            f'<div class="sers-assessment__heading"><div><p class="sers-assessment__eyebrow">모델 비교</p>'
+            f'<div class="sers-assessment__heading"><div><p class="sers-assessment__eyebrow">{comparison}</p>'
             f'<h4 id="{section_id}">{html.escape(card.region_id)}</h4></div>'
             f'<span class="sers-assessment__status">{html.escape(format_status_ko("recommendation", card.status))}</span></div>'
-            '<div class="sers-assessment__table"><table aria-label="모델 비교">'
-            f'<caption>모델별 비교 · {sensitivity}</caption>'
-            '<thead><tr><th scope="col">모델</th><th scope="col">축소 χ²</th>'
-            '<th scope="col">AICc</th><th scope="col">BIC</th>'
-            '<th scope="col">ΔAICc</th><th scope="col">경고</th>'
-            '<th scope="col">상태</th></tr></thead><tbody>'
+            f'<div class="sers-assessment__table"><table aria-label="{comparison}">'
+            f'<caption>{comparison_caption} · {sensitivity}</caption>'
+            f'<thead><tr>{headers}</tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table></div>"
             + (warning_details(sensitivity_codes) if sensitivity_codes else "")
-            + '<p class="sers-assessment__rationale">모델 비교의 이유와 원본 경고는 각 행의 상세에서 확인하세요.</p>'
+            + f'<p class="sers-assessment__rationale">{rationale_note}</p>'
             f'<div class="sers-assessment__decision">{decision_summary}</div></section>'
         )
     if not sections:
@@ -2274,7 +2303,10 @@ def build_explorer_gui(base_root: str, *, publication_protocol_path=None, public
                 "select the peaks to fit together, and reassess."
                 if recommendation is not None
                 and recommendation.assessment_operation == "unsupported_selection"
-                else "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요."
+                else tr(
+                    "No finite fit solution was found. Select the region again.",
+                    "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+                )
             )
             children.append(widgets.HTML(f"<em>{html.escape(help_text)}</em>"))
         for choice in choices:

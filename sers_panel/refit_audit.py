@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from sers_core.ui_text import tr
+
 #: Names the record, and appears only inside the downloaded file -- never in a
 #: plan or report hash, so renaming it moves nothing scientific. Audits saved
 #: before 2026-09-18 carry "sers-marimo-iterative-refit-audit/v1" instead; the
@@ -69,11 +71,17 @@ def summarize(audit: dict[str, Any]) -> str:
         terminations = sorted(
             {str(matrix.get("optimization_termination")) for matrix in matrices}
         )
-        round_text = f"최대 {max(rounds)}라운드" if rounds else "라운드 기록 없음"
-        summaries.append(
-            f"{region_id}: 결과 {latest.get('outcome')} · 상태 {latest.get('status')} · "
-            f"{round_text} · 종료 {', '.join(terminations)}"
+        round_text = (
+            tr(f"up to {max(rounds)} rounds", f"최대 {max(rounds)}라운드") if rounds
+            else tr("no round record", "라운드 기록 없음")
         )
+        outcome, status = latest.get("outcome"), latest.get("status")
+        summaries.append(tr(
+            f"{region_id}: outcome {outcome} · status {status} · {round_text} · "
+            f"termination {', '.join(terminations)}",
+            f"{region_id}: 결과 {outcome} · 상태 {status} · {round_text} · "
+            f"종료 {', '.join(terminations)}",
+        ))
     return "\n".join(summaries)
 
 

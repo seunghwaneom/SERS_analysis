@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable
 
+from sers_core.ui_text import is_korean, tr
+
 #: A shared prefix shorter than this is not worth hiding.
 _MIN_HIDDEN_PREFIX = 8
 
@@ -38,9 +40,10 @@ def short_record_names(filepaths: Iterable[str]) -> dict[str, str]:
 
 # -- workflow status --------------------------------------------------------
 
-#: The workflow publishes its status in English; the page speaks Korean.
-#: Only the wording changes here: an unknown message is shown unchanged, so a
-#: new status is never hidden by a missing translation.
+#: The workflow publishes its status in English, which is the default page
+#: language. With the Korean interface the wording is translated here; an
+#: unknown message is shown unchanged, so a new status is never hidden by a
+#: missing translation.
 _STATUS_KO = {
     "Configure a source and discover candidates.":
         "자료 경로를 정하고 설정 적용 · 자료 불러오기를 누르세요.",
@@ -56,6 +59,10 @@ _STATUS_KO = {
         "겹친 영역을 하나로 묶었습니다. 다음은 모델 피팅 평가입니다.",
     "Assessment complete; confirm a fitted model for each region.":
         "모델 평가를 마쳤습니다. 영역마다 모델을 확정하세요.",
+    "No finite fit was found; select the region again.":
+        "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+    "No model has a finite AICc to recommend; review the fitted models directly.":
+        "유한한 AICc 권장 모델이 없습니다. 피팅된 모델을 직접 확인하세요.",
     "Model decision saved.": "모델 선택을 저장했습니다.",
     "Recommended model decisions saved.": "권장 모델을 모두 확정했습니다.",
     "Final analysis complete; results and publication figures are ready.":
@@ -121,6 +128,14 @@ _STATUS_PATTERNS = (
 )
 
 #: Progress stages some exporters report by machine name.
+_STAGE_EN = {
+    "publication_admission": "Publication admission",
+    "publication_cohort": "Publication cohort",
+    "publication_original_fit": "Publication original fit",
+    "publication_archive_fit": "Publication archive fit",
+    "publication_benchmark_fit": "Publication benchmark fit",
+}
+
 _STAGE_KO = {
     "publication_admission": "출판 자료 확인",
     "publication_cohort": "출판 코호트",
@@ -135,11 +150,14 @@ def format_status_text(status: str) -> str:
     import re
 
     text = str(status or "")
+    stages = _STAGE_KO if is_korean() else _STAGE_EN
+    progress = re.fullmatch(r"([a-z_]+): (\d+)/(\d+)", text)
+    if progress and progress.group(1) in stages:
+        return f"{stages[progress.group(1)]}: {progress.group(2)}/{progress.group(3)}"
+    if not is_korean():
+        return text
     if text in _STATUS_KO:
         return _STATUS_KO[text]
-    progress = re.fullmatch(r"([a-z_]+): (\d+)/(\d+)", text)
-    if progress and progress.group(1) in _STAGE_KO:
-        return f"{_STAGE_KO[progress.group(1)]}: {progress.group(2)}/{progress.group(3)}"
     for pattern, template in _STATUS_PATTERNS:
         match = re.fullmatch(pattern, text, flags=re.S)
         if match:
@@ -157,10 +175,20 @@ _FAMILY_LABELS = {
 
 def model_label(family: str, component_count: int) -> str:
     """The model as the assessment cards already name it."""
-    return f"{_FAMILY_LABELS.get(family, family)} · {component_count}개 성분"
+    name = _FAMILY_LABELS.get(family, family)
+    noun = "component" if component_count == 1 else "components"
+    return tr(f"{name} · {component_count} {noun}", f"{name} · {component_count}개 성분")
 
 
 def region_names(region_ids: Iterable[str]) -> dict[str, str]:
     """``R1``, ``R2`` … in the given order, matching the candidate step."""
     ordered = list(dict.fromkeys(str(region_id) for region_id in region_ids))
     return {region_id: f"R{index}" for index, region_id in enumerate(ordered, 1)}
+
+
+def spot_column_titles() -> dict[str, str]:
+    """Headings for the SPOT tables, whose row keys ``spot_rows`` keeps fixed."""
+    return {
+        "원 스펙트럼 수": tr("Raw spectra", "원 스펙트럼 수"),
+        "전위 수": tr("Potentials", "전위 수"),
+    }

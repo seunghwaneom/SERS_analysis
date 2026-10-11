@@ -86,15 +86,15 @@ def test_a_controls_prepare_review_and_save_exact_selected_snapshot(tmp_path):
         region = workflow.result.region_results[0]
         # An incomplete figure cannot be submitted, and the page names what is missing.
         assert section.prepare_figure_button.disabled
-        assert "그림 종류" in section.reviewed_reason.object
+        assert "Figure type" in section.reviewed_reason.object
         section.figure_type_select.value = "native_fit_residual"
         section.figure_region_select.value = region.region.region_id
         section.figure_record_select.value = region.fits[0].filepath
         section.figure_width_input.value = 180.0
         section.figure_height_input.value = 180.0
         assert section.prepare_figure_button.disabled
-        assert "성분 (하나 이상)" in section.reviewed_reason.object
-        assert "그림 종류" not in section.reviewed_reason.object
+        assert "Components (at least one)" in section.reviewed_reason.object
+        assert "Figure type" not in section.reviewed_reason.object
         section.figure_components_select.value = [0]
         assert not section.prepare_figure_button.disabled
         section.figure_form._submit()

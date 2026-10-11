@@ -660,17 +660,18 @@ def test_assessment_table_ranks_models_and_exposes_decision_evidence_safely() ->
 
     rendered = build_staged_assessment_table_html((card,), (decision_card,))
 
-    assert '<table aria-label="모델 비교">' in rendered
-    assert '<th scope="col">축소 χ²</th>' in rendered
+    assert '<table aria-label="Model comparison">' in rendered
+    assert '<th scope="col">Reduced χ²</th>' in rendered
     assert '<th scope="col">AICc</th>' in rendered
     assert '<th scope="col">BIC</th>' in rendered
-    assert rendered.index("pseudo-Voigt · 1개 성분") < rendered.index(
-        "asymmetric pseudo-Voigt · 1개 성분"
+    assert rendered.index("pseudo-Voigt · 1 component") < rendered.index(
+        "asymmetric pseudo-Voigt · 1 component"
     )
-    assert rendered.index("asymmetric pseudo-Voigt · 1개 성분") < rendered.index(
-        "asymmetric pseudo-Voigt · 2개 성분"
+    assert rendered.index("asymmetric pseudo-Voigt · 1 component") < rendered.index(
+        "asymmetric pseudo-Voigt · 2 components"
     )
-    assert "권장 (AICc 최소)" in rendered
+    assert "Recommended (lowest AICc)" in rendered
+    assert "<strong>Confirmed model:</strong>" in rendered
     assert 'data-recommended="true"' in rendered
     assert 'data-recommended="false"' in rendered
     # Unknown codes stay visible as raw text rather than disappearing.
@@ -723,14 +724,14 @@ def test_assessment_table_signal_reflects_aicc_bic_consensus_not_reduced_chi2() 
 
     rendered = build_staged_assessment_table_html((card,))
 
-    assert "권장 (AICc 최소)" in rendered
+    assert "Recommended (lowest AICc)" in rendered
     assert '<th scope="col">ΔAICc</th>' in rendered
     # Recommended row first, then the other eligible row by AICc, rejected last.
-    assert rendered.index("pseudo-Voigt · 3개 성분") < rendered.index(
-        "asymmetric pseudo-Voigt · 3개 성분"
+    assert rendered.index("pseudo-Voigt · 3 components") < rendered.index(
+        "asymmetric pseudo-Voigt · 3 components"
     )
-    assert rendered.index("asymmetric pseudo-Voigt · 3개 성분") < rendered.index(
-        "pseudo-Voigt · 2개 성분"
+    assert rendered.index("asymmetric pseudo-Voigt · 3 components") < rendered.index(
+        "pseudo-Voigt · 2 components"
     )
     # The signal names the real criterion and its margins.
     assert 'data-recommended="true"' in rendered
@@ -862,11 +863,43 @@ def test_assessment_table_explains_unavailable_aicc_point_requirement() -> None:
 
     assert unavailable.n_points == 5
     assert unavailable.n_parameters + 2 == 6
-    assert re.search(r"<td>계산 불가[^<]*(?<!\d)5(?!\d)[^<]*(?<!\d)6(?!\d)[^<]*</td>", rendered)
-    assert ">계산 불가<" in rendered
+    assert re.search(r"<td>not computable[^<]*(?<!\d)5(?!\d)[^<]*(?<!\d)6(?!\d)[^<]*</td>", rendered)
+    assert ">not computable<" in rendered
     assert rendered.count('data-recommended="false"') == 2
     assert '<tr data-recommended="true"' not in rendered
     assert "aicc_undefined" in rendered
+
+
+def test_assessment_table_keeps_the_korean_wording(korean_interface) -> None:
+    from sers_core.rejection_catalog import CATEGORY_LABEL_KO
+
+    recommended_choice = ModelChoice("pseudo_voigt", 1)
+    small_choice = ModelChoice("asymmetric_pseudo_voigt", 2)
+    recommended = _assessment(recommended_choice, eligible=True)
+    small = replace(
+        _assessment(small_choice, eligible=False),
+        n_points=5, n_parameters=4, aicc=None, rejection_reasons=("aicc_undefined",),
+    )
+    card = StagedAssessmentCard(
+        region_id="region-1",
+        status="recommended",
+        recommendation=recommended_choice,
+        assessments=(small, recommended),
+        rationale="fixture",
+        sensitivity_reasons=("baseline_sensitive",),
+    )
+
+    rendered = build_staged_assessment_table_html((card,))
+
+    assert '<table aria-label="모델 비교">' in rendered
+    assert all(f'<th scope="col">{name}</th>' in rendered for name in
+               ("모델", "축소 χ²", "AICc", "BIC", "ΔAICc", "경고", "상태"))
+    assert "권장 (AICc 최소)" in rendered
+    assert "pseudo-Voigt · 1개 성분" in rendered
+    assert "asymmetric pseudo-Voigt · 2개 성분" in rendered
+    assert re.search(r"<td>계산 불가[^<]*ROI 5점, 최소 6점 필요</td>", rendered)
+    assert f"{CATEGORY_LABEL_KO['data']} 1" in rendered
+    assert "<strong>모델 확정 대기 중</strong>" in rendered
 
 
 def test_asls_baseline_review_resets_evidence_to_a_new_needs_discovery_draft() -> None:

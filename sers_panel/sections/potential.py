@@ -57,6 +57,7 @@ from sers_core.potential_response_reporting import (
     PotentialFigureSpec,
 )
 from sers_core.publication_export import FixedPageSpec
+from sers_core.ui_text import tr
 
 from .. import theme, workspace_root
 from ..display import region_names, short_record_names
@@ -89,17 +90,75 @@ FIGURE_ORDER = (
     "area_widths", "component_slopes", "counterfactual_shapley",
     "injection_recovery",
 )
-PREPARABLE_FIGURES = {
-    "native_fit_residual": "Native fit residual",
-    "counterfactual_shapley": "Counterfactual Shapley",
-    "area_widths": "선택 성분의 면적·폭",
-    "voltage_trajectories": "저장된 중심 궤적·registration",
-    "component_metrics": "전위별 위치·높이·면적·FWHM",
-}
-FIGURE_TYPE_PLACEHOLDER = "선택 · 그림 종류"
-FIGURE_GROUP_PLACEHOLDER = "선택 · group ID"
-FIGURE_MODEL_PLACEHOLDER = "선택 · model ID"
-FIGURE_RECORD_PLACEHOLDER = "선택 · record ID"
+# Stable summary-table keys. Display titles follow the interface language
+# through ``summary_column_titles``; the keys never change with it.
+SUMMARY_COLUMNS = ["Region", "Component", "File", "SPOT", "Potential (V)",
+                   "Center (cm⁻¹)", "Height", "Area", "FWHM (cm⁻¹)",
+                   "Reduced χ²", "Warnings", "Uncertainty"]
+# Keys of ``ux.applied_settings_rows``; only their titles are translated.
+APPLIED_COLUMNS = ["항목", "값"]
+
+
+def summary_column_titles() -> dict[str, str]:
+    return {
+        "Region": tr("Region", "영역"),
+        "Component": tr("Component", "성분"),
+        "File": tr("File", "파일"),
+        "SPOT": "SPOT",
+        "Potential (V)": tr("Potential (V)", "전위 (V)"),
+        "Center (cm⁻¹)": tr("Center (cm⁻¹)", "중심 (cm⁻¹)"),
+        "Height": tr("Height", "높이"),
+        "Area": tr("Area", "면적"),
+        "FWHM (cm⁻¹)": "FWHM (cm⁻¹)",
+        "Reduced χ²": tr("Reduced χ²", "축소 χ²"),
+        "Warnings": tr("Warnings", "경고"),
+        "Uncertainty": tr("Uncertainty", "불확도"),
+    }
+
+
+def applied_column_titles() -> dict[str, str]:
+    return {"항목": tr("Setting", "항목"), "값": tr("Value", "값")}
+
+
+def preparable_figures() -> dict[str, str]:
+    """Figure ids the reviewed lane can prepare, with their display labels."""
+    return {
+        "native_fit_residual": "Native fit residual",
+        "counterfactual_shapley": "Counterfactual Shapley",
+        "area_widths": tr("Area · width of the selected component", "선택 성분의 면적·폭"),
+        "voltage_trajectories": tr("Stored center trajectories · registration",
+                                   "저장된 중심 궤적·registration"),
+        "component_metrics": tr("Position · height · area · FWHM by potential",
+                                "전위별 위치·높이·면적·FWHM"),
+    }
+
+
+def figure_type_placeholder() -> str:
+    return tr("Choose · figure type", "선택 · 그림 종류")
+
+
+def figure_group_placeholder() -> str:
+    return tr("Choose · group ID", "선택 · group ID")
+
+
+def figure_model_placeholder() -> str:
+    return tr("Choose · model ID", "선택 · model ID")
+
+
+def figure_record_placeholder() -> str:
+    return tr("Choose · record ID", "선택 · record ID")
+
+
+def _region_placeholder() -> str:
+    return tr("Choose · region", "선택 · 영역")
+
+
+def _component_placeholder() -> str:
+    return tr("Choose · component", "선택 · 성분")
+
+
+def _not_selected() -> str:
+    return tr("Not selected", "선택 안 함")
 
 
 def default_source() -> str:
@@ -168,7 +227,7 @@ def _figure_groups(payload: Mapping[str, Any] | None) -> tuple[Mapping[str, Any]
 def _figure_group_options(
     payload: Mapping[str, Any] | None,
 ) -> dict[str, str | None]:
-    options: dict[str, str | None] = {FIGURE_GROUP_PLACEHOLDER: None}
+    options: dict[str, str | None] = {figure_group_placeholder(): None}
     for index, group in enumerate(_figure_groups(payload), start=1):
         group_id = group.get("group_id")
         if not isinstance(group_id, str) or not group_id.strip():
@@ -184,7 +243,7 @@ def _figure_model_options(
     payload: Mapping[str, Any] | None,
     group_id: str | None,
 ) -> dict[str, str | None]:
-    options: dict[str, str | None] = {FIGURE_MODEL_PLACEHOLDER: None}
+    options: dict[str, str | None] = {figure_model_placeholder(): None}
     if not group_id:
         return options
     groups = [
@@ -214,7 +273,7 @@ def _figure_record_options(
     group_id: str | None,
     model_id: str | None,
 ) -> dict[str, str | None]:
-    options: dict[str, str | None] = {FIGURE_RECORD_PLACEHOLDER: None}
+    options: dict[str, str | None] = {figure_record_placeholder(): None}
     if not group_id or not model_id:
         return options
     groups = [
@@ -506,25 +565,33 @@ class RoleRow:
     def __init__(self, role: str, meaning: str, css: list[str]) -> None:
         self.role = role
         self.meaning = meaning
-        self.use = AccessibleCheckbox(label=f"{role} 사용", value=False, stylesheets=css)
+        self.use = AccessibleCheckbox(label=tr(f"Use {role}", f"{role} 사용"), value=False,
+                                      stylesheets=css)
         # Wide enough to read "peak-<hash> · 1949.96 cm⁻¹": the reviewed
         # identity is the evidence the analyst confirms.
         self.candidate = pn.widgets.Select(
-            label="후보 (ID · 중심 cm⁻¹)", options={"선택 안 함": None}, value=None,
+            label=tr("Candidate (ID · center cm⁻¹)", "후보 (ID · 중심 cm⁻¹)"),
+            options={_not_selected(): None}, value=None,
             width=420, stylesheets=css)
         self.use_candidate_bounds = AccessibleCheckbox(
-            label="검토된 후보 bounds 사용", value=False, stylesheets=css)
-        self.low = pn.widgets.FloatInput(label="하한 (cm⁻¹)", value=None, stylesheets=css)
-        self.high = pn.widgets.FloatInput(label="상한 (cm⁻¹)", value=None, stylesheets=css)
+            label=tr("Use reviewed candidate bounds", "검토된 후보 bounds 사용"), value=False,
+            stylesheets=css)
+        self.low = pn.widgets.FloatInput(
+            label=tr("Lower bound (cm⁻¹)", "하한 (cm⁻¹)"), value=None, stylesheets=css)
+        self.high = pn.widgets.FloatInput(
+            label=tr("Upper bound (cm⁻¹)", "상한 (cm⁻¹)"), value=None, stylesheets=css)
         self.confirmed_by = pn.widgets.TextInput(
-            label="검토자 (confirmed_by)", value="", stylesheets=css)
+            label=tr("Reviewer (confirmed_by)", "검토자 (confirmed_by)"), value="",
+            stylesheets=css)
         self.origin = pn.widgets.Select(
             label="origin", options=list(ux.ORIGINS), value="automatic", stylesheets=css)
         self.manual_candidate = pn.widgets.TextInput(
-            label="manual candidate_id (미검출 밴드용)", value="",
+            label=tr("manual candidate_id (for undetected bands)",
+                     "manual candidate_id (미검출 밴드용)"), value="",
             sizing_mode="stretch_width", stylesheets=css)
         self.rationale = pn.widgets.TextInput(
-            label="manual rationale (검토 근거 · 필수)", value="",
+            label=tr("manual rationale (review rationale · required)",
+                     "manual rationale (검토 근거 · 필수)"), value="",
             sizing_mode="stretch_width", stylesheets=css)
         self.center_mode = pn.widgets.Select(
             label="center_mode", options=list(ux.CENTER_MODES), value="linear",
@@ -534,7 +601,7 @@ class RoleRow:
             stylesheets=css)
 
     def set_candidates(self, labels: dict[str, str]) -> None:
-        options = {"선택 안 함": None, **labels}
+        options = {_not_selected(): None, **labels}
         current = self.candidate.value
         self.candidate.options = options
         self.candidate.value = current if current in options.values() else None
@@ -579,23 +646,42 @@ class RoleRow:
             pn.pane.HTML(f'<p class="sers-muted-note"><b>{escape(self.role)}</b> · '
                          f'{escape(self.meaning)}</p>', stylesheets=css),
             pn.Row(
-                control(self.use, "해당 역할을 포함할지 결정합니다.", False, "없음", "역할 사용"),
-                control(self.candidate, "검토된 후보의 ID를 선택합니다.", None, "후보 ID", "검토 후보"),
-                control(self.use_candidate_bounds, "후보의 검토된 경계를 사용합니다.",
-                        False, "없음", "검토 후보 경계 사용"),
+                control(self.use,
+                        tr("Whether to include this role.", "해당 역할을 포함할지 결정합니다."),
+                        False, tr("none", "없음"), tr("Use role", "역할 사용")),
+                control(self.candidate,
+                        tr("Choose the ID of a reviewed candidate.",
+                           "검토된 후보의 ID를 선택합니다."),
+                        None, tr("candidate ID", "후보 ID"),
+                        tr("Reviewed candidate", "검토 후보")),
+                control(self.use_candidate_bounds,
+                        tr("Use the candidate's reviewed bounds.",
+                           "후보의 검토된 경계를 사용합니다."),
+                        False, tr("none", "없음"),
+                        tr("Use reviewed candidate bounds", "검토 후보 경계 사용")),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
             pn.Row(
-                control(self.low, "역할 관측 하한입니다.", None, "cm⁻¹", "역할 하한"),
-                control(self.high, "역할 관측 상한입니다.", None, "cm⁻¹", "역할 상한"),
-                control(self.confirmed_by, "역할 검토자입니다.", "", "이름", "검토자"),
+                control(self.low,
+                        tr("Lower observed bound of the role.", "역할 관측 하한입니다."),
+                        None, "cm⁻¹", tr("Role lower bound", "역할 하한")),
+                control(self.high,
+                        tr("Upper observed bound of the role.", "역할 관측 상한입니다."),
+                        None, "cm⁻¹", tr("Role upper bound", "역할 상한")),
+                control(self.confirmed_by, tr("Reviewer of the role.", "역할 검토자입니다."),
+                        "", tr("name", "이름"), tr("Reviewer", "검토자")),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
             pn.Row(
-                control(self.origin, "후보 출처를 고릅니다.", "automatic", "출처", "후보 출처"),
-                control(self.manual_candidate, "수동 후보 식별자입니다.", "", "후보 ID",
-                        "수동 후보 ID"),
-                control(self.rationale, "수동 지정의 검토 근거입니다.", "", "텍스트", "수동 근거"),
+                control(self.origin, tr("Choose the candidate origin.", "후보 출처를 고릅니다."),
+                        "automatic", tr("origin", "출처"), tr("Candidate origin", "후보 출처")),
+                control(self.manual_candidate,
+                        tr("Manual candidate identifier.", "수동 후보 식별자입니다."), "",
+                        tr("candidate ID", "후보 ID"), tr("Manual candidate ID", "수동 후보 ID")),
+                control(self.rationale,
+                        tr("Review rationale for a manual assignment.",
+                           "수동 지정의 검토 근거입니다."),
+                        "", tr("text", "텍스트"), tr("Manual rationale", "수동 근거")),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
             sizing_mode="stretch_width", stylesheets=css,
@@ -613,14 +699,18 @@ class CustomRoleRow(RoleRow):
     """Repeatable typed role with the same validated guided payload."""
 
     def __init__(self, css: list[str]) -> None:
-        super().__init__("", "사용자 정의 역할", css)
-        self.role_input = pn.widgets.TextInput(label="역할 이름", value="", stylesheets=css)
-        self.remove_button = pn.widgets.Button(label="역할 삭제", stylesheets=css)
+        super().__init__("", tr("Custom role", "사용자 정의 역할"), css)
+        self.role_input = pn.widgets.TextInput(
+            label=tr("Role name", "역할 이름"), value="", stylesheets=css)
+        self.remove_button = pn.widgets.Button(
+            label=tr("Remove role", "역할 삭제"), stylesheets=css)
 
     def basic_layout(self, css: list[str], factory: Any = None) -> pn.Column:
         layout = super().basic_layout(css, factory)
-        layout.insert(0, factory(self.role_input, "사용자 정의 역할 이름입니다.", "",
-                                 "텍스트", "역할 이름") if factory else self.role_input)
+        layout.insert(0, factory(
+            self.role_input, tr("Name of the custom role.", "사용자 정의 역할 이름입니다."), "",
+            tr("text", "텍스트"), tr("Role name", "역할 이름"),
+        ) if factory else self.role_input)
         layout.append(self.remove_button)
         return layout
 
@@ -645,9 +735,12 @@ class CustomRoleRow(RoleRow):
 
 
 def _component_label(component_id: str) -> str:
-    """Readable component name; the raw identifier stays in the 상세 fold."""
+    """Readable component name; the raw identifier stays in the Details fold."""
     match = re.match(r"component-(\d+)", component_id)
-    return f"성분 {int(match.group(1)) + 1}" if match else "성분 (상세 참조)"
+    if match:
+        number = int(match.group(1)) + 1
+        return tr(f"Component {number}", f"성분 {number}")
+    return tr("Component (see Details)", "성분 (상세 참조)")
 
 
 class PotentialResponseSection:
@@ -671,27 +764,27 @@ class PotentialResponseSection:
         self._save_lane: pn.Column | None = None
         self._joint_lane: pn.Column | None = None
         self.summary_table = pn.widgets.Tabulator(
-            _frame((), ["영역", "성분", "파일", "SPOT", "전위 (V)",
-                        "중심 (cm⁻¹)", "높이", "면적", "FWHM (cm⁻¹)", "축소 χ²",
-                        "경고", "불확도"]),
+            _frame((), SUMMARY_COLUMNS), titles=summary_column_titles(),
             show_index=False, pagination="local", page_size=12, disabled=True,
             sizing_mode="stretch_width", stylesheets=css)
         self.summary_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.summary_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.summary_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.summary_region = pn.widgets.Select(
-            label="영역", options={"선택 · 영역": None}, value=None, stylesheets=css)
+            label=tr("Region", "영역"), options={_region_placeholder(): None}, value=None,
+            stylesheets=css)
         self.summary_family = pn.widgets.Select(
-            label="전위별 그림", options={
-                "중심·높이": "potential_position_intensity",
-                "면적·FWHM": "area_fwhm",
+            label=tr("Figure by potential", "전위별 그림"), options={
+                tr("Center · height", "중심·높이"): "potential_position_intensity",
+                tr("Area · FWHM", "면적·FWHM"): "area_fwhm",
             }, value="potential_position_intensity", stylesheets=css)
         self.summary_plot = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self._summary_plot_key: tuple[Any, ...] | None = None
         for widget in (self.summary_region, self.summary_family):
             widget.param.watch(lambda _event: self.render_summary_plot(), "value")
         self.joint_button = pn.widgets.Button(
-            label="선택 · 확인된 영역으로 joint 피팅 시작", color="primary",
+            label=tr("Optional · start joint fit from confirmed regions",
+                     "선택 · 확인된 영역으로 joint 피팅 시작"), color="primary",
             disabled=True, stylesheets=css)
         self.joint_button.on_click(self._on_joint)
         self.joint_groups = pn.Column(sizing_mode="stretch_width", stylesheets=css)
@@ -699,62 +792,78 @@ class PotentialResponseSection:
         # -- intake -----------------------------------------------------
         metadata_widgets = {
             f"meta_{field}": pn.widgets.TextInput(
-                label=f"선택 · 획득 메타데이터 {field}" + (" (숫자)" if kind == "number" else ""),
+                label=tr(f"Optional · acquisition metadata {field}",
+                         f"선택 · 획득 메타데이터 {field}")
+                + (tr(" (number)", " (숫자)") if kind == "number" else ""),
                 value="", sizing_mode="stretch_width", stylesheets=css)
             for field, kind in ux.METADATA_OVERRIDE_FIELDS.items()
         }
         self.form = SubmitForm(
             {
                 "source": pn.widgets.TextInput(
-                    label="Potential-response ASC 파일 또는 폴더 (서버 로컬)",
+                    label=tr("Potential-response ASC file or folder (server-local)",
+                             "Potential-response ASC 파일 또는 폴더 (서버 로컬)"),
                     value=default_source(), sizing_mode="stretch_width",
                     stylesheets=css),
                 "window_low": pn.widgets.FloatInput(
-                    label="관측 창 시작 (cm⁻¹)", value=1700.0, stylesheets=css),
+                    label=tr("Observed window start (cm⁻¹)", "관측 창 시작 (cm⁻¹)"),
+                    value=1700.0, stylesheets=css),
                 "window_high": pn.widgets.FloatInput(
-                    label="관측 창 끝 (cm⁻¹)", value=2400.0, stylesheets=css),
+                    label=tr("Observed window end (cm⁻¹)", "관측 창 끝 (cm⁻¹)"),
+                    value=2400.0, stylesheets=css),
                 "settings_path": pn.widgets.TextInput(
-                    label="선택 · 사전 바인딩 설정 JSON 파일 경로", value="",
+                    label=tr("Optional · pre-bound settings JSON file path",
+                             "선택 · 사전 바인딩 설정 JSON 파일 경로"), value="",
                     sizing_mode="stretch_width", stylesheets=css),
                 "metadata_path": pn.widgets.TextInput(
-                    label="선택 · 메타데이터 override JSON 파일 경로", value="",
+                    label=tr("Optional · metadata override JSON file path",
+                             "선택 · 메타데이터 override JSON 파일 경로"), value="",
                     sizing_mode="stretch_width", stylesheets=css),
                 **metadata_widgets,
             },
-            submit_label="Potential-response source·창·메타데이터 적용",
+            submit_label=tr("Apply potential-response source · window · metadata",
+                            "Potential-response source·창·메타데이터 적용"),
             on_submit=self._on_form_submitted,
             stylesheets=css,
         )
         self.form.subscribe(self.render)
 
         self.load_button = pn.widgets.Button(
-            label="원자료 불러오기 (후보 탐색 없음)", disabled=True,
-            stylesheets=css, description="먼저 source를 적용하세요.")
+            label=tr("Load raw data (no candidate search)", "원자료 불러오기 (후보 탐색 없음)"),
+            disabled=True, stylesheets=css,
+            description=tr("Apply the source first.", "먼저 source를 적용하세요."))
         self.load_button.on_click(lambda _e: self.state.execute(
             self.state.workflow.load_potential_response_records,
-            "Potential-response 원자료 불러오기"))
+            tr("Load potential-response raw data", "Potential-response 원자료 불러오기")))
         self.experiment_select = pn.widgets.Select(
-            label="실험(experiment) 선택", options={}, sizing_mode="stretch_width",
+            label=tr("Choose experiment", "실험(experiment) 선택"), options={},
+            sizing_mode="stretch_width",
             stylesheets=css)
         self.experiment_select.param.watch(lambda _e: self._sync_buttons(), "value")
         self.experiment_button = pn.widgets.Button(
-            label="선택한 실험 적용", disabled=True, stylesheets=css,
-            description="원자료를 불러온 뒤 실험을 고르면 활성화됩니다.")
+            label=tr("Apply selected experiment", "선택한 실험 적용"), disabled=True,
+            stylesheets=css,
+            description=tr("Enabled after raw data are loaded and an experiment is chosen.",
+                           "원자료를 불러온 뒤 실험을 고르면 활성화됩니다."))
         self.experiment_button.on_click(self._on_experiment)
         self.experiment_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.intake_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.review_button = pn.widgets.Button(
-            label="원자료·후보 검토 (자동 피팅 없음)", color="success",
+            label=tr("Review raw data · candidates (no automatic fit)",
+                     "원자료·후보 검토 (자동 피팅 없음)"), color="success",
             disabled=True, stylesheets=css,
-            description="설정을 적용하고 실험을 선택해야 활성화됩니다.")
+            description=tr("Enabled once settings are applied and an experiment is chosen.",
+                           "설정을 적용하고 실험을 선택해야 활성화됩니다."))
         self.review_button.on_click(lambda _e: self.state.execute(
             self.state.workflow.review_potential_response,
-            "Potential-response 원자료·후보 검토"))
+            tr("Review potential-response raw data · candidates",
+               "Potential-response 원자료·후보 검토")))
         self.review_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         # -- raw review -------------------------------------------------
         self.record_select = pn.widgets.Select(
-            label="관측 원 스펙트럼", options={}, sizing_mode="stretch_width",
+            label=tr("Observed raw spectrum", "관측 원 스펙트럼"), options={},
+            sizing_mode="stretch_width",
             stylesheets=css)
         self.record_select.param.watch(lambda _e: self.render_preview(), "value")
         self.preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -768,63 +877,82 @@ class PotentialResponseSection:
             disabled=True, sizing_mode="stretch_width", stylesheets=css)
 
         # -- guided roles and settings -----------------------------------
-        self.roles = {role: RoleRow(role, meaning, css) for role, meaning in ux.ROLE_CATALOG}
+        self.roles = {
+            role: RoleRow(role, meaning, css) for role, meaning in ux.role_catalog()
+        }
         self._role_order: tuple[str, ...] = ()
         self.custom_roles: list[CustomRoleRow] = []
         self.custom_role_layout = pn.Column(stylesheets=css)
         self.advanced_role_modes = pn.Column(stylesheets=css)
         self.advanced_role_rows = pn.Column(stylesheets=css)
-        self.add_role_button = pn.widgets.Button(label="역할 추가", stylesheets=css)
+        self.add_role_button = pn.widgets.Button(
+            label=tr("Add role", "역할 추가"), stylesheets=css)
         self.add_role_button.on_click(lambda _event: self._add_custom_role())
         self.settings_controls = self._build_settings_controls(css)
         self.settings_import_path = pn.widgets.TextInput(
-            label="설정 JSON 파일 경로 (기존 settings 또는 form/v1)", value="",
+            label=tr("Settings JSON file path (existing settings or form/v1)",
+                     "설정 JSON 파일 경로 (기존 settings 또는 form/v1)"), value="",
             sizing_mode="stretch_width", stylesheets=css)
 
         self.apply_button = pn.widgets.Button(
-            label="역할·설정 적용 (재검토 없이)", color="success", disabled=True,
-            stylesheets=css, description="역할 적용 전에 원자료·후보 검토를 먼저 실행하세요.")
+            label=tr("Apply roles · settings (no re-review)", "역할·설정 적용 (재검토 없이)"),
+            color="success", disabled=True, stylesheets=css,
+            description=tr("Run the raw data · candidate review before applying roles.",
+                           "역할 적용 전에 원자료·후보 검토를 먼저 실행하세요."))
         self.apply_button.on_click(self._on_apply_roles)
         self.hydrate_button = pn.widgets.Button(
-            label="적용된 설정으로 폼 다시 채우기", disabled=True, stylesheets=css,
-            description="적용된 설정이 있어야 활성화됩니다.")
+            label=tr("Refill the form from applied settings", "적용된 설정으로 폼 다시 채우기"),
+            disabled=True, stylesheets=css,
+            description=tr("Enabled once settings have been applied.",
+                           "적용된 설정이 있어야 활성화됩니다."))
         self.hydrate_button.on_click(lambda _e: self.state.execute(
-            self._hydrate, "적용된 설정으로 폼 채우기", background=False))
+            self._hydrate, tr("Fill the form from applied settings", "적용된 설정으로 폼 채우기"),
+            background=False))
         self.import_button = pn.widgets.Button(
-            label="설정 파일 적용", disabled=True, stylesheets=css,
-            description="역할 적용 전에 원자료·후보 검토를 먼저 실행하세요.")
+            label=tr("Apply settings file", "설정 파일 적용"), disabled=True, stylesheets=css,
+            description=tr("Run the raw data · candidate review before applying roles.",
+                           "역할 적용 전에 원자료·후보 검토를 먼저 실행하세요."))
         self.import_button.on_click(self._on_apply_json)
         self.apply_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.window_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
         # -- approval and run -------------------------------------------
         self.applied_table = pn.widgets.Tabulator(
-            _frame((), ["항목", "값"]), show_index=False, page_size=12, disabled=True,
+            _frame((), APPLIED_COLUMNS), titles=applied_column_titles(),
+            show_index=False, page_size=12, disabled=True,
             sizing_mode="stretch_width", stylesheets=css, visible=False)
         self.applied_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.form_download = pn.widgets.FileDownload(
             callback=self._form_json_bytes, filename="potential-response-form.json",
-            label="현재 적용된 폼 JSON 내려받기 (손실 없음)", disabled=True,
+            label=tr("Download the applied form JSON (lossless)",
+                     "현재 적용된 폼 JSON 내려받기 (손실 없음)"), disabled=True,
             stylesheets=css)
         self.settings_download = pn.widgets.FileDownload(
             callback=self._settings_json_bytes, filename="potential-response-settings.json",
-            label="기존 CLI·Tk용 설정 JSON 내려받기", disabled=True, stylesheets=css)
+            label=tr("Download settings JSON for the existing CLI · Tk",
+                     "기존 CLI·Tk용 설정 JSON 내려받기"), disabled=True, stylesheets=css)
         self.template_download = pn.widgets.FileDownload(
             callback=lambda: _json_bytes(new_potential_response_form()),
             filename="potential-response-form-template.json",
-            label="빈 설정 양식 내려받기 (dataclass 기본값)", stylesheets=css)
+            label=tr("Download a blank settings form (dataclass defaults)",
+                     "빈 설정 양식 내려받기 (dataclass 기본값)"), stylesheets=css)
         self.approve_button = pn.widgets.Button(
-            label="현재 source·review·역할/설정 승인", color="success", disabled=True,
-            stylesheets=css, description="승인 전에 역할·설정을 적용하세요.")
+            label=tr("Approve current source · review · roles/settings",
+                     "현재 source·review·역할/설정 승인"), color="success", disabled=True,
+            stylesheets=css,
+            description=tr("Apply roles · settings before approving.",
+                           "승인 전에 역할·설정을 적용하세요."))
         self.approve_button.on_click(lambda _e: self.state.execute(
             self.state.workflow.approve_potential_response,
-            "Potential-response 승인", background=False))
+            tr("Approve potential-response", "Potential-response 승인"), background=False))
         self.approval_evidence = pn.pane.HTML(sizing_mode="stretch_width",
                                               stylesheets=css)
         self.run_button = pn.widgets.Button(
-            label="승인된 설정으로 실행", color="success", disabled=True,
-            stylesheets=css,
-            description="실행 전에 현재 source·review·역할/설정을 명시적으로 승인하세요.")
+            label=tr("Run with approved settings", "승인된 설정으로 실행"), color="success",
+            disabled=True, stylesheets=css,
+            description=tr("Explicitly approve the current source · review · roles/settings "
+                           "before running.",
+                           "실행 전에 현재 source·review·역할/설정을 명시적으로 승인하세요."))
         self.run_button.on_click(self._on_run)
         self.run_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
 
@@ -838,14 +966,17 @@ class PotentialResponseSection:
         self.result_figures = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.result_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.prepare_result_review_button = pn.widgets.Button(
-            label="결과 검토 reference 준비 (no refit)", color="primary",
+            label=tr("Prepare result review reference (no refit)",
+                     "결과 검토 reference 준비 (no refit)"), color="primary",
             disabled=True, stylesheets=css,
-            description="현재 승인된 결과가 있어야 reference를 준비할 수 있습니다.")
+            description=tr("A current approved result is needed to prepare the reference.",
+                           "현재 승인된 결과가 있어야 reference를 준비할 수 있습니다."))
         self.prepare_result_review_button.on_click(self._on_prepare_result_review)
         self.approve_result_review_button = pn.widgets.Button(
-            label="현재 결과·근거 검토 승인", color="success", disabled=True,
-            stylesheets=css,
-            description="먼저 현재 결과와 근거 reference를 준비하세요.")
+            label=tr("Approve current result and evidence review", "현재 결과·근거 검토 승인"),
+            color="success", disabled=True, stylesheets=css,
+            description=tr("Prepare the current result and evidence references first.",
+                           "먼저 현재 결과와 근거 reference를 준비하세요."))
         self.approve_result_review_button.on_click(self._on_approve_result_review)
         self.result_review_reason = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css)
@@ -858,29 +989,32 @@ class PotentialResponseSection:
         # SessionWorkflow.start() creates its private worker snapshot.
         self._figure_scope_syncing = False
         self.figure_type_select = pn.widgets.Select(
-            label="준비할 그림 종류 (명시적 선택)",
+            label=tr("Figure type to prepare (explicit choice)", "준비할 그림 종류 (명시적 선택)"),
             options={
-                FIGURE_TYPE_PLACEHOLDER: None,
-                **{label: figure_id for figure_id, label in PREPARABLE_FIGURES.items()},
+                figure_type_placeholder(): None,
+                **{label: figure_id for figure_id, label in preparable_figures().items()},
             },
             value=None, sizing_mode="stretch_width", stylesheets=css)
         self.figure_group_select = pn.widgets.Select(
-            label="그룹 ID (published result에서 선택)",
-            options={FIGURE_GROUP_PLACEHOLDER: None},
+            label=tr("Group ID (from the published result)", "그룹 ID (published result에서 선택)"),
+            options={figure_group_placeholder(): None},
             value=None, sizing_mode="stretch_width", stylesheets=css)
         self.figure_model_select = pn.widgets.Select(
-            label="모형 ID (published result에서 선택)",
-            options={FIGURE_MODEL_PLACEHOLDER: None},
+            label=tr("Model ID (from the published result)", "모형 ID (published result에서 선택)"),
+            options={figure_model_placeholder(): None},
             value=None, sizing_mode="stretch_width", stylesheets=css)
         self.figure_record_select = pn.widgets.Select(
-            label="record ID (published result에서 선택)",
-            options={FIGURE_RECORD_PLACEHOLDER: None},
+            label=tr("Record ID (from the published result)",
+                     "record ID (published result에서 선택)"),
+            options={figure_record_placeholder(): None},
             value=None, sizing_mode="stretch_width", stylesheets=css)
         self.figure_records_select = pn.widgets.MultiChoice(
-            label="전위별 records (개별 ID · 선택 순서 유지)", options={}, value=[],
+            label=tr("Records by potential (individual IDs · selection order kept)",
+                     "전위별 records (개별 ID · 선택 순서 유지)"), options={}, value=[],
             sizing_mode="stretch_width", stylesheets=css)
         self.figure_component_select = pn.widgets.Select(
-            label="성분 role · candidate ID", options={"선택 · 성분": None},
+            label=tr("Component role · candidate ID", "성분 role · candidate ID"),
+            options={_component_placeholder(): None},
             value=None, sizing_mode="stretch_width", stylesheets=css)
         self.figure_type_select.param.watch(self._on_figure_scope_changed, "value")
         self.figure_group_select.param.watch(self._on_figure_scope_changed, "value")
@@ -889,21 +1023,25 @@ class PotentialResponseSection:
         self.figure_records_select.param.watch(self._on_figure_scope_changed, "value")
         self.figure_component_select.param.watch(self._on_figure_scope_changed, "value")
         self.figure_width_preset = pn.widgets.Select(
-            label="그림 폭 preset (mm, 선택 사항)",
+            label=tr("Figure width preset (mm, optional)", "그림 폭 preset (mm, 선택 사항)"),
             options={"Custom": None, "85 mm": 85.0, "180 mm": 180.0},
             value=None, stylesheets=css)
         self.figure_width_preset.param.watch(self._on_figure_width_preset, "value")
         self.figure_width_input = pn.widgets.FloatInput(
-            label="그림 폭 (mm, 필수)", value=None, start=0.0,
+            label=tr("Figure width (mm, required)", "그림 폭 (mm, 필수)"), value=None,
+            start=0.0,
             sizing_mode="stretch_width", stylesheets=css)
         self.figure_height_input = pn.widgets.FloatInput(
-            label="그림 높이 (mm, 필수)", value=None, start=0.0,
+            label=tr("Figure height (mm, required)", "그림 높이 (mm, 필수)"), value=None,
+            start=0.0,
             sizing_mode="stretch_width", stylesheets=css)
         self.figure_dpi_input = pn.widgets.IntInput(
-            label="DPI (고정)", value=600, disabled=True, start=600, end=600,
+            label=tr("DPI (fixed)", "DPI (고정)"), value=600, disabled=True, start=600,
+            end=600,
             stylesheets=css)
         self.figure_svg_checkbox = AccessibleCheckbox(
-            label="SVG companion 추가 (PDF·PNG는 항상 필수)", value=False,
+            label=tr("Add SVG companion (PDF · PNG always required)",
+                     "SVG companion 추가 (PDF·PNG는 항상 필수)"), value=False,
             stylesheets=css)
         for widget in (
             self.figure_width_input, self.figure_height_input, self.figure_svg_checkbox,
@@ -917,7 +1055,8 @@ class PotentialResponseSection:
                 "width": self.figure_width_input, "height": self.figure_height_input,
                 "svg": self.figure_svg_checkbox,
             },
-            submit_label="선택 snapshot 그림 준비 (no refit)",
+            submit_label=tr("Prepare figure from the selected snapshot (no refit)",
+                            "선택 snapshot 그림 준비 (no refit)"),
             on_submit=self._on_figure_submitted, stylesheets=css)
         self.prepare_figure_button = self.figure_form.submit_button
         self.figure_prepare_reason = pn.pane.HTML(
@@ -943,36 +1082,44 @@ class PotentialResponseSection:
             widget.param.watch(lambda _e: self._sync_validation(), "value")
         self.model_hint = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.validate_button = pn.widgets.Button(
-            label="선택 · bootstrap 검증 실행",
+            label=tr("Optional · run bootstrap validation", "선택 · bootstrap 검증 실행"),
             disabled=True, stylesheets=css,
-            description="양의 replicate 수와 현재 결과에 적합된 모델이 필요합니다.")
+            description=tr("Needs a positive replicate count and a model fitted in the "
+                           "current result.",
+                           "양의 replicate 수와 현재 결과에 적합된 모델이 필요합니다."))
         self.validate_button.on_click(self._on_validate)
 
         self.export_path = pn.widgets.TextInput(
-            label="새 검토 패키지 폴더", value=default_export_dir(),
+            label=tr("New review package folder", "새 검토 패키지 폴더"),
+            value=default_export_dir(),
             sizing_mode="stretch_width", stylesheets=css)
         self._ordinary_export_form = SubmitForm(
             {"destination": self.export_path},
-            submit_label="Potential-response report 저장 (no refit)",
+            submit_label=tr("Save potential-response report (no refit)",
+                            "Potential-response report 저장 (no refit)"),
             on_submit=lambda values: self.state.execute(
                 lambda destination=str(values["destination"]).strip():
                     self.state.workflow.export_potential_response(destination),
-                "별도 Potential-response report export"),
+                tr("Separate potential-response report export",
+                   "별도 Potential-response report export")),
             stylesheets=css)
         self.export_button = self._ordinary_export_form.submit_button
         self.figure_approval_form = SubmitForm(
             {"destination": self.export_path},
-            submit_label="그림·CSV·새 폴더 최종 승인",
+            submit_label=tr("Approve figure · CSV · new folder (final approval)",
+                            "그림·CSV·새 폴더 최종 승인"),
             on_submit=self._on_approve_figure, stylesheets=css)
         self.approve_figure_button = self.figure_approval_form.submit_button
         self.reviewed_export_button = pn.widgets.Button(
-            label="승인한 PDF·PNG·CSV 패키지 저장", color="success",
+            label=tr("Save approved PDF · PNG · CSV package", "승인한 PDF·PNG·CSV 패키지 저장"),
+            color="success",
             disabled=True, stylesheets=css)
         self.reviewed_export_button.on_click(self._on_reviewed_export)
         self.reviewed_export_reason = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css)
         self.data_download = pn.widgets.FileDownload(
-            label="그림의 정확한 CSV 확인", filename="plotted-data.csv",
+            label=tr("Check the figure's exact CSV", "그림의 정확한 CSV 확인"),
+            filename="plotted-data.csv",
             callback=self._prepared_data_bytes, disabled=True, stylesheets=css)
         self.export_path.param.watch(self._on_reviewed_destination_changed, "value")
         self.export_paths = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -994,36 +1141,49 @@ class PotentialResponseSection:
             label=label, value=int(values[key]), stylesheets=css, **kw)
         return {
             "models": pn.widgets.MultiChoice(
-                label="비교할 모형 (기본 전체)", options=labels,
+                label=tr("Models to compare (default: all)", "비교할 모형 (기본 전체)"),
+                options=labels,
                 value=[model for model in values["models"]],
                 sizing_mode="stretch_width", stylesheets=css),
-            "cc_window_low": number("cc_window_low", "CC 창 시작 (cm⁻¹)"),
-            "cc_window_high": number("cc_window_high", "CC 창 끝 (cm⁻¹)"),
+            "cc_window_low": number(
+                "cc_window_low", tr("CC window start (cm⁻¹)", "CC 창 시작 (cm⁻¹)")),
+            "cc_window_high": number(
+                "cc_window_high", tr("CC window end (cm⁻¹)", "CC 창 끝 (cm⁻¹)")),
             "background": pn.widgets.Select(
-                label="배경 모형", options=list(ux.BACKGROUND_MODES),
+                label=tr("Background model", "배경 모형"), options=list(ux.BACKGROUND_MODES),
                 value=values["background"], stylesheets=css),
-            "knot_spacing_cm1": number("knot_spacing_cm1", "knot 간격 (cm⁻¹)"),
+            "knot_spacing_cm1": number(
+                "knot_spacing_cm1", tr("Knot spacing (cm⁻¹)", "knot 간격 (cm⁻¹)")),
             "baseline_penalty": number("baseline_penalty", "baseline curvature penalty"),
             "noise_model": pn.widgets.Select(
-                label="잡음 모형", options=list(ux.NOISE_MODELS),
+                label=tr("Noise model", "잡음 모형"), options=list(ux.NOISE_MODELS),
                 value=values["noise_model"], stylesheets=css),
-            "starts": integer("starts", "optimizer 시작점 수 (starts)", start=1, step=1),
-            "max_nfev": integer("max_nfev", "평가 한도 (max_nfev)", start=1, step=1),
+            "starts": integer(
+                "starts", tr("Optimizer start count (starts)", "optimizer 시작점 수 (starts)"),
+                start=1, step=1),
+            "max_nfev": integer(
+                "max_nfev", tr("Evaluation limit (max_nfev)", "평가 한도 (max_nfev)"),
+                start=1, step=1),
             "seed": integer("seed", "seed", start=0, step=1),
             "noise_max_iterations": integer(
-                "noise_max_iterations", "잡음 반복 한도", start=1, step=1),
-            "noise_tolerance": number("noise_tolerance", "잡음 수렴 허용오차"),
-            "minimum_points": integer("minimum_points", "최소 관측점 수", start=1, step=1),
+                "noise_max_iterations", tr("Noise iteration limit", "잡음 반복 한도"),
+                start=1, step=1),
+            "noise_tolerance": number(
+                "noise_tolerance", tr("Noise convergence tolerance", "잡음 수렴 허용오차")),
+            "minimum_points": integer(
+                "minimum_points", tr("Minimum observed points", "최소 관측점 수"),
+                start=1, step=1),
             "eta": number("eta", "eta"),
             "fit_eta": AccessibleCheckbox(label="fit_eta", value=bool(values["fit_eta"]),
                                            stylesheets=css),
             "asymmetry": number("asymmetry", "asymmetry"),
             "fit_asymmetry": AccessibleCheckbox(
                 label="fit_asymmetry", value=bool(values["fit_asymmetry"]), stylesheets=css),
-            "u0": pn.widgets.TextInput(label="u0 (V, 비우면 없음)", value=values["u0"],
-                                       stylesheets=css),
+            "u0": pn.widgets.TextInput(label=tr("u0 (V, blank for none)", "u0 (V, 비우면 없음)"),
+                                       value=values["u0"], stylesheets=css),
             "reference_record_id": pn.widgets.TextInput(
-                label="reference_record_id (비우면 없음)",
+                label=tr("reference_record_id (blank for none)",
+                         "reference_record_id (비우면 없음)"),
                 value=values["reference_record_id"], stylesheets=css),
         }
 
@@ -1041,7 +1201,7 @@ class PotentialResponseSection:
         """Rebuild the guided controls from the applied settings, explicitly."""
         settings = self.state.workflow.potential_settings
         if settings is None:
-            raise ValueError("적용된 설정이 없습니다.")
+            raise ValueError(tr("No settings have been applied.", "적용된 설정이 없습니다."))
         values = ux.settings_form_values(settings)
         controls = self.settings_controls
         for key in ux.WIDGET_OWNED_SETTINGS:
@@ -1118,11 +1278,13 @@ class PotentialResponseSection:
             })
             path = str(values["metadata_path"]).strip()
             if guided and path:
-                raise ValueError(
-                    "메타데이터는 안내 입력과 JSON 파일 중 하나만 사용하세요. 둘 다 유지할 수 없습니다.")
+                raise ValueError(tr(
+                    "Use either the guided metadata inputs or a JSON file, not both.",
+                    "메타데이터는 안내 입력과 JSON 파일 중 하나만 사용하세요. 둘 다 유지할 수 없습니다."))
             source = str(values["source"]).strip()
             if not source:
-                raise ValueError("Potential-response source 경로를 입력하세요.")
+                raise ValueError(tr("Enter the potential-response source path.",
+                                    "Potential-response source 경로를 입력하세요."))
             workflow.configure_potential_response(
                 source,
                 settings=str(values["settings_path"]).strip() or None,
@@ -1141,7 +1303,8 @@ class PotentialResponseSection:
             return
         self.state.execute(
             lambda: self.state.workflow.select_potential_response_experiment(experiment),
-            "Potential-response 실험 선택", background=False)
+            tr("Choose potential-response experiment", "Potential-response 실험 선택"),
+            background=False)
 
     def _review_hash(self) -> str | None:
         review = self.state.workflow.potential_review
@@ -1159,7 +1322,8 @@ class PotentialResponseSection:
                        for row in self.custom_roles if row.use.value)
         rows = ux.assemble_band_rows(guided, extras, self._role_order)
         if not rows:
-            raise ValueError("역할을 최소 하나 선택하거나 추가 역할 행을 입력하세요.")
+            raise ValueError(tr("Select at least one role or enter an additional role row.",
+                                "역할을 최소 하나 선택하거나 추가 역할 행을 입력하세요."))
         return rows
 
     def _on_apply_roles(self, _event: Any) -> None:
@@ -1178,7 +1342,8 @@ class PotentialResponseSection:
                 payload, review_input_sha256=self._review_hash())
             workflow.apply_reviewed_potential_response_settings(settings)
 
-        self.state.execute(action, "역할·설정 적용", background=False)
+        self.state.execute(action, tr("Apply roles · settings", "역할·설정 적용"),
+                           background=False)
 
     def _on_apply_json(self, _event: Any) -> None:
         if self.apply_blocked_reason() is not None:
@@ -1187,7 +1352,8 @@ class PotentialResponseSection:
         def action() -> None:
             path = str(self.settings_import_path.value).strip()
             if not path:
-                raise ValueError("가져올 설정 파일 경로를 입력하세요.")
+                raise ValueError(tr("Enter the path of the settings file to import.",
+                                    "가져올 설정 파일 경로를 입력하세요."))
             text = Path(path).read_bytes().decode("utf-8")
             settings = ux.parse_settings_import(text, review_input_sha256=self._review_hash())
             self.state.workflow.apply_reviewed_potential_response_settings(settings)
@@ -1195,16 +1361,19 @@ class PotentialResponseSection:
             # cannot silently fall back to defaults.
             self._hydrate()
 
-        self.state.execute(action, "설정 JSON 적용", background=False)
+        self.state.execute(action, tr("Apply settings JSON", "설정 JSON 적용"),
+                           background=False)
 
     def _on_joint(self, _event: Any) -> None:
         workflow = self.state.workflow
         if workflow.busy or not self._resolved_a():
-            self.state.notice = "먼저 A 모델을 확정하고 최종 결과를 실행하세요."
+            self.state.notice = tr("Confirm the A model and run the final analysis first.",
+                                   "먼저 A 모델을 확정하고 최종 결과를 실행하세요.")
             self.state.refresh(force=True)
             return
         self.state.execute(workflow.initialize_joint_from_confirmed_a,
-                           "A 확정 영역으로 C 원자료 검토")
+                           tr("Review C raw data with the confirmed A regions",
+                              "A 확정 영역으로 C 원자료 검토"))
 
     def _on_run(self, _event: Any) -> None:
         reason = self.run_blocked_reason()
@@ -1213,7 +1382,8 @@ class PotentialResponseSection:
             self.state.refresh(force=True)
             return
         self.state.execute(self.state.workflow.run_approved_potential_response,
-                           "Potential-response 관측 profile 피팅")
+                           tr("Potential-response observed profile fit",
+                              "Potential-response 관측 profile 피팅"))
 
     def _on_prepare_result_review(self, _event: Any) -> None:
         reason = self.prepare_result_review_blocked_reason()
@@ -1223,7 +1393,8 @@ class PotentialResponseSection:
             return
         self.state.execute(
             self.state.workflow.prepare_potential_result_review,
-            "Potential-response 결과 검토 reference 준비",
+            tr("Prepare potential-response result review reference",
+               "Potential-response 결과 검토 reference 준비"),
         )
 
     def _on_approve_result_review(self, _event: Any) -> None:
@@ -1234,7 +1405,7 @@ class PotentialResponseSection:
             return
         self.state.execute(
             self.state.workflow.approve_potential_result_review,
-            "Potential-response 결과 검토 승인",
+            tr("Approve potential-response result review", "Potential-response 결과 검토 승인"),
             background=False,
             defer=True,
         )
@@ -1294,8 +1465,8 @@ class PotentialResponseSection:
 
     def _set_figure_scope_options(self) -> None:
         payload = self._figure_payload()
-        if self.figure_type_select.value not in PREPARABLE_FIGURES:
-            group_options: dict[str, str | None] = {FIGURE_GROUP_PLACEHOLDER: None}
+        if self.figure_type_select.value not in preparable_figures():
+            group_options: dict[str, str | None] = {figure_group_placeholder(): None}
         else:
             group_options = _figure_group_options(payload)
         if group_options != self.figure_group_select.options:
@@ -1323,7 +1494,7 @@ class PotentialResponseSection:
         ]
         settings = payload.get("settings", {}) if payload is not None else {}
         bands = settings.get("bands", ()) if isinstance(settings, Mapping) else ()
-        component_options = {"선택 · 성분": None}
+        component_options = {_component_placeholder(): None}
         for band in bands:
             if isinstance(band, Mapping):
                 role, candidate = band.get("role"), band.get("candidate_id")
@@ -1340,45 +1511,60 @@ class PotentialResponseSection:
 
     @staticmethod
     def _figure_dimension_reason(value: Any, label: str) -> str | None:
+        reason = tr(f"Enter a positive finite value for {label}.",
+                    f"{label}을(를) 양의 수로 명시하세요 (positive finite value required).")
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return f"{label}을(를) 양의 수로 명시하세요 (positive finite value required)."
+            return reason
         if not math.isfinite(float(value)) or float(value) <= 0:
-            return f"{label}을(를) 양의 수로 명시하세요 (positive finite value required)."
+            return reason
         return None
 
     def prepare_figure_blocked_reason(self) -> str | None:
         """Return the first missing authority for reviewed preparation."""
         workflow = self.state.workflow
         if workflow.busy:
-            return "계산 중에는 선택 그림을 준비할 수 없습니다."
+            return tr("The selected figure cannot be prepared while busy.",
+                      "계산 중에는 선택 그림을 준비할 수 없습니다.")
         if workflow.potential_form_blocked:
-            return "설정 변경으로 근거가 폐기되었습니다. 설정을 다시 제출하세요."
+            return tr("A settings change discarded the evidence. Submit the settings again.",
+                      "설정 변경으로 근거가 폐기되었습니다. 설정을 다시 제출하세요.")
         if not workflow.potential_approved:
-            return "현재 source·review·역할/설정을 먼저 승인하세요 (current approval required)."
+            return tr("Approve the current source · review · roles/settings first "
+                      "(current approval required).",
+                      "현재 source·review·역할/설정을 먼저 승인하세요 (current approval required).")
         result = workflow.potential_result
         result_ref = workflow.potential_result_ref
         evidence_ref = workflow.potential_evidence_ref
         receipt = workflow.potential_result_review
         if result is None:
-            return "먼저 승인된 설정으로 결과를 실행하세요."
+            return tr("Run the result with the approved settings first.",
+                      "먼저 승인된 설정으로 결과를 실행하세요.")
         if result_ref is None or evidence_ref is None or receipt is None:
-            return "먼저 현재 결과·근거 reference를 준비하고 Stage 2를 승인하세요."
+            return tr("Prepare the current result and evidence references and approve "
+                      "Stage 2 first.",
+                      "먼저 현재 결과·근거 reference를 준비하고 Stage 2를 승인하세요.")
         if (
             getattr(receipt, "result_sha256", None) != getattr(result_ref, "sha256", None)
             or getattr(receipt, "evidence_sha256", None)
             != getattr(evidence_ref, "sha256", None)
         ):
-            return "Stage 2 receipt가 현재 published result/evidence와 다릅니다."
+            return tr("The Stage 2 receipt does not match the current published "
+                      "result/evidence.",
+                      "Stage 2 receipt가 현재 published result/evidence와 다릅니다.")
         if workflow.potential_settings is None or workflow.potential_review is None:
-            return "현재 제출된 source·review·설정이 필요합니다."
+            return tr("The currently submitted source · review · settings are required.",
+                      "현재 제출된 source·review·설정이 필요합니다.")
         receipt_identity = getattr(receipt, "pre_run_approval_identity", None)
         if not isinstance(receipt_identity, str) or not receipt_identity.strip():
-            return "현재 결과에 bound 된 pre-run approval이 없습니다."
-        if self.figure_type_select.value not in PREPARABLE_FIGURES:
-            return "준비할 그림 종류를 명시적으로 선택하세요."
+            return tr("No pre-run approval is bound to the current result.",
+                      "현재 결과에 bound 된 pre-run approval이 없습니다.")
+        if self.figure_type_select.value not in preparable_figures():
+            return tr("Explicitly choose the figure type to prepare.",
+                      "준비할 그림 종류를 명시적으로 선택하세요.")
         scope_values = (self.figure_group_select.value, self.figure_model_select.value)
         if any(not isinstance(value, str) or not value.strip() for value in scope_values):
-            return "group·model ID를 명시적으로 선택하세요."
+            return tr("Explicitly choose the group and model IDs.",
+                      "group·model ID를 명시적으로 선택하세요.")
         payload = self._figure_payload()
         group_options = _figure_group_options(payload)
         model_options = _figure_model_options(payload, scope_values[0])
@@ -1388,7 +1574,9 @@ class PotentialResponseSection:
             scope_values[0] not in group_options.values()
             or scope_values[1] not in model_options.values()
         ):
-            return "선택한 group·model이 현재 published result scope에 없습니다."
+            return tr("The selected group · model is not in the current published "
+                      "result scope.",
+                      "선택한 group·model이 현재 published result scope에 없습니다.")
         multiple = self.figure_type_select.value in {"voltage_trajectories", "component_metrics"}
         records = (
             self.figure_records_select.value if multiple
@@ -1397,14 +1585,16 @@ class PotentialResponseSection:
         if not records or any(
             value is None or value not in record_options.values() for value in records
         ):
-            return "현재 model의 record ID를 명시적으로 선택하세요."
+            return tr("Explicitly choose record IDs from the current model.",
+                      "현재 model의 record ID를 명시적으로 선택하세요.")
         if (
             multiple or self.figure_type_select.value == "area_widths"
         ) and self.figure_component_select.value is None:
-            return "성분 role과 candidate ID를 선택하세요."
+            return tr("Choose the component role and candidate ID.",
+                      "성분 role과 candidate ID를 선택하세요.")
         for value, label in (
-            (self.figure_width_input.value, "width (그림 폭)"),
-            (self.figure_height_input.value, "height (그림 높이)"),
+            (self.figure_width_input.value, tr("the figure width", "width (그림 폭)")),
+            (self.figure_height_input.value, tr("the figure height", "height (그림 높이)")),
         ):
             reason = self._figure_dimension_reason(value, label)
             if reason is not None:
@@ -1477,13 +1667,16 @@ class PotentialResponseSection:
 
     def _on_approve_figure(self, values: dict[str, Any]) -> None:
         if not self._prepared_matches_submission():
-            self.state.notice = "현재 선택과 크기의 그림·CSV를 먼저 준비하세요."
+            self.state.notice = tr(
+                "Prepare the figure · CSV for the current selection and size first.",
+                "현재 선택과 크기의 그림·CSV를 먼저 준비하세요.")
             self.state.refresh(force=True)
             return
         destination = str(values["destination"])
         self.state.execute(
             lambda: self.state.workflow.approve_potential_figure_review(destination),
-            "C 그림·데이터·목적지 최종 승인", background=False, defer=True)
+            tr("Final approval of C figure · data · destination",
+               "C 그림·데이터·목적지 최종 승인"), background=False, defer=True)
 
     def _on_reviewed_export(self, _event: Any) -> None:
         receipt = self.state.workflow.potential_figure_review
@@ -1491,18 +1684,21 @@ class PotentialResponseSection:
             receipt is None or self.figure_approval_form.value is None
             or not self._prepared_matches_submission()
         ):
-            self.state.notice = "현재 그림·CSV와 새 저장 폴더를 최종 승인하세요."
+            self.state.notice = tr(
+                "Give final approval to the current figure · CSV and the new output folder.",
+                "현재 그림·CSV와 새 저장 폴더를 최종 승인하세요.")
             self.state.refresh(force=True)
             return
         destination = receipt.destination
         self.state.execute(
             lambda: self.state.workflow.export_reviewed_potential_package(destination),
-            "승인한 C 패키지 저장")
+            tr("Save approved C package", "승인한 C 패키지 저장"))
 
     def _prepared_data_bytes(self) -> io.BytesIO:
         data = self.state.workflow.potential_prepared_data
         if data is None:
-            raise ValueError("현재 그림·CSV를 먼저 준비하세요.")
+            raise ValueError(tr("Prepare the current figure · CSV first.",
+                                "현재 그림·CSV를 먼저 준비하세요."))
         return io.BytesIO(data.csv_bytes)
 
     def _sync_reviewed_save(self) -> None:
@@ -1515,11 +1711,16 @@ class PotentialResponseSection:
         )
         self.data_download.disabled = workflow.busy or workflow.potential_prepared_data is None
         reason = (
-            "선택한 그림·CSV를 준비하고 원자료·상태·불확실성 의미를 확인하세요."
+            tr("Prepare the selected figure · CSV and check what the raw data, status "
+               "and uncertainty mean.",
+               "선택한 그림·CSV를 준비하고 원자료·상태·불확실성 의미를 확인하세요.")
             if not current else
-            "그림과 CSV를 확인한 뒤 입력 폴더 밖의 새 저장 폴더를 최종 승인하세요."
+            tr("After checking the figure and CSV, give final approval to a new output "
+               "folder outside the input folder.",
+               "그림과 CSV를 확인한 뒤 입력 폴더 밖의 새 저장 폴더를 최종 승인하세요.")
             if workflow.potential_figure_review is None else
-            "승인된 바이트만 저장합니다. 재피팅·재렌더링·덮어쓰기는 없습니다."
+            tr("Only the approved bytes are saved. No refit, re-rendering or overwriting.",
+               "승인된 바이트만 저장합니다. 재피팅·재렌더링·덮어쓰기는 없습니다.")
         )
         self.reviewed_export_reason.object = f'<p class="sers-muted-note">{escape(reason)}</p>'
 
@@ -1557,13 +1758,13 @@ class PotentialResponseSection:
     def _form_json_bytes(self) -> io.BytesIO:
         settings = self.state.workflow.potential_settings
         if settings is None:
-            raise ValueError("적용된 설정이 없습니다.")
+            raise ValueError(tr("No settings have been applied.", "적용된 설정이 없습니다."))
         return _json_bytes(potential_response_form_from_settings(settings))
 
     def _settings_json_bytes(self) -> io.BytesIO:
         settings = self.state.workflow.potential_settings
         if settings is None:
-            raise ValueError("적용된 설정이 없습니다.")
+            raise ValueError(tr("No settings have been applied.", "적용된 설정이 없습니다."))
         return _json_bytes(settings.to_dict())
 
     # -- gates ---------------------------------------------------------
@@ -1571,11 +1772,14 @@ class PotentialResponseSection:
     def load_blocked_reason(self) -> str | None:
         workflow = self.state.workflow
         if workflow.busy:
-            return "계산이 끝난 뒤 불러올 수 있습니다."
+            return tr("Data can be loaded once the calculation finishes.",
+                      "계산이 끝난 뒤 불러올 수 있습니다.")
         if workflow.potential_form_blocked:
-            return "계산 중 설정이 바뀌어 근거가 폐기되었습니다. 설정을 다시 제출하세요."
+            return tr("Settings changed during the calculation, so the evidence was "
+                      "discarded. Submit the settings again.",
+                      "계산 중 설정이 바뀌어 근거가 폐기되었습니다. 설정을 다시 제출하세요.")
         if not workflow.potential_source:
-            return "먼저 source를 적용하세요."
+            return tr("Apply the source first.", "먼저 source를 적용하세요.")
         return None
 
     def review_blocked_reason(self) -> str | None:
@@ -1607,13 +1811,17 @@ class PotentialResponseSection:
     def prepare_result_review_blocked_reason(self) -> str | None:
         workflow = self.state.workflow
         if workflow.busy:
-            return "계산 중에는 결과 검토 reference를 준비할 수 없습니다."
+            return tr("The result review reference cannot be prepared while busy.",
+                      "계산 중에는 결과 검토 reference를 준비할 수 없습니다.")
         if workflow.potential_form_blocked:
-            return "설정 변경으로 근거가 폐기되었습니다. 설정을 다시 제출하세요."
+            return tr("A settings change discarded the evidence. Submit the settings again.",
+                      "설정 변경으로 근거가 폐기되었습니다. 설정을 다시 제출하세요.")
         if not workflow.potential_approved:
-            return "현재 source·review·역할/설정을 먼저 승인하세요."
+            return tr("Approve the current source · review · roles/settings first.",
+                      "현재 source·review·역할/설정을 먼저 승인하세요.")
         if workflow.potential_result is None:
-            return "먼저 승인된 설정으로 결과를 실행하세요."
+            return tr("Run the result with the approved settings first.",
+                      "먼저 승인된 설정으로 결과를 실행하세요.")
         return None
 
     def approve_result_review_blocked_reason(self) -> str | None:
@@ -1622,7 +1830,8 @@ class PotentialResponseSection:
         if reason is not None:
             return reason
         if workflow.potential_result_ref is None or workflow.potential_evidence_ref is None:
-            return "먼저 현재 결과의 result/evidence reference를 준비하세요."
+            return tr("Prepare the result/evidence references for the current result first.",
+                      "먼저 현재 결과의 result/evidence reference를 준비하세요.")
         return None
 
     # -- rendering -----------------------------------------------------
@@ -1663,13 +1872,17 @@ class PotentialResponseSection:
         workflow = self.state.workflow
         rows = workflow.potential_summary_rows if self._resolved_a() else ()
         records = workflow.result.raw_records if self._resolved_a() else ()
-        intensity_unit = ux.result_intensity_unit(records, (row.filepath for row in rows))
+        intensity_unit = ux.display_intensity_unit(
+            ux.result_intensity_unit(records, (row.filepath for row in rows)))
         source_record_count = len({row.filepath for row in rows})
+        # The formatter's own wording for a missing uncertainty, in the active
+        # language, so a unit is never appended to "no uncertainty".
+        missing_uncertainty = ux.format_number_ko(None, "uncertainty")
 
         def uncertainty(key: str, value: float) -> str:
             formatted = ux.format_number_ko(value, "uncertainty")
             quantity = key.rsplit(".", 1)[-1]
-            if formatted != "불확도 없음" and quantity in ("height", "area"):
+            if formatted != missing_uncertainty and quantity in ("height", "area"):
                 unit = intensity_unit if quantity == "height" else f"{intensity_unit}·cm⁻¹"
                 formatted = f"{formatted} {unit}"
             return f"{key}: {formatted}"
@@ -1679,33 +1892,44 @@ class PotentialResponseSection:
         # Number regions in the A result's order, as steps 3 and 4 do.
         region_label = self._region_names(rows)
         self.summary_table.value = _frame(({
-            "영역": region_label[row.region_id], "성분": _component_label(row.component_id),
-            "파일": names[row.filepath], "SPOT": row.spot,
-            "전위 (V)": ux.format_number_ko(row.potential_v, "voltage"),
-            "중심 (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
-            "높이": ux.format_number_ko(row.height, "counts", intensity_unit=intensity_unit),
-            "면적": ux.format_number_ko(row.area, "area", intensity_unit=intensity_unit),
+            "Region": region_label[row.region_id],
+            "Component": _component_label(row.component_id),
+            "File": names[row.filepath], "SPOT": row.spot,
+            "Potential (V)": ux.format_number_ko(row.potential_v, "voltage"),
+            "Center (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
+            "Height": ux.format_number_ko(row.height, "counts", intensity_unit=intensity_unit),
+            "Area": ux.format_number_ko(row.area, "area", intensity_unit=intensity_unit),
             "FWHM (cm⁻¹)": ux.format_number_ko(row.fwhm_cm1, "cm1"),
-            "축소 χ²": ux.format_number_ko(row.reduced_chi2, "chi2"),
-            "경고": " ".join(ux.format_warning_ko(warning).detail_ko
-                              for warning in row.warnings),
-            "불확도": ("불확도 없음" if row.standard_errors is None
-                       else ", ".join(uncertainty(key, value)
-                                      for key, value in row.standard_errors)),
+            "Reduced χ²": ux.format_number_ko(row.reduced_chi2, "chi2"),
+            "Warnings": " ".join(ux.format_warning_ko(warning).detail_ko
+                                 for warning in row.warnings),
+            "Uncertainty": (tr("no uncertainty", "불확도 없음") if row.standard_errors is None
+                            else ", ".join(uncertainty(key, value)
+                                           for key, value in row.standard_errors)),
         } for row in rows), columns)
         self.summary_details.object = (
-            '<details><summary>상세 · 원본 파일 경로와 경고</summary><pre>'
+            '<details><summary>'
+            + tr("Details · source file paths and warnings", "상세 · 원본 파일 경로와 경고")
+            + '</summary><pre>'
             + escape(repr([asdict(row) for row in rows])) + '</pre></details>' if rows else "")
         self.summary_note.object = (
             f'<p class="sers-evidence" data-source-record-count="{source_record_count}" '
-            f'data-component-row-count="{len(rows)}">적용 전위 원자료 기록 '
-            f'{source_record_count}개 · 성분 행 {len(rows)}개 · '
-            '중복 전위 기록은 별개로 유지하며 OCV는 궤적에서 제외합니다. '
-            'A 피팅 결과를 다시 계산하지 않습니다.</p>'
+            f'data-component-row-count="{len(rows)}">'
+            + tr(f"{source_record_count} raw records with an applied potential · "
+                 f"{len(rows)} component rows · "
+                 "duplicate potential records stay separate and OCV is excluded from "
+                 "the trajectories. The A fit results are not recomputed.",
+                 f"적용 전위 원자료 기록 {source_record_count}개 · 성분 행 {len(rows)}개 · "
+                 "중복 전위 기록은 별개로 유지하며 OCV는 궤적에서 제외합니다. "
+                 "A 피팅 결과를 다시 계산하지 않습니다.")
+            + '</p>'
             if self._resolved_a() else
-            '<p class="sers-muted-note">A 최종 결과가 확정되면 전위별 표가 나타납니다.</p>'
+            '<p class="sers-muted-note">'
+            + tr("The table by potential appears once the final A result is confirmed.",
+                 "A 최종 결과가 확정되면 전위별 표가 나타납니다.")
+            + '</p>'
         )
-        regions = {"선택 · 영역": None}
+        regions = {_region_placeholder(): None}
         regions.update({
             name: region_id for region_id, name in self._region_names(rows).items()
         })
@@ -1754,7 +1978,8 @@ class PotentialResponseSection:
             figure.savefig(buffer, format="png", dpi=120)
             figure.clear()
         self.summary_plot.object = (
-            '<img alt="A 확정 결과 전위별 그림" style="width:100%;height:auto;" '
+            f'<img alt="{escape(tr("Confirmed A result by potential", "A 확정 결과 전위별 그림"))}" '
+            'style="width:100%;height:auto;" '
             f'src="data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode("ascii")}">'
         )
 
@@ -1787,7 +2012,9 @@ class PotentialResponseSection:
                 controls.append(row.basic_layout(css, getattr(self, "advanced_control_factory", None)))
             groups.append(pn.Column(
                 pn.pane.HTML(f'<h4>{escape(group.region_label)} · '
-                             f'{len(group.rows)}개 성분</h4>', stylesheets=css),
+                             + escape(tr(f"{len(group.rows)} components",
+                                         f"{len(group.rows)}개 성분"))
+                             + '</h4>', stylesheets=css),
                 *controls, stylesheets=css, sizing_mode="stretch_width"))
         factory = getattr(self, "advanced_row_factory", None)
         if factory:
@@ -1808,7 +2035,9 @@ class PotentialResponseSection:
         self.prepare_figure_button.disabled = reason is not None
         self.prepare_figure_button.description = (
             reason
-            or "현재 Stage 2 receipt와 명시적 scope·geometry에서 no-refit 준비를 시작합니다."
+            or tr("Starts no-refit preparation from the current Stage 2 receipt and the "
+                  "explicit scope · geometry.",
+                  "현재 Stage 2 receipt와 명시적 scope·geometry에서 no-refit 준비를 시작합니다.")
         )
         self.figure_prepare_reason.object = (
             f'<p class="sers-muted-note">{escape(reason)}</p>' if reason else ""
@@ -1821,7 +2050,8 @@ class PotentialResponseSection:
         if load_reason:
             self.load_button.description = load_reason
         select_reason = load_reason or (
-            "실험을 고르세요." if self.experiment_select.value is None else None)
+            tr("Choose an experiment.", "실험을 고르세요.")
+            if self.experiment_select.value is None else None)
         self.experiment_button.disabled = select_reason is not None
         if select_reason:
             self.experiment_button.description = select_reason
@@ -1846,11 +2076,15 @@ class PotentialResponseSection:
         prepare_reason = self.prepare_result_review_blocked_reason()
         self.prepare_result_review_button.disabled = prepare_reason is not None
         self.prepare_result_review_button.description = (
-            prepare_reason or "현재 승인된 결과에서 reference를 준비합니다. no refit.")
+            prepare_reason or tr("Prepares the reference from the current approved result. "
+                                 "No refit.",
+                                 "현재 승인된 결과에서 reference를 준비합니다. no refit."))
         approve_result_reason = self.approve_result_review_blocked_reason()
         self.approve_result_review_button.disabled = approve_result_reason is not None
         self.approve_result_review_button.description = (
-            approve_result_reason or "현재 published result/evidence pair를 검토 승인합니다.")
+            approve_result_reason
+            or tr("Approves the review of the current published result/evidence pair.",
+                  "현재 published result/evidence pair를 검토 승인합니다."))
         result_review_reason = approve_result_reason or prepare_reason
         self.result_review_reason.object = (
             f'<p class="sers-muted-note">{escape(result_review_reason)}</p>'
@@ -1884,15 +2118,24 @@ class PotentialResponseSection:
                 self.experiment_select.value = None
         mixed = len(labels) > 1 and workflow.potential_experiment_id is None
         self.experiment_notice.object = (
-            '<div class="sers-error" role="alert">여러 실험이 섞여 있습니다. 후보 검토 전에 '
-            "하나를 명시적으로 선택하세요.</div>" if mixed else ""
+            '<div class="sers-error" role="alert">'
+            + tr("Several experiments are mixed. Explicitly choose one before the "
+                 "candidate review.",
+                 "여러 실험이 섞여 있습니다. 후보 검토 전에 하나를 명시적으로 선택하세요.")
+            + "</div>" if mixed else ""
         )
         window = workflow.potential_window_cm1
+        none = tr("none", "없음")
+        source = escape(workflow.potential_source or none)
+        experiment = escape(workflow.potential_experiment_id or none)
+        count = len(workflow.potential_records)
         self.intake_evidence.object = (
-            f'<p class="sers-evidence">source: {escape(workflow.potential_source or "없음")} · '
-            f"관측 창 {window[0]:g}–{window[1]:g} cm⁻¹ · 선택 실험 "
-            f"{escape(workflow.potential_experiment_id or '없음')} · 선택 기록 "
-            f"{len(workflow.potential_records)}개</p>"
+            '<p class="sers-evidence">'
+            + tr(f"source: {source} · observed window {window[0]:g}–{window[1]:g} cm⁻¹ · "
+                 f"selected experiment {experiment} · {count} selected records",
+                 f"source: {source} · 관측 창 {window[0]:g}–{window[1]:g} cm⁻¹ · "
+                 f"선택 실험 {experiment} · 선택 기록 {count}개")
+            + "</p>"
         )
         options = {
             f"{index + 1} · {os.path.basename(record.filepath)}": index
@@ -1924,7 +2167,7 @@ class PotentialResponseSection:
             self.source_table.value = _frame(source_rows, SOURCE_COLUMNS)
         self.source_table.visible = bool(source_rows)
         digest = (f"input_sha256: {escape(str(review.get('input_sha256')))}" if review
-                  else "후보 review가 아직 없습니다.")
+                  else tr("No candidate review yet.", "후보 review가 아직 없습니다."))
         self.review_evidence.object = f'<p class="sers-evidence">{digest}</p>'
         warnings = tuple(workflow.potential_warnings)
         if warnings:
@@ -1932,13 +2175,19 @@ class PotentialResponseSection:
             detail = ""
             if folded["abbreviated"]:
                 detail = (
-                    f"<details><summary>검토 경고 상세 {folded['count']}건</summary>"
+                    "<details><summary>"
+                    + tr(f"Details · {folded['count']} review warnings",
+                         f"검토 경고 상세 {folded['count']}건")
+                    + "</summary>"
                     f"<pre class=\"sers-evidence\">{escape(chr(10).join(warnings))}</pre>"
                     "</details>"
                 )
             self.review_warnings.object = (
-                f'<div class="sers-error" role="alert">원자료 검토 경고 {folded["count"]}건 '
-                "(제외·OCV·중복 포함)\n"
+                '<div class="sers-error" role="alert">'
+                + tr(f'{folded["count"]} raw data review warnings '
+                     "(including exclusions · OCV · duplicates)\n",
+                     f'원자료 검토 경고 {folded["count"]}건 '
+                     "(제외·OCV·중복 포함)\n")
                 + "\n".join(escape(line) for line in folded["headlines"]) + "</div>" + detail
             )
         else:
@@ -1949,13 +2198,19 @@ class PotentialResponseSection:
         workflow = self.state.workflow
         if workflow.busy:
             self.preview.object = (
-                '<p class="sers-muted-note">계산 중에는 관측 스펙트럼 미리보기를 잠시 쉽니다.</p>')
+                '<p class="sers-muted-note">'
+                + tr("The observed spectrum preview pauses while busy.",
+                     "계산 중에는 관측 스펙트럼 미리보기를 잠시 쉽니다.")
+                + '</p>')
             return
         index = self.record_select.value
         records = workflow.potential_records
         if index is None or not (0 <= index < len(records)):
             self.preview.object = (
-                '<p class="sers-muted-note">원자료를 불러오면 관측 스펙트럼이 먼저 표시됩니다.</p>')
+                '<p class="sers-muted-note">'
+                + tr("The observed spectrum appears first once raw data are loaded.",
+                     "원자료를 불러오면 관측 스펙트럼이 먼저 표시됩니다.")
+                + '</p>')
             return
         from sers_core.preview_views import potential_raw_preview
 
@@ -1976,15 +2231,17 @@ class PotentialResponseSection:
         encoded = base64.b64encode(png).decode("ascii")
         self.preview.object = (
             f'<img src="data:image/png;base64,{encoded}" '
-            'alt="관측 원 스펙트럼과 검토 창" style="width:100%;height:auto;">'
+            f'alt="{escape(tr("Observed raw spectrum and review window", "관측 원 스펙트럼과 검토 창"))}" '
+            'style="width:100%;height:auto;">'
         )
 
     def _render_roles(self) -> None:
         review = self.state.workflow.potential_review
         window = review.get("window_cm1") if review else None
         self.window_evidence.object = (
-            '<p class="sers-evidence">현재 관측 창: '
-            + (f"{window[0]:g}–{window[1]:g} cm⁻¹" if window else "review 없음")
+            '<p class="sers-evidence">'
+            + tr("Current observed window: ", "현재 관측 창: ")
+            + (f"{window[0]:g}–{window[1]:g} cm⁻¹" if window else tr("no review", "review 없음"))
             + f" · review_input_sha256: {escape(str(self._review_hash()))}</p>"
         )
 
@@ -1992,17 +2249,23 @@ class PotentialResponseSection:
         workflow = self.state.workflow
         settings = workflow.potential_settings
         rows = ux.applied_settings_rows(settings)
-        self.applied_table.value = _frame(rows, ["항목", "값"])
+        self.applied_table.value = _frame(rows, APPLIED_COLUMNS)
         self.applied_table.visible = bool(rows)
         self.applied_note.object = (
-            "" if rows else '<p class="sers-muted-note">아직 적용된 역할·설정이 없습니다.</p>')
+            "" if rows else '<p class="sers-muted-note">'
+            + tr("No roles · settings applied yet.", "아직 적용된 역할·설정이 없습니다.")
+            + '</p>')
         self.form_download.disabled = settings is None
         self.settings_download.disabled = settings is None
         summary = ux.approval_summary(workflow.potential_approved)
         self.approval_evidence.object = (
-            '<p class="sers-evidence">' + ('현재 원자료·설정 승인됨' if summary["approved"]
-                                           else '원자료·설정 승인 전') + '</p>'
-            '<details><summary>상세</summary><pre class="sers-evidence">'
+            '<p class="sers-evidence">'
+            + (tr("Current raw data · settings approved", "현재 원자료·설정 승인됨")
+               if summary["approved"]
+               else tr("Raw data · settings not yet approved", "원자료·설정 승인 전"))
+            + '</p>'
+            '<details><summary>' + tr("Details", "상세")
+            + '</summary><pre class="sers-evidence">'
             + escape(json.dumps({
                 **summary,
                 "review_input_sha256": self._review_hash(),
@@ -2018,7 +2281,10 @@ class PotentialResponseSection:
             self._result_figures_key = None
             self._result_figures_html = None
             self.result_summary.object = (
-                '<p class="sers-muted-note">실행 후 진단과 결과 그림이 표시됩니다.</p>')
+                '<p class="sers-muted-note">'
+                + tr("Diagnostics and result figures appear after the run.",
+                     "실행 후 진단과 결과 그림이 표시됩니다.")
+                + '</p>')
             self.model_table.visible = False
             self.result_warnings.object = ""
             self.result_figures.object = ""
@@ -2027,7 +2293,9 @@ class PotentialResponseSection:
         key = id(result)
         if key == self._result_key and workflow.busy:
             self.result_figures.object = (
-                '<p class="sers-muted-note">계산 중에는 결과 그림을 잠시 쉽니다.</p>')
+                '<p class="sers-muted-note">'
+                + tr("Result figures pause while busy.", "계산 중에는 결과 그림을 잠시 쉽니다.")
+                + '</p>')
             return
         if key == self._result_key and key == self._result_figures_key:
             if self._result_figures_html is not None:
@@ -2049,8 +2317,9 @@ class PotentialResponseSection:
             ("status", payload.get("status") or "unavailable"),
             ("calibration_status", "observed_profile_uncalibrated"),
             ("groups", len(groups)),
-            ("원자료 record 수", len(audit.get("records", ()) or ())),
-            ("적합 모형", ", ".join(models) or "없음"),
+            (tr("raw data record count", "원자료 record 수"),
+             len(audit.get("records", ()) or ())),
+            (tr("fitted models", "적합 모형"), ", ".join(models) or tr("none", "없음")),
             ("validation_status", validation.get("status", "not_requested")
              if isinstance(validation, dict) else "unavailable"),
             ("bootstrap_replicates", config.get("n_replicates", "not recorded")
@@ -2069,11 +2338,15 @@ class PotentialResponseSection:
         scope_rows = [
             (label, _audit_text(scope.get(key)))
             for label, key in (
-                ("Au/Ag 비교 상태", "status"),
-                ("금속별 전체 측정 전위 범위 (V)", "full_ranges"),
-                ("전위 범위 교집합 (V)", "overlap_au_ag_range"),
-                ("실제 공통 측정 전위 (V)", "actual_common_au_ag_voltages"),
-                ("실제 공통 측정 전위의 범위 (V)", "actual_common_au_ag_range"),
+                (tr("Au/Ag comparison status", "Au/Ag 비교 상태"), "status"),
+                (tr("Full measured potential range per metal (V)",
+                    "금속별 전체 측정 전위 범위 (V)"), "full_ranges"),
+                (tr("Potential range intersection (V)", "전위 범위 교집합 (V)"),
+                 "overlap_au_ag_range"),
+                (tr("Actual common measured potentials (V)", "실제 공통 측정 전위 (V)"),
+                 "actual_common_au_ag_voltages"),
+                (tr("Range of the actual common measured potentials (V)",
+                    "실제 공통 측정 전위의 범위 (V)"), "actual_common_au_ag_range"),
             )
         ]
 
@@ -2085,9 +2358,13 @@ class PotentialResponseSection:
                     f"<tbody>{body}</tbody></table>")
 
         self.result_summary.object = (
-            table("결과 요약 (관측 profile · 보정 없음)", summary)
-            + table("Au/Ag 전위 범위 비교 · 교집합은 공통 측정점이 아닙니다", scope_rows)
-            + '<details><summary>상세</summary><pre class="sers-evidence">'
+            table(tr("Result summary (observed profile · uncalibrated)",
+                     "결과 요약 (관측 profile · 보정 없음)"), summary)
+            + table(tr("Au/Ag potential range comparison · the intersection is not a set "
+                       "of common measured points",
+                       "Au/Ag 전위 범위 비교 · 교집합은 공통 측정점이 아닙니다"), scope_rows)
+            + '<details><summary>' + tr("Details", "상세")
+            + '</summary><pre class="sers-evidence">'
             + escape(json.dumps({
                 "input_sha256": provenance.get("input_sha256"),
                 "settings_sha256": payload.get("settings_sha256"),
@@ -2099,13 +2376,19 @@ class PotentialResponseSection:
         flagged = [f"{row['group_id']} / {row['model_id']}: {row['status']} · {row['flags']}"
                    for row in model_rows if row["has_recorded_flags"]]
         self.result_warnings.object = (
-            '<div class="sers-error" role="alert">수치 경고를 확인하세요. 실행 완료는 모형 '
-            "수렴이나 불확도 검증을 뜻하지 않습니다.\n"
+            '<div class="sers-error" role="alert">'
+            + tr("Check the numerical warnings. A completed run does not mean model "
+                 "convergence or validated uncertainty.\n",
+                 "수치 경고를 확인하세요. 실행 완료는 모형 "
+                 "수렴이나 불확도 검증을 뜻하지 않습니다.\n")
             + "\n".join(escape(line) for line in flagged) + "</div>" if flagged else ""
         )
         self.result_details.object = (
             _model_audit_html(model_rows)
-            + "<details><summary>상세 진단·제외·해석 범위</summary>"
+            + "<details><summary>"
+            + tr("Details · diagnostics · exclusions · interpretation scope",
+                 "상세 진단·제외·해석 범위")
+            + "</summary>"
             '<pre class="sers-evidence">' + escape(json.dumps(
                 {key: payload.get(key) for key in
                  ("exclusions", "failures", "interpretation_scope", "diagnostics")},
@@ -2115,7 +2398,9 @@ class PotentialResponseSection:
 
         if workflow.busy:
             self.result_figures.object = (
-                '<p class="sers-muted-note">계산 중에는 결과 그림을 잠시 쉽니다.</p>')
+                '<p class="sers-muted-note">'
+                + tr("Result figures pause while busy.", "계산 중에는 결과 그림을 잠시 쉽니다.")
+                + '</p>')
             return
         from sers_core.plotting import MATPLOTLIB_LOCK
         from sers_core.potential_response_reporting import (
@@ -2163,7 +2448,8 @@ class PotentialResponseSection:
         }
         self.result_review_evidence.object = (
             f'<p class="sers-evidence">{escape(ux.format_review_binding_ko(binding)["conclusion_ko"])}</p>'
-            '<details><summary>상세</summary><pre class="sers-evidence">'
+            '<details><summary>' + tr("Details", "상세")
+            + '</summary><pre class="sers-evidence">'
             + escape(json.dumps(binding, ensure_ascii=False, sort_keys=True, allow_nan=False))
             + '</pre></details>'
         )
@@ -2205,17 +2491,25 @@ class PotentialResponseSection:
         if prepared is None:
             if self._prepared_figure_key is None:
                 self.prepared_figure_pane.object = (
-                    '<p class="sers-muted-note">published prepared PNG가 아직 없습니다. '
-                    "이 준비 단계는 최종 figure·package 승인이나 저장이 아닙니다 "
-                    "(not final figure/package approval).</p>"
+                    '<p class="sers-muted-note">'
+                    + tr("No published prepared PNG yet. This preparation step is not final "
+                         "figure/package approval or saving.",
+                         "published prepared PNG가 아직 없습니다. "
+                         "이 준비 단계는 최종 figure·package 승인이나 저장이 아닙니다 "
+                         "(not final figure/package approval).")
+                    + "</p>"
                 )
             else:
                 # Currentness retirement intentionally removes old bytes; a
                 # draft control edit never reaches this branch.
                 self._prepared_figure_key = None
                 self.prepared_figure_pane.object = (
-                    '<p class="sers-muted-note">현재 Stage 2 근거가 폐기되어 '
-                    "prepared preview를 표시할 수 없습니다.</p>"
+                    '<p class="sers-muted-note">'
+                    + tr("The current Stage 2 evidence was discarded, so the prepared "
+                         "preview cannot be shown.",
+                         "현재 Stage 2 근거가 폐기되어 "
+                         "prepared preview를 표시할 수 없습니다.")
+                    + "</p>"
                 )
             return
         key = prepared.prepared_sha256
@@ -2232,8 +2526,10 @@ class PotentialResponseSection:
         self.prepared_figure_pane.object = (
             '<div class="sers-evidence">'
             "<p><b>Published prepared PNG</b> · "
-            "최종 figure·package 승인 또는 저장이 아닙니다 "
-            "(not final figure/package approval).</p>"
+            + tr("not final figure/package approval or saving.",
+                 "최종 figure·package 승인 또는 저장이 아닙니다 "
+                 "(not final figure/package approval).")
+            + "</p>"
             f'<img src="data:image/png;base64,{encoded}" '
             f'alt="{escape(prepared.selection.figure_id)} published prepared '
             'potential-response figure" '
@@ -2264,9 +2560,14 @@ class PotentialResponseSection:
         """Step 5: no-fit A projection and opt-in raw C review/fit."""
         css = [theme.component_css()]
         self._joint_lane = pn.Column(
-            pn.pane.HTML('<p class="sers-muted-note">선택 joint 피팅은 확인된 A의 원자료와 '
-                         '코호트를 C 원자료 검토에 사용합니다. 성분 역할과 모형은 분석자가 '
-                         '별도로 확인합니다. 보정된 화학종 판정이 아닙니다.</p>', stylesheets=css),
+            pn.pane.HTML('<p class="sers-muted-note">' + tr(
+                "The optional joint fit uses the confirmed A raw data and cohort for the "
+                "C raw data review. The analyst confirms component roles and models "
+                "separately. This is not a calibrated chemical-species assignment.",
+                "선택 joint 피팅은 확인된 A의 원자료와 "
+                "코호트를 C 원자료 검토에 사용합니다. 성분 역할과 모형은 분석자가 "
+                "별도로 확인합니다. 보정된 화학종 판정이 아닙니다.",
+            ) + '</p>', stylesheets=css),
             self.intake_evidence,
             self.record_select, self.preview,
             self.review_evidence, self.source_table, self.review_warnings,
@@ -2289,9 +2590,8 @@ class PotentialResponseSection:
             visible=bool(self.state.workflow.joint_role_proposals),
             sizing_mode="stretch_width", stylesheets=css,
         )
+        # The shell prints the step title above this column.
         return pn.Column(
-            pn.pane.HTML('<h2 class="sers-heading">5 · 전위별 정리 (+ 선택 joint 피팅)</h2>',
-                         stylesheets=css),
             self.summary_note, self.summary_table, self.summary_details,
             pn.Row(self.summary_region, self.summary_family, stylesheets=css),
             self.summary_plot, self.joint_button, self._joint_lane,
@@ -2302,8 +2602,10 @@ class PotentialResponseSection:
         """Step 6: independent C result/figure/data approval and fresh save."""
         css = [theme.component_css()]
         self._save_lane = pn.Column(
-            pn.pane.HTML('<h3 class="sers-heading">선택 joint 피팅 · 그림·데이터 승인·저장</h3>',
-                         stylesheets=css),
+            pn.pane.HTML('<h3 class="sers-heading">'
+                         + tr("Optional joint fit · figure and data approval · save",
+                              "선택 joint 피팅 · 그림·데이터 승인·저장")
+                         + '</h3>', stylesheets=css),
             pn.Row(self.figure_type_select, self.figure_group_select, stylesheets=css),
             pn.Row(self.figure_model_select, self.figure_record_select, stylesheets=css),
             self.figure_records_select, self.figure_component_select,
@@ -2314,7 +2616,8 @@ class PotentialResponseSection:
             self.data_download, self.export_path, self.approve_figure_button,
             self.reviewed_export_button, self.reviewed_export_reason,
             self.export_paths,
-            pn.Accordion(("선택 · 별도 전체 진단 보고서", self.export_button),
+            pn.Accordion((tr("Optional · separate full diagnostic report",
+                             "선택 · 별도 전체 진단 보고서"), self.export_button),
                          stylesheets=css),
             visible=(self.state.workflow.potential_result is not None
                      and bool(self.state.workflow.joint_role_proposals)),
