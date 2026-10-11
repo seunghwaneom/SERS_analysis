@@ -19,6 +19,27 @@ SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에�
 포트는 `--port 5010`처럼 지정할 수 있다. 공백이 있는 루트 실행 파일은
 `panel serve`에 넘기지 말고 위의 직접 실행 경로를 사용한다.
 
+### uv로 실행·배포
+
+`pyproject.toml`이 Panel 콘솔을 `sers-analysis` 패키지로 정의하고, 의존성은
+`requirements-lock.txt`와 `requirements-panel-lock.txt`의 고정 버전을 따른다.
+
+```powershell
+uv sync                      # 저장소 체크아웃에서 환경 준비 (uv.lock 사용)
+uv run sers-panel            # http://127.0.0.1:5006
+uv run sers-panel --no-show --port 5010
+
+uv build --wheel             # dist\sers_analysis-<버전>-py3-none-any.whl
+uv tool install dist\sers_analysis-0.1.0-py3-none-any.whl
+sers-panel                   # 설치본 실행
+```
+
+체크아웃에서 실행하면 기본 자료 폴더와 저장 폴더는 저장소의 `Data`와
+`output`이다. 설치본은 실행한 현재 폴더 아래의 `Data`와 `output`을 쓴다.
+자료 위치는 `SERS_DATA_ROOT`로 바꿀 수 있다. `uv sync`는 lock에 없는 패키지를
+지우므로 기존 `.venv`를 그대로 두려면 `UV_PROJECT_ENVIRONMENT`로 다른 폴더를
+지정한다.
+
 ## 여섯 단계와 단계 전환
 
 페이지 상단의 단계 버튼은 이미 공개된 워크플로 상태로 각 단계를 완료(✓),

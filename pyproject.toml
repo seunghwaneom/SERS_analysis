@@ -1,3 +1,50 @@
+[project]
+name = "sers-analysis"
+version = "0.1.0"
+description = "SERS/NIR spectral analysis with the six-step Panel analyst console"
+requires-python = ">=3.13"
+# Exact pins mirror requirements-lock.txt and requirements-panel-lock.txt.
+dependencies = [
+    "numpy==2.4.6",
+    "scipy==1.17.1",
+    "pybaselines==1.2.1",
+    "matplotlib==3.11.1",
+    "ipywidgets==8.1.9",
+    "jupyterlab_widgets==3.0.17",
+    "nbformat==5.11.1",
+    "pypdf==6.16.2",
+    "panel==1.9.4",
+    "holoviews==1.23.2",
+    "bokeh==3.9.2",
+    "param==2.4.2",
+    "pandas>=2.2",
+]
+
+[project.scripts]
+sers-panel = "sers_panel.launcher:main"
+
+[dependency-groups]
+dev = ["pytest==9.1.1"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+exclude = ["**/*.orig", "**/__pycache__"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["sers_core", "sers_panel", "sers_local_gui"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/sers_core",
+    "/sers_panel",
+    "/sers_local_gui",
+    "/SERS data analysis panel.py",
+    "/requirements*.txt",
+]
+
 [tool.ruff]
 target-version = "py314"
 include = [

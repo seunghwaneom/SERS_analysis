@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 import panel as pn
 
-from .. import theme
+from .. import theme, workspace_root
 from ..state import SessionState, SubmitForm
 from ..display import model_label, region_names, short_record_names
 from ..widgets import AccessibleCheckbox
@@ -29,8 +29,7 @@ from sers_core.workspace_ux import (
 
 
 def default_export_dir() -> str:
-    project = Path(__file__).resolve().parents[2]
-    return str(project / "output" / "panel-result")
+    return str(workspace_root() / "output" / "panel-result")
 
 
 class ResultSection:

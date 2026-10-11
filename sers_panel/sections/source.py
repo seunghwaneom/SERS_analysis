@@ -13,7 +13,7 @@ import panel as pn
 from sers_core import workspace_ux as ux
 from sers_core.spot_combination import spot_record_id
 
-from .. import theme
+from .. import theme, workspace_root
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -39,14 +39,13 @@ PROCESSING_RECORD_PREFIXES = (
 
 
 def default_source() -> str:
-    project = Path(__file__).resolve().parents[2]
-    return os.environ.get("SERS_DATA_ROOT", str(project / "Data"))
+    return os.environ.get("SERS_DATA_ROOT", str(workspace_root() / "Data"))
 
 
 def browse_root() -> str:
     """Where the server-local picker opens: the data root when it exists."""
     root = Path(default_source())
-    return str(root if root.is_dir() else Path(__file__).resolve().parents[2])
+    return str(root if root.is_dir() else workspace_root())
 
 
 def browse_roots() -> list[str]:
@@ -55,7 +54,7 @@ def browse_roots() -> list[str]:
     The picker never opens the whole disk; extra roots are listed explicitly
     in SERS_BROWSE_ROOTS (os.pathsep-separated) and must be existing folders.
     """
-    candidates = [browse_root(), str(Path(__file__).resolve().parents[2])]
+    candidates = [browse_root(), str(workspace_root())]
     candidates += [
         p for p in os.environ.get("SERS_BROWSE_ROOTS", "").split(os.pathsep) if p
     ]

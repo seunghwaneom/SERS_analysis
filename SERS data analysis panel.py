@@ -23,30 +23,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sers_panel.app import DESIGN, build_app  # noqa: E402
-
-DEFAULT_PORT = 5006
-
-
-def main(argv: list[str] | None = None) -> int:
-    import panel as pn
-
-    argv = list(sys.argv[1:] if argv is None else argv)
-    port = int(argv[argv.index("--port") + 1]) if "--port" in argv else DEFAULT_PORT
-
-    # The workflow owns its worker thread and the shared matplotlib lock is not
-    # safe across concurrent renders, so the server stays single-threaded.
-    pn.config.nthreads = None
-    pn.extension(design=DESIGN)
-    pn.serve(
-        build_app,
-        port=port,
-        address="127.0.0.1",
-        websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
-        show="--no-show" not in argv,
-        title="SERS Lab Console",
-    )
-    return 0
+from sers_panel.launcher import DEFAULT_PORT, main  # noqa: E402, F401
 
 
 if __name__ == "__main__":

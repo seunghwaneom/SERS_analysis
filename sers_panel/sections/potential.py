@@ -58,7 +58,7 @@ from sers_core.potential_response_reporting import (
 )
 from sers_core.publication_export import FixedPageSpec
 
-from .. import theme
+from .. import theme, workspace_root
 from ..display import region_names, short_record_names
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
@@ -103,13 +103,11 @@ FIGURE_RECORD_PLACEHOLDER = "선택 · record ID"
 
 
 def default_source() -> str:
-    project = Path(__file__).resolve().parents[2]
-    return os.environ.get("SERS_DATA_ROOT", str(project / "Data"))
+    return os.environ.get("SERS_DATA_ROOT", str(workspace_root() / "Data"))
 
 
 def default_export_dir() -> str:
-    project = Path(__file__).resolve().parents[2]
-    return str(project / "output" / "potential-response")
+    return str(workspace_root() / "output" / "potential-response")
 
 
 def valid_bootstrap_models(result: Any, settings: Any) -> tuple[str, ...]:
