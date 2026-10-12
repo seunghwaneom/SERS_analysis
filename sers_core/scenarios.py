@@ -46,6 +46,7 @@ from .types import (
     ResidualDiagnostics,
     ResolvedAnalysisPlan,
     SelectedRegion,
+    WarningEvidence,
     freeze_json_mapping,
     _canonical_json_value,
     _FrozenJsonArray,
@@ -354,7 +355,9 @@ def _staged_plain(value: object) -> object:
         return {
             item.name: _staged_plain(getattr(value, item.name))
             for item in value.__dataclass_fields__.values()
-            if item.name != "candidate_filter_cm1" or getattr(value, item.name) is not None
+            if (item.name != "candidate_filter_cm1" or getattr(value, item.name) is not None)
+            # Assessments without evidence keep their pre-evidence bytes.
+            and (item.name != "warning_evidence" or getattr(value, item.name))
         }
     if _is_frozen_json_mapping(value) or isinstance(value, _FrozenJsonArray):
         return _canonical_json_value(value)
@@ -697,6 +700,24 @@ def _residual_from_dict(value: object) -> ResidualDiagnostics:
     )
 
 
+def _warning_evidence_from_dict(value: object) -> WarningEvidence:
+    data = _closed_mapping(value, "warning evidence", {
+        "code", "subject", "quantity", "observed", "lower", "upper", "status",
+    })
+    status = _string(_required(data, "status"), "warning_evidence.status")
+    if status not in {"measured", "not_computed", "covariance_unavailable"}:
+        raise ValueError(f"Unsupported warning evidence status: {status!r}.")
+    return WarningEvidence(
+        code=_string(_required(data, "code"), "warning_evidence.code"),
+        subject=_string(_required(data, "subject"), "warning_evidence.subject"),
+        quantity=_string(_required(data, "quantity"), "warning_evidence.quantity"),
+        observed=_optional_number(_required(data, "observed"), "warning_evidence.observed"),
+        lower=_optional_number(_required(data, "lower"), "warning_evidence.lower"),
+        upper=_optional_number(_required(data, "upper"), "warning_evidence.upper"),
+        status=status,  # type: ignore[arg-type]
+    )
+
+
 def _center_covariance_order_entry_from_dict(
     value: object,
 ) -> CenterCovarianceOrderEntry:
@@ -798,6 +819,7 @@ def _assessment_from_dict(value: object, schema_version: int) -> ModelAssessment
         "chi2_p_value",
         "fit_status",
         "matrix_fit_provenance",
+        "warning_evidence",
     }
     allowed = {
         "choice", "record_count", "n_points", "n_parameters", "neg2_log_likelihood",
@@ -807,7 +829,7 @@ def _assessment_from_dict(value: object, schema_version: int) -> ModelAssessment
         "fit_status", "matrix_fit_provenance",
     }
     if schema_version == 2:
-        allowed.add("warning_codes")
+        allowed.update({"warning_codes", "warning_evidence"})
     data = _mapping(value, "assessment")
     unknown = sorted(set(data) - allowed)
     if unknown:
@@ -867,6 +889,10 @@ def _assessment_from_dict(value: object, schema_version: int) -> ModelAssessment
             for item in _sequence(_required(data, "residuals"), "assessment.residuals")
         ),
         warning_codes=_strings(_required(data, "warning_codes"), "assessment.warning_codes") if schema_version == 2 else (),
+        warning_evidence=tuple(
+            _warning_evidence_from_dict(item)
+            for item in _sequence(data.get("warning_evidence", ()), "assessment.warning_evidence")
+        ),
     )
 
 

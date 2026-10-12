@@ -101,6 +101,7 @@ from .types import (
     PeakCandidate,
     ResolvedAnalysisPlan,
     SelectedRegion,
+    WarningEvidence,
     _canonical_json_value,
     freeze_json_mapping,
 )
@@ -1066,6 +1067,61 @@ def _model_choice_label(choice: ModelChoice) -> str:
     )
 
 
+_EVIDENCE_QUANTITY_LABELS = {
+    "height": ("height", "높이"),
+    "noise_sigma": ("noise σ", "잡음 σ"),
+    "height_to_noise": ("height/noise σ", "높이/잡음 σ"),
+    "center_cm1": ("center (cm⁻¹)", "중심 (cm⁻¹)"),
+    "fwhm_cm1": ("FWHM (cm⁻¹)", "FWHM (cm⁻¹)"),
+    "center_gap_cm1": ("center gap (cm⁻¹)", "중심 간격 (cm⁻¹)"),
+    "covariance_condition": ("covariance condition number", "공분산 조건수"),
+    "converged_start_count": ("converged starts", "수렴한 시작점 수"),
+    "center_span_cm1": ("center spread across starts (cm⁻¹)", "시작점 간 중심 산포 (cm⁻¹)"),
+    "fwhm_relative_span": ("relative FWHM spread across starts", "시작점 간 FWHM 상대 산포"),
+    "mean_standardized_residual": ("mean standardized residual", "표준화 잔차 평균"),
+    "std_standardized_residual": ("std of standardized residual", "표준화 잔차 표준편차"),
+    "lag1_autocorrelation": ("lag-1 autocorrelation", "lag-1 자기상관"),
+    "max_abs_standardized_residual": ("max |standardized residual|", "최대 |표준화 잔차|"),
+    "parameter_value": ("value", "값"),
+}
+_EVIDENCE_LIST_LIMIT = 6
+
+
+def _evidence_number(value: float) -> str:
+    return f"{value:.4g}"
+
+
+def format_warning_evidence(item: WarningEvidence) -> str:
+    """One readable line: where, what was observed, and the rule it was judged by."""
+    english, korean = _EVIDENCE_QUANTITY_LABELS.get(item.quantity, (item.quantity, item.quantity))
+    quantity = tr(english, korean)
+    if item.status == "covariance_unavailable":
+        observed = tr("covariance unavailable", "공분산 없음")
+    elif item.status == "not_computed" or item.observed is None:
+        observed = tr("not computed", "미계산")
+    else:
+        observed = _evidence_number(item.observed)
+    if item.lower is not None and item.upper is not None:
+        rule = tr("allowed", "허용") + f" {_evidence_number(item.lower)}–{_evidence_number(item.upper)}"
+    elif item.lower is not None:
+        rule = tr("required", "기준") + f" ≥ {_evidence_number(item.lower)}"
+    elif item.upper is not None:
+        rule = tr("required", "기준") + f" ≤ {_evidence_number(item.upper)}"
+    else:
+        rule = tr("no applicable limit", "해당 없음")
+    return f"{item.subject}: {quantity} {observed} ({rule})"
+
+
+def warning_evidence_lines(assessment: ModelAssessment, code: str) -> tuple[str, ...]:
+    """The evidence lines of one warning, capped with a count of the remainder."""
+    items = [item for item in assessment.warning_evidence if item.code == code]
+    lines = [format_warning_evidence(item) for item in items[:_EVIDENCE_LIST_LIMIT]]
+    hidden = len(items) - len(lines)
+    if hidden > 0:
+        lines.append(tr(f"… {hidden} more", f"… 외 {hidden}건"))
+    return tuple(lines)
+
+
 def _assessment_residual_flags(assessment: ModelAssessment) -> tuple[str, ...]:
     return tuple(
         sorted(
@@ -1139,11 +1195,23 @@ def build_staged_assessment_table_html(
                 for category, count in counts.items()
             ) or tr("none", "없음")
 
-        def warning_details(codes: tuple[str, ...]) -> str:
+        def evidence_list(assessment: ModelAssessment | None, code: str) -> str:
+            lines = () if assessment is None else warning_evidence_lines(assessment, code)
+            if not lines:
+                return ""
+            return '<ul class="sers-assessment__evidence">' + "".join(
+                f'<li data-warning-evidence="{html.escape(code)}">{html.escape(line)}</li>'
+                for line in lines
+            ) + "</ul>"
+
+        def warning_details(
+            codes: tuple[str, ...], assessment: ModelAssessment | None = None,
+        ) -> str:
             reasons = "".join(
                 f'<li data-warning-code="{html.escape(code)}">'
                 f'<strong>{html.escape(format_rejection_ko(code).headline_ko)}</strong>: '
-                f'{html.escape(warning_text(code))}</li>' for code in codes
+                f'{html.escape(warning_text(code))}{evidence_list(assessment, code)}</li>'
+                for code in codes
             )
             summary = tr(
                 f"{len(codes)} warning{'' if len(codes) == 1 else 's'} · Details",
@@ -1188,7 +1256,7 @@ def build_staged_assessment_table_html(
                     f" · ROI {assessment.n_points}점, "
                     f"최소 {assessment.n_parameters + 2}점 필요",
                 )
-            details = warning_details(warnings)
+            details = warning_details(warnings, assessment)
             rows.append(
                 '<tr data-recommended="' + ("true" if recommended else "false")
                 + '"><th scope="row" data-model-family="' + assessment.choice.family

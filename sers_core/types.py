@@ -1185,6 +1185,45 @@ FAILED_FIT_DOWNSTREAM_REASONS = frozenset(
 )
 
 
+WarningEvidenceStatus = Literal["measured", "not_computed", "covariance_unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class WarningEvidence:
+    """The observation behind one fit warning, with the rule it was judged by.
+
+    ``subject`` names where it occurred (a fit row and/or component, or the
+    whole model). ``lower``/``upper`` give the admissible range of
+    ``observed``; either may be ``None`` when the rule is one-sided. A value
+    that could not be computed carries ``observed=None`` and a non-measured
+    ``status`` instead of a placeholder number.
+    """
+
+    code: str
+    subject: str
+    quantity: str
+    observed: float | None
+    lower: float | None = None
+    upper: float | None = None
+    status: WarningEvidenceStatus = "measured"
+
+    def __post_init__(self) -> None:
+        if not self.code or not self.subject or not self.quantity:
+            raise ValueError("WarningEvidence requires a code, subject and quantity.")
+        _require_literal("status", self.status, get_args(WarningEvidenceStatus))
+        for name in ("observed", "lower", "upper"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(f"WarningEvidence.{name} must be a number or None.")
+            if not np.isfinite(value):
+                raise ValueError(f"WarningEvidence.{name} must be finite or None.")
+            object.__setattr__(self, name, float(value))
+        if (self.observed is None) == (self.status == "measured"):
+            raise ValueError("Only a measured WarningEvidence carries an observed value.")
+
+
 @dataclass(frozen=True, slots=True)
 class ModelAssessment:
     choice: ModelChoice
@@ -1206,9 +1245,14 @@ class ModelAssessment:
     fit_status: FitStatus | None = None
     matrix_fit_provenance: tuple[MatrixFitProvenance, ...] = ()
     warning_codes: tuple[str, ...] = ()
+    warning_evidence: tuple[WarningEvidence, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "warning_codes", _typed_tuple("warning_codes", self.warning_codes, str))
+        object.__setattr__(
+            self, "warning_evidence",
+            _typed_tuple("warning_evidence", self.warning_evidence, WarningEvidence),
+        )
         rejection_reasons = _typed_tuple(
             "rejection_reasons", self.rejection_reasons, str
         )

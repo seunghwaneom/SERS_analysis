@@ -56,6 +56,7 @@ from .types import (
     VoltageMatrixQCCell,
     VoltageMatrixRow,
     VoltageSetMatrix,
+    WarningEvidence,
     freeze_json_mapping,
     is_numerically_recoverable,
 )
@@ -1223,6 +1224,9 @@ class AlternativeFitEvidence:
     fwhm_relative_spans: tuple[float, ...]
     residuals: tuple[ResidualDiagnostics, ...]
     selected_candidate_flags: tuple[str, ...]
+    # Display names of the fit rows behind the flattened component arrays
+    # (record file names or SPOT · voltage); empty when they cannot be aligned.
+    row_labels: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -1568,13 +1572,13 @@ def standardized_residual_diagnostics(
                 lag1 = lag1_value
 
     flags: list[str] = []
-    if abs(mean) > 0.25:
+    if abs(mean) > _RESIDUAL_MEAN_LIMIT:
         flags.append("residual_mean")
-    if std < 0.5 or std > 2.0:
+    if std < _RESIDUAL_STD_RANGE[0] or std > _RESIDUAL_STD_RANGE[1]:
         flags.append("residual_std")
-    if lag1 is not None and abs(lag1) > 0.30:
+    if lag1 is not None and abs(lag1) > _RESIDUAL_LAG1_LIMIT:
         flags.append("residual_lag1_autocorrelation")
-    if maximum > 6.0:
+    if maximum > _RESIDUAL_MAX_ABS_LIMIT:
         flags.append("residual_max_abs")
     return ResidualDiagnostics(
         mean_standardized=mean,
@@ -1584,6 +1588,85 @@ def standardized_residual_diagnostics(
         unresolved_peak_count=int(unresolved_peak_count),
         flags=tuple(flags),
     )
+
+
+_RESIDUAL_MEAN_LIMIT = 0.25
+_RESIDUAL_STD_RANGE = (0.5, 2.0)
+_RESIDUAL_LAG1_LIMIT = 0.30
+_RESIDUAL_MAX_ABS_LIMIT = 6.0
+_COVARIANCE_CONDITION_LIMIT = 1e12
+_FWHM_RELATIVE_SPAN_LIMIT = 0.25
+
+
+def _measured(
+    code: str,
+    subject: str,
+    quantity: str,
+    observed: float,
+    lower: float | None = None,
+    upper: float | None = None,
+) -> WarningEvidence:
+    """Evidence for one warning; a non-finite observation is recorded as not computed."""
+    value = float(observed)
+    if not np.isfinite(value):
+        return WarningEvidence(code, subject, quantity, None, lower, upper, "not_computed")
+    return WarningEvidence(code, subject, quantity, value, lower, upper)
+
+
+def _residual_warning_evidence(
+    residuals: tuple[ResidualDiagnostics, ...],
+    row_labels: tuple[str, ...],
+) -> tuple[WarningEvidence, ...]:
+    """The value behind each residual flag, one entry per flagged fit row."""
+    aligned = len(row_labels) == len(residuals)
+    items: list[WarningEvidence] = []
+    for index, residual in enumerate(residuals):
+        subject = row_labels[index] if aligned else f"residual row {index + 1}"
+        for flag in residual.flags:
+            if flag == "residual_mean":
+                items.append(_measured(
+                    flag, subject, "mean_standardized_residual", residual.mean_standardized,
+                    -_RESIDUAL_MEAN_LIMIT, _RESIDUAL_MEAN_LIMIT,
+                ))
+            elif flag == "residual_std":
+                items.append(_measured(
+                    flag, subject, "std_standardized_residual", residual.std_standardized,
+                    *_RESIDUAL_STD_RANGE,
+                ))
+            elif flag == "residual_lag1_autocorrelation" and residual.lag1_autocorrelation is not None:
+                items.append(_measured(
+                    flag, subject, "lag1_autocorrelation", residual.lag1_autocorrelation,
+                    -_RESIDUAL_LAG1_LIMIT, _RESIDUAL_LAG1_LIMIT,
+                ))
+            elif flag == "residual_max_abs":
+                items.append(_measured(
+                    flag, subject, "max_abs_standardized_residual",
+                    residual.max_abs_standardized, None, _RESIDUAL_MAX_ABS_LIMIT,
+                ))
+    return tuple(items)
+
+
+def _active_bound_warning_evidence(
+    active_bounds: tuple[Mapping[str, object], ...],
+    spot_label: str,
+) -> tuple[WarningEvidence, ...]:
+    """Name, value and reached bound of each non-eta parameter at its limit."""
+    items: list[WarningEvidence] = []
+    for bound in active_bounds:
+        name = str(bound.get("parameter_name", ""))
+        if name.endswith(".eta"):
+            continue
+        side = bound.get("side")
+        limit = float(bound.get("bound", float("nan")))  # type: ignore[arg-type]
+        items.append(_measured(
+            "active_parameter_bound",
+            f"{spot_label} · {name or 'parameter'}",
+            "parameter_value",
+            float(bound.get("value", float("nan"))),  # type: ignore[arg-type]
+            limit if side == "lower" and np.isfinite(limit) else None,
+            limit if side == "upper" and np.isfinite(limit) else None,
+        ))
+    return tuple(items)
 
 
 def _information_criteria_from_evidence(
@@ -1612,10 +1695,21 @@ def assess_model_eligibility(
     policy: str = STAGED_FIT_POLICY,
 ) -> ModelAssessment:
     reasons: list[str] = []
+    details: list[WarningEvidence] = []
+    count = max(1, evidence.choice.component_count)
 
-    def reject(reason: str) -> None:
+    def reject(reason: str, *items: WarningEvidence) -> None:
         if reason not in reasons:
             reasons.append(reason)
+        details.extend(items)
+
+    def row_label(row: int) -> str:
+        if row < len(evidence.row_labels):
+            return evidence.row_labels[row]
+        return f"row {row + 1}"
+
+    def component_subject(index: int) -> str:
+        return f"{row_label(index // count)} · component {index % count + 1}"
 
     neg2_log_likelihood, aic, aicc, bic = _information_criteria_from_evidence(
         evidence
@@ -1649,58 +1743,74 @@ def assess_model_eligibility(
 
     if len(evidence.component_noise_sigmas) != len(evidence.component_heights):
         reject("component_noise_alignment_invalid")
-    for height, noise in zip(
+    prominence_threshold = (
+        profile.discovery.minimum_prominence_noise_ratio
+        * _ELIGIBILITY_PROMINENCE_RATIO_FACTOR
+    )
+    for index, (height, noise) in enumerate(zip(
         evidence.component_heights,
         evidence.component_noise_sigmas,
-    ):
+    )):
+        subject = component_subject(index)
         if not np.isfinite(height) or height <= 0.0:
-            reject("nonpositive_height")
+            reject("nonpositive_height", _measured(
+                "nonpositive_height", subject, "height", height, 0.0,
+            ))
         elif not np.isfinite(noise) or noise <= 0.0:
-            reject("component_noise_invalid")
-        elif (
-            height / noise
-            < profile.discovery.minimum_prominence_noise_ratio
-            * _ELIGIBILITY_PROMINENCE_RATIO_FACTOR
-        ):
-            reject("below_minimum_prominence")
+            reject("component_noise_invalid", _measured(
+                "component_noise_invalid", subject, "noise_sigma", noise, 0.0,
+            ))
+        elif height / noise < prominence_threshold:
+            reject("below_minimum_prominence", _measured(
+                "below_minimum_prominence", subject, "height_to_noise",
+                height / noise, prominence_threshold,
+            ))
 
     lower_bound, upper_bound = region.bounds_cm1
     lower_epsilon = 1e-6 * max(1.0, abs(lower_bound))
     upper_epsilon = 1e-6 * max(1.0, abs(upper_bound))
-    for center in evidence.component_centers:
+    for index, center in enumerate(evidence.component_centers):
         if (
             not np.isfinite(center)
             or center <= lower_bound + lower_epsilon
             or center >= upper_bound - upper_epsilon
         ):
-            reject("center_at_or_outside_bound")
+            reject("center_at_or_outside_bound", _measured(
+                "center_at_or_outside_bound", component_subject(index), "center_cm1",
+                center, lower_bound, upper_bound,
+            ))
 
     minimum_width = profile.discovery.minimum_width_cm1
     maximum_width = profile.discovery.maximum_width_cm1
-    for width in evidence.component_fwhm_cm1:
+    for index, width in enumerate(evidence.component_fwhm_cm1):
         if (
             not np.isfinite(width)
             or width < minimum_width
             or (maximum_width is not None and width > maximum_width)
         ):
-            reject("width_out_of_bounds")
+            reject("width_out_of_bounds", _measured(
+                "width_out_of_bounds", component_subject(index), "fwhm_cm1",
+                width, minimum_width, maximum_width,
+            ))
 
-    count = evidence.choice.component_count
     if count > 1:
         for offset in range(0, len(evidence.component_centers), count):
             centers = evidence.component_centers[offset : offset + count]
-            if (
-                len(centers) == count
-                and any(
-                    right - left < _component_separation_threshold_cm1(
-                        evidence.component_fwhm_cm1[offset + index],
-                        evidence.component_fwhm_cm1[offset + index + 1],
-                        profile.discovery.minimum_separation_cm1,
-                    )
-                    for index, (left, right) in enumerate(zip(centers, centers[1:]))
+            if len(centers) != count:
+                continue
+            for index, (left, right) in enumerate(zip(centers, centers[1:])):
+                threshold = _component_separation_threshold_cm1(
+                    evidence.component_fwhm_cm1[offset + index],
+                    evidence.component_fwhm_cm1[offset + index + 1],
+                    profile.discovery.minimum_separation_cm1,
                 )
-            ):
-                reject("insufficient_component_separation")
+                if right - left < threshold:
+                    reject("insufficient_component_separation", _measured(
+                        "insufficient_component_separation",
+                        f"{row_label(offset // count)} · components {index + 1}–{index + 2}",
+                        "center_gap_cm1", right - left,
+                        threshold if np.isfinite(threshold) else None,
+                    ))
 
     covariance_condition: float | None = None
     covariance = evidence.covariance
@@ -1711,32 +1821,43 @@ def assess_model_eligibility(
         or covariance.size == 0
         or not np.all(np.isfinite(covariance))
     ):
-        reject("ill_conditioned_covariance")
+        reject("ill_conditioned_covariance", WarningEvidence(
+            "ill_conditioned_covariance", "model", "covariance_condition", None,
+            None, _COVARIANCE_CONDITION_LIMIT, "covariance_unavailable",
+        ))
     else:
         covariance_condition = float(np.linalg.cond(covariance))
         if (
             not np.isfinite(covariance_condition)
             or np.linalg.matrix_rank(covariance) != covariance.shape[0]
-            or covariance_condition > 1e12
+            or covariance_condition > _COVARIANCE_CONDITION_LIMIT
         ):
-            reject("ill_conditioned_covariance")
+            reject("ill_conditioned_covariance", _measured(
+                "ill_conditioned_covariance", "model", "covariance_condition",
+                covariance_condition, None, _COVARIANCE_CONDITION_LIMIT,
+            ))
 
     if evidence.converged_start_count < 2:
-        reject("multi_start_no_common_basin")
+        reject("multi_start_no_common_basin", _measured(
+            "multi_start_no_common_basin", "model", "converged_start_count",
+            evidence.converged_start_count, 2.0,
+        ))
     center_span_limit = min(
         2.0,
         0.5 * profile.discovery.minimum_separation_cm1,
     )
-    if any(
-        not np.isfinite(span) or span > center_span_limit
-        for span in evidence.center_spans_cm1
-    ):
-        reject("multi_start_excess_center_spread")
-    if any(
-        not np.isfinite(span) or span > 0.25
-        for span in evidence.fwhm_relative_spans
-    ):
-        reject("multi_start_excess_fwhm_spread")
+    for index, span in enumerate(evidence.center_spans_cm1):
+        if not np.isfinite(span) or span > center_span_limit:
+            reject("multi_start_excess_center_spread", _measured(
+                "multi_start_excess_center_spread", f"component {index + 1}",
+                "center_span_cm1", span, None, center_span_limit,
+            ))
+    for index, span in enumerate(evidence.fwhm_relative_spans):
+        if not np.isfinite(span) or span > _FWHM_RELATIVE_SPAN_LIMIT:
+            reject("multi_start_excess_fwhm_spread", _measured(
+                "multi_start_excess_fwhm_spread", f"component {index + 1}",
+                "fwhm_relative_span", span, None, _FWHM_RELATIVE_SPAN_LIMIT,
+            ))
     if "possible_saturation" in evidence.selected_candidate_flags:
         reject("possible_saturation")
 
@@ -1776,6 +1897,10 @@ def assess_model_eligibility(
         residuals=evidence.residuals,
         fit_status=("fit_success" if evidence.all_values_finite else "fit_failed") if policy != LEGACY_FIT_POLICY else None,
         warning_codes=tuple(reasons) if policy != LEGACY_FIT_POLICY else (),
+        warning_evidence=(
+            tuple(details) + _residual_warning_evidence(evidence.residuals, evidence.row_labels)
+            if policy != LEGACY_FIT_POLICY else ()
+        ),
     )
 
 
@@ -4713,6 +4838,17 @@ def _alternative_evidence(
         selected_candidate_flags=_ordered_flags(
             inputs.selected_candidates
         ),
+        row_labels=(
+            tuple(
+                os.path.basename(str(path)) or str(record_id)
+                for record_id, path, result in zip(
+                    inputs.record_ids, inputs.filepaths, results
+                )
+                if result.success
+            )
+            if len(results) == len(inputs.record_ids)
+            else ()
+        ),
     )
 
 
@@ -4790,6 +4926,7 @@ def _pooled_global_assessment(
     residuals: list[ResidualDiagnostics] = []
     components: list[PeakComponentFit] = []
     component_noise_sigmas: list[float] = []
+    row_labels: list[str] = []
     if complete:
         for matrix, results, _, _ in matrix_runs:
             objective_row_indices = tuple(
@@ -4852,6 +4989,8 @@ def _pooled_global_assessment(
                 component_noise_sigmas.extend(
                     noise for _ in result.components
                 )
+                matrix_row = matrix.rows[matrix_row_index]
+                row_labels.append(f"{matrix_row.spot_id} · {matrix_row.voltage:g} V")
             if not complete:
                 break
     n_points = sum(chunk.size for chunk in observed_chunks) if complete else 0
@@ -4952,6 +5091,7 @@ def _pooled_global_assessment(
         fwhm_relative_spans=fwhm_spans,
         residuals=tuple(residuals),
         selected_candidate_flags=_ordered_flags(inputs.selected_candidates),
+        row_labels=tuple(row_labels),
     )
     assessment = assess_model_eligibility(evidence, region, profile, policy=policy)
     additional_rejections: list[str] = []
@@ -4985,8 +5125,20 @@ def _pooled_global_assessment(
             rejection_reasons = tuple(dict.fromkeys(assessment.rejection_reasons + tuple(additional_rejections)))
             assessment = replace(assessment, eligible=False, rejection_reasons=rejection_reasons)
         else:
-            assessment = replace(assessment, warning_codes=tuple(dict.fromkeys(
-                assessment.warning_codes + tuple(additional_rejections))))
+            bound_evidence = tuple(
+                item
+                for matrix, _, _, diagnostics in matrix_runs
+                for item in _active_bound_warning_evidence(
+                    tuple(diagnostics.get("active_bounds", ())),  # type: ignore[arg-type]
+                    matrix.rows[0].spot_id if matrix.rows else "matrix",
+                )
+            )
+            assessment = replace(
+                assessment,
+                warning_codes=tuple(dict.fromkeys(
+                    assessment.warning_codes + tuple(additional_rejections))),
+                warning_evidence=assessment.warning_evidence + bound_evidence,
+            )
     fitted = complete if policy == LEGACY_FIT_POLICY else any(
         result.success for _, results, _, _ in matrix_runs for result in results
     )

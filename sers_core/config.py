@@ -180,6 +180,9 @@ def _semantic_value(
             # content hashes; their validators already require the field empty.
             if legacy_v1 and item.name == "warning_codes" and not getattr(value, item.name):
                 continue
+            # Plans assessed before warning evidence existed keep their hashes.
+            if item.name == "warning_evidence" and not getattr(value, item.name):
+                continue
             if (
                 omit_plan_hash
                 and item.name
@@ -881,8 +884,14 @@ def _validate_recommendation(
             "in the selected candidate pool and both model families. Reassess the selected region."
         )
     for assessment in recommendation.assessments:
-        if schema_version == 1 and assessment.warning_codes:
+        if schema_version == 1 and (assessment.warning_codes or assessment.warning_evidence):
             raise ValueError("Legacy assessment cannot carry v2 warnings.")
+        reported = {
+            *assessment.warning_codes,
+            *(flag for residual in assessment.residuals for flag in residual.flags),
+        }
+        if any(item.code not in reported for item in assessment.warning_evidence):
+            raise ValueError("Warning evidence must belong to a reported warning.")
         if schema_version == 2 and (
             assessment.fit_status not in {"fit_success", "fit_failed"}
             or assessment.eligible != (assessment.fit_status == "fit_success")

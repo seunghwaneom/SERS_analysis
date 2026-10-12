@@ -387,6 +387,7 @@ def _report_recommendation_payload(recommendation: ComponentRecommendation) -> d
     payload.pop("warning_codes", None)
     for assessment in payload["assessments"]:
         assessment.pop("warning_codes", None)
+        assessment.pop("warning_evidence", None)
     return payload
 
 

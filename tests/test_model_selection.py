@@ -1918,3 +1918,104 @@ def test_global_single_basin_warns_without_excluding_the_fitted_model():
     )
     assert assessment.eligible and assessment.rejection_reasons == ()
     assert "multi_start_no_common_basin" in assessment.warning_codes
+
+
+def test_warning_evidence_names_subject_observation_and_rule() -> None:
+    profile = built_in_acquisition_profile()
+    evidence = replace(
+        _eligible_evidence(),
+        component_heights=(1.0,),
+        component_fwhm_cm1=(0.1,),
+        covariance=None,
+        residuals=(ResidualDiagnostics(0.0, 2.5, 0.1, 3.0, 0, ("residual_std",)),),
+        row_labels=("A_0V.asc",),
+    )
+
+    assessment = assess_model_eligibility(evidence, _region(), profile)
+
+    by_code = {item.code: item for item in assessment.warning_evidence}
+    prominence = by_code["below_minimum_prominence"]
+    assert prominence.subject == "A_0V.asc · component 1"
+    assert prominence.observed == pytest.approx(1.0)
+    assert prominence.lower == pytest.approx(0.5 * profile.discovery.minimum_prominence_noise_ratio)
+    width = by_code["width_out_of_bounds"]
+    assert (width.observed, width.lower, width.upper) == pytest.approx(
+        (0.1, profile.discovery.minimum_width_cm1, profile.discovery.maximum_width_cm1)
+    )
+    covariance = by_code["ill_conditioned_covariance"]
+    assert covariance.status == "covariance_unavailable" and covariance.observed is None
+    residual = by_code["residual_std"]
+    assert (residual.subject, residual.observed, residual.lower, residual.upper) == (
+        "A_0V.asc", 2.5, 0.5, 2.0,
+    )
+    # Evidence explains warnings; it never adds or removes one.
+    plain = assess_model_eligibility(replace(evidence, row_labels=()), _region(), profile)
+    assert plain.warning_codes == assessment.warning_codes
+    assert {item.code for item in assessment.warning_evidence} <= {
+        *assessment.warning_codes, "residual_std",
+    }
+
+
+def test_pooled_warning_evidence_names_spot_and_voltage_rows() -> None:
+    inputs, region, choice, runs = _pooled_assessment_fixture()
+
+    assessment, _ = _pooled_global_assessment(inputs, region, built_in_acquisition_profile(), choice, runs)
+
+    subjects = {item.subject for item in assessment.warning_evidence if item.code == "residual_mean"}
+    assert subjects and all(subject.endswith((" 0 V", " 1 V")) for subject in subjects)
+    assert all("·" in subject for subject in subjects)
+
+
+def test_warning_evidence_round_trips_and_is_omitted_when_empty() -> None:
+    from sers_core.scenarios import analysis_plan_from_dict, analysis_plan_to_dict
+
+    candidate = _candidate(0, 2230.0)
+    region = _region(candidate)
+    profile = built_in_acquisition_profile()
+
+    def draft(with_evidence: bool):
+        assessments = tuple(
+            assess_model_eligibility(
+                replace(
+                    _eligible_evidence(choice),
+                    component_heights=(1.0,) * choice.component_count,
+                    row_labels=("A_0V.asc",),
+                ),
+                region,
+                profile,
+            )
+            for choice in ASSESSMENT_CHOICES[:2]
+        )
+        if not with_evidence:
+            assessments = tuple(replace(item, warning_evidence=()) for item in assessments)
+        return build_analysis_plan_draft(
+            lifecycle="assessed",
+            acquisition_profile=profile,
+            candidates=CandidateSet(
+                search_range_cm1=(2200.0, 2280.0),
+                candidates=(candidate,),
+                config=profile.discovery,
+                record_ids=("synthetic-record",),
+            ),
+            selected_regions=(region,),
+            recommendations=(
+                replace(
+                    recommend_region_model(region.region_id, assessments),
+                    assessment_input_sha256=FIXTURE_ASSESSMENT_INPUT_SHA256,
+                ),
+            ),
+            preprocessing_provenance=freeze_json_mapping({"normalization": "minmax"}),
+        )
+
+    with_evidence = draft(True)
+    payload = json.loads(json.dumps(analysis_plan_to_dict(with_evidence), allow_nan=False))
+    restored = analysis_plan_from_dict(payload)
+    assert restored.recommendations[0].assessments == with_evidence.recommendations[0].assessments
+    assert restored.recommendations[0].assessments[0].warning_evidence
+
+    without = analysis_plan_to_dict(draft(False))
+    assert all(
+        "warning_evidence" not in assessment
+        for recommendation in without["recommendations"]
+        for assessment in recommendation["assessments"]
+    )
