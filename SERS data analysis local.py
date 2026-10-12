@@ -1420,6 +1420,16 @@ def build_parser() -> argparse.ArgumentParser:
             "in diagnostics (default: lsmr)."
         ),
     )
+    parser.add_argument(
+        "--covariance-conditioning",
+        choices=("raw", "column-scaled"),
+        default="raw",
+        help=(
+            "Covariance conditioning; column-scaled is opt-in, judges covariance "
+            "rank/condition on column-normalized parameters, and is recorded in "
+            "the audit (default: raw)."
+        ),
+    )
     parser.add_argument("--random-seed", type=int, default=None)
     parser.add_argument("--refinement-iterations", type=int, default=None)
     parser.add_argument(
@@ -2715,6 +2725,9 @@ def run_from_args(
     voltage_solver = args.voltage_solver.replace("-", "_")
     if voltage_solver != "lsmr":
         print(f"STAGED_VOLTAGE_SOLVER: {voltage_solver}")
+    covariance_conditioning = args.covariance_conditioning.replace("-", "_")
+    if covariance_conditioning != "raw":
+        print(f"STAGED_COVARIANCE_CONDITIONING: {covariance_conditioning}")
     result = run_analysis_on_records(
         records,
         config,
@@ -2722,6 +2735,7 @@ def run_from_args(
         progress_callback=progress_callback,
         cancel_check=cancel_check,
         voltage_solver=voltage_solver,
+        covariance_conditioning=covariance_conditioning,
     )
     if cancel_check is not None:
         cancel_check()
@@ -2741,6 +2755,7 @@ def run_from_args(
                 progress_callback=progress_callback,
                 cancel_check=cancel_check,
                 voltage_solver=voltage_solver,
+                covariance_conditioning=covariance_conditioning,
             )
             if cancel_check is not None:
                 cancel_check()

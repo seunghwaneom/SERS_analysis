@@ -23,6 +23,8 @@ from .config import (
     validate_resolved_analysis_plan,
 )
 from .fitters import (
+    COVARIANCE_CONDITIONINGS,
+    DEFAULT_COVARIANCE_CONDITIONING,
     DEFAULT_VOLTAGE_SOLVER,
     GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     LEGACY_FIT_POLICY,
@@ -1222,6 +1224,14 @@ def _voltage_solver_option(voltage_solver: str) -> dict[str, str]:
     return {} if voltage_solver == DEFAULT_VOLTAGE_SOLVER else {"voltage_solver": voltage_solver}
 
 
+def _covariance_conditioning_option(covariance_conditioning: str) -> dict[str, str]:
+    return (
+        {}
+        if covariance_conditioning == DEFAULT_COVARIANCE_CONDITIONING
+        else {"covariance_conditioning": covariance_conditioning}
+    )
+
+
 def auto_confirm_blocking_codes(
     recommendation: ComponentRecommendation,
 ) -> tuple[str, ...]:
@@ -1340,6 +1350,7 @@ def _run_staged_final_fits(
     cancel_check: CancelCheck | None,
     fit_policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> AnalysisResult:
     recommendation_by_id = {
         item.region_id: item
@@ -1368,12 +1379,14 @@ def _run_staged_final_fits(
             fit_tolerance=1e-12,
             random_seed=config.random_seed,
             **_voltage_solver_option(voltage_solver),
+            **_covariance_conditioning_option(covariance_conditioning),
             **({"policy": fit_policy} if fit_policy == LEGACY_FIT_POLICY else {}),
         )
         if recommendation.assessment_input_sha256 is not None:
             if not _assessment_bundle_matches_current_inputs(
                 plan, region_inputs, working_records, config, fit_policy=fit_policy,
                 voltage_solver=voltage_solver,
+                covariance_conditioning=covariance_conditioning,
             ):
                 raise ValueError("assessment reuse mismatch: screening inputs changed")
         fitted_by_region[region.region_id] = [
@@ -1506,6 +1519,7 @@ def _assessment_evidence_matches_current_inputs(
     config: AnalysisConfig,
     fit_policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> bool:
     recommendations = {item.region_id: item for item in plan.recommendations}
     records_by_id = {record.filepath: record for record in working_records}
@@ -1522,6 +1536,7 @@ def _assessment_evidence_matches_current_inputs(
                 assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
                 policy=fit_policy,
                 voltage_solver=voltage_solver,
+                covariance_conditioning=covariance_conditioning,
             )
         except (KeyError, TypeError, ValueError):
             return False
@@ -1562,10 +1577,12 @@ def _assessment_bundle_matches_current_inputs(
     config: AnalysisConfig,
     fit_policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> bool:
     if not _assessment_evidence_matches_current_inputs(
         plan, region_inputs, working_records, config, fit_policy=fit_policy,
         voltage_solver=voltage_solver,
+        covariance_conditioning=covariance_conditioning,
     ):
         return False
     recommendations = {item.region_id: item for item in plan.recommendations}
@@ -1620,6 +1637,7 @@ def _assessment_bundle_matches_current_inputs(
                 assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
                 policy=fit_policy,
                 voltage_solver=voltage_solver,
+                covariance_conditioning=covariance_conditioning,
             )
         except (KeyError, TypeError, ValueError):
             logging.getLogger(__name__).warning(
@@ -1991,6 +2009,7 @@ def run_analysis_on_records(
     input_admission: AdmissionResult | None = None,
     fit_policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     """Run staged analysis and optionally retain the complete intake ledger.
@@ -2004,6 +2023,10 @@ def run_analysis_on_records(
         raise ValueError("Unknown staged fit policy.")
     if voltage_solver not in VOLTAGE_SOLVERS:
         raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
+    if covariance_conditioning not in COVARIANCE_CONDITIONINGS:
+        raise ValueError(
+            f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}."
+        )
     stage_timings: dict[str, float] = {}
     started = perf_counter()
     sources = tuple(records)
@@ -2045,6 +2068,7 @@ def run_analysis_on_records(
         stage_timings=stage_timings,
         fit_policy=fit_policy,
         voltage_solver=voltage_solver,
+        covariance_conditioning=covariance_conditioning,
         discovery_background=discovery_background if combination is None else None,
     )
     stage_timings["total"] = perf_counter() - started
@@ -2067,6 +2091,7 @@ def _run_analysis_on_records(
     stage_timings: dict[str, float],
     fit_policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     _validate_input_records(records)
@@ -2314,6 +2339,7 @@ def _run_analysis_on_records(
         current_assessment = _assessment_evidence_matches_current_inputs(
             active, region_inputs, working, config, fit_policy=fit_policy,
             voltage_solver=voltage_solver,
+            covariance_conditioning=covariance_conditioning,
         )
         if current_assessment:
             if assessment_only:
@@ -2415,6 +2441,7 @@ def _run_analysis_on_records(
                 assessment_max_rounds=GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
                 optimization_audit=optimization_audit,
                 **_voltage_solver_option(voltage_solver),
+                **_covariance_conditioning_option(covariance_conditioning),
                 **({"policy": fit_policy} if fit_policy == LEGACY_FIT_POLICY else {}),
             )
             recommendations.append(recommendation)
@@ -2503,6 +2530,7 @@ def _run_analysis_on_records(
         config,
         fit_policy=fit_policy,
         voltage_solver=voltage_solver,
+        covariance_conditioning=covariance_conditioning,
     ):
         reassessment_draft = _policy_draft(
             fit_policy, lifecycle="regions_selected",
@@ -2533,6 +2561,7 @@ def _run_analysis_on_records(
         cancel_check=cancel_check,
         fit_policy=fit_policy,
         voltage_solver=voltage_solver,
+        covariance_conditioning=covariance_conditioning,
     )
     stage_timings["final_fitting"] = perf_counter() - started
     return result

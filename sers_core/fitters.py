@@ -178,6 +178,8 @@ GLOBAL_VOLTAGE_FIT_MAX_POINTS_PER_RECORD = 601
 GLOBAL_VOLTAGE_LSMR_TOLERANCE = 1e-12
 VOLTAGE_SOLVERS = ("lsmr", "dense_exact")
 DEFAULT_VOLTAGE_SOLVER = "lsmr"
+COVARIANCE_CONDITIONINGS = ("raw", "column_scaled")
+DEFAULT_COVARIANCE_CONDITIONING = "raw"
 GLOBAL_VOLTAGE_DENSE_SOLVER_PARAMETER_LIMIT = 1000
 GLOBAL_VOLTAGE_DENSE_SOLVER_ELEMENT_LIMIT = 4_000_000
 GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT = 48
@@ -287,11 +289,14 @@ def _region_assessment_input_digest(
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> str:
     if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
         raise ValueError("Unknown staged fit policy.")
     if voltage_solver not in VOLTAGE_SOLVERS:
         raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
+    if covariance_conditioning not in COVARIANCE_CONDITIONINGS:
+        raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
     domain = "sers-region-assessment/v1" if policy == LEGACY_FIT_POLICY else "sers-region-assessment/v2"
     selected_candidate_ids = list(region.candidate_ids)
     _, choices, _ = assessment_policy_for_selected_peaks(region)
@@ -367,6 +372,8 @@ def _region_assessment_input_digest(
     }
     if voltage_solver != DEFAULT_VOLTAGE_SOLVER:
         payload["optimizer"]["voltage_solver"] = voltage_solver
+    if covariance_conditioning != DEFAULT_COVARIANCE_CONDITIONING:
+        payload["optimizer"]["covariance_conditioning"] = covariance_conditioning
     return sha256(
         domain.encode("ascii") + b"\0" + _canonical_json_bytes(payload)
     ).hexdigest()
@@ -385,6 +392,7 @@ def build_region_assessment_scope(
     assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
     policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> tuple[tuple[VoltageSetMatrix, ...], tuple[VoltageSetMatrix, ...], str]:
     matrices = build_voltage_matrices(region, inputs, records_by_id)
     assessment_input_sha256 = _region_assessment_input_digest(
@@ -399,6 +407,7 @@ def build_region_assessment_scope(
         assessment_max_rounds=assessment_max_rounds,
         policy=policy,
         voltage_solver=voltage_solver,
+        covariance_conditioning=covariance_conditioning,
     )
     eligible = tuple(
         matrix for matrix in matrices if matrix.status == "global_eligible"
@@ -997,11 +1006,28 @@ def _validated_covariance_matrix(covariance: np.ndarray) -> np.ndarray | None:
 
 def _validated_covariance_from_normal(
     normal: np.ndarray,
+    *,
+    conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> tuple[np.ndarray | None, float]:
     value = np.asarray(normal, dtype=float)
     if value.ndim != 2 or value.shape[0] != value.shape[1] or not np.all(np.isfinite(value)):
         return None, float("inf")
     try:
+        if conditioning == "column_scaled":
+            diagonal = np.diag(value)
+            if np.any(~np.isfinite(diagonal)) or np.any(diagonal <= 0.0):
+                return None, float("inf")
+            scale = 1.0 / np.sqrt(diagonal)
+            scaled = scale[:, None] * value * scale[None, :]
+            condition = float(np.linalg.cond(scaled))
+            if (
+                np.linalg.matrix_rank(scaled) != scaled.shape[0]
+                or not np.isfinite(condition)
+                or condition > 1e12
+            ):
+                return None, condition
+            covariance = scale[:, None] * np.linalg.pinv(scaled) * scale[None, :]
+            return _validated_covariance_matrix(covariance), condition
         condition = float(np.linalg.cond(value))
         if (
             np.linalg.matrix_rank(value) != value.shape[0]
@@ -1031,6 +1057,7 @@ def _global_voltage_covariance(
     shared_size: int,
     component_count: int,
     dense_parameter_limit: int = GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT,
+    conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> _VoltageCovariance:
     record_count = len(residual_sizes)
     local_count = record_count * local_size
@@ -1056,8 +1083,17 @@ def _global_voltage_covariance(
             normal = normal.toarray() if issparse(normal) else np.asarray(normal, dtype=float)
             if not np.all(np.isfinite(normal)):
                 return _VoltageCovariance(nan_records, None, method, condition, rank)
-            rank = int(np.linalg.matrix_rank(normal))
-            covariance, condition = _validated_covariance_from_normal(normal)
+            rank_normal = normal
+            if conditioning == "column_scaled":
+                diagonal = np.diag(normal)
+                if np.any(diagonal <= 0.0):
+                    return _VoltageCovariance(nan_records, None, method, condition, rank)
+                scale = 1.0 / np.sqrt(diagonal)
+                rank_normal = scale[:, None] * normal * scale[None, :]
+            rank = int(np.linalg.matrix_rank(rank_normal))
+            covariance, condition = _validated_covariance_from_normal(
+                normal, conditioning=conditioning,
+            )
             if covariance is None:
                 return _VoltageCovariance(nan_records, None, method, condition, rank)
             records = []
@@ -1086,12 +1122,21 @@ def _global_voltage_covariance(
                 if not np.all(np.isfinite(local)) or not np.all(np.isfinite(shared)):
                     return _VoltageCovariance(nan_records, None, method, float("inf"), None)
                 normal = local.T @ local
+                scale = np.ones(local_size)
+                if conditioning == "column_scaled":
+                    diagonal = np.diag(normal)
+                    if np.any(~np.isfinite(diagonal)) or np.any(diagonal <= 0.0):
+                        return _VoltageCovariance(nan_records, None, method, float("inf"), None)
+                    scale = 1.0 / np.sqrt(diagonal)
+                    normal = scale[:, None] * normal * scale[None, :]
                 local_rank = int(np.linalg.matrix_rank(normal))
                 rank += local_rank
                 condition = float(np.linalg.cond(normal))
                 if local_rank != local_size or not np.isfinite(condition) or condition > 1e12:
                     return _VoltageCovariance(nan_records, None, method, condition, None)
                 inverse = np.linalg.inv(normal)
+                if conditioning == "column_scaled":
+                    inverse = scale[:, None] * inverse * scale[None, :]
                 cross = local.T @ shared
                 transfer = inverse @ cross
                 local_inverses.append(inverse)
@@ -1100,12 +1145,22 @@ def _global_voltage_covariance(
                 conditions.append(condition)
                 row_offset += size
             schur = (schur + schur.T) / 2.0
+            scale = np.ones(shared_size)
+            if conditioning == "column_scaled":
+                diagonal = np.diag(schur)
+                if np.any(~np.isfinite(diagonal)) or np.any(diagonal <= 0.0):
+                    return _VoltageCovariance(nan_records, None, method, float("inf"), rank)
+                scale = 1.0 / np.sqrt(diagonal)
+                schur = scale[:, None] * schur * scale[None, :]
             schur_rank = int(np.linalg.matrix_rank(schur))
             rank += schur_rank
             condition = float(np.linalg.cond(schur))
             if schur_rank != shared_size or not np.isfinite(condition) or condition > 1e12:
                 return _VoltageCovariance(nan_records, None, method, condition, rank)
-            shared_covariance = _validated_covariance_matrix(np.linalg.inv(schur))
+            shared_inverse = np.linalg.inv(schur)
+            if conditioning == "column_scaled":
+                shared_inverse = scale[:, None] * shared_inverse * scale[None, :]
+            shared_covariance = _validated_covariance_matrix(shared_inverse)
             if shared_covariance is None:
                 return _VoltageCovariance(nan_records, None, method, condition, rank)
             condition = max(conditions + [condition])
@@ -1139,10 +1194,12 @@ def _global_voltage_record_covariances(
     local_size: int,
     shared_size: int,
     component_count: int,
+    conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> tuple[np.ndarray, ...]:
     return _global_voltage_covariance(
         jacobian, residual_sizes, local_size=local_size,
         shared_size=shared_size, component_count=component_count,
+        conditioning=conditioning,
     ).records
 
 
@@ -1154,11 +1211,13 @@ def _global_voltage_center_covariance_values(
     shared_size: int,
     component_count: int,
     dense_parameter_limit: int = GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT,
+    conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> tuple[np.ndarray | None, str | None, float]:
     result = _global_voltage_covariance(
         jacobian, residual_sizes, local_size=local_size,
         shared_size=shared_size, component_count=component_count,
         dense_parameter_limit=dense_parameter_limit,
+        conditioning=conditioning,
     )
     return result.centers, result.method, result.condition
 
@@ -1421,6 +1480,7 @@ def _voltage_audit_payload(
     policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     dense_exact_applied: bool = True,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> dict[str, object]:
     """Build a JSON-safe matrix audit without introducing solver work."""
     payload = {
@@ -1447,6 +1507,8 @@ def _voltage_audit_payload(
             "applied": "dense_exact" if dense_exact_applied else "lsmr_fallback",
             "reason": None if dense_exact_applied else "size_cutoff",
         }
+    if covariance_conditioning != DEFAULT_COVARIANCE_CONDITIONING:
+        payload["covariance_conditioning"] = covariance_conditioning
     return payload
 
 
@@ -1835,6 +1897,16 @@ def assess_model_eligibility(
             reject("ill_conditioned_covariance", _measured(
                 "ill_conditioned_covariance", "model", "covariance_condition",
                 covariance_condition, None, _COVARIANCE_CONDITION_LIMIT,
+            ))
+            diagonal = np.diag(covariance)
+            scaled_condition = float("nan")
+            if np.all(np.isfinite(diagonal)) and np.all(diagonal > 0.0):
+                scale = np.sqrt(diagonal)
+                correlation = covariance / scale[:, None] / scale[None, :]
+                scaled_condition = float(np.linalg.cond(correlation))
+            details.append(_measured(
+                "ill_conditioned_covariance", "model", "scaled_covariance_condition",
+                scaled_condition, None, _COVARIANCE_CONDITION_LIMIT,
             ))
 
     if evidence.converged_start_count < 2:
@@ -2275,13 +2347,17 @@ class StagedRegionFitter:
         assessment_max_rounds: int = GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
         policy: str = STAGED_FIT_POLICY,
         voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+        covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     ) -> None:
         if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
             raise ValueError("Unknown staged fit policy.")
         if voltage_solver not in VOLTAGE_SOLVERS:
             raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
+        if covariance_conditioning not in COVARIANCE_CONDITIONINGS:
+            raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
         self.policy = policy
         self.voltage_solver = voltage_solver
+        self.covariance_conditioning = covariance_conditioning
         if fit_attempts <= 0 or fit_maxfev <= 0:
             raise ValueError("fit_attempts and fit_maxfev must be positive.")
         if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
@@ -2438,6 +2514,7 @@ class StagedRegionFitter:
                     nonexecution_reason=f"matrix_status:{matrix.status}",
                     policy=self.policy,
                     voltage_solver=self.voltage_solver,
+                    covariance_conditioning=self.covariance_conditioning,
                 )
             for row in matrix.rows:
                 index = index_by_identity[(row.record_id, row.canonical_filepath)]
@@ -2519,6 +2596,7 @@ class StagedRegionFitter:
             assessment_max_rounds=self.assessment_max_rounds,
             policy=self.policy,
             voltage_solver=self.voltage_solver,
+            covariance_conditioning=self.covariance_conditioning,
         )
         choice_id = f"{choice.family}_{choice.component_count}"
         selected_choice_id = choice_id
@@ -3384,6 +3462,7 @@ class StagedRegionFitter:
                     policy=self.policy,
                     voltage_solver=self.voltage_solver,
                     dense_exact_applied=use_dense_exact,
+                    covariance_conditioning=self.covariance_conditioning,
                 ),
             }
 
@@ -3865,6 +3944,7 @@ class StagedRegionFitter:
                     policy=self.policy,
                     voltage_solver=self.voltage_solver,
                     dense_exact_applied=use_dense_exact,
+                    covariance_conditioning=self.covariance_conditioning,
                 ),
             }
             counts: dict[tuple[str, str], int] = {}
@@ -3958,6 +4038,7 @@ class StagedRegionFitter:
             _global_voltage_covariance(
                 winning_jacobian, full_residual_sizes, local_size=local_size,
                 shared_size=len(shared_initial), component_count=choice.component_count,
+                conditioning=self.covariance_conditioning,
             ) if winning_jacobian is not None else None
         )
         record_covariances = (
@@ -4065,6 +4146,7 @@ class StagedRegionFitter:
                 policy=self.policy,
                 voltage_solver=self.voltage_solver,
                 dense_exact_applied=use_dense_exact,
+                covariance_conditioning=self.covariance_conditioning,
             ),
         }
 
@@ -4210,6 +4292,8 @@ class StagedRegionFitter:
             "events": [],
         }
         self._last_record_fit_audit = record_audit
+        if self.covariance_conditioning != DEFAULT_COVARIANCE_CONDITIONING:
+            record_audit["covariance_conditioning"] = self.covariance_conditioning
         if x.size <= len(parameter_names):
             record_audit["execution"] = "not_executed"
             record_audit["nonexecution_reason"] = "insufficient_active_points"
@@ -4342,6 +4426,12 @@ class StagedRegionFitter:
                     np.asarray(covariance, dtype=float) if self.policy == LEGACY_FIT_POLICY
                     else _validated_covariance_matrix(np.asarray(covariance, dtype=float))
                 )
+                if self.covariance_conditioning == "column_scaled":
+                    derivatives = jacobian(x, *parameters) / sigma[:, None]
+                    covariance_value, _ = _validated_covariance_from_normal(
+                        derivatives.T @ derivatives,
+                        conditioning=self.covariance_conditioning,
+                    )
                 ordered_parameters, ordered_covariance = self._sort_components(
                     np.asarray(parameters, dtype=float),
                     covariance_value,
@@ -4483,7 +4573,10 @@ class StagedRegionFitter:
         if self.policy == STAGED_FIT_POLICY and best.budget_limited:
             try:
                 derivatives = jacobian(x, *best.parameters) / sigma[:, None]
-                covariance, _ = _validated_covariance_from_normal(derivatives.T @ derivatives)
+                covariance, _ = _validated_covariance_from_normal(
+                    derivatives.T @ derivatives,
+                    conditioning=self.covariance_conditioning,
+                )
             except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                 covariance = None
             best = replace(best, covariance=covariance)
@@ -5226,6 +5319,7 @@ def assess_region_models(
     optimization_audit: dict[str, dict[str, dict[str, object]]] | None = None,
     policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
+    covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
 ) -> ComponentRecommendation:
     """Compare both families for counts 1..N in the selected candidate pool.
 
@@ -5263,6 +5357,7 @@ def assess_region_models(
         assessment_max_rounds=assessment_max_rounds,
         policy=policy,
         voltage_solver=voltage_solver,
+        covariance_conditioning=covariance_conditioning,
     )
     assessments: list[ModelAssessment] = []
     identity_ambiguous = False
@@ -5289,6 +5384,7 @@ def assess_region_models(
                 assessment_max_rounds=assessment_max_rounds,
                 policy=policy,
                 voltage_solver=voltage_solver,
+                covariance_conditioning=covariance_conditioning,
             )
         )
         pooled_assessments: list[ModelAssessment] = []
@@ -5415,6 +5511,7 @@ def assess_region_models(
                                     nonexecution_reason="solver_exception",
                                     policy=policy,
                                     voltage_solver=voltage_solver,
+                                    covariance_conditioning=covariance_conditioning,
                                 ),
                             }
                     matrix_runs.append(
@@ -5453,6 +5550,7 @@ def assess_region_models(
                             nonexecution_reason=reason,
                             policy=policy,
                             voltage_solver=voltage_solver,
+                            covariance_conditioning=covariance_conditioning,
                         ),
                     }
             assessment, choice_near_crossing = _pooled_global_assessment(

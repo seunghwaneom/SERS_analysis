@@ -2396,6 +2396,8 @@ def _a_validate_optimization_audit(
                 run_fields |= {"matrix_input_sha256", "termination"} & run.keys()
                 if run["scope"] == "matrix" and "voltage_solver" in run:
                     run_fields.add("voltage_solver")
+                if "covariance_conditioning" in run:
+                    run_fields.add("covariance_conditioning")
                 run = _a_closed(run, f"{location}.run", frozenset(run_fields))
                 if "voltage_solver" in run:
                     solver = _a_closed(
@@ -2410,6 +2412,13 @@ def _a_validate_optimization_audit(
                         )
                     ):
                         raise ValueError(f"{location}.voltage_solver is unsupported.")
+                if (
+                    "covariance_conditioning" in run
+                    and run["covariance_conditioning"] != "column_scaled"
+                ):
+                    raise ValueError(
+                        f"{location}.covariance_conditioning is unsupported."
+                    )
                 if run["schema"] != audit["schema"]:
                     raise ValueError(f"{location}.run schema is unsupported.")
                 if run["region_id"] != row["region_id"] or run["choice_id"] != choice["choice_id"]:

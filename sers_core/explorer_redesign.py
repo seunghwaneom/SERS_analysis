@@ -1075,6 +1075,7 @@ _EVIDENCE_QUANTITY_LABELS = {
     "fwhm_cm1": ("FWHM (cm⁻¹)", "FWHM (cm⁻¹)"),
     "center_gap_cm1": ("center gap (cm⁻¹)", "중심 간격 (cm⁻¹)"),
     "covariance_condition": ("covariance condition number", "공분산 조건수"),
+    "scaled_covariance_condition": ("unit-free covariance condition number", "단위 무관 공분산 조건수"),
     "converged_start_count": ("converged starts", "수렴한 시작점 수"),
     "center_span_cm1": ("center spread across starts (cm⁻¹)", "시작점 간 중심 산포 (cm⁻¹)"),
     "fwhm_relative_span": ("relative FWHM spread across starts", "시작점 간 FWHM 상대 산포"),
