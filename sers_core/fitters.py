@@ -20,6 +20,17 @@ from scipy.optimize._numdiff import approx_derivative
 from scipy.signal import find_peaks, peak_widths, savgol_filter
 from scipy.sparse import csr_matrix, issparse
 
+from .background_projection import (
+    BACKGROUND_MODES,
+    DEFAULT_RESIDUAL_BACKGROUND,
+    BackgroundBasis,
+    background_coefficients,
+    background_prediction,
+    build_background_basis,
+    physical_coefficients,
+    project_jacobian,
+    project_residual,
+)
 from .config import acquisition_profile_sha256
 from .models import (
     _pseudo_voigt_value_and_jacobian,
@@ -294,6 +305,7 @@ def _region_assessment_input_digest(
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
+    residual_background: str = DEFAULT_RESIDUAL_BACKGROUND,
 ) -> str:
     if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
         raise ValueError("Unknown staged fit policy.")
@@ -303,6 +315,8 @@ def _region_assessment_input_digest(
         raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
     if width_parametrization not in WIDTH_PARAMETRIZATIONS:
         raise ValueError(f"width_parametrization must be one of {WIDTH_PARAMETRIZATIONS}.")
+    if residual_background not in BACKGROUND_MODES:
+        raise ValueError(f"residual_background must be one of {BACKGROUND_MODES}.")
     domain = "sers-region-assessment/v1" if policy == LEGACY_FIT_POLICY else "sers-region-assessment/v2"
     selected_candidate_ids = list(region.candidate_ids)
     _, choices, _ = assessment_policy_for_selected_peaks(region)
@@ -382,6 +396,8 @@ def _region_assessment_input_digest(
         payload["optimizer"]["covariance_conditioning"] = covariance_conditioning
     if width_parametrization != DEFAULT_WIDTH_PARAMETRIZATION:
         payload["optimizer"]["width_parametrization"] = width_parametrization
+    if residual_background != DEFAULT_RESIDUAL_BACKGROUND:
+        payload["optimizer"]["residual_background"] = residual_background
     return sha256(
         domain.encode("ascii") + b"\0" + _canonical_json_bytes(payload)
     ).hexdigest()
@@ -402,6 +418,7 @@ def build_region_assessment_scope(
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
+    residual_background: str = DEFAULT_RESIDUAL_BACKGROUND,
 ) -> tuple[tuple[VoltageSetMatrix, ...], tuple[VoltageSetMatrix, ...], str]:
     matrices = build_voltage_matrices(region, inputs, records_by_id)
     assessment_input_sha256 = _region_assessment_input_digest(
@@ -418,6 +435,7 @@ def build_region_assessment_scope(
         voltage_solver=voltage_solver,
         covariance_conditioning=covariance_conditioning,
         width_parametrization=width_parametrization,
+        residual_background=residual_background,
     )
     eligible = tuple(
         matrix for matrix in matrices if matrix.status == "global_eligible"
@@ -906,7 +924,19 @@ class _VoltageFitEvaluation:
         *,
         analytic: bool,
         cancel_check: CancelCheck | None = None,
+        residual_background: str = DEFAULT_RESIDUAL_BACKGROUND,
+        bounds: tuple[float, float] | None = None,
     ) -> None:
+        if residual_background not in BACKGROUND_MODES:
+            raise ValueError(f"residual_background must be one of {BACKGROUND_MODES}.")
+        self.background_bases: tuple[BackgroundBasis, ...] = ()
+        if residual_background != DEFAULT_RESIDUAL_BACKGROUND:
+            if bounds is None:
+                raise ValueError("Residual background projection requires region bounds.")
+            self.background_bases = tuple(
+                build_background_basis(x, sigma, bounds, residual_background)
+                for x, sigma in zip(x_values, sigma_values, strict=True)
+            )
         self.choice = choice
         self.analytic = analytic
         self.cancel_check = cancel_check
@@ -975,6 +1005,13 @@ class _VoltageFitEvaluation:
                     for row in parameters[:, :, 0, :]
                 ])
             residual[rows] = (prediction - y) / sigma
+            if self.background_bases:
+                for batch_index, record_index in enumerate(indices):
+                    basis = self.background_bases[record_index]
+                    record_rows = rows[batch_index]
+                    residual[record_rows] = project_residual(basis, residual[record_rows])
+                    if data is not None:
+                        data[record_rows] = project_jacobian(basis, data[record_rows])
         self._vector = np.asarray(vector, dtype=float).copy()
         self._residual = residual
         self._jacobian = (
@@ -1526,6 +1563,7 @@ def _voltage_audit_payload(
     dense_exact_applied: bool = True,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
+    residual_background: str = DEFAULT_RESIDUAL_BACKGROUND,
 ) -> dict[str, object]:
     """Build a JSON-safe matrix audit without introducing solver work."""
     payload = {
@@ -1556,6 +1594,8 @@ def _voltage_audit_payload(
         payload["covariance_conditioning"] = covariance_conditioning
     if width_parametrization != DEFAULT_WIDTH_PARAMETRIZATION:
         payload["width_parametrization"] = width_parametrization
+    if residual_background != DEFAULT_RESIDUAL_BACKGROUND:
+        payload["residual_background"] = residual_background
     return payload
 
 
@@ -2478,6 +2518,7 @@ class StagedRegionFitter:
         voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
         covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
         width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
+        residual_background: str = DEFAULT_RESIDUAL_BACKGROUND,
     ) -> None:
         if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
             raise ValueError("Unknown staged fit policy.")
@@ -2487,10 +2528,13 @@ class StagedRegionFitter:
             raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
         if width_parametrization not in WIDTH_PARAMETRIZATIONS:
             raise ValueError(f"width_parametrization must be one of {WIDTH_PARAMETRIZATIONS}.")
+        if residual_background not in BACKGROUND_MODES:
+            raise ValueError(f"residual_background must be one of {BACKGROUND_MODES}.")
         self.policy = policy
         self.voltage_solver = voltage_solver
         self.covariance_conditioning = covariance_conditioning
         self.width_parametrization = width_parametrization
+        self.residual_background = residual_background
         if fit_attempts <= 0 or fit_maxfev <= 0:
             raise ValueError("fit_attempts and fit_maxfev must be positive.")
         if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
@@ -2649,6 +2693,7 @@ class StagedRegionFitter:
                     voltage_solver=self.voltage_solver,
                     covariance_conditioning=self.covariance_conditioning,
                     width_parametrization=self.width_parametrization,
+                    residual_background=self.residual_background,
                 )
             for row in matrix.rows:
                 index = index_by_identity[(row.record_id, row.canonical_filepath)]
@@ -2732,6 +2777,7 @@ class StagedRegionFitter:
             voltage_solver=self.voltage_solver,
             covariance_conditioning=self.covariance_conditioning,
             width_parametrization=self.width_parametrization,
+            residual_background=self.residual_background,
         )
         choice_id = f"{choice.family}_{choice.component_count}"
         selected_choice_id = choice_id
@@ -3541,6 +3587,7 @@ class StagedRegionFitter:
             for component in range(choice.component_count)
         )
         n_parameters = len(indices) * local_size + choice.component_count * shared_size
+        background_parameter_count = BACKGROUND_MODES.index(self.residual_background) * len(indices)
         n_residuals = int(sum(np.count_nonzero(inputs.fit_masks[index]) for index in indices))
         use_dense_exact = bool(
             self.voltage_solver == "dense_exact"
@@ -3608,6 +3655,7 @@ class StagedRegionFitter:
                     dense_exact_applied=use_dense_exact,
                     covariance_conditioning=self.covariance_conditioning,
                     width_parametrization=self.width_parametrization,
+                    residual_background=self.residual_background,
                 ),
             }
 
@@ -3745,9 +3793,11 @@ class StagedRegionFitter:
         )
         warm_evaluation = _VoltageFitEvaluation(
             x_fit, y_fit, sigma_fit, choice, analytic=analytic, cancel_check=cancel_check,
+            residual_background=self.residual_background, bounds=self.region.bounds_cm1,
         )
         full_evaluation = warm_evaluation if same_objective else _VoltageFitEvaluation(
             x_metric, y_metric, sigma_metric, choice, analytic=analytic, cancel_check=cancel_check,
+            residual_background=self.residual_background, bounds=self.region.bounds_cm1,
         )
         warm_residuals = warm_evaluation.residuals
         full_residuals = full_evaluation.residuals
@@ -4135,6 +4185,7 @@ class StagedRegionFitter:
                     dense_exact_applied=use_dense_exact,
                     covariance_conditioning=self.covariance_conditioning,
                     width_parametrization=self.width_parametrization,
+                    residual_background=self.residual_background,
                 ),
             }
             counts: dict[tuple[str, str], int] = {}
@@ -4328,7 +4379,9 @@ class StagedRegionFitter:
                 for name in ("residual_calls", "jacobian_calls", "model_evaluations",
                              "residual_seconds", "jacobian_seconds")
             },
-            "parameter_count": int(best.x.size),
+            "parameter_count": int(best.x.size) + background_parameter_count,
+            **({"residual_background_mode": self.residual_background}
+               if self.residual_background != DEFAULT_RESIDUAL_BACKGROUND else {}),
             "active_bounds": tuple(active_bounds),
             "winning_full_grid_chi2": float(2.0 * best.cost),
             "best_finite_full_grid_chi2": best_finite_cost,
@@ -4356,6 +4409,7 @@ class StagedRegionFitter:
                 dense_exact_applied=use_dense_exact,
                 covariance_conditioning=self.covariance_conditioning,
                 width_parametrization=self.width_parametrization,
+                residual_background=self.residual_background,
             ),
         }
 
@@ -4371,7 +4425,7 @@ class StagedRegionFitter:
         results: list[FitResult] = []
         shared_parameter_count = choice.component_count * shared_size
         local_parameter_count = len(indices) * local_size
-        total_parameter_count = local_parameter_count + shared_parameter_count
+        total_parameter_count = local_parameter_count + shared_parameter_count + background_parameter_count
         predictions = [
             composite_pseudo_voigt(
                 x,
@@ -4381,6 +4435,23 @@ class StagedRegionFitter:
             )
             for record_offset, x in enumerate(x_metric)
         ]
+        peak_predictions = predictions.copy()
+        background_predictions: list[np.ndarray] = []
+        background_diagnostics: list[FrozenJsonMap] = []
+        for record_offset, basis in enumerate(full_evaluation.background_bases):
+            beta = background_coefficients(
+                basis, (peak_predictions[record_offset] - y_metric[record_offset]) / sigma_metric[record_offset],
+            )
+            background = background_prediction(basis, beta)
+            b0, b1 = physical_coefficients(basis, beta)
+            background_predictions.append(background)
+            background_diagnostics.append(freeze_json_mapping({
+                "residual_background_mode": self.residual_background,
+                "background_b0": b0,
+                "background_b1_per_cm1": b1,
+                "background_x0_cm1": basis.x0,
+            }))
+            predictions[record_offset] = peak_predictions[record_offset] + background
         pooled_y = np.concatenate(y_metric)
         pooled_prediction = np.concatenate(predictions)
         pooled_sigma = np.concatenate(sigma_metric)
@@ -4452,6 +4523,9 @@ class StagedRegionFitter:
                     fit_strategy="global_voltage_set",
                     global_fit_id=global_fit_id,
                     global_shared_parameters=freeze_json_mapping(shared_mapping),
+                    diagnostics=background_diagnostics[record_offset] if background_diagnostics else (),
+                    peak_prediction=peak_predictions[record_offset] if background_predictions else None,
+                    background_prediction=background_predictions[record_offset] if background_predictions else None,
                 )
             )
         return results
@@ -4464,6 +4538,10 @@ class StagedRegionFitter:
         *,
         cancel_check: CancelCheck | None,
     ) -> _RecordFitDetails:
+        if self.residual_background != DEFAULT_RESIDUAL_BACKGROUND:
+            raise ValueError(
+                "Residual background is supported only for voltage-matrix fits."
+            )
         mask = np.asarray(inputs.fit_masks[index], dtype=bool)
         x_full = np.asarray(inputs.x_values[index], dtype=float)
         y_full = np.asarray(inputs.corrected_y_values[index], dtype=float)
@@ -5231,12 +5309,14 @@ def _pooled_global_assessment(
     )
     q_family = 2 if choice.family == "pseudo_voigt" else 3
     parameter_count = sum(
-        2 * choice.component_count * sum(
+        (2 * choice.component_count + BACKGROUND_MODES.index(
+            str(diagnostics.get("residual_background_mode", DEFAULT_RESIDUAL_BACKGROUND))
+        )) * sum(
             row.row_status in ("included_global", "duplicate_replicate")
             for row in matrix.rows
         )
         + q_family * choice.component_count
-        for matrix, _, _, _ in matrix_runs
+        for matrix, _, _, diagnostics in matrix_runs
     )
     complete = bool(matrix_runs) and all(
         provenance.fit_status == "fit_success"

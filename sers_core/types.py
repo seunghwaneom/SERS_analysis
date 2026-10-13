@@ -1424,6 +1424,9 @@ class FitResult:
     global_fit_id: str | None = None
     global_shared_parameters: FrozenJsonMap = ()
     warnings: tuple[str, ...] = ()
+    diagnostics: FrozenJsonMap = ()
+    peak_prediction: np.ndarray | None = None
+    background_prediction: np.ndarray | None = None
 
 
 @dataclass(slots=True)
