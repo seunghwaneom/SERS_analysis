@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import combinations
+from math import sqrt
 from concurrent.futures import CancelledError
 import json
 import os
@@ -1707,6 +1708,18 @@ def _residual_warning_evidence(
                     flag, subject, "std_standardized_residual", residual.std_standardized,
                     *_RESIDUAL_STD_RANGE,
                 ))
+                if (
+                    residual.lag1_autocorrelation is not None
+                    and np.isfinite(residual.lag1_autocorrelation)
+                ):
+                    items.append(_measured(
+                        flag,
+                        subject,
+                        "lag1_adjusted_residual_std",
+                        residual.std_standardized
+                        * sqrt(max(0.0, 1.0 - residual.lag1_autocorrelation)),
+                        *_RESIDUAL_STD_RANGE,
+                    ))
             elif flag == "residual_lag1_autocorrelation" and residual.lag1_autocorrelation is not None:
                 items.append(_measured(
                     flag, subject, "lag1_autocorrelation", residual.lag1_autocorrelation,

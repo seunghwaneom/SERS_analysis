@@ -1,5 +1,8 @@
 # Same-range iterative fit recovery
 
+This document describes the earlier multi-round recovery flow. For current v2
+warning behavior and available reanalysis, see [FIT_WARNINGS.md](FIT_WARNINGS.md).
+
 Some regions come back from model assessment with no eligible model even though
 the peaks are clearly there. Numerical exclusions can reflect an exhausted solver
 budget or unstable starting points. An analyst can request a bounded second pass

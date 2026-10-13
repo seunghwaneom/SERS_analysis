@@ -1081,6 +1081,7 @@ _EVIDENCE_QUANTITY_LABELS = {
     "fwhm_relative_span": ("relative FWHM spread across starts", "시작점 간 FWHM 상대 산포"),
     "mean_standardized_residual": ("mean standardized residual", "표준화 잔차 평균"),
     "std_standardized_residual": ("std of standardized residual", "표준화 잔차 표준편차"),
+    "lag1_adjusted_residual_std": ("residual std after lag-1 noise adjustment", "lag-1 잡음 보정 후 잔차 표준편차"),
     "lag1_autocorrelation": ("lag-1 autocorrelation", "lag-1 자기상관"),
     "max_abs_standardized_residual": ("max |standardized residual|", "최대 |표준화 잔차|"),
     "parameter_value": ("value", "값"),

@@ -54,6 +54,7 @@ from sers_core.types import (
     SelectedRegion,
     SpectralRecord,
     FitResult,
+    WarningEvidence,
     freeze_json_mapping,
 )
 
@@ -1933,7 +1934,11 @@ def test_warning_evidence_names_subject_observation_and_rule() -> None:
 
     assessment = assess_model_eligibility(evidence, _region(), profile)
 
-    by_code = {item.code: item for item in assessment.warning_evidence}
+    # A code may carry several items (e.g. residual_std adds a lag-1 adjusted
+    # value); the first one is the rule's own observation.
+    by_code: dict[str, WarningEvidence] = {}
+    for item in assessment.warning_evidence:
+        by_code.setdefault(item.code, item)
     prominence = by_code["below_minimum_prominence"]
     assert prominence.subject == "A_0V.asc · component 1"
     assert prominence.observed == pytest.approx(1.0)
