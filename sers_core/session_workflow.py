@@ -45,6 +45,12 @@ from .explorer_redesign import (
     _analysis_config,
     validate_proposed_regions,
 )
+from .fitters import (
+    COVARIANCE_CONDITIONINGS,
+    DEFAULT_COVARIANCE_CONDITIONING,
+    DEFAULT_WIDTH_PARAMETRIZATION,
+    WIDTH_PARAMETRIZATIONS,
+)
 from .fit_window_review import padded_peak_region
 from .io import (
     AdmissionEntry,
@@ -71,7 +77,7 @@ from .potential_response_workflow import (
 )
 from .run_spec import NIRRunInputs, NIRRunSpec, build_run_spec
 from .spot_summary import summary_cohort_id
-from .types import AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SelectedRegion, SpectralRecord, canonical_sha256, freeze_json_mapping, native_record_content_sha256
+from .types import AnalysisPlanDraft, AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SelectedRegion, SpectralRecord, canonical_sha256, freeze_json_mapping, native_record_content_sha256
 
 
 P0_BATCH_REVISION = "sers-p0-session-batch/v1"
@@ -363,6 +369,12 @@ class _WorkflowState:
     source: str = ""
     controller: StagedExplorerController | None = None
     config: AnalysisConfig | None = None
+    fit_options: dict[str, str] = field(default_factory=lambda: {
+        "covariance_conditioning": DEFAULT_COVARIANCE_CONDITIONING,
+        "width_parametrization": DEFAULT_WIDTH_PARAMETRIZATION,
+    })
+    extra_search_prior: AnalysisPlanDraft | None = None
+    extra_search_comparison: dict[str, object] | None = None
     records: list[SpectralRecord] = field(default_factory=list)
     native_admission: AdmissionResult | None = None
     native_exclusions_acknowledged: bool = False
@@ -477,6 +489,18 @@ class SessionWorkflow:
     @property
     def config(self):
         return self._state.config
+
+    @property
+    def fit_options(self) -> dict[str, str]:
+        return dict(self._state.fit_options)
+
+    @property
+    def extra_search_prior(self) -> AnalysisPlanDraft | None:
+        return self._state.extra_search_prior
+
+    @property
+    def extra_search_comparison(self) -> dict[str, object] | None:
+        return deepcopy(self._state.extra_search_comparison)
 
     @property
     def records(self):
@@ -1413,6 +1437,22 @@ class SessionWorkflow:
             self._published = state
             self._sync_reviewed_authorities()
         self._changed("Source configured; discover candidates next.")
+
+    def set_fit_options(
+        self, *, covariance_conditioning: str, width_parametrization: str,
+    ) -> None:
+        controller = self._require_controller()
+        if covariance_conditioning not in COVARIANCE_CONDITIONINGS:
+            raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
+        if width_parametrization not in WIDTH_PARAMETRIZATIONS:
+            raise ValueError(f"width_parametrization must be one of {WIDTH_PARAMETRIZATIONS}.")
+        if controller.draft.lifecycle != "regions_selected":
+            raise ValueError("Select regions before setting fit options for the next assessment.")
+        self._state.fit_options = {
+            "covariance_conditioning": covariance_conditioning,
+            "width_parametrization": width_parametrization,
+        }
+        self._changed("Fit options selected; assess the candidate models next.")
 
     def block_form_submission_while_busy(self) -> None:
         """Retire a worker/result when visible potential settings change while busy."""
@@ -3551,11 +3591,19 @@ class SessionWorkflow:
                 and self._state.background_cohort_id == self._state.native_cohort_id)
             else None
         )
+        fit_options: dict[str, Any] = {
+            name: value for name, value in self._state.fit_options.items()
+            if value != (
+                DEFAULT_COVARIANCE_CONDITIONING
+                if name == "covariance_conditioning" else DEFAULT_WIDTH_PARAMETRIZATION
+            )
+        }
         return run_analysis_on_records(
             self.records, config, active,
             assessment_only=assessment_only, cancel_check=self._check_cancel,
             progress_callback=self._progress,
             input_admission=self.native_admission, discovery_background=background,
+            **fit_options,
         )
 
     def _discover_in_window(self):
@@ -3971,10 +4019,15 @@ class SessionWorkflow:
         if hasattr(self._local, "state"):
             self._local.cpa_batch_invalidated = True
 
+    def _clear_extra_search(self) -> None:
+        self._state.extra_search_prior = None
+        self._state.extra_search_comparison = None
+
     def select_candidates(self, ids: tuple[str, ...], merge: bool = False):
         controller = self._require_controller()
         controller.select_regions(candidate_ids=() if merge else tuple(ids),
                                   merged_candidate_groups=(tuple(ids),) if merge else ())
+        self._clear_extra_search()
         self._invalidate_result()
         self._invalidate_cpa_batch()
         self._changed("Regions selected; fit the candidate models next.")
@@ -4084,6 +4137,7 @@ class SessionWorkflow:
             proposed, retained=retained, candidates=candidates,
             provenance=provenance, proposal=proposal,
         )
+        self._clear_extra_search()
         self._invalidate_result()
         self._invalidate_cpa_batch()
         self._changed("Regions selected; fit the candidate models next.")
@@ -4154,6 +4208,7 @@ class SessionWorkflow:
         result = tuple(region for _, region in sorted(ordered))
         assert_region_selection_allowed((), result, candidates=candidates.candidates, proposal=proposal)
         controller.select_selected_regions(result, candidates=candidates, provenance=provenance)
+        self._clear_extra_search()
         self._invalidate_result()
         self._invalidate_cpa_batch()
         self._changed("Overlapping regions merged; assess models next.")
@@ -4161,6 +4216,7 @@ class SessionWorkflow:
 
     def assess(self):
         controller = self._require_controller()
+        self._clear_extra_search()
         self._retire_joint()
         controller.assess((self._state.source,))
         self._invalidate_cpa_batch()
@@ -4173,6 +4229,55 @@ class SessionWorkflow:
         else:
             self._changed("Assessment complete; confirm a fitted model for each region.")
         return self.draft
+
+    def extra_search(self, factor: int = 2) -> AnalysisPlanDraft:
+        """Reassess undecided regions with a larger recorded screening budget."""
+        from .extra_search import compare_extra_search
+        from .scenarios import analysis_plan_to_dict
+
+        controller = self._require_controller()
+        if isinstance(factor, bool) or not isinstance(factor, int) or factor < 2:
+            raise ValueError("Extra-search factor must be an integer of at least 2.")
+        prior = controller.draft
+        if prior.lifecycle not in {"assessed", "awaiting_decisions"}:
+            raise ValueError("Assess selected regions before running extra search.")
+        if prior.partial_decisions:
+            raise ValueError("Extra search requires a draft without partial decisions.")
+        payload = analysis_plan_to_dict(prior)
+        prior_plan_sha256 = canonical_sha256(payload)
+        provenance_value = payload["preprocessing_provenance"]
+        assert isinstance(provenance_value, dict)
+        provenance = dict(provenance_value)
+        fitting_value = provenance["fitting"]
+        assert isinstance(fitting_value, dict)
+        fitting = dict(fitting_value)
+        prior_fit_attempts = fitting["assessment_fit_attempts"]
+        prior_fit_maxfev = fitting["assessment_fit_maxfev"]
+        assert isinstance(prior_fit_attempts, int)
+        assert isinstance(prior_fit_maxfev, int)
+        fitting.update({
+            "assessment_fit_attempts": prior_fit_attempts * factor,
+            "assessment_fit_maxfev": prior_fit_maxfev * factor,
+        })
+        provenance["fitting"] = fitting
+        controller._publish(build_analysis_plan_draft(
+            lifecycle="regions_selected",
+            acquisition_profile=prior.acquisition_profile,
+            candidates=prior.candidates,
+            suggested_regions=prior.suggested_regions,
+            selected_regions=prior.selected_regions,
+            preprocessing_provenance=provenance,
+            schema_version=prior.schema_version,
+        ))
+        self.assess()
+        new = controller.draft
+        self._state.extra_search_prior = prior
+        self._state.extra_search_comparison = compare_extra_search(
+            prior, new, factor=factor, prior_plan_sha256=prior_plan_sha256,
+            prior_fit_attempts=prior_fit_attempts, prior_fit_maxfev=prior_fit_maxfev,
+        )
+        self._changed(f"Extra search complete with {factor} times the prior assessment budget; review the comparison.")
+        return new
 
     def decide(self, region_id: str, choice: ModelChoice):
         self._require_controller().decide(

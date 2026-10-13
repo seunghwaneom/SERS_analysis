@@ -20,6 +20,20 @@ from ..display import model_label, region_names
 from ..state import SessionState
 
 
+_EXTRA_SEARCH_TABLE_CSS = """
+.sers-extra-search-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.sers-extra-search-table th, .sers-extra-search-table td {
+  padding: var(--sers-space-2);
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+"""
+
+
 def _range(bounds: tuple[float, float]) -> str:
     return f"{bounds[0]:g}–{bounds[1]:g} cm⁻¹"
 
@@ -34,11 +48,44 @@ class ModelSection:
         #: Confirmed regions the analyst reopened with "Change model".
         self._expanded: set[str] = set()
 
+        self.covariance_conditioning_select = pn.widgets.Select(
+            label=tr("Covariance judgement", "공분산 판정"),
+            options={
+                tr("Default (raw)", "기본 (raw)"): "raw",
+                tr("Unit-free (column-scaled)", "단위 무관 (열 정규화)"): "column_scaled",
+            },
+            value="raw", disabled=True, sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.width_parametrization_select = pn.widgets.Select(
+            label=tr("Width variable", "폭 변수"),
+            options={
+                tr("Internal width sigma (default)", "내부 폭 σ (기본)"): "sigma",
+                tr("True FWHM", "실제 FWHM"): "fwhm",
+            },
+            value="sigma", disabled=True, sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.fit_options_note = pn.pane.HTML(
+            '<p class="sers-muted-note">' + escape(tr(
+                "Both alternatives are opt-in and recorded in the audit.",
+                "두 대안 모두 선택 적용하며 감사 기록에 남습니다.",
+            )) + "</p>", sizing_mode="stretch_width", stylesheets=css,
+        )
         self.assess_button = pn.widgets.Button(
             label=tr("Assess models", "모델 피팅 평가"), disabled=True,
             color="primary", stylesheets=action_css,
             description=tr("Select fitting regions first.", "피팅 영역을 먼저 지정해야 합니다."))
         self.assess_button.on_click(self._on_assess)
+        self.extra_search_button = pn.widgets.Button(
+            label=tr("Search further (x2 starts and budget)", "같은 조건으로 더 탐색 (시작점·예산 ×2)"),
+            disabled=True, visible=False, stylesheets=action_css,
+        )
+        self.extra_search_button.on_click(lambda _event: self.state.execute(
+            lambda: self.state.workflow.extra_search(2), tr("Search further", "추가 탐색"),
+        ))
+        self.extra_search_evidence = pn.pane.HTML(
+            visible=False, sizing_mode="stretch_width",
+            stylesheets=[*css, _EXTRA_SEARCH_TABLE_CSS],
+        )
         # Model edits retire the A result; SessionState asks before an unsaved one.
         self.assess_discard_notice = state.register_discard_notice(
             pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css))
@@ -86,7 +133,16 @@ class ModelSection:
             and not self.state.confirm_discard(("assess",), self.assess_discard_notice)
         ):
             return
-        self.state.execute(self.state.workflow.assess, tr("Model assessment", "모델 평가"))
+        covariance = self.covariance_conditioning_select.value
+        width = self.width_parametrization_select.value
+
+        def assess() -> None:
+            self.state.workflow.set_fit_options(
+                covariance_conditioning=covariance, width_parametrization=width,
+            )
+            self.state.workflow.assess()
+
+        self.state.execute(assess, tr("Model assessment", "모델 평가"))
 
     def _on_accept(self, _event: Any) -> None:
         if not self.state.confirm_discard(("accept",), self.accept_discard_notice):
@@ -131,6 +187,14 @@ class ModelSection:
         # so the button is offered exactly while regions await assessment.
         awaiting = ready and getattr(draft, "lifecycle", None) == "regions_selected"
         self.assess_button.disabled = workflow.busy or not awaiting
+        if self.assess_button.disabled:
+            # While regions await assessment the analyst's pending choice stays;
+            # otherwise the selects show the options the workflow applied.
+            options = workflow.fit_options
+            self.covariance_conditioning_select.value = options["covariance_conditioning"]
+            self.width_parametrization_select.value = options["width_parametrization"]
+        self.covariance_conditioning_select.disabled = self.assess_button.disabled
+        self.width_parametrization_select.disabled = self.assess_button.disabled
         self.assess_button.color = "primary" if awaiting else "default"
         self.assess_button.description = (
             tr("Select fitting regions first.", "피팅 영역을 먼저 지정해야 합니다.")
@@ -146,6 +210,20 @@ class ModelSection:
 
         assessments = build_staged_assessment_cards(draft) if draft else ()
         decision_cards = build_staged_decision_cards(draft) if draft else ()
+        self.extra_search_button.visible = bool(assessments)
+        self.extra_search_button.disabled = (
+            workflow.busy or draft is None
+            or draft.lifecycle not in {"assessed", "awaiting_decisions"}
+            or bool(draft.partial_decisions)
+        )
+        self.extra_search_button.description = (
+            tr("Search further before confirming any model decisions.",
+               "모델 선택을 확정하기 전에 추가 탐색하세요.")
+            if draft is not None and draft.partial_decisions else
+            tr("Repeats the assessment with twice the starts and fitting budget.",
+               "시작점 수와 피팅 예산을 두 배로 늘려 같은 조건에서 다시 평가합니다.")
+        )
+        self._render_extra_search(workflow.extra_search_comparison)
         self.evidence.object = (
             "" if assessments else
             '<p class="sers-muted-note">' + escape(tr(
@@ -195,6 +273,74 @@ class ModelSection:
             else tr("Accept all recommended models", "권장 모델 모두 수락")
         )
         self._render_audit(draft)
+
+    def _render_extra_search(self, comparison: dict[str, Any] | None) -> None:
+        self.extra_search_evidence.visible = comparison is not None
+        if comparison is None:
+            self.extra_search_evidence.object = ""
+            return
+
+        def number(value: Any) -> str:
+            text = "-" if value is None else (
+                f"{value:g}" if isinstance(value, (int, float)) else str(value)
+            )
+            return escape(text)
+
+        def starts(assessment: dict[str, Any] | None) -> str:
+            observed = [
+                number(item["observed"])
+                for item in (assessment or {}).get("start_evidence", ())
+                if item["observed"] is not None
+            ]
+            return ", ".join(observed) or "-"
+
+        classifications = {
+            "improved": tr("improved", "개선"),
+            "unchanged": tr("unchanged", "동일"),
+            "worse": tr("worse", "악화"),
+            "not_comparable": tr("not comparable", "비교 불가"),
+        }
+        headings = (
+            tr("Model", "모델"), tr("Prior -2logL", "이전 -2logL"),
+            tr("New -2logL", "새 -2logL"), tr("Delta", "차이"),
+            tr("Classification", "분류"),
+            tr("Converged starts · prior", "수렴 시작점 · 이전"),
+            tr("Converged starts · new", "수렴 시작점 · 새"),
+        )
+        sections = []
+        names = region_names(region["region_id"] for region in comparison["regions"])
+        attempts = comparison["fit_attempts"]
+        for region in comparison["regions"]:
+            rows = []
+            for model in region["models"]:
+                prior, new = model["prior"], model["new"]
+                classification = model["classification"]
+                rows.append(
+                    f'<tr data-classification="{escape(classification)}">'
+                    f'<td>{escape(model_label(model["family"], model["component_count"]))}</td>'
+                    f'<td>{number((prior or {}).get("neg2_log_likelihood"))}</td>'
+                    f'<td>{number((new or {}).get("neg2_log_likelihood"))}</td>'
+                    f'<td>{number(model["delta_neg2_log_likelihood"])}</td>'
+                    f'<td>{escape(classifications[classification])}</td>'
+                    f'<td>{starts(prior)}</td><td>{starts(new)}</td></tr>'
+                )
+            recommendation = (
+                tr("Recommendation changed.", "권장 모델이 바뀌었습니다.")
+                if region["recommendation_changed"] else
+                tr("Recommendation unchanged.", "권장 모델은 같습니다.")
+            )
+            sections.append(
+                f'<h3 class="sers-heading">{escape(names[region["region_id"]])} · '
+                f'{escape(region["region_id"])}</h3>'
+                '<p class="sers-muted-note">' + escape(recommendation) + " "
+                + escape(tr("Fit attempts", "시작점 수")) + ": "
+                + number(attempts["prior"]) + " → " + number(attempts["new"])
+                + '</p><div class="sers-evidence">'
+                + '<table class="sers-extra-search-table"><thead><tr>'
+                + "".join(f'<th scope="col">{escape(heading)}</th>' for heading in headings)
+                + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+            )
+        self.extra_search_evidence.object = "".join(sections)
 
     def _audit_bytes(self) -> Any:
         import io
@@ -375,13 +521,18 @@ class ModelSection:
                     "χ²는 적합도를 설명할 뿐 모델 선택 기준이 아닙니다. 모델 확정 시 선택한 "
                     "모델과 명시적 사용자 선택 기록이 함께 저장됩니다.",
                 )) + "</p>", stylesheets=css),
+            self.covariance_conditioning_select,
+            self.width_parametrization_select,
+            self.fit_options_note,
             pn.FlexBox(
-                self.assess_button, self.accept_button,
-                flex_wrap="wrap", gap="8px", align_items="center", stylesheets=css,
+                self.assess_button, self.extra_search_button, self.accept_button,
+                flex_wrap="wrap", gap=theme.SPACE["space-2"],
+                align_items="center", stylesheets=css,
             ),
             self.assess_discard_notice,
             self.accept_discard_notice,
             self.evidence,
+            self.extra_search_evidence,
             self.decisions,
             self.decision_discard_notice,
             self.audit_summary,
