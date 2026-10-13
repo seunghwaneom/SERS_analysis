@@ -28,6 +28,13 @@ def _primary(rows, background="B_none", window="W_full"):
     return next(row for row in rows if row["background"] == background and row["window"] == window)
 
 
+def _evaluate_v2(x, y, sigma, fit_mask=None):
+    return band.evaluate_record(
+        x, y, sigma, fit_mask, protocol_version="v2",
+        native_indices=np.arange(x.size), acquisition_grid=x,
+    )
+
+
 def test_gaussian_on_nonsymmetric_native_grid():
     x = _native_grid()
     result = _primary(band.evaluate_record(x, _gaussian(x), 0.0))
@@ -202,7 +209,16 @@ def _cli_fixture(tmp_path: Path, monkeypatch):
     )
     context = cast(SensitivityInputs, SimpleNamespace(
         parent_plan_file_sha256=sha256(parent.read_bytes()).hexdigest(),
-        region=SimpleNamespace(region_id="synthetic"), inputs=inputs,
+        region=SimpleNamespace(region_id="synthetic", bounds_cm1=(2200.0, 2251.2)), inputs=inputs,
+        plan=SimpleNamespace(
+            preprocessing_provenance={},
+            acquisition_profile=SimpleNamespace(
+                region_search=SimpleNamespace(minimum_region_points=6),
+            ),
+        ),
+        records_by_id={
+            row.record_id: SimpleNamespace(wavenumbers=x.copy()) for row in identities
+        },
         matrices=(SimpleNamespace(rows=identities),),
     ))
     monkeypatch.setattr(cli, "load_sensitivity_inputs", lambda *args: context)
@@ -323,7 +339,7 @@ def test_v2_masked_native_sample_withholds_only_its_window():
     missing = int(np.argmin(abs(x - 2205.0)))
     mask[missing] = False
     y[missing] = np.nan
-    rows = band.evaluate_record(x, y, 0.04, mask, protocol_version="v2")
+    rows = _evaluate_v2(x, y, 0.04, mask)
     for background in band.BACKGROUNDS:
         full = _primary(rows, background)
         assert full["support_reason"] == "incomplete_window_support"
@@ -353,12 +369,13 @@ def test_v2_missing_sample_bound_to_acquisition_grid_is_refused():
 
 def test_v2_native_index_gap_is_not_confused_with_nonuniform_spacing():
     x = _native_grid()
-    full = _primary(band.evaluate_record(x, _gaussian(x), 0.1, protocol_version="v2"))
+    full = _primary(_evaluate_v2(x, _gaussian(x), 0.1))
     assert full["complete_window_support"]
     native = np.arange(x.size)
     native[x.size // 2:] += 1
+    grid = np.insert(x, x.size // 2, (x[x.size // 2 - 1] + x[x.size // 2]) / 2)
     gap = _primary(band.evaluate_record(
-        x, _gaussian(x), 0.1, protocol_version="v2", native_indices=native,
+        x, _gaussian(x), 0.1, protocol_version="v2", native_indices=native, acquisition_grid=grid,
     ))
     assert gap["C_reason"] == "incomplete_window_support"
     assert gap["n_missing_points"] == 1
@@ -366,7 +383,7 @@ def test_v2_native_index_gap_is_not_confused_with_nonuniform_spacing():
 
 def test_v2_acquisition_must_cover_nominal_bounds_without_padding():
     x = np.arange(2201.0, 2250.0)
-    rows = band.evaluate_record(x, _gaussian(x), 0.1, protocol_version="v2")
+    rows = _evaluate_v2(x, _gaussian(x), 0.1)
     full = _primary(rows)
     assert not full["acquisition_covers_window"]
     assert full["C_reason"] == "incomplete_window_support"
@@ -378,7 +395,7 @@ def test_v2_acquisition_must_cover_nominal_bounds_without_padding():
 def test_v2_exact_maximum_tie_selects_first_ascending_native_coordinate():
     x = np.linspace(2200.0, 2251.2, 7)
     y = np.asarray([0, 6, 10, 0, 10, 6, 0], dtype=float)
-    row = _primary(band.evaluate_record(x, y, 0.1, protocol_version="v2"))
+    row = _primary(_evaluate_v2(x, y, 0.1))
     assert row["C_f_0_50_maximum_x_cm1"] == x[2]
     assert row["C_f_0_50_maximum_native_index"] == 2
     assert row["C_f_0_50_maximum_tie_count"] == 2
@@ -393,7 +410,7 @@ def test_v2_exact_maximum_tie_selects_first_ascending_native_coordinate():
 def test_v2_disconnected_fraction_run_does_not_join_a_lower_peak():
     x = np.linspace(2200.0, 2251.2, 11)
     y = np.asarray([0, 7, 0, 0, 6, 10, 8, 0, 0, 7, 0], dtype=float)
-    row = _primary(band.evaluate_record(x, y, 0.1, protocol_version="v2"))
+    row = _primary(_evaluate_v2(x, y, 0.1))
     for name in ("C_f_0_25", "C_f_0_50"):
         assert row[f"{name}_first_native_index"] == 4
         assert row[f"{name}_last_native_index"] == 6
@@ -409,7 +426,7 @@ def test_v2_disconnected_fraction_run_does_not_join_a_lower_peak():
 def test_v2_one_point_fraction_run_is_explicitly_refused():
     x = np.linspace(2200.0, 2251.2, 5)
     y = np.asarray([0, 1, 10, 1, 0], dtype=float)
-    row = _primary(band.evaluate_record(x, y, 0.1, protocol_version="v2"))
+    row = _primary(_evaluate_v2(x, y, 0.1))
     for name in (*band.FRACTIONS, "C_half"):
         assert row[name] is None
         assert row[f"{name}_reason"] == "fewer_than_two_native_points"
@@ -421,7 +438,7 @@ def test_v2_one_point_fraction_run_is_explicitly_refused():
 def test_v2_endpoint_anchor_membership_and_overlap_are_recorded(points):
     x = np.linspace(2200.0, 2251.2, points)
     row = _primary(
-        band.evaluate_record(x, _gaussian(x), 0.1, protocol_version="v2"), "B_endpoint",
+        _evaluate_v2(x, _gaussian(x), 0.1), "B_endpoint",
     )
     assert row["endpoint_left_native_indices"] == list(range(5))
     assert row["endpoint_right_native_indices"] == list(range(points - 5, points))
@@ -435,7 +452,7 @@ def test_v2_endpoint_anchor_membership_and_overlap_are_recorded(points):
 @pytest.mark.parametrize("level", [-1.0, 0.0, 1e-200])
 def test_v2_nonpositive_area_is_refused_but_tiny_positive_area_is_not_clipped(level):
     x = np.linspace(2200.0, 2251.2, 11)
-    row = _primary(band.evaluate_record(x, np.full(x.size, level), 0.0, protocol_version="v2"))
+    row = _primary(_evaluate_v2(x, np.full(x.size, level), 0.0))
     if level <= 0:
         assert row["C"] is None
         assert row["C_reason"] == "non_positive_area"
@@ -449,7 +466,7 @@ def test_v2_nonpositive_area_is_refused_but_tiny_positive_area_is_not_clipped(le
 def test_v2_signed_centroid_outside_window_is_flagged_not_clipped():
     x = np.asarray([2200.0, 2251.2])
     y = np.asarray([-1.0, 2.0])
-    row = _primary(band.evaluate_record(x, y, 0.1, protocol_version="v2"))
+    row = _primary(_evaluate_v2(x, y, 0.1))
     assert row["A"] > 0
     assert row["C"] == pytest.approx(2302.4)
     assert row["C_reason"] is None
@@ -461,7 +478,7 @@ def test_v2_signed_centroid_outside_window_is_flagged_not_clipped():
 def test_v2_fraction_boundary_contact_and_half_height_alias():
     x = np.linspace(2200.0, 2251.2, 11)
     y = np.ones(x.size)
-    rows = band.evaluate_record(x, y, 0.1, protocol_version="v2")
+    rows = _evaluate_v2(x, y, 0.1)
     full = _primary(rows)
     assert full["C_f_0_25_boundary_contact"]
     assert full["C_f_0_25_left_boundary_contact"]
@@ -479,10 +496,34 @@ def _v2_series():
     return [
         dict(region_id="synthetic", spot_id="A", record_id=str(index), potential_v=potential, **row)
         for index, potential in enumerate((-0.5, 0.0, 0.5))
-        for row in band.evaluate_record(
-            x, _gaussian(x, 2225.3 + 1.5 * potential), 0.04, protocol_version="v2",
+        for row in _evaluate_v2(
+            x, _gaussian(x, 2225.3 + 1.5 * potential), 0.04,
         )
     ]
+
+
+@pytest.mark.parametrize("binding", ["none", "grid_only", "indices_only"])
+def test_v2_unbound_acquisition_support_withholds_without_changing_v1(binding):
+    x = _native_grid()
+    y = _gaussian(x)
+    options = {}
+    if binding == "grid_only":
+        options["acquisition_grid"] = x
+    elif binding == "indices_only":
+        options["native_indices"] = np.arange(x.size)
+    rows = band.evaluate_record(x, y, 0.1, protocol_version="v2", **options)
+    for row in rows:
+        assert row["support_status"] == "unknown"
+        assert not row["complete_window_support"]
+        assert row["support_reason"] == "acquisition_grid_unbound"
+        names = (*band.OBSERVABLES, *(band.FRACTIONS if row["window"] == "W_full" else ()))
+        for name in names:
+            assert row[name] is row[f"{name}_se"] is None
+            assert row[f"{name}_reason"] == "acquisition_grid_unbound"
+    v1 = band.evaluate_record(x, y, 0.1)
+    assert v1 == band.evaluate_record(x, y, 0.1, protocol_version="v1", **options)
+    assert _primary(v1)["C"] is not None
+    assert all("support_status" not in row for row in v1)
 
 
 def test_v2_ols_first_slopes_and_common_record_comparison_preserve_eligibility():
@@ -580,6 +621,87 @@ def test_cli_v2_protocol_hashes_fraction_columns_and_common_comparisons(tmp_path
     for name in ("band_observables.png", "band_observables_inner_endpoint.png"):
         assert (output / name).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     json.dumps(payload, allow_nan=False)
+
+
+def test_cli_v2_mask_policy_binds_plan_grid_indices_mask_and_withholding(tmp_path, monkeypatch):
+    parent, _, output, args = _cli_fixture(tmp_path, monkeypatch)
+    context = cli.load_sensitivity_inputs("unused", "unused", "nir", "synthetic")
+    grid = _native_grid()
+    native = np.delete(np.arange(grid.size), 25)
+    x = grid[native]
+    mask = np.ones(x.size, dtype=bool)
+    mask[10] = False
+    y = _gaussian(x)
+    y[15] = np.nan
+    context.inputs.x_values = (x, *context.inputs.x_values[1:])
+    context.inputs.corrected_y_values = (y, *context.inputs.corrected_y_values[1:])
+    context.inputs.fit_masks = (mask, *context.inputs.fit_masks[1:])
+    context.inputs.sigma_values = (np.full(x.size, 0.04), *context.inputs.sigma_values[1:])
+    context.plan.acquisition_profile.region_search.minimum_region_points = 9
+    before = parent.read_bytes()
+    assert cli.main([*args, "--protocol-version", "v2"]) == 0
+    assert parent.read_bytes() == before
+    payload = json.loads((output / "band_observables.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    policy = payload["mask_policy"]
+    assert policy == manifest["mask_policy"]
+    assert policy["mask_policy_id"] == "staged_region_inclusive_bounds_min_points"
+    assert policy["mask_policy_version"] == 1
+    assert policy["parent_plan_mask_policy"] == "absent_as_explicit_serialized_field"
+    assert policy["mask_parameters"] == {
+        "region_id": "synthetic", "region_bounds_cm1": [2200.0, 2251.2],
+        "minimum_region_points": 9,
+        "minimum_region_points_source": "$.acquisition_profile.region_search.minimum_region_points",
+    }
+    generator_hash = sha256((Path(cli.__file__).parent / "pipeline.py").read_bytes()).hexdigest()
+    assert policy["mask_generator_code_sha256"] == generator_hash
+    assert policy["mask_generator"] == {
+        "module": "sers_core.pipeline", "function": "_build_staged_region_input",
+        "rule_source_commit": "6bc1cb1", "code_sha256": generator_hash,
+    }
+    assert len(policy["records"]) == len(context.inputs.record_ids)
+    receipt = policy["records"][0]
+    assert receipt["record_id"] == context.inputs.record_ids[0]
+    expected_hashes = {
+        "acquisition_grid_sha256": sha256(np.asarray(grid, dtype="<f8").tobytes()).hexdigest(),
+        "native_indices_sha256": sha256(np.asarray(native, dtype="<i8").tobytes()).hexdigest(),
+        "active_mask_sha256": sha256(np.asarray(mask, dtype="u1").tobytes()).hexdigest(),
+    }
+    assert {key: receipt[key] for key in expected_hashes} == expected_hashes
+    assert receipt["masked_indices"] == [10]
+    assert receipt["missing_indices"] == [15, 25]
+    assert receipt["support_status"] == {"W_full": "incomplete", "W_inner": "complete"}
+    assert receipt["withholding_reasons"]
+    assert all(
+        reason["window"] == "W_full" and reason["reason"] == "incomplete_window_support"
+        for reason in receipt["withholding_reasons"]
+    )
+    record_rows = [row for row in payload["records"] if row["record_id"] == receipt["record_id"]]
+    for row in record_rows:
+        assert {key: row[key] for key in expected_hashes} == expected_hashes
+    assert all(
+        row["masked_indices"] == [10] and row["missing_indices"] == [15, 25]
+        for row in record_rows if row["window"] == "W_full"
+    )
+    assert all(
+        not row["masked_indices"] and not row["missing_indices"]
+        for row in record_rows if row["window"] == "W_inner"
+    )
+    assert all(not row["withholding_reasons"] for row in policy["records"][1:])
+    json.dumps(payload, allow_nan=False)
+
+
+def test_cli_v2_unbound_loader_records_publish_unknown_support(tmp_path, monkeypatch):
+    _, _, output, args = _cli_fixture(tmp_path, monkeypatch)
+    context = cli.load_sensitivity_inputs("unused", "unused", "nir", "synthetic")
+    context.records_by_id.clear()
+    assert cli.main([*args, "--protocol-version", "v2"]) == 0
+    payload = json.loads((output / "band_observables.json").read_text(encoding="utf-8"))
+    assert all(row["C_reason"] == "acquisition_grid_unbound" for row in payload["records"])
+    for receipt in payload["mask_policy"]["records"]:
+        assert receipt["acquisition_grid_sha256"] is receipt["native_indices_sha256"] is None
+        assert receipt["support_status"] == {"W_full": "unknown", "W_inner": "unknown"}
+        assert all(reason["reason"] == "acquisition_grid_unbound" for reason in receipt["withholding_reasons"])
 
 
 def test_cli_explicit_v1_is_byte_identical_to_default(tmp_path, monkeypatch):

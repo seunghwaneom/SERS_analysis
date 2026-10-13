@@ -13,6 +13,8 @@ import sys
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import numpy as np
+
 from .background_sensitivity import (
     assert_parent_plan_unchanged,
     file_sha256,
@@ -410,6 +412,40 @@ def main(argv: list[str] | None = None) -> int:
                 from .pipeline import _thaw_staged_json
 
                 plan = getattr(context, "plan", None)
+                mask_records = []
+                for record_id, x, mask in zip(
+                    context.inputs.record_ids, context.inputs.x_values,
+                    context.inputs.fit_masks, strict=True,
+                ):
+                    members = [row for row in records if row["record_id"] == record_id]
+                    source = context.records_by_id.get(record_id)
+                    native = (
+                        np.searchsorted(np.sort(np.asarray(source.wavenumbers, dtype=float)), x)
+                        if source is not None else np.arange(x.size)
+                    )
+                    mask_records.append({
+                        "record_id": record_id,
+                        **{key: members[0][key] for key in (
+                            "acquisition_grid_sha256", "native_indices_sha256", "active_mask_sha256",
+                        )},
+                        "masked_indices": native[~mask].tolist(),
+                        "missing_indices": sorted({
+                            index for row in members for index in row["missing_indices"]
+                        }),
+                        "support_status": {
+                            row["window"]: row["support_status"] for row in members
+                        },
+                        "withholding_reasons": [
+                            {"window": row["window"], "background": row["background"],
+                             "observable": name, "reason": row[f"{name}_reason"]}
+                            for row in members
+                            for name in ("A", "C", "C_half", "P", *(
+                                FRACTIONS if row["window"] == "W_full" else ()
+                            ))
+                            if row[f"{name}_reason"] is not None
+                        ],
+                    })
+                generator_sha256 = file_sha256(Path(__file__).resolve().parent / "pipeline.py")
                 payload.update({
                     "schema_version": 2, "protocol_version": "v2",
                     "protocol_path": str(V2_PROTOCOL_PATH),
@@ -430,6 +466,38 @@ def main(argv: list[str] | None = None) -> int:
                         getattr(context.inputs, "baseline_provenance", {})
                     ),
                     "noise_estimation": "first_difference_mad_sigma(corrected[fit_mask])",
+                    "mask_policy": {
+                        "mask_policy_id": "staged_region_inclusive_bounds_min_points",
+                        "mask_policy_version": 1,
+                        "mask_parameters": {
+                            "region_id": context.region.region_id,
+                            "region_bounds_cm1": list(context.region.bounds_cm1),
+                            "minimum_region_points":
+                            context.plan.acquisition_profile.region_search.minimum_region_points,
+                            "minimum_region_points_source":
+                            "$.acquisition_profile.region_search.minimum_region_points",
+                        },
+                        "mask_generator": {
+                            "module": "sers_core.pipeline", "function": "_build_staged_region_input",
+                            "rule_source_commit": "6bc1cb1", "code_sha256": generator_sha256,
+                        },
+                        "mask_generator_code_sha256": generator_sha256,
+                        "parent_plan_mask_policy": "absent_as_explicit_serialized_field",
+                        "descriptor_support_policy": {
+                            "complete_nominal_window_required": True,
+                            "masked_or_missing_in_window": "withhold_window_observables",
+                            "acquisition_grid_unbound": "withhold_window_observables",
+                            "no_gap_bridging": True, "no_primary_fallback": True,
+                        },
+                        "array_hash_encoding": {
+                            "acquisition_grid_sha256": "ascending native grid; little-endian float64 bytes",
+                            "native_indices_sha256": "context-to-acquisition indices; little-endian int64 bytes",
+                            "active_mask_sha256": "context mask; uint8 bytes (0=False, 1=True)",
+                        },
+                        "masked_indices_scope": "context samples on the acquisition grid",
+                        "missing_indices_scope": "reporting windows; absent samples or non-finite admitted intensity",
+                        "records": mask_records,
+                    },
                 })
             json.dumps(payload, allow_nan=False, sort_keys=True)
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -482,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
                         "schema_version": 2, "protocol_version": "v2",
                         **{key: payload[key] for key in (
                             "protocol_path", "protocol_sha256", "decision_path", "decision_sha256",
+                            "mask_policy",
                         )},
                         "code_sha256": {
                             name: file_sha256(Path(__file__).resolve().parent / name)

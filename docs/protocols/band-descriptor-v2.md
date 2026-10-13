@@ -15,8 +15,11 @@ defines descriptive characterization stages only.
 
 **Reporting name:** "Fixed-window CN-envelope centroid (signed arPLS-corrected intensity, 2200.0-2251.2 cm-1; no additional endpoint subtraction)".
 
-The shorter table label is `C_full, arPLS only`. `W_full` is an internal window
-name. It does not claim that every physical CN tail is contained.
+The shorter table label is `C_full, no additional endpoint subtraction`. This
+means after the declared preprocessing (despike, endpoint leveling, context
+arPLS); no additional endpoint subtraction at the descriptor stage. `W_full`
+is an internal window name. It does not claim that every physical CN tail is
+contained.
 
 The sole primary position descriptor is `C(W_full, B_none)`. It describes where
 the corrected intensity lies within a specified fixed interval. It is not an
@@ -38,9 +41,10 @@ Do not recenter either window on an observed maximum, fitted center, or
 centroid. `W_inner` is window sensitivity. It is not a certified pure core or
 a replacement for an unavailable primary value.
 
-`B_none` means the declared arPLS correction only. It does not mean that no
-background correction occurred. `B_endpoint` is the mandatory residual
-background sensitivity calculation defined below.
+`B_none` means after the declared preprocessing (despike, endpoint leveling,
+context arPLS); no additional endpoint subtraction at the descriptor stage.
+It does not mean that no background correction occurred. `B_endpoint` is the
+mandatory residual background sensitivity calculation defined below.
 
 ### Native signed trapezoidal calculation
 
@@ -87,6 +91,11 @@ The declared acquisition grid must cover the complete nominal window. Every
 expected native sample inside that window must be present and admitted. If an
 in-window sample is masked or missing, withhold all observables for that window
 with an explicit support reason.
+
+Both the declared acquisition grid and its native-index binding are required.
+If either is absent, report `support_status = unknown` and withhold window
+observables with reason `acquisition_grid_unbound`. Observed coordinates alone
+do not establish complete acquisition support.
 
 Do not bridge a gap, add disconnected fragments under a full-window label,
 silently shrink a window, or replace an unavailable primary result with an
@@ -244,30 +253,72 @@ first differences around their median, scales by `1.4826 / sqrt(2)`, and
 applies the implementation's floating-point precision floor. The plan records
 the estimator name and formula above for every primary record.
 
-**Mask policy:** `NOT FOUND in .omc/state/noise-review-20261013/lead/default-plan.json`
-after searching the plan root and `preprocessing_provenance` for `mask`,
-`mask_policy`, and `fit_mask`.
+### Mask policy and descriptor support
 
-**Descriptor fit-mask policy:** `NOT FOUND in .omc/state/noise-review-20261013/lead/default-plan.json`
-after searching for `fit_policy`. The v1 source accepts a supplied `fit_mask`
-and selects `fit_mask & (x >= lower) & (x <= upper)` in
-`sers_core/band_observables.py:evaluate_record`. That source behavior is not a
-serialized plan value. The v2 complete-support rule above governs the
-prospective descriptor and requires preserved mask and coverage metadata.
+**Parent-plan mask policy:** `absent_as_explicit_serialized_field`. The
+historical plan has no explicit mask-policy field; it is not rewritten or
+rehashed to add one.
+
+**Reconstructed mask policy:** `staged_region_inclusive_bounds_min_points`,
+version `1`. The rule comes from
+`sers_core.pipeline._build_staged_region_input` at commit `6bc1cb1`:
+
+```text
+active_mask = (region.lower <= x_context) & (x_context <= region.upper)
+if count_nonzero(active_mask) < acquisition_profile.region_search.minimum_region_points:
+    active_mask = all False
+```
+
+These are inclusive selected-region bounds on the context grid, not bounds
+inferred from descriptor values. The frozen selected-region bounds are
+`[2200.0, 2251.2197]` cm-1 at `$.selected_regions[0].bounds_cm1`. The plan value
+of `minimum_region_points` is **6**, at
+`$.acquisition_profile.region_search.minimum_region_points` in
+`.omc/state/noise-review-20261013/lead/default-plan.json`. The sidecar reads this
+minimum from the loaded plan, rather than substituting a descriptor default.
+
+**Descriptor support policy:** `complete_nominal_window_required`. Any masked
+or missing sample in the nominal reporting window withholds all window
+observables. An undeclared acquisition grid or absent native-index binding
+also withholds them with `acquisition_grid_unbound` and support status
+`unknown`. There is no gap bridging and no primary fallback.
+
+The v2 payload and manifest carry the same `mask_policy` block: policy ID and
+version; selected-region bounds and plan-derived minimum; generator
+module/function and SHA-256 of `sers_core/pipeline.py`; and the historical
+parent-plan field status. Each record binds the declared acquisition grid,
+context native indices, and active mask by SHA-256, and records masked indices,
+missing indices, per-window support status, and withholding reasons.
+Masked indices cover context samples on the acquisition grid; missing indices
+cover absent samples or non-finite admitted intensities in reporting windows.
+Hashes use ascending-grid little-endian float64 bytes, context-index
+little-endian int64 bytes, and context-mask uint8 bytes (False = 0, True = 1),
+respectively. Absent grid/index bindings have null hashes, not inferred
+complete-support identities. This sidecar reconstruction does not modify the
+historical plan or the v1 path.
 
 ## 5. Experiment-design fields supplied by the user
 
 Do not infer these fields from the seven 4AB SPOTs or from a characterization
 result. Each field must be supplied before acquisition.
 
-| Field | Required entry before acquisition |
-| --- | --- |
-| Planned potential range and sequence | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** |
-| Independent sample and electrode counts | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** |
-| SPOT nesting | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** |
-| Repeat and return-sweep policy | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** |
-| Waiting and acquisition timing | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** |
-| Wavenumber reference policy | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** |
+Recommendations below are proposals from section 4 of the supplied ChatGPT
+Pro review, not confirmed acquisition settings, universal sample-size minima,
+or new scientific acceptance criteria. The required entries remain open.
+
+| Field | Required entry before acquisition | Recommended default (ChatGPT Pro, 2026-10-14; pending user confirmation) |
+| --- | --- | --- |
+| Planned potential range and sequence | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | First comparison: seven levels -0.6, -0.5, -0.4, -0.3, -0.2, -0.1, 0.0 V, conditional on the same reference scale and a confirmed reversible, stable electrochemical range. Freeze a random permutation P and its reverse P[::-1] as two blocks; record each electrode's seed and actual sequence. |
+| Reference electrode record | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | Record electrode type, internal-solution concentration, junction, temperature, and reference-check date; do not record only "V". |
+| Independent sample and electrode counts | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | 3 independent electrodes for the minimum pilot, 5 if resources allow; record independent preparation and surface-treatment units, without claiming sufficient statistical power. |
+| SPOT nesting | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | 3 fixed SPOTs per electrode, minimum 2; SPOTs are nested positions, not independent electrodes. |
+| Repeat and return-sweep policy | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | 2 visits to each potential per electrode using P then its reverse; include a separate fixed-SPOT monotone upward/downward pilot for hysteresis. Freeze the main sequence after the pilot if random jumps do not settle. |
+| Technical frames | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | 3 independently saved frames per SPOT and potential visit, minimum 2; retain individual frames, not only an instrument-averaged spectrum. |
+| Waiting and acquisition timing | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | Start the pilot at 60 s; compare 30/60/120/300 s to fix one common waiting policy before the main acquisition, using current and spectral behavior. |
+| SPOT measurement order | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | Rotate ABC, BCA, CAB across potential visits; retain the shared electrode potential history and timestamps. |
+| Wavenumber reference policy | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | Measure an independent external wavenumber reference before and after each potential block; recheck after laser, grating, or optical-path changes and record calibration applicability to the CN range. |
+| Acquisition records | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | Record start/end timestamps, actual potential/current, cumulative laser exposure, SPOT coordinates, temperature, electrode ID, and preparation batch ID. |
+| iR and reference placement | **TO BE SUPPLIED BY THE USER BEFORE ACQUISITION** | Record reference-electrode placement, whether uncompensated resistance R_u was measured, and the iR correction policy; do not invent a compensation percentage. |
 
 ## 6. Versioning and change policy
 
@@ -285,7 +336,9 @@ them as v2 results.
 The linked
 [v2 characterization pre-registration](band-descriptor-v2-characterization.md)
 is part of the frozen record. Its Stage 1 operator characterization and Stage 2
-full-pipeline characterization outputs are descriptive only. They have no
+context-only raw synthetic pipeline outputs are descriptive only; see
+[characterization addendum 1](band-descriptor-v2-characterization-addendum-1.md)
+for the preprocessing-range and registered-RMSE clarification. They have no
 pass/fail or acceptance criterion, do not choose a descriptor, do not correct
 4AB values, and do not validate a mechanism or uncertainty claim.
 

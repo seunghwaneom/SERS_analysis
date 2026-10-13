@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
 import numpy as np
@@ -469,10 +470,22 @@ def _evaluate_record_v2(
     grid = x if acquisition_grid is None else np.asarray(acquisition_grid, dtype=float)
     if grid.ndim != 1 or np.any(~np.isfinite(grid)) or np.any(np.diff(grid) <= 0):
         raise ValueError("The acquisition grid must be finite and strictly ascending.")
-    if acquisition_grid is not None and (
+    support_bound = acquisition_grid is not None and native_indices is not None
+    if support_bound and (
         np.any(native >= grid.size) or not np.array_equal(grid[native], x)
     ):
         raise ValueError("Native indices must bind samples to the declared acquisition grid.")
+    bindings = {
+        "acquisition_grid_sha256": (
+            sha256(np.asarray(grid, dtype="<f8").tobytes()).hexdigest()
+            if acquisition_grid is not None else None
+        ),
+        "native_indices_sha256": (
+            sha256(np.asarray(native, dtype="<i8").tobytes()).hexdigest()
+            if native_indices is not None else None
+        ),
+        "active_mask_sha256": sha256(np.asarray(mask, dtype="u1").tobytes()).hexdigest(),
+    }
     rows = []
     for window, (lower, upper) in WINDOWS.items():
         nominal = (x >= lower) & (x <= upper)
@@ -481,16 +494,20 @@ def _evaluate_record_v2(
         observed = native[nominal]
         expected = (
             np.flatnonzero((grid >= lower) & (grid <= upper))
-            if acquisition_grid is not None else observed
+            if support_bound else observed
         )
-        missing = int(np.setdiff1d(expected, observed).size)
-        if acquisition_grid is None:
+        missing_indices = np.setdiff1d(expected, observed)
+        missing = int(missing_indices.size)
+        if not support_bound:
             missing = int(np.sum(np.maximum(np.diff(observed) - 1, 0)))
         covered = bool(grid.size and grid[0] <= lower and grid[-1] >= upper)
         masked = int(np.count_nonzero(nominal & ~mask))
         absent_intensity = int(np.count_nonzero(nominal & mask & ~np.isfinite(y)))
-        complete = covered and not (missing or masked or absent_intensity)
-        support_reason = None if complete else "incomplete_window_support"
+        complete = support_bound and covered and not (missing or masked or absent_intensity)
+        support_reason = (
+            "acquisition_grid_unbound" if not support_bound else
+            None if complete else "incomplete_window_support"
+        )
         if complete:
             xx, yy, ss = _samples(xx, yy, ss)
         for background in BACKGROUNDS:
@@ -510,11 +527,18 @@ def _evaluate_record_v2(
                 "sampled_lower_cm1": float(xx[0]) if xx.size else None,
                 "sampled_upper_cm1": float(xx[-1]) if xx.size else None,
                 "n_points": int(xx.size), "n_expected_points": int(expected.size) + missing
-                if acquisition_grid is None else int(expected.size),
+                if not support_bound else int(expected.size),
                 "n_masked_points": masked, "n_missing_points": missing + absent_intensity,
                 "acquisition_covers_window": covered, "complete_window_support": complete,
+                "support_status": "unknown" if not support_bound else
+                "complete" if complete else "incomplete",
                 "support_reason": support_reason, "native_indices": nn.tolist(),
                 "expected_native_indices": expected.tolist(), "fit_mask": mask[nominal].tolist(),
+                **bindings,
+                "masked_indices": native[nominal & ~mask].tolist(),
+                "missing_indices": np.union1d(
+                    missing_indices, native[nominal & mask & ~np.isfinite(y)],
+                ).tolist(),
                 "endpoint_left_native_indices": anchors_left,
                 "endpoint_right_native_indices": anchors_right,
                 "endpoint_anchor_overlap": bool(set(anchors_left) & set(anchors_right)),
