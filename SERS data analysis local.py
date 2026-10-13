@@ -1448,6 +1448,16 @@ def build_parser() -> argparse.ArgumentParser:
             "the audit (default: raw)."
         ),
     )
+    parser.add_argument(
+        "--width-parametrization",
+        choices=("sigma", "fwhm"),
+        default="sigma",
+        help=(
+            "Width parametrization; fwhm is opt-in, makes the optimizer vary the "
+            "true component FWHM within the profile's exact width range, and is "
+            "recorded in the audit (default: sigma)."
+        ),
+    )
     parser.add_argument("--random-seed", type=int, default=None)
     parser.add_argument("--refinement-iterations", type=int, default=None)
     parser.add_argument(
@@ -2828,6 +2838,9 @@ def run_from_args(
     covariance_conditioning = args.covariance_conditioning.replace("-", "_")
     if covariance_conditioning != "raw":
         print(f"STAGED_COVARIANCE_CONDITIONING: {covariance_conditioning}")
+    width_parametrization = args.width_parametrization
+    if width_parametrization != "sigma":
+        print(f"STAGED_WIDTH_PARAMETRIZATION: {width_parametrization}")
     result = run_analysis_on_records(
         records,
         config,
@@ -2836,6 +2849,7 @@ def run_from_args(
         cancel_check=cancel_check,
         voltage_solver=voltage_solver,
         covariance_conditioning=covariance_conditioning,
+        width_parametrization=width_parametrization,
         assessment_only=extra_prior is not None,
     )
     if cancel_check is not None:
@@ -2857,6 +2871,7 @@ def run_from_args(
                 cancel_check=cancel_check,
                 voltage_solver=voltage_solver,
                 covariance_conditioning=covariance_conditioning,
+                width_parametrization=width_parametrization,
             )
             if cancel_check is not None:
                 cancel_check()

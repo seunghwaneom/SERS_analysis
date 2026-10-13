@@ -180,6 +180,8 @@ VOLTAGE_SOLVERS = ("lsmr", "dense_exact")
 DEFAULT_VOLTAGE_SOLVER = "lsmr"
 COVARIANCE_CONDITIONINGS = ("raw", "column_scaled")
 DEFAULT_COVARIANCE_CONDITIONING = "raw"
+WIDTH_PARAMETRIZATIONS = ("sigma", "fwhm")
+DEFAULT_WIDTH_PARAMETRIZATION = "sigma"
 GLOBAL_VOLTAGE_DENSE_SOLVER_PARAMETER_LIMIT = 1000
 GLOBAL_VOLTAGE_DENSE_SOLVER_ELEMENT_LIMIT = 4_000_000
 GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT = 48
@@ -290,6 +292,7 @@ def _region_assessment_input_digest(
     policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
+    width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
 ) -> str:
     if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
         raise ValueError("Unknown staged fit policy.")
@@ -297,6 +300,8 @@ def _region_assessment_input_digest(
         raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
     if covariance_conditioning not in COVARIANCE_CONDITIONINGS:
         raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
+    if width_parametrization not in WIDTH_PARAMETRIZATIONS:
+        raise ValueError(f"width_parametrization must be one of {WIDTH_PARAMETRIZATIONS}.")
     domain = "sers-region-assessment/v1" if policy == LEGACY_FIT_POLICY else "sers-region-assessment/v2"
     selected_candidate_ids = list(region.candidate_ids)
     _, choices, _ = assessment_policy_for_selected_peaks(region)
@@ -374,6 +379,8 @@ def _region_assessment_input_digest(
         payload["optimizer"]["voltage_solver"] = voltage_solver
     if covariance_conditioning != DEFAULT_COVARIANCE_CONDITIONING:
         payload["optimizer"]["covariance_conditioning"] = covariance_conditioning
+    if width_parametrization != DEFAULT_WIDTH_PARAMETRIZATION:
+        payload["optimizer"]["width_parametrization"] = width_parametrization
     return sha256(
         domain.encode("ascii") + b"\0" + _canonical_json_bytes(payload)
     ).hexdigest()
@@ -393,6 +400,7 @@ def build_region_assessment_scope(
     policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
+    width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
 ) -> tuple[tuple[VoltageSetMatrix, ...], tuple[VoltageSetMatrix, ...], str]:
     matrices = build_voltage_matrices(region, inputs, records_by_id)
     assessment_input_sha256 = _region_assessment_input_digest(
@@ -408,6 +416,7 @@ def build_region_assessment_scope(
         policy=policy,
         voltage_solver=voltage_solver,
         covariance_conditioning=covariance_conditioning,
+        width_parametrization=width_parametrization,
     )
     eligible = tuple(
         matrix for matrix in matrices if matrix.status == "global_eligible"
@@ -1481,6 +1490,7 @@ def _voltage_audit_payload(
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     dense_exact_applied: bool = True,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
+    width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
 ) -> dict[str, object]:
     """Build a JSON-safe matrix audit without introducing solver work."""
     payload = {
@@ -1509,6 +1519,8 @@ def _voltage_audit_payload(
         }
     if covariance_conditioning != DEFAULT_COVARIANCE_CONDITIONING:
         payload["covariance_conditioning"] = covariance_conditioning
+    if width_parametrization != DEFAULT_WIDTH_PARAMETRIZATION:
+        payload["width_parametrization"] = width_parametrization
     return payload
 
 
@@ -2202,6 +2214,76 @@ def _component_fwhm_cm1(
     return float((right - left) * sigma)
 
 
+def _sigma_to_fwhm_parameters(
+    parameters: np.ndarray,
+    choice: ModelChoice,
+    width_indices: tuple[int, ...],
+) -> np.ndarray:
+    vector = np.asarray(parameters, dtype=float).copy()
+    for index in width_indices:
+        asymmetry = float(vector[index + 2]) if choice.family == "asymmetric_pseudo_voigt" else None
+        vector[index] *= _component_fwhm_cm1(1.0, float(vector[index + 1]), asymmetry)
+    return vector
+
+
+def _fwhm_to_sigma_parameters(
+    parameters: np.ndarray,
+    choice: ModelChoice,
+    width_indices: tuple[int, ...],
+) -> np.ndarray:
+    vector = np.asarray(parameters, dtype=float).copy()
+    for index in width_indices:
+        asymmetry = float(vector[index + 2]) if choice.family == "asymmetric_pseudo_voigt" else None
+        vector[index] /= _component_fwhm_cm1(1.0, float(vector[index + 1]), asymmetry)
+    return vector
+
+
+def _fwhm_parameter_jacobian(
+    parameters: np.ndarray,
+    choice: ModelChoice,
+    width_indices: tuple[int, ...],
+) -> csr_matrix:
+    """Return dp/du, with sigma rows coupled to FWHM, eta and asymmetry."""
+    vector = np.asarray(parameters, dtype=float)
+    rows = list(range(vector.size))
+    columns = list(range(vector.size))
+    values = [1.0] * vector.size
+    step = 1e-6
+    for index in width_indices:
+        width, eta = float(vector[index]), float(vector[index + 1])
+        asymmetry = float(vector[index + 2]) if choice.family == "asymmetric_pseudo_voigt" else None
+        factor = _component_fwhm_cm1(1.0, eta, asymmetry)
+        values[index] = 1.0 / factor
+        eta_low, eta_high = max(0.0, eta - step), min(1.0, eta + step)
+        derivative = (
+            _component_fwhm_cm1(1.0, eta_high, asymmetry)
+            - _component_fwhm_cm1(1.0, eta_low, asymmetry)
+        ) / (eta_high - eta_low)
+        rows.append(index)
+        columns.append(index + 1)
+        values.append(-width * derivative / factor**2)
+        if asymmetry is not None:
+            asym_low, asym_high = max(-0.85, asymmetry - step), min(0.85, asymmetry + step)
+            derivative = (
+                _component_fwhm_cm1(1.0, eta, asym_high)
+                - _component_fwhm_cm1(1.0, eta, asym_low)
+            ) / (asym_high - asym_low)
+            rows.append(index)
+            columns.append(index + 2)
+            values.append(-width * derivative / factor**2)
+    return csr_matrix((values, (rows, columns)), shape=(vector.size, vector.size))
+
+
+def _fwhm_covariance_to_sigma(
+    covariance: np.ndarray,
+    parameters: np.ndarray,
+    choice: ModelChoice,
+    width_indices: tuple[int, ...],
+) -> np.ndarray:
+    mapping = _fwhm_parameter_jacobian(parameters, choice, width_indices).toarray()
+    return mapping @ covariance @ mapping.T
+
+
 def _count_unresolved_residual_peaks(
     x: np.ndarray,
     residual: np.ndarray,
@@ -2348,6 +2430,7 @@ class StagedRegionFitter:
         policy: str = STAGED_FIT_POLICY,
         voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
         covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
+        width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
     ) -> None:
         if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
             raise ValueError("Unknown staged fit policy.")
@@ -2355,9 +2438,12 @@ class StagedRegionFitter:
             raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
         if covariance_conditioning not in COVARIANCE_CONDITIONINGS:
             raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
+        if width_parametrization not in WIDTH_PARAMETRIZATIONS:
+            raise ValueError(f"width_parametrization must be one of {WIDTH_PARAMETRIZATIONS}.")
         self.policy = policy
         self.voltage_solver = voltage_solver
         self.covariance_conditioning = covariance_conditioning
+        self.width_parametrization = width_parametrization
         if fit_attempts <= 0 or fit_maxfev <= 0:
             raise ValueError("fit_attempts and fit_maxfev must be positive.")
         if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
@@ -2515,6 +2601,7 @@ class StagedRegionFitter:
                     policy=self.policy,
                     voltage_solver=self.voltage_solver,
                     covariance_conditioning=self.covariance_conditioning,
+                    width_parametrization=self.width_parametrization,
                 )
             for row in matrix.rows:
                 index = index_by_identity[(row.record_id, row.canonical_filepath)]
@@ -2597,6 +2684,7 @@ class StagedRegionFitter:
             policy=self.policy,
             voltage_solver=self.voltage_solver,
             covariance_conditioning=self.covariance_conditioning,
+            width_parametrization=self.width_parametrization,
         )
         choice_id = f"{choice.family}_{choice.component_count}"
         selected_choice_id = choice_id
@@ -3155,6 +3243,10 @@ class StagedRegionFitter:
         lower: list[float] = []
         upper: list[float] = []
         sigma_lower, sigma_upper = self._sigma_bounds(choice)
+        if self.width_parametrization == "fwhm":
+            sigma_lower = self.profile.discovery.minimum_width_cm1
+            maximum = self.profile.discovery.maximum_width_cm1
+            sigma_upper = np.inf if maximum is None else maximum
         for _ in range(choice.component_count):
             lower.extend((0.0, self.region.bounds_cm1[0], sigma_lower, 0.0))
             upper.extend((1e9, self.region.bounds_cm1[1], sigma_upper, 1.0))
@@ -3396,6 +3488,11 @@ class StagedRegionFitter:
         block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
         shared_size = block_size - 2
         local_size = 2 * choice.component_count
+        fwhm_mode = self.width_parametrization == "fwhm"
+        width_indices = tuple(
+            len(indices) * local_size + component * shared_size
+            for component in range(choice.component_count)
+        )
         n_parameters = len(indices) * local_size + choice.component_count * shared_size
         n_residuals = int(sum(np.count_nonzero(inputs.fit_masks[index]) for index in indices))
         use_dense_exact = bool(
@@ -3463,6 +3560,7 @@ class StagedRegionFitter:
                     voltage_solver=self.voltage_solver,
                     dense_exact_applied=use_dense_exact,
                     covariance_conditioning=self.covariance_conditioning,
+                    width_parametrization=self.width_parametrization,
                 ),
             }
 
@@ -3527,6 +3625,10 @@ class StagedRegionFitter:
         shared_lower: list[float] = []
         shared_upper: list[float] = []
         sigma_lower, sigma_upper = self._sigma_bounds(choice)
+        if fwhm_mode:
+            sigma_lower = self.profile.discovery.minimum_width_cm1
+            maximum = self.profile.discovery.maximum_width_cm1
+            sigma_upper = np.inf if maximum is None else maximum
         for component in range(choice.component_count):
             shape_offset = component * shared_size
             shared_initial.extend(
@@ -3550,8 +3652,19 @@ class StagedRegionFitter:
 
         lower = np.asarray(lower_local + shared_lower, dtype=float)
         upper = np.asarray(upper_local + shared_upper, dtype=float)
-        initial = _clip_to_bounds(np.asarray(local_initial + shared_initial, dtype=float), lower, upper)
-        def full_parameters(vector: np.ndarray, record_offset: int) -> np.ndarray:
+        initial = np.asarray(local_initial + shared_initial, dtype=float)
+        if fwhm_mode:
+            initial = _sigma_to_fwhm_parameters(initial, choice, width_indices)
+        initial = _clip_to_bounds(initial, lower, upper)
+
+        def model_parameters(vector: np.ndarray) -> np.ndarray:
+            return _fwhm_to_sigma_parameters(vector, choice, width_indices) if fwhm_mode else vector
+
+        def full_parameters(
+            vector: np.ndarray, record_offset: int, *, optimizer_coordinates: bool = False,
+        ) -> np.ndarray:
+            if not optimizer_coordinates:
+                vector = model_parameters(vector)
             shared = vector[len(indices) * local_size:]
             values: list[float] = []
             local_offset = record_offset * local_size
@@ -3591,15 +3704,38 @@ class StagedRegionFitter:
         )
         warm_residuals = warm_evaluation.residuals
         full_residuals = full_evaluation.residuals
+        warm_jacobian = warm_evaluation.jacobian
+        full_jacobian = full_evaluation.jacobian
+        if fwhm_mode:
+            def transformed_warm_residuals(vector: np.ndarray) -> np.ndarray:
+                return warm_evaluation.residuals(model_parameters(vector))
+
+            def transformed_full_residuals(vector: np.ndarray) -> np.ndarray:
+                return full_evaluation.residuals(model_parameters(vector))
+
+            def transformed_warm_jacobian(vector: np.ndarray) -> csr_matrix:
+                return warm_evaluation.jacobian(model_parameters(vector)) @ _fwhm_parameter_jacobian(
+                    vector, choice, width_indices,
+                )
+
+            def transformed_full_jacobian(vector: np.ndarray) -> csr_matrix:
+                return full_evaluation.jacobian(model_parameters(vector)) @ _fwhm_parameter_jacobian(
+                    vector, choice, width_indices,
+                )
+
+            warm_residuals = transformed_warm_residuals
+            full_residuals = transformed_full_residuals
+            warm_jacobian = transformed_warm_jacobian
+            full_jacobian = transformed_full_jacobian
         full_residual_sizes = tuple(values.size for values in x_metric)
         warm_jacobian_sparsity = warm_evaluation.sparsity
         full_jacobian_sparsity = full_evaluation.sparsity
 
         def warm_dense_jacobian(vector: np.ndarray) -> np.ndarray:
-            return warm_evaluation.jacobian(vector).toarray()
+            return warm_jacobian(vector).toarray()
 
         def full_dense_jacobian(vector: np.ndarray) -> np.ndarray:
-            return full_evaluation.jacobian(vector).toarray()
+            return full_jacobian(vector).toarray()
 
         def dense_exact_solve(
             residuals: Callable[[np.ndarray], np.ndarray],
@@ -3645,6 +3781,12 @@ class StagedRegionFitter:
                     if peak.width_cm1 is not None and peak.width_cm1 > 0.0:
                         shape_offset = len(indices) * local_size + component * shared_size
                         candidate[shape_offset] = max(peak.width_cm1 / 2.1, 0.1)
+                        if fwhm_mode:
+                            candidate[shape_offset] *= _component_fwhm_cm1(
+                                1.0, float(candidate[shape_offset + 1]),
+                                float(candidate[shape_offset + 2])
+                                if choice.family == "asymmetric_pseudo_voigt" else None,
+                            )
             if previous is None and attempt_index:
                 local_boundary = len(indices) * local_size
                 candidate[:local_boundary:2] *= 1.0 + rng.normal(
@@ -3689,7 +3831,7 @@ class StagedRegionFitter:
                 "attempt_index": int(attempt_index),
                 "start_kind": start_kind,
                 "parent_event_id": previous_start_id,
-                "initial_parameters": _audit_parameters(candidate),
+                "initial_parameters": _audit_parameters(model_parameters(candidate)),
                 "final_parameters": _audit_parameters(
                     None,
                     reason="solver_not_completed",
@@ -3725,7 +3867,7 @@ class StagedRegionFitter:
                         ftol=self.fit_tolerance,
                         xtol=self.fit_tolerance,
                         gtol=self.fit_tolerance,
-                        jac=warm_evaluation.jacobian if analytic else "2-point",
+                        jac=warm_jacobian if analytic else "2-point",
                         jac_sparsity=warm_jacobian_sparsity,
                         x_scale="jac",
                         tr_options={
@@ -3784,7 +3926,7 @@ class StagedRegionFitter:
                 ):
                     state.iterates[attempt_index] = (native_cost, full_candidate.copy())
                     state.audit_start_ids[attempt_index] = start_id
-                    event["retained_parameters"] = _audit_parameters(full_candidate)
+                    event["retained_parameters"] = _audit_parameters(model_parameters(full_candidate))
                     event["retained_native_objective"] = native_cost
                 elif previous is not None:
                     # A coarse-grid refinement must not replace a stronger
@@ -3837,7 +3979,7 @@ class StagedRegionFitter:
                             ftol=self.fit_tolerance,
                             xtol=self.fit_tolerance,
                             gtol=self.fit_tolerance,
-                            jac=full_evaluation.jacobian if analytic else "2-point",
+                            jac=full_jacobian if analytic else "2-point",
                             jac_sparsity=full_jacobian_sparsity,
                             # Normalized heights and absolute Raman centers have very
                             # different scales. Loose inner solves can trigger xtol
@@ -3889,7 +4031,7 @@ class StagedRegionFitter:
                 )
             finite = np.all(np.isfinite(optimized.x)) and np.isfinite(optimized.cost)
             event["final_parameters"] = _audit_parameters(
-                optimized.x if finite else None,
+                model_parameters(optimized.x) if finite else None,
                 reason="nonfinite_solver_output" if not finite else None,
             )
             if finite and (self.policy == STAGED_FIT_POLICY or optimized.success or optimized.status == 0):
@@ -3902,7 +4044,7 @@ class StagedRegionFitter:
                 if finite and (previous is None or cost < previous[0]):
                     state.iterates[attempt_index] = (cost, optimized.x.copy())
                     state.audit_start_ids[attempt_index] = start_id
-                    event["retained_parameters"] = _audit_parameters(optimized.x)
+                    event["retained_parameters"] = _audit_parameters(model_parameters(optimized.x))
                     event["retained_native_objective"] = cost
             if optimized.success and finite:
                 # Polishing an independent start must not erase a different,
@@ -3945,6 +4087,7 @@ class StagedRegionFitter:
                     voltage_solver=self.voltage_solver,
                     dense_exact_applied=use_dense_exact,
                     covariance_conditioning=self.covariance_conditioning,
+                    width_parametrization=self.width_parametrization,
                 ),
             }
             counts: dict[tuple[str, str], int] = {}
@@ -4026,7 +4169,7 @@ class StagedRegionFitter:
         if self.policy == STAGED_FIT_POLICY:
             try:
                 winning_jacobian = (
-                    full_evaluation.jacobian(best.x) if analytic else
+                    full_jacobian(best.x) if analytic else
                     approx_derivative(full_residuals, best.x, method="2-point",
                                       bounds=(lower, upper), sparsity=full_jacobian_sparsity)
                 )
@@ -4046,6 +4189,20 @@ class StagedRegionFitter:
             and covariance_bundle.centers is not None
             else (None,) * len(indices)
         ) if self.policy == STAGED_FIT_POLICY else covariance_bundle.records
+        if fwhm_mode:
+            record_width_indices = tuple(
+                component * block_size + 2 for component in range(choice.component_count)
+            )
+            record_covariances = tuple(
+                _validated_covariance_matrix(
+                    _fwhm_covariance_to_sigma(
+                        covariance,
+                        full_parameters(best.x, row, optimizer_coordinates=True),
+                        choice, record_width_indices,
+                    )
+                ) if covariance is not None else None
+                for row, covariance in enumerate(record_covariances)
+            )
         center_covariance_values = covariance_bundle.centers if covariance_bundle is not None else None
         covariance_method = covariance_bundle.method if covariance_bundle is not None else None
         covariance_condition = covariance_bundle.condition if covariance_bundle is not None else float("inf")
@@ -4064,6 +4221,10 @@ class StagedRegionFitter:
                 else ("sigma_cm1", "eta", "asymmetry")
             )
         )
+        if fwhm_mode:
+            global_parameter_names = tuple(
+                name.replace("sigma_cm1", "fwhm_cm1") for name in global_parameter_names
+            )
         active_bounds: list[dict[str, object]] = []
         bound_epsilon = np.maximum(
             np.finfo(np.float64).eps,
@@ -4104,7 +4265,7 @@ class StagedRegionFitter:
             ) if values.size else float("inf")
             fwhm_relative_spans.append(float(np.ptp(values) / denominator) if values.size else float("inf"))
         self._last_voltage_fit_diagnostics = {
-            "parameters": np.asarray(best.x, dtype=float),
+            "parameters": np.asarray(model_parameters(best.x), dtype=float),
             "center_covariance_values": center_covariance_values,
             "covariance_method": covariance_method,
             "covariance_condition": covariance_condition,
@@ -4147,10 +4308,11 @@ class StagedRegionFitter:
                 voltage_solver=self.voltage_solver,
                 dense_exact_applied=use_dense_exact,
                 covariance_conditioning=self.covariance_conditioning,
+                width_parametrization=self.width_parametrization,
             ),
         }
 
-        shared = best.x[len(indices) * local_size:]
+        shared = model_parameters(best.x)[len(indices) * local_size:]
         shared_mapping: dict[str, float] = {}
         for component in range(choice.component_count):
             shape_offset = int(best_order[component]) * shared_size
@@ -4294,6 +4456,8 @@ class StagedRegionFitter:
         self._last_record_fit_audit = record_audit
         if self.covariance_conditioning != DEFAULT_COVARIANCE_CONDITIONING:
             record_audit["covariance_conditioning"] = self.covariance_conditioning
+        if self.width_parametrization != DEFAULT_WIDTH_PARAMETRIZATION:
+            record_audit["width_parametrization"] = self.width_parametrization
         if x.size <= len(parameter_names):
             record_audit["execution"] = "not_executed"
             record_audit["nonexecution_reason"] = "insufficient_active_points"
@@ -4318,6 +4482,13 @@ class StagedRegionFitter:
 
         initial = self._initial_parameters(inputs, index, choice, x, y)
         lower, upper = self._bounds(choice)
+        block_size = 5 if choice.family == "asymmetric_pseudo_voigt" else 4
+        width_indices = tuple(component * block_size + 2 for component in range(choice.component_count))
+        fwhm_mode = self.width_parametrization == "fwhm"
+        if fwhm_mode:
+            initial = _clip_to_bounds(
+                _sigma_to_fwhm_parameters(initial, choice, width_indices), lower, upper,
+            )
         rng = self._rng(inputs, index, choice)
 
         retained: _ConvergedAttempt | None = None
@@ -4328,8 +4499,9 @@ class StagedRegionFitter:
             if self.policy == LEGACY_FIT_POLICY:
                 return
             vector = np.asarray(parameters, dtype=float)
+            bounded_vector = _sigma_to_fwhm_parameters(vector, choice, width_indices) if fwhm_mode else vector
             if (vector.shape != lower.shape or not np.all(np.isfinite(vector))
-                or np.any(vector < lower) or np.any(vector > upper)
+                or np.any(bounded_vector < lower) or np.any(bounded_vector > upper)
                 or prediction.shape != y.shape or not np.all(np.isfinite(prediction))):
                 return
             fwhm = self._parameter_fwhm(vector, choice)
@@ -4352,26 +4524,34 @@ class StagedRegionFitter:
         def model(x_values: np.ndarray, *parameters: float) -> np.ndarray:
             if cancel_check is not None:
                 cancel_check()
+            vector = np.asarray(parameters, dtype=float)
+            if fwhm_mode:
+                vector = _fwhm_to_sigma_parameters(vector, choice, width_indices)
             predicted = composite_pseudo_voigt(
                 x_values,
-                np.asarray(parameters, dtype=float),
+                vector,
                 family=choice.family,
                 component_count=choice.component_count,
             )
             if x_values.shape == x.shape and np.array_equal(x_values, x):
-                retain(np.asarray(parameters, dtype=float), predicted)
+                retain(vector, predicted)
             return predicted
 
         def jacobian(x_values: np.ndarray, *parameters: float) -> np.ndarray:
             if cancel_check is not None:
                 cancel_check()
-            component_parameters = np.asarray(parameters, dtype=float).reshape(
+            vector = np.asarray(parameters, dtype=float)
+            model_vector = _fwhm_to_sigma_parameters(vector, choice, width_indices) if fwhm_mode else vector
+            component_parameters = model_vector.reshape(
                 choice.component_count, 1, -1
             )
             _, derivatives = _pseudo_voigt_value_and_jacobian(
                 x_values[None, :], component_parameters, family=choice.family,
             )
-            return derivatives.transpose(1, 0, 2).reshape(x_values.size, -1)
+            result = derivatives.transpose(1, 0, 2).reshape(x_values.size, -1)
+            if fwhm_mode:
+                result = result @ _fwhm_parameter_jacobian(vector, choice, width_indices).toarray()
+            return result
 
         attempts: list[_ConvergedAttempt] = []
         expected_failures: list[tuple[str, str]] = []
@@ -4399,7 +4579,10 @@ class StagedRegionFitter:
                     else "independent_generated_jitter"
                 ),
                 "parent_event_id": None,
-                "initial_parameters": _audit_parameters(attempt_parameters),
+                "initial_parameters": _audit_parameters(
+                    _fwhm_to_sigma_parameters(attempt_parameters, choice, width_indices)
+                    if fwhm_mode else attempt_parameters
+                ),
                 "final_parameters": _audit_parameters(
                     None,
                     reason="solver_not_completed",
@@ -4422,16 +4605,23 @@ class StagedRegionFitter:
                     xtol=self.fit_tolerance,
                     gtol=self.fit_tolerance,
                 )
-                covariance_value = (
-                    np.asarray(covariance, dtype=float) if self.policy == LEGACY_FIT_POLICY
-                    else _validated_covariance_matrix(np.asarray(covariance, dtype=float))
-                )
+                covariance_value = np.asarray(covariance, dtype=float)
+                if not fwhm_mode and self.policy != LEGACY_FIT_POLICY:
+                    covariance_value = _validated_covariance_matrix(covariance_value)
                 if self.covariance_conditioning == "column_scaled":
                     derivatives = jacobian(x, *parameters) / sigma[:, None]
                     covariance_value, _ = _validated_covariance_from_normal(
                         derivatives.T @ derivatives,
                         conditioning=self.covariance_conditioning,
                     )
+                if fwhm_mode:
+                    if covariance_value is not None:
+                        covariance_value = _validated_covariance_matrix(
+                            _fwhm_covariance_to_sigma(
+                                covariance_value, parameters, choice, width_indices,
+                            )
+                        )
+                    parameters = _fwhm_to_sigma_parameters(parameters, choice, width_indices)
                 ordered_parameters, ordered_covariance = self._sort_components(
                     np.asarray(parameters, dtype=float),
                     covariance_value,
@@ -4572,11 +4762,19 @@ class StagedRegionFitter:
         best = min(attempts, key=lambda item: item.neg2_log_likelihood)
         if self.policy == STAGED_FIT_POLICY and best.budget_limited:
             try:
-                derivatives = jacobian(x, *best.parameters) / sigma[:, None]
+                optimizer_parameters = (
+                    _sigma_to_fwhm_parameters(best.parameters, choice, width_indices)
+                    if fwhm_mode else best.parameters
+                )
+                derivatives = jacobian(x, *optimizer_parameters) / sigma[:, None]
                 covariance, _ = _validated_covariance_from_normal(
                     derivatives.T @ derivatives,
                     conditioning=self.covariance_conditioning,
                 )
+                if fwhm_mode and covariance is not None:
+                    covariance = _validated_covariance_matrix(
+                        _fwhm_covariance_to_sigma(covariance, optimizer_parameters, choice, width_indices)
+                    )
             except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                 covariance = None
             best = replace(best, covariance=covariance)
@@ -5320,6 +5518,7 @@ def assess_region_models(
     policy: str = STAGED_FIT_POLICY,
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
+    width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
 ) -> ComponentRecommendation:
     """Compare both families for counts 1..N in the selected candidate pool.
 
@@ -5358,6 +5557,7 @@ def assess_region_models(
         policy=policy,
         voltage_solver=voltage_solver,
         covariance_conditioning=covariance_conditioning,
+        width_parametrization=width_parametrization,
     )
     assessments: list[ModelAssessment] = []
     identity_ambiguous = False
@@ -5385,6 +5585,7 @@ def assess_region_models(
                 policy=policy,
                 voltage_solver=voltage_solver,
                 covariance_conditioning=covariance_conditioning,
+                width_parametrization=width_parametrization,
             )
         )
         pooled_assessments: list[ModelAssessment] = []
@@ -5512,6 +5713,7 @@ def assess_region_models(
                                     policy=policy,
                                     voltage_solver=voltage_solver,
                                     covariance_conditioning=covariance_conditioning,
+                                    width_parametrization=width_parametrization,
                                 ),
                             }
                     matrix_runs.append(
@@ -5551,6 +5753,7 @@ def assess_region_models(
                             policy=policy,
                             voltage_solver=voltage_solver,
                             covariance_conditioning=covariance_conditioning,
+                            width_parametrization=width_parametrization,
                         ),
                     }
             assessment, choice_near_crossing = _pooled_global_assessment(

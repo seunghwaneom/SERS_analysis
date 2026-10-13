@@ -2398,6 +2398,8 @@ def _a_validate_optimization_audit(
                     run_fields.add("voltage_solver")
                 if "covariance_conditioning" in run:
                     run_fields.add("covariance_conditioning")
+                if "width_parametrization" in run:
+                    run_fields.add("width_parametrization")
                 run = _a_closed(run, f"{location}.run", frozenset(run_fields))
                 if "voltage_solver" in run:
                     solver = _a_closed(
@@ -2418,6 +2420,13 @@ def _a_validate_optimization_audit(
                 ):
                     raise ValueError(
                         f"{location}.covariance_conditioning is unsupported."
+                    )
+                if (
+                    "width_parametrization" in run
+                    and run["width_parametrization"] != "fwhm"
+                ):
+                    raise ValueError(
+                        f"{location}.width_parametrization is unsupported."
                     )
                 if run["schema"] != audit["schema"]:
                     raise ValueError(f"{location}.run schema is unsupported.")
