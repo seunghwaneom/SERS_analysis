@@ -1,0 +1,275 @@
+"""Write the frozen model-independent native-band observable report."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from importlib.metadata import version
+import json
+from pathlib import Path
+import platform
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from .background_sensitivity import (
+    assert_parent_plan_unchanged,
+    file_sha256,
+    load_sensitivity_inputs,
+)
+from .background_sensitivity_reporting import write_csv
+from .band_observables import (
+    BACKGROUNDS,
+    WINDOWS,
+    comparison_rows,
+    evaluate_records,
+    slope_rows,
+)
+
+
+PROTOCOL_PATH = (
+    Path(__file__).resolve().parent.parent
+    / ".omc/state/band-observables-20261013/PROTOCOL.md"
+)
+SCOPE_SENTENCE = (
+    "These are model-independent band descriptors; no Stark tuning rate or significance is claimed."
+)
+Row = dict[str, Any]
+
+
+def _output_directory(path: str | Path) -> Path:
+    output = Path(path).expanduser().resolve()
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError("Output directory must not exist or must be empty; never overwrite.")
+    return output
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(payload, stream, sort_keys=True, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
+def _metric(value: Any, se: Any = None, reason: Any = None) -> str:
+    if value is None:
+        return f"not evaluable ({reason})"
+    number = f"{value:.8g}"
+    if se is not None:
+        return f"{number} (SE {se:.5g})"
+    return number if reason is None else f"{number} (SE unavailable: {reason})"
+
+
+def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
+    def line(values: Sequence[Any]) -> str:
+        return "| " + " | ".join(
+            str(value).replace("|", "\\|").replace("\n", " ") for value in values
+        ) + " |"
+
+    return [line(headers), line(["---"] * len(headers)), *(line(row) for row in rows), ""]
+
+
+def render_summary_markdown(payload: Mapping[str, Any]) -> str:
+    """English descriptive tables without categories, decisions or inference."""
+    lines = [
+        "# Model-independent band observables", "", SCOPE_SENTENCE, "",
+        *_table(("Protocol item", "Definition"), [
+            ("Windows (cm-1)", json.dumps(WINDOWS, sort_keys=True)),
+            ("Backgrounds", ", ".join(BACKGROUNDS)),
+            ("Area units", "native intensity * cm-1"),
+            ("C, C_half, P units", "cm-1"),
+            ("Potential units", "V, as recorded"),
+            ("Uncertainty", "Conditional on independent native-point noise; correlated noise is not modelled."),
+            ("Endpoint uncertainty", "Propagates the noise in both five-point endpoint means."),
+            ("C_half uncertainty", "Delta method with the contiguous point set held fixed."),
+            ("P uncertainty", "Five-point parabola covariance from supplied noise sigma."),
+            ("Slope uncertainty", "WLS: supplied SE; OLS: residual variance with n-2 degrees of freedom."),
+            ("WLS records", "Finite positive SE only; zero SE has no finite 1/SE^2 weight."),
+        ]),
+        "## Records", "",
+    ]
+    lines.extend(_table(
+        ("SPOT", "Potential (V)", "Record", "Window", "Background", "Native n",
+         "A (native intensity * cm-1)", "C (cm-1)", "C_half (cm-1)", "P (cm-1)"),
+        [
+            [
+                row["spot_id"], row["potential_v"], row["record_id"],
+                row["window"], row["background"], row["n_points"],
+                *[
+                    _metric(row[name], row[f"{name}_se"], row[f"{name}_reason"])
+                    for name in ("A", "C", "C_half", "P")
+                ],
+            ]
+            for row in payload["records"]
+        ],
+    ))
+    lines.extend(("## Slopes versus potential", ""))
+    lines.extend(_table(
+        ("SPOT", "Window", "Background", "Observable", "Units", "WLS n", "WLS slope",
+         "OLS n", "OLS slope"),
+        [
+            [
+                row["spot_id"], row["window"], row["background"], row["observable"],
+                row["units"], row["n_wls"],
+                _metric(row["weighted_slope"], row["weighted_se"],
+                        row["weighted_reason"] or row["weighted_se_reason"]),
+                row["n_ols"], _metric(row["ols_slope"], row["ols_se"],
+                                     row["ols_reason"] or row["ols_se_reason"]),
+            ]
+            for row in payload["slopes"]
+        ],
+    ))
+    lines.extend(("## Shape-center comparison (different quantities)", ""))
+    lines.extend(_table(
+        ("SPOT", "Window", "Background", "Family", "Variant", "C WLS (cm-1/V)",
+         "P WLS (cm-1/V)", "Shared center (cm-1/V)", "Variant center (cm-1/V)", "Label"),
+        [
+            [
+                row["spot_id"], row["window"], row["background"], row["family"],
+                row["variant"],
+                _metric(row["C_weighted_slope"], row["C_weighted_se"], row["C_weighted_reason"]),
+                _metric(row["P_weighted_slope"], row["P_weighted_se"], row["P_weighted_reason"]),
+                _metric(row["shape_shared_center_slope_cm1_per_v"],
+                        reason=row["shape_shared_reason"]),
+                _metric(row["shape_variant_center_slope_cm1_per_v"],
+                        reason=row["shape_variant_reason"]),
+                row["comparison_label"],
+            ]
+            for row in payload["comparison"]
+        ],
+    ))
+    return "\n".join(lines)
+
+
+def write_figure(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
+    """Object-oriented Agg under the shared lock, without changing the backend."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from .plotting import MATPLOTLIB_LOCK
+
+    spots = sorted({row["spot_id"] for row in records})
+    if not spots:
+        raise ValueError("No SPOT records are available for the band-observable figure.")
+    columns = min(2, len(spots))
+    nrows = (len(spots) + columns - 1) // columns
+    with MATPLOTLIB_LOCK:
+        figure = Figure(figsize=(6.0 * columns, 3.6 * nrows), layout="constrained")
+        canvas = FigureCanvasAgg(figure)
+        axes = figure.subplots(nrows, columns, squeeze=False)
+        for index, spot in enumerate(spots):
+            axis = axes.flat[index]
+            primary = [
+                row for row in records
+                if row["spot_id"] == spot and row["window"] == "W_full"
+                and row["background"] == "B_none" and row["potential_v"] is not None
+            ]
+            for name, color, marker in (("C", "#0072B2", "o"), ("P", "#D55E00", "s")):
+                valid = [row for row in primary if row[name] is not None]
+                axis.errorbar(
+                    [row["potential_v"] for row in valid], [row[name] for row in valid],
+                    yerr=[row[f"{name}_se"] for row in valid], fmt=marker,
+                    color=color, capsize=3, label=f"{name} (B_none, W_full)",
+                )
+            axis.set_title(f"SPOT {spot}")
+            axis.set_xlabel("Recorded potential (V)")
+            axis.set_ylabel("Band position descriptor (cm-1)")
+            axis.legend()
+            axis.grid(alpha=0.2)
+        for index in range(len(spots), nrows * columns):
+            axes.flat[index].set_visible(False)
+        canvas.print_png(str(path))
+        figure.clear()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--analysis-plan", required=True)
+    parser.add_argument("--base-dir", required=True)
+    parser.add_argument("--analysis-type", required=True, choices=("nir",))
+    parser.add_argument("--region-id", required=True)
+    parser.add_argument("--shape-sidecar-dir", required=True)
+    parser.add_argument("--output-dir", required=True)
+    args = parser.parse_args(argv)
+    published: list[Path] = []
+    try:
+        output = _output_directory(args.output_dir)
+        parent = Path(args.analysis_plan).expanduser().resolve(strict=True)
+        parent_before = file_sha256(parent)
+        try:
+            context = load_sensitivity_inputs(parent, args.base_dir, args.analysis_type, args.region_id)
+            if context.parent_plan_file_sha256 != parent_before:
+                raise ValueError("Loader parent plan hash differs from the CLI input hash.")
+            shape_path = (
+                Path(args.shape_sidecar_dir).expanduser().resolve(strict=True)
+                / "shape_sensitivity.json"
+            )
+            shape_hash = file_sha256(shape_path)
+            shape = json.loads(shape_path.read_text(encoding="utf-8"))
+            records = evaluate_records(context)
+            slopes = slope_rows(records)
+            payload: Row = {
+                "schema": "model_independent_band_observables", "schema_version": 1,
+                "windows_cm1": WINDOWS, "backgrounds": BACKGROUNDS,
+                "uncertainty_model": "independent native-point noise; conditional propagation",
+                "correlated_noise_modelled": False, "half_height_point_set_held_fixed": True,
+                "inference_allowed": False, "records": records, "slopes": slopes,
+                "comparison": comparison_rows(slopes, shape),
+            }
+            json.dumps(payload, allow_nan=False, sort_keys=True)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=".band-observables-", dir=output.parent) as temporary:
+                staging = Path(temporary)
+                _write_json(staging / "band_observables.json", payload)
+                write_csv(staging / "records.csv", records)
+                write_csv(staging / "slopes.csv", slopes)
+                write_csv(staging / "comparison.csv", payload["comparison"])
+                write_figure(staging / "band_observables.png", records)
+                with (staging / "band_observables_summary.md").open(
+                    "x", encoding="utf-8", newline="\n",
+                ) as stream:
+                    stream.write(render_summary_markdown(payload))
+                assert_parent_plan_unchanged(parent, parent_before)
+                if file_sha256(shape_path) != shape_hash:
+                    raise ValueError("Shape sidecar JSON bytes changed during report generation.")
+                manifest: Row = {
+                    "schema": payload["schema"], "schema_version": 1,
+                    "protocol_path": str(PROTOCOL_PATH), "protocol_sha256": file_sha256(PROTOCOL_PATH),
+                    "parent_plan_path": str(parent),
+                    "parent_plan_sha256_before": parent_before,
+                    "parent_plan_sha256_after": file_sha256(parent),
+                    "shape_sidecar_json_path": str(shape_path),
+                    "shape_sidecar_json_sha256": shape_hash,
+                    "code_commit": subprocess.run(
+                        ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+                        cwd=Path(__file__).resolve().parent.parent,
+                    ).stdout.strip(),
+                    "library_versions": {
+                        "python": platform.python_version(),
+                        **{name: version(name) for name in ("numpy", "scipy", "pybaselines", "matplotlib")},
+                    },
+                    "analysis_type": args.analysis_type, "base_dir": str(Path(args.base_dir).resolve()),
+                    "region_id": args.region_id,
+                    "record_ids": list(context.inputs.record_ids),
+                }
+                _write_json(staging / "manifest.json", manifest)
+                assert_parent_plan_unchanged(parent, parent_before)
+                output.mkdir(exist_ok=True)
+                _output_directory(output)
+                for asset in sorted(staging.iterdir()):
+                    destination = output / asset.name
+                    asset.rename(destination)
+                    published.append(destination)
+        finally:
+            assert_parent_plan_unchanged(parent, parent_before)
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError, subprocess.CalledProcessError) as exc:
+        for asset in published:
+            asset.unlink()
+        print(f"band observables: {exc}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
