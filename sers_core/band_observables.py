@@ -14,6 +14,7 @@ from .background_sensitivity import SensitivityInputs
 WINDOWS = {"W_full": (2200.0, 2251.2), "W_inner": (2210.0, 2241.0)}
 BACKGROUNDS = ("B_none", "B_endpoint")
 OBSERVABLES = ("A", "C", "C_half", "P")
+FRACTIONS = {"C_f_0_25": 0.25, "C_f_0_50": 0.50, "C_f_0_75": 0.75}
 Row = dict[str, Any]
 
 
@@ -177,8 +178,16 @@ def endpoint_background(
 def evaluate_record(
     x: np.ndarray, y: np.ndarray, noise_sigma: float | np.ndarray,
     fit_mask: np.ndarray | None = None,
+    *, protocol_version: str = "v1", native_indices: np.ndarray | None = None,
+    acquisition_grid: np.ndarray | None = None,
 ) -> list[Row]:
     """Evaluate the fixed window/background grid using only masked native data."""
+    if protocol_version == "v2":
+        return _evaluate_record_v2(
+            x, y, noise_sigma, fit_mask, native_indices, acquisition_grid,
+        )
+    if protocol_version != "v1":
+        raise ValueError("Protocol version must be v1 or v2.")
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
     sigma = np.broadcast_to(np.asarray(noise_sigma, dtype=float), x.shape)
@@ -216,7 +225,9 @@ def evaluate_record(
     return rows
 
 
-def evaluate_records(context: SensitivityInputs) -> list[Row]:
+def evaluate_records(
+    context: SensitivityInputs, *, protocol_version: str = "v1",
+) -> list[Row]:
     """Use loader-rebuilt intensities and its recorded SPOT/potential identities."""
     identities = {
         row.record_id: (row.spot_id, row.voltage)
@@ -232,7 +243,13 @@ def evaluate_records(context: SensitivityInputs) -> list[Row]:
             raise ValueError(f"Loader matrix has no SPOT/potential identity for {record_id!r}.")
         spot, voltage = identities[record_id]
         potential = float(voltage) if np.isfinite(voltage) else None
-        for values in evaluate_record(x, y, sigma, mask):
+        options: Row = {}
+        if protocol_version == "v2":
+            source = getattr(context, "records_by_id", {}).get(record_id)
+            if source is not None:
+                grid = np.sort(np.asarray(source.wavenumbers, dtype=float))
+                options = {"acquisition_grid": grid, "native_indices": np.searchsorted(grid, x)}
+        for values in evaluate_record(x, y, sigma, mask, protocol_version=protocol_version, **options):
             rows.append({
                 "region_id": context.region.region_id, "spot_id": spot,
                 "record_id": record_id, "potential_v": potential,
@@ -287,8 +304,14 @@ def linear_slope(
     return Observable(slope, float(se))
 
 
-def slope_rows(records: Sequence[Mapping[str, Any]]) -> list[Row]:
+def slope_rows(
+    records: Sequence[Mapping[str, Any]], *, protocol_version: str = "v1",
+) -> list[Row]:
     """Descriptive WLS and OLS slopes for every SPOT/window/background/observable."""
+    if protocol_version == "v2":
+        return _slope_rows_v2(records)
+    if protocol_version != "v1":
+        raise ValueError("Protocol version must be v1 or v2.")
     rows = []
     groups = sorted({(row["region_id"], row["spot_id"]) for row in records})
     for region, spot in groups:
@@ -334,6 +357,382 @@ def slope_rows(records: Sequence[Mapping[str, Any]]) -> list[Row]:
                         ],
                         "wls_weight_policy": "1/SE^2; only finite positive SE",
                     })
+    return rows
+
+
+def _centroid_v2(
+    x: np.ndarray, y: np.ndarray, sigma: np.ndarray, indices: np.ndarray,
+    noise_transform: np.ndarray | None,
+) -> Observable:
+    if indices.size < 2:
+        return Observable(None, None, "fewer_than_two_native_points")
+    weights = _weights(x[indices])
+    area = float(weights @ y[indices])
+    if not np.isfinite(area):
+        return Observable(None, None, "non_finite_propagation")
+    if area <= 0:
+        return Observable(None, None, "non_positive_area")
+    origin = float(x[indices[0]])
+    value = origin + float((weights * (x[indices] - origin)) @ y[indices] / area)
+    gradient = np.zeros(x.size)
+    gradient[indices] = weights * (x[indices] - value) / area
+    return _measurement(value, gradient, sigma, noise_transform)
+
+
+def _native_indices(x: np.ndarray, indices: np.ndarray | None) -> np.ndarray:
+    native = np.arange(x.size) if indices is None else np.asarray(indices)
+    if (
+        native.shape != x.shape or not np.issubdtype(native.dtype, np.integer)
+        or np.any(native < 0) or np.any(np.diff(native) <= 0)
+    ):
+        raise ValueError("Native indices must be matching strictly ascending nonnegative integers.")
+    return native
+
+
+def _fraction_selection(
+    x: np.ndarray, y: np.ndarray, native: np.ndarray, fraction: float,
+) -> tuple[np.ndarray, Row]:
+    diagnostics: Row = {
+        "fraction": fraction, "first_native_index": None, "last_native_index": None,
+        "first_x_cm1": None, "last_x_cm1": None, "n_points": 0,
+        "maximum_x_cm1": None, "maximum_native_index": None,
+        "maximum_tie_count": 0, "maximum_tied": False,
+        "boundary_contact": False, "left_boundary_contact": False,
+        "right_boundary_contact": False, "reason": None,
+    }
+    if not x.size:
+        diagnostics["reason"] = "no_native_points"
+        return np.asarray([], dtype=int), diagnostics
+    maximum = int(np.argmax(y))
+    ties = int(np.count_nonzero(y == y[maximum]))
+    diagnostics.update({
+        "maximum_x_cm1": float(x[maximum]), "maximum_native_index": int(native[maximum]),
+        "maximum_tie_count": ties, "maximum_tied": ties > 1,
+    })
+    if y[maximum] <= 0:
+        diagnostics["reason"] = "non_positive_maximum"
+        return np.asarray([], dtype=int), diagnostics
+    threshold = fraction * y[maximum]
+    first = last = maximum
+    while (
+        first > 0 and native[first] == native[first - 1] + 1
+        and y[first - 1] >= threshold
+    ):
+        first -= 1
+    while (
+        last + 1 < x.size and native[last + 1] == native[last] + 1
+        and y[last + 1] >= threshold
+    ):
+        last += 1
+    indices = np.arange(first, last + 1)
+    diagnostics.update({
+        "first_native_index": int(native[first]), "last_native_index": int(native[last]),
+        "first_x_cm1": float(x[first]), "last_x_cm1": float(x[last]),
+        "n_points": int(indices.size), "boundary_contact": first == 0 or last == x.size - 1,
+        "left_boundary_contact": first == 0, "right_boundary_contact": last == x.size - 1,
+        "reason": "fewer_than_two_native_points" if indices.size < 2 else None,
+    })
+    return indices, diagnostics
+
+
+def fraction_centroid(
+    x: np.ndarray, y: np.ndarray, noise_sigma: float | np.ndarray, fraction: float,
+    *, native_indices: np.ndarray | None = None,
+    noise_transform: np.ndarray | None = None,
+) -> Observable:
+    """V2 signed centroid of the maximum's contiguous native fraction run."""
+    if fraction not in FRACTIONS.values():
+        raise ValueError("The frozen fractions are 0.25, 0.50 and 0.75.")
+    x, y, sigma = _samples(x, y, noise_sigma)
+    native = _native_indices(x, native_indices)
+    indices, diagnostics = _fraction_selection(x, y, native, fraction)
+    if diagnostics["reason"]:
+        return Observable(None, None, diagnostics["reason"])
+    return _centroid_v2(x, y, sigma, indices, noise_transform)
+
+
+def _evaluate_record_v2(
+    x: np.ndarray, y: np.ndarray, noise_sigma: float | np.ndarray,
+    fit_mask: np.ndarray | None, native_indices: np.ndarray | None,
+    acquisition_grid: np.ndarray | None,
+) -> list[Row]:
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if x.ndim != 1 or y.shape != x.shape:
+        raise ValueError("Native x and y must be matching one-dimensional arrays.")
+    if np.any(~np.isfinite(x)) or np.any(np.diff(x) <= 0):
+        raise ValueError("Native coordinates must be finite and strictly ascending.")
+    native = _native_indices(x, native_indices)
+    sigma = np.broadcast_to(np.asarray(noise_sigma, dtype=float), x.shape)
+    mask = np.ones(x.shape, dtype=bool) if fit_mask is None else np.asarray(fit_mask, dtype=bool)
+    if mask.shape != x.shape:
+        raise ValueError("Fit mask and native arrays must have matching shapes.")
+    grid = x if acquisition_grid is None else np.asarray(acquisition_grid, dtype=float)
+    if grid.ndim != 1 or np.any(~np.isfinite(grid)) or np.any(np.diff(grid) <= 0):
+        raise ValueError("The acquisition grid must be finite and strictly ascending.")
+    if acquisition_grid is not None and (
+        np.any(native >= grid.size) or not np.array_equal(grid[native], x)
+    ):
+        raise ValueError("Native indices must bind samples to the declared acquisition grid.")
+    rows = []
+    for window, (lower, upper) in WINDOWS.items():
+        nominal = (x >= lower) & (x <= upper)
+        selected = nominal & mask & np.isfinite(y)
+        xx, yy, ss, nn = x[selected], y[selected], sigma[selected], native[selected]
+        observed = native[nominal]
+        expected = (
+            np.flatnonzero((grid >= lower) & (grid <= upper))
+            if acquisition_grid is not None else observed
+        )
+        missing = int(np.setdiff1d(expected, observed).size)
+        if acquisition_grid is None:
+            missing = int(np.sum(np.maximum(np.diff(observed) - 1, 0)))
+        covered = bool(grid.size and grid[0] <= lower and grid[-1] >= upper)
+        masked = int(np.count_nonzero(nominal & ~mask))
+        absent_intensity = int(np.count_nonzero(nominal & mask & ~np.isfinite(y)))
+        complete = covered and not (missing or masked or absent_intensity)
+        support_reason = None if complete else "incomplete_window_support"
+        if complete:
+            xx, yy, ss = _samples(xx, yy, ss)
+        for background in BACKGROUNDS:
+            values, transform = yy, None
+            reason = support_reason
+            anchors_left: list[int] = []
+            anchors_right: list[int] = []
+            if background == "B_endpoint" and complete:
+                anchors_left, anchors_right = nn[:5].tolist(), nn[-5:].tolist()
+                try:
+                    values, transform = endpoint_background(xx, yy)
+                except ValueError as exc:
+                    reason = str(exc)
+            row: Row = {
+                "protocol_version": "v2", "window": window, "background": background,
+                "window_lower_cm1": lower, "window_upper_cm1": upper,
+                "sampled_lower_cm1": float(xx[0]) if xx.size else None,
+                "sampled_upper_cm1": float(xx[-1]) if xx.size else None,
+                "n_points": int(xx.size), "n_expected_points": int(expected.size) + missing
+                if acquisition_grid is None else int(expected.size),
+                "n_masked_points": masked, "n_missing_points": missing + absent_intensity,
+                "acquisition_covers_window": covered, "complete_window_support": complete,
+                "support_reason": support_reason, "native_indices": nn.tolist(),
+                "expected_native_indices": expected.tolist(), "fit_mask": mask[nominal].tolist(),
+                "endpoint_left_native_indices": anchors_left,
+                "endpoint_right_native_indices": anchors_right,
+                "endpoint_anchor_overlap": bool(set(anchors_left) & set(anchors_right)),
+                "endpoint_line_cm1_intensity": (
+                    [[float(xx[:5].mean()), float(yy[:5].mean())],
+                     [float(xx[-5:].mean()), float(yy[-5:].mean())]]
+                    if background == "B_endpoint" and reason is None else None
+                ),
+                "native_x_cm1": xx.tolist(), "native_corrected_intensity": (
+                    yy.tolist() if np.all(np.isfinite(yy)) else []
+                ),
+            }
+            results = {
+                name: Observable(None, None, reason) for name in OBSERVABLES
+            } if reason else {
+                "A": band_area(xx, values, ss, noise_transform=transform),
+                "C": _centroid_v2(xx, values, ss, np.arange(xx.size), transform),
+                "C_half": fraction_centroid(
+                    xx, values, ss, 0.5, native_indices=nn, noise_transform=transform,
+                ),
+                "P": parabola_peak(xx, values, ss, noise_transform=transform),
+            }
+            fractions = {"C_half": 0.5, **(FRACTIONS if window == "W_full" else {})}
+            for name, fraction in fractions.items():
+                indices, diagnostics = _fraction_selection(xx, values, nn, fraction) if not reason else (
+                    np.asarray([], dtype=int), _fraction_selection(
+                        np.asarray([]), np.asarray([]), np.asarray([], dtype=int), fraction,
+                    )[1],
+                )
+                if reason:
+                    diagnostics["reason"] = reason
+                result = results["C_half"] if fraction == 0.5 else (
+                    Observable(None, None, reason or diagnostics["reason"])
+                    if reason or diagnostics["reason"] else
+                    _centroid_v2(xx, values, ss, indices, transform)
+                )
+                results[name] = result
+                diagnostics["reason"] = result.reason
+                for key, value in diagnostics.items():
+                    row[f"{name}_{key}"] = value
+            for name, result in results.items():
+                outside = result.value is not None and name.startswith("C") and not (
+                    lower <= result.value <= upper
+                )
+                row.update({
+                    name: result.value, f"{name}_se": result.se,
+                    f"{name}_reason": result.reason, f"{name}_se_reason": result.se_reason,
+                    f"{name}_flag": "centroid_outside_window" if outside else None,
+                })
+            rows.append(row)
+    return rows
+
+
+def _eligible_reason(row: Mapping[str, Any], name: str, *, weighted: bool = False) -> str | None:
+    if row["potential_v"] is None or not np.isfinite(row["potential_v"]):
+        return "non_finite_potential"
+    if row.get(name) is None:
+        return row.get(f"{name}_reason") or "unavailable_observable"
+    if not np.isfinite(row[name]):
+        return "non_finite_observable"
+    if weighted and (
+        row.get(f"{name}_se") is None or not np.isfinite(row[f"{name}_se"])
+        or row[f"{name}_se"] <= 0
+    ):
+        return row.get(f"{name}_se_reason") or "non_positive_or_non_finite_standard_error"
+    return None
+
+
+def _slope_details(
+    members: Sequence[Mapping[str, Any]], name: str, *, weighted: bool = False,
+) -> Row:
+    eligible = [row for row in members if _eligible_reason(row, name, weighted=weighted) is None]
+    potential = np.asarray([row["potential_v"] for row in eligible], dtype=float)
+    values = np.asarray([row[name] for row in eligible], dtype=float)
+    errors = np.asarray([row[f"{name}_se"] for row in eligible], dtype=float) if weighted else None
+    result = linear_slope(potential, values, errors)
+    intercept = None
+    if result.value is not None:
+        weights = (float(np.min(errors)) / errors)**2 if errors is not None else np.ones(values.size)
+        intercept = float(weights @ (values - result.value * potential) / weights.sum())
+    return {
+        "slope": result.value, "se": result.se, "reason": result.reason,
+        "se_reason": result.se_reason, "intercept": intercept,
+        "n": len(eligible), "record_ids": [row["record_id"] for row in eligible],
+        "excluded_record_ids": [row["record_id"] for row in members if row not in eligible],
+        "exclusions": [
+            {"record_id": row["record_id"], "reason": _eligible_reason(row, name, weighted=weighted)}
+            for row in members if row not in eligible
+        ],
+        "potential_min_v": float(potential.min()) if potential.size else None,
+        "potential_max_v": float(potential.max()) if potential.size else None,
+        "residuals": [
+            {"record_id": row["record_id"], "potential_v": row["potential_v"],
+             "value": row[name], "residual": (
+                 float(row[name] - intercept - result.value * row["potential_v"])
+                 if intercept is not None and result.value is not None else None
+             )}
+            for row in eligible
+        ],
+    }
+
+
+def _slope_rows_v2(records: Sequence[Mapping[str, Any]]) -> list[Row]:
+    rows = []
+    for region, spot in sorted({(row["region_id"], row["spot_id"]) for row in records}):
+        for window in WINDOWS:
+            for background in BACKGROUNDS:
+                members = [
+                    row for row in records
+                    if (row["region_id"], row["spot_id"], row["window"], row["background"])
+                    == (region, spot, window, background)
+                ]
+                for name in (*OBSERVABLES, *(FRACTIONS if window == "W_full" else ())):
+                    ols, wls = _slope_details(members, name), _slope_details(members, name, weighted=True)
+                    row: Row = {
+                        "region_id": region, "spot_id": spot, "window": window,
+                        "background": background, "observable": name,
+                        "units": "native intensity * cm-1 / V" if name == "A" else "cm-1 / V",
+                        "default_summary": "OLS with intercept",
+                        "sensitivity_summary": "WLS with intercept; conditional on supplied SE model",
+                        "summary_order": ["OLS", "WLS"], "record_set": "all_eligible",
+                        "n_records": len(members), "n_ols": ols["n"], "n_wls": wls["n"],
+                        "wls_weight_policy": "1/SE^2; only finite positive SE",
+                        "alias_of": "C_half" if name == "C_f_0_50" else None,
+                    }
+                    for prefix, details in (("ols", ols), ("weighted", wls)):
+                        for field, value in details.items():
+                            if field not in ("n", "excluded_record_ids"):
+                                row[f"{prefix}_{field}"] = value
+                    row["ols_excluded_record_ids"] = ols["excluded_record_ids"]
+                    row["wls_excluded_record_ids"] = wls["excluded_record_ids"]
+                    rows.append(row)
+    return rows
+
+
+def common_record_comparison_rows(records: Sequence[Mapping[str, Any]]) -> list[Row]:
+    """Compare C definitions by OLS on their shared eligible records, without difference SEs."""
+    rows = []
+    for region, spot in sorted({(row["region_id"], row["spot_id"]) for row in records}):
+        primary = {
+            row["record_id"]: row for row in records
+            if (row["region_id"], row["spot_id"], row["window"], row["background"])
+            == (region, spot, "W_full", "B_none")
+        }
+        for window in WINDOWS:
+            for background in BACKGROUNDS:
+                members = [
+                    row for row in records
+                    if (row["region_id"], row["spot_id"], row["window"], row["background"])
+                    == (region, spot, window, background)
+                ]
+                for name in ("C", "C_half", *(FRACTIONS if window == "W_full" else ())):
+                    if (window, background, name) == ("W_full", "B_none", "C"):
+                        continue
+                    common = [
+                        row for row in members if row["record_id"] in primary
+                        and _eligible_reason(row, name) is None
+                        and _eligible_reason(primary[row["record_id"]], "C") is None
+                    ]
+                    source = [primary[row["record_id"]] for row in common]
+                    left, right = _slope_details(source, "C"), _slope_details(common, name)
+                    rows.append({
+                        "region_id": region, "spot_id": spot, "window": window,
+                        "background": background, "observable": name,
+                        "reference_window": "W_full", "reference_background": "B_none",
+                        "reference_observable": "C", "record_set": "common_eligible",
+                        "method": "OLS with intercept", "n_common": len(common),
+                        "record_ids": right["record_ids"],
+                        "excluded_record_ids": [
+                            row["record_id"] for row in members if row not in common
+                        ],
+                        "exclusions": [
+                            {"record_id": row["record_id"],
+                             "descriptor_reason": _eligible_reason(row, name),
+                             "reference_reason": (
+                                 _eligible_reason(primary[row["record_id"]], "C")
+                                 if row["record_id"] in primary else "missing_reference_record"
+                             )}
+                            for row in members if row not in common
+                        ],
+                        "reference_ols": left, "descriptor_ols": right,
+                        "slope_difference": (
+                            right["slope"] - left["slope"]
+                            if right["slope"] is not None and left["slope"] is not None else None
+                        ),
+                        "difference_se": None,
+                        "difference_se_reason": "joint_uncertainty_not_modelled",
+                        "record_differences": [
+                            {"record_id": row["record_id"], "potential_v": row["potential_v"],
+                             "reference_C": primary[row["record_id"]]["C"], "descriptor": row[name],
+                             "difference": row[name] - primary[row["record_id"]]["C"]}
+                            for row in common
+                        ],
+                    })
+    return rows
+
+
+def peak_failure_rows(records: Sequence[Mapping[str, Any]]) -> list[Row]:
+    """P failures counted separately for each region/window/background condition."""
+    rows = []
+    for region, window, background in sorted({
+        (row["region_id"], row["window"], row["background"]) for row in records
+    }):
+        members = [
+            row for row in records
+            if (row["region_id"], row["window"], row["background"]) == (region, window, background)
+        ]
+        failed = [row for row in members if row["P"] is None]
+        reasons = sorted({row["P_reason"] or "unavailable_peak" for row in failed})
+        rows.append({
+            "region_id": region, "window": window, "background": background,
+            "failure_numerator": len(failed), "failure_denominator": len(members),
+            "failures_by_reason": {
+                reason: sum((row["P_reason"] or "unavailable_peak") == reason for row in failed)
+                for reason in reasons
+            },
+            "failed_record_ids": [row["record_id"] for row in failed],
+        })
     return rows
 
 

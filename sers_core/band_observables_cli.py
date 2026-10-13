@@ -21,9 +21,12 @@ from .background_sensitivity import (
 from .background_sensitivity_reporting import write_csv
 from .band_observables import (
     BACKGROUNDS,
+    FRACTIONS,
     WINDOWS,
+    common_record_comparison_rows,
     comparison_rows,
     evaluate_records,
+    peak_failure_rows,
     slope_rows,
 )
 
@@ -32,6 +35,8 @@ PROTOCOL_PATH = (
     Path(__file__).resolve().parent.parent
     / ".omc/state/band-observables-20261013/PROTOCOL.md"
 )
+V2_PROTOCOL_PATH = Path(__file__).resolve().parent.parent / "docs/protocols/band-descriptor-v2.md"
+DECISION_PATH = Path(__file__).resolve().parent.parent / "docs/decisions/2026-10-13-band-descriptor.md"
 SCOPE_SENTENCE = (
     "These are model-independent band descriptors; no Stark tuning rate or significance is claimed."
 )
@@ -71,6 +76,8 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
 
 def render_summary_markdown(payload: Mapping[str, Any]) -> str:
     """English descriptive tables without categories, decisions or inference."""
+    if payload.get("protocol_version") == "v2":
+        return _render_v2_summary(payload)
     lines = [
         "# Model-independent band observables", "", SCOPE_SENTENCE, "",
         *_table(("Protocol item", "Definition"), [
@@ -141,14 +148,134 @@ def render_summary_markdown(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_v2_summary(payload: Mapping[str, Any]) -> str:
+    lines = [
+        "# Native band descriptors - protocol v2", "", SCOPE_SENTENCE, "",
+        "Primary: Fixed-window CN-envelope centroid (signed arPLS-corrected intensity, "
+        "2200.0-2251.2 cm-1; no additional endpoint subtraction).",
+        "The centroid describes the intensity distribution, not an individual vibrational frequency.",
+        "4AB is exploratory; the primary choice applies prospectively to new datasets only.", "",
+        *_table(("Binding", "Path", "SHA-256"), [
+            ("Protocol", payload["protocol_path"], payload["protocol_sha256"]),
+            ("Decision", payload["decision_path"], payload["decision_sha256"]),
+        ]),
+        "OLS with an intercept is the default per-SPOT summary. WLS with 1/SE^2 weights is "
+        "sensitivity conditional on the supplied independent-native-noise SE model.",
+        "OLS SE is residual-based. Fraction selections are held fixed for conditional SEs; "
+        "arPLS estimation uncertainty, general correlation, calibration and between-sample "
+        "variation are not propagated. No total-uncertainty or significance claim is made.",
+        "C_f_0_50 is exactly C_half, not another independent observation.", "",
+        "## Record values and actual support", "",
+    ]
+    lines.extend(_table(
+        ("SPOT", "Potential (V)", "Record", "Window", "Background", "Nominal bounds",
+         "Sampled bounds", "Expected/admitted n", "Support reason", "A (intensity * cm-1)",
+         "C (cm-1)", "C_half (cm-1)", "P (cm-1)", "Centroid flag"),
+        [
+            [row["spot_id"], row["potential_v"], row["record_id"], row["window"],
+             row["background"], [row["window_lower_cm1"], row["window_upper_cm1"]],
+             [row["sampled_lower_cm1"], row["sampled_upper_cm1"]],
+             f'{row["n_expected_points"]}/{row["n_points"]}', row["support_reason"],
+             *[_metric(row[name], row[f"{name}_se"], row[f"{name}_reason"])
+               for name in ("A", "C", "C_half", "P")], row["C_flag"]]
+            for row in payload["records"]
+        ],
+    ))
+    lines.extend(("## Fraction curves and native selection diagnostics", ""))
+    lines.extend(_table(
+        ("SPOT", "Potential (V)", "Record", "Window", "Background", "Descriptor",
+         "Value (cm-1)", "First/last native index", "First/last x (cm-1)", "Run n",
+         "Maximum x (cm-1)", "Maximum ties", "Boundary contact", "Flag"),
+        [
+            [row["spot_id"], row["potential_v"], row["record_id"], row["window"],
+             row["background"], name,
+             _metric(row[name], row[f"{name}_se"], row[f"{name}_reason"]),
+             [row[f"{name}_first_native_index"], row[f"{name}_last_native_index"]],
+             [row[f"{name}_first_x_cm1"], row[f"{name}_last_x_cm1"]],
+             row[f"{name}_n_points"], row[f"{name}_maximum_x_cm1"],
+             row[f"{name}_maximum_tie_count"], row[f"{name}_boundary_contact"],
+             row[f"{name}_flag"]]
+            for row in payload["records"]
+            for name in (FRACTIONS if row["window"] == "W_full" else ("C_half",))
+        ],
+    ))
+    lines.extend(("## Endpoint anchors", ""))
+    lines.extend(_table(
+        ("SPOT", "Potential (V)", "Record", "Window", "Left native indices",
+         "Right native indices", "Overlap", "Mean-coordinate/intensity anchors"),
+        [
+            [row["spot_id"], row["potential_v"], row["record_id"], row["window"],
+             row["endpoint_left_native_indices"], row["endpoint_right_native_indices"],
+             row["endpoint_anchor_overlap"], row["endpoint_line_cm1_intensity"]]
+            for row in payload["records"] if row["background"] == "B_endpoint"
+        ],
+    ))
+    lines.extend(("## All-eligible slopes versus potential (OLS first)", ""))
+    lines.extend(_table(
+        ("SPOT", "Window", "Background", "Observable", "Units", "OLS n", "OLS slope",
+         "OLS potential range", "OLS exclusions", "WLS n", "Conditional WLS slope", "WLS exclusions"),
+        [
+            [row["spot_id"], row["window"], row["background"], row["observable"],
+             row["units"], row["n_ols"],
+             _metric(row["ols_slope"], row["ols_se"], row["ols_reason"] or row["ols_se_reason"]),
+             [row["ols_potential_min_v"], row["ols_potential_max_v"]], row["ols_exclusions"],
+             row["n_wls"], _metric(row["weighted_slope"], row["weighted_se"],
+                                  row["weighted_reason"] or row["weighted_se_reason"]),
+             row["weighted_exclusions"]]
+            for row in payload["slopes"]
+        ],
+    ))
+    lines.extend(("## Common-record-set OLS comparisons with primary C", ""))
+    lines.extend(_table(
+        ("SPOT", "Window", "Background", "Observable", "Common n", "Primary OLS",
+         "Descriptor OLS", "Slope difference", "Exclusions", "Per-record differences versus potential"),
+        [
+            [row["spot_id"], row["window"], row["background"], row["observable"],
+             row["n_common"], _metric(row["reference_ols"]["slope"], row["reference_ols"]["se"],
+                                      row["reference_ols"]["reason"]),
+             _metric(row["descriptor_ols"]["slope"], row["descriptor_ols"]["se"],
+                     row["descriptor_ols"]["reason"]),
+             row["slope_difference"], row["exclusions"], row["record_differences"]]
+            for row in payload["common_record_comparison"]
+        ],
+    ))
+    lines.extend(("No difference SE is calculated: paired descriptors are correlated.", "",
+                  "## Local-top P failures by condition", ""))
+    lines.extend(_table(
+        ("Window", "Background", "Failures/records", "Reasons", "Failed records"),
+        [[row["window"], row["background"],
+          f'{row["failure_numerator"]}/{row["failure_denominator"]}',
+          row["failures_by_reason"], row["failed_record_ids"]]
+         for row in payload["peak_failures"]],
+    ))
+    lines.extend(("## K=1 shape-center comparison (different quantity)", ""))
+    lines.extend(_table(
+        ("SPOT", "Window", "Background", "Family", "Variant", "C OLS", "P OLS",
+         "Shared center", "Variant center", "Label"),
+        [[row["spot_id"], row["window"], row["background"], row["family"], row["variant"],
+          _metric(row["C_ols_slope"], row["C_ols_se"], row["C_ols_reason"]),
+          _metric(row["P_ols_slope"], row["P_ols_se"], row["P_ols_reason"]),
+          _metric(row["shape_shared_center_slope_cm1_per_v"], reason=row["shape_shared_reason"]),
+          _metric(row["shape_variant_center_slope_cm1_per_v"], reason=row["shape_variant_reason"]),
+          row["comparison_label"]] for row in payload["comparison"]],
+    ))
+    return "\n".join(lines)
+
+
 def write_figure(
     path: Path,
     records: Sequence[Mapping[str, Any]],
     *,
     window: str = "W_full",
     background: str = "B_none",
+    protocol_version: str = "v1",
 ) -> None:
     """Object-oriented Agg under the shared lock, without changing the backend."""
+    if protocol_version == "v2":
+        _write_v2_figure(path, records, window, background)
+        return
+    if protocol_version != "v1":
+        raise ValueError("Protocol version must be v1 or v2.")
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
@@ -188,6 +315,56 @@ def write_figure(
         figure.clear()
 
 
+def _write_v2_figure(
+    path: Path, records: Sequence[Mapping[str, Any]], window: str, background: str,
+) -> None:
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from .plotting import MATPLOTLIB_LOCK
+
+    spots = sorted({row["spot_id"] for row in records})
+    if not spots:
+        raise ValueError("No SPOT records are available for the band-observable figure.")
+    with MATPLOTLIB_LOCK:
+        figure = Figure(figsize=(11.0, 3.4 * len(spots)), layout="constrained")
+        canvas = FigureCanvasAgg(figure)
+        axes = figure.subplots(len(spots), 2, squeeze=False)
+        for index, spot in enumerate(spots):
+            primary = [
+                row for row in records if row["spot_id"] == spot and row["window"] == window
+                and row["background"] == background and row["potential_v"] is not None
+            ]
+            for column, (name, units, color) in enumerate((
+                ("C", "Centroid (cm-1)", "#0072B2"), ("A", "Area (native intensity * cm-1)", "#D55E00"),
+            )):
+                axis = axes[index, column]
+                valid = [row for row in primary if row[name] is not None]
+                with_se = [row for row in valid if row[f"{name}_se"] is not None]
+                without_se = [row for row in valid if row[f"{name}_se"] is None]
+                axis.errorbar(
+                    [row["potential_v"] for row in with_se], [row[name] for row in with_se],
+                    yerr=[row[f"{name}_se"] for row in with_se], fmt="o", color=color, capsize=3,
+                )
+                axis.plot(
+                    [row["potential_v"] for row in without_se], [row[name] for row in without_se],
+                    "o", color=color,
+                )
+                failed = [row for row in primary if row[name] is None]
+                axis.set_title(f"SPOT {spot}: {name} ({background}, {window}); unavailable {len(failed)}/{len(primary)}")
+                if failed:
+                    axis.text(
+                        0.02, 0.02,
+                        "\n".join(f'{row["potential_v"]:g} V: {row[f"{name}_reason"]}' for row in failed),
+                        transform=axis.transAxes, fontsize=8, va="bottom",
+                    )
+                axis.set_xlabel("Recorded potential (V)")
+                axis.set_ylabel(units)
+                axis.grid(alpha=0.2)
+        canvas.print_png(str(path))
+        figure.clear()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--analysis-plan", required=True)
@@ -196,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--region-id", required=True)
     parser.add_argument("--shape-sidecar-dir", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--protocol-version", choices=("v1", "v2"), default="v1")
     args = parser.parse_args(argv)
     published: list[Path] = []
     try:
@@ -212,8 +390,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             shape_hash = file_sha256(shape_path)
             shape = json.loads(shape_path.read_text(encoding="utf-8"))
-            records = evaluate_records(context)
-            slopes = slope_rows(records)
+            records = (
+                evaluate_records(context, protocol_version="v2")
+                if args.protocol_version == "v2" else evaluate_records(context)
+            )
+            slopes = (
+                slope_rows(records, protocol_version="v2")
+                if args.protocol_version == "v2" else slope_rows(records)
+            )
             payload: Row = {
                 "schema": "model_independent_band_observables", "schema_version": 1,
                 "windows_cm1": WINDOWS, "backgrounds": BACKGROUNDS,
@@ -222,6 +406,31 @@ def main(argv: list[str] | None = None) -> int:
                 "inference_allowed": False, "records": records, "slopes": slopes,
                 "comparison": comparison_rows(slopes, shape),
             }
+            if args.protocol_version == "v2":
+                from .pipeline import _thaw_staged_json
+
+                plan = getattr(context, "plan", None)
+                payload.update({
+                    "schema_version": 2, "protocol_version": "v2",
+                    "protocol_path": str(V2_PROTOCOL_PATH),
+                    "protocol_sha256": (
+                        file_sha256(V2_PROTOCOL_PATH) if V2_PROTOCOL_PATH.is_file() else "pending"
+                    ),
+                    "decision_path": str(DECISION_PATH), "decision_sha256": file_sha256(DECISION_PATH),
+                    "fractions": FRACTIONS, "fraction_0_50_alias": "C_half",
+                    "primary_descriptor": {"window": "W_full", "background": "B_none", "observable": "C"},
+                    "default_slope_summary": "OLS with intercept",
+                    "sensitivity_slope_summary": "WLS with intercept; conditional on supplied SE model",
+                    "common_record_comparison": common_record_comparison_rows(records),
+                    "peak_failures": peak_failure_rows(records),
+                    "preprocessing_provenance": (
+                        _thaw_staged_json(plan.preprocessing_provenance) if plan is not None else None
+                    ),
+                    "baseline_provenance": _thaw_staged_json(
+                        getattr(context.inputs, "baseline_provenance", {})
+                    ),
+                    "noise_estimation": "first_difference_mad_sigma(corrected[fit_mask])",
+                })
             json.dumps(payload, allow_nan=False, sort_keys=True)
             output.parent.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(prefix=".band-observables-", dir=output.parent) as temporary:
@@ -229,11 +438,17 @@ def main(argv: list[str] | None = None) -> int:
                 _write_json(staging / "band_observables.json", payload)
                 write_csv(staging / "records.csv", records)
                 write_csv(staging / "slopes.csv", slopes)
-                write_csv(staging / "comparison.csv", payload["comparison"])
-                write_figure(staging / "band_observables.png", records)
+                write_csv(
+                    staging / "comparison.csv",
+                    [*payload["comparison"], *payload["common_record_comparison"]]
+                    if args.protocol_version == "v2" else payload["comparison"],
+                )
+                figure_options = {"protocol_version": "v2"} if args.protocol_version == "v2" else {}
+                write_figure(staging / "band_observables.png", records, **figure_options)
                 write_figure(
                     staging / "band_observables_inner_endpoint.png", records,
                     window="W_inner", background="B_endpoint",
+                    **figure_options,
                 )
                 with (staging / "band_observables_summary.md").open(
                     "x", encoding="utf-8", newline="\n",
@@ -262,6 +477,17 @@ def main(argv: list[str] | None = None) -> int:
                     "region_id": args.region_id,
                     "record_ids": list(context.inputs.record_ids),
                 }
+                if args.protocol_version == "v2":
+                    manifest.update({
+                        "schema_version": 2, "protocol_version": "v2",
+                        **{key: payload[key] for key in (
+                            "protocol_path", "protocol_sha256", "decision_path", "decision_sha256",
+                        )},
+                        "code_sha256": {
+                            name: file_sha256(Path(__file__).resolve().parent / name)
+                            for name in ("band_observables.py", "band_observables_cli.py")
+                        },
+                    })
                 _write_json(staging / "manifest.json", manifest)
                 assert_parent_plan_unchanged(parent, parent_before)
                 output.mkdir(exist_ok=True)
