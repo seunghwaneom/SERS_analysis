@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import CancelledError
 import importlib
+import hashlib
 import json
 import os
 import shutil
@@ -12,7 +13,7 @@ import traceback
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, cast
 
 import matplotlib
 import numpy as np
@@ -822,6 +823,14 @@ def resolve_staged_nir_request(
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise CLIUsageError(f"Invalid analysis plan: {exc}") from exc
 
+    if getattr(args, "extra_search", None) is not None and (
+        not isinstance(plan, AnalysisPlanDraft)
+        or plan.lifecycle not in {"assessed", "awaiting_decisions"}
+    ):
+        raise CLIUsageError(
+            "--extra-search requires an assessed or awaiting_decisions AnalysisPlanDraft."
+        )
+
     if plan is not None and getattr(plan, "lifecycle", None) == "needs_baseline_review":
         speed = NIR_SPEED_PROFILES[args.speed_profile]
         if args.baseline_method is None:
@@ -1331,6 +1340,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--analysis-plan", default=None)
     parser.add_argument("--write-analysis-plan", default=None)
+    parser.add_argument(
+        "--extra-search", type=int, default=None, metavar="FACTOR",
+        help=(
+            "Opt in to re-assessing the plan's regions with FACTOR x starts and "
+            "FACTOR x evaluation budget under otherwise identical conditions. "
+            "Never modifies the input plan; writes "
+            "<write-analysis-plan stem>.extra-search.json."
+        ),
+    )
     parser.add_argument(
         "--report-output", default=None, metavar="DIRECTORY",
         help="Write a resolved staged-analysis report to a new directory.",
@@ -1861,12 +1879,50 @@ def _apply_staged_decisions(
     )
 
 
+def _preflight_extra_search(args: argparse.Namespace) -> Path | None:
+    factor = getattr(args, "extra_search", None)
+    if factor is None:
+        return None
+    if factor < 2:
+        raise CLIUsageError("--extra-search FACTOR must be at least 2.")
+    if not getattr(args, "analysis_plan", None):
+        raise CLIUsageError("--extra-search requires --analysis-plan.")
+    if not getattr(args, "write_analysis_plan", None):
+        raise CLIUsageError("--extra-search requires --write-analysis-plan.")
+    prior_path = Path(args.analysis_plan).expanduser().resolve()
+    output_path = Path(args.write_analysis_plan).expanduser().resolve()
+    if prior_path == output_path:
+        raise CLIUsageError(
+            "--extra-search requires --write-analysis-plan distinct from --analysis-plan."
+        )
+    for name in ("decide", "region", "region_width", "fit_attempts", "fit_maxfev"):
+        if getattr(args, name, None) not in (None, []):
+            raise CLIUsageError(
+                f"--extra-search cannot be combined with --{name.replace('_', '-')}."
+            )
+    if (
+        getattr(args, "gui", False)
+        or normalize_analysis_type(getattr(args, "analysis_type", "nir")) != "nir"
+        or _is_potential_response_task(args)
+        or getattr(args, "publication_phase", None) is not None
+        or getattr(args, "discover_only", False)
+    ):
+        raise CLIUsageError("--extra-search requires the staged NIR/SERS CLI assessment.")
+    sidecar_path = output_path.with_suffix(".extra-search.json")
+    if sidecar_path.exists():
+        raise CLIUsageError(f"--extra-search sidecar already exists: {sidecar_path}")
+    return sidecar_path
+
+
 def _preflight_staged_targets(args: argparse.Namespace) -> None:
     paths = [
         Path(value).expanduser().resolve()
         for name in ("write_analysis_plan", "save_diagnostics", "report_output")
         if (value := getattr(args, name, None))
     ]
+    sidecar_path = _preflight_extra_search(args)
+    if sidecar_path is not None:
+        paths.append(sidecar_path)
     keys = [os.path.normcase(str(path)) for path in paths]
     if len(keys) != len(set(keys)):
         raise CLIUsageError("Analysis plan, diagnostics and report targets must be distinct paths.")
@@ -2299,6 +2355,7 @@ def _preflight_potential_response_task(args: argparse.Namespace) -> None:
     conflicts: list[str] = []
     for name in (
         "analysis_plan", "write_analysis_plan", "save_diagnostics", "decide",
+        "extra_search",
         "decision_reason", "decided_by", "publication_phase", "publication_output",
         "protocol_input", "frozen_protocol",
     ):
@@ -2648,7 +2705,7 @@ def run_from_args(
         return CLIOutcome(0, result, config, None, None)
 
     from sers_core.config import build_analysis_plan_draft
-    from sers_core.pipeline import run_analysis_on_records
+    from sers_core.pipeline import _staged_preprocessing_provenance, run_analysis_on_records
     from sers_core.run_spec import nir_run_spec_to_analysis_config
 
     data_root = Path(args.data_root).expanduser().resolve()
@@ -2690,6 +2747,49 @@ def run_from_args(
         config = nir_run_spec_to_analysis_config(
             run_spec,
             base_dir=actual_sources[0],
+        )
+    extra_search_factor = getattr(args, "extra_search", None)
+    extra_prior: tuple[AnalysisPlanDraft, str, int, int] | None = None
+    if extra_search_factor is not None:
+        from sers_core.scenarios import analysis_plan_to_dict
+
+        prior_plan = requested_plan
+        if not isinstance(prior_plan, AnalysisPlanDraft) or not isinstance(run_spec, NIRRunSpec):
+            raise CLIUsageError(
+                "--extra-search requires an assessed or awaiting_decisions AnalysisPlanDraft."
+            )
+        prior_fit_attempts = run_spec.fit_attempts
+        prior_fit_maxfev = run_spec.fit_maxfev
+        prior_plan_sha256 = hashlib.sha256(
+            Path(args.analysis_plan).expanduser().resolve().read_bytes()
+        ).hexdigest()
+        run_spec = replace(
+            run_spec,
+            fit_attempts=prior_fit_attempts * extra_search_factor,
+            fit_maxfev=prior_fit_maxfev * extra_search_factor,
+        )
+        config = replace(
+            config,
+            fit_attempts=run_spec.fit_attempts,
+            fit_maxfev=run_spec.fit_maxfev,
+            assessment_fit_attempts=run_spec.fit_attempts,
+            assessment_fit_maxfev=run_spec.fit_maxfev,
+        )
+        extra_prior = (prior_plan, prior_plan_sha256, prior_fit_attempts, prior_fit_maxfev)
+        provenance = dict(cast(
+            Mapping[str, object],
+            analysis_plan_to_dict(prior_plan)["preprocessing_provenance"],
+        ))
+        provenance["fitting"] = _staged_preprocessing_provenance(config)["fitting"]
+        requested_plan = build_analysis_plan_draft(
+            lifecycle=prior_plan.lifecycle,
+            acquisition_profile=prior_plan.acquisition_profile,
+            candidates=prior_plan.candidates,
+            suggested_regions=prior_plan.suggested_regions,
+            selected_regions=prior_plan.selected_regions,
+            recommendations=prior_plan.recommendations,
+            partial_decisions=prior_plan.partial_decisions,
+            preprocessing_provenance=provenance,
         )
     records, dir_counts = load_records_from_dirs(
         analysis_dirs,
@@ -2736,6 +2836,7 @@ def run_from_args(
         cancel_check=cancel_check,
         voltage_solver=voltage_solver,
         covariance_conditioning=covariance_conditioning,
+        assessment_only=extra_prior is not None,
     )
     if cancel_check is not None:
         cancel_check()
@@ -2770,6 +2871,40 @@ def run_from_args(
         discover_only=args.discover_only,
         cancel_check=cancel_check,
     )
+    if extra_search_factor is not None and extra_prior is not None:
+        from sers_core.extra_search import compare_extra_search
+
+        if not isinstance(output_plan, AnalysisPlanDraft):
+            raise CLIUsageError("--extra-search did not produce an assessed draft plan.")
+        prior_plan, prior_plan_sha256, prior_fit_attempts, prior_fit_maxfev = extra_prior
+        comparison = compare_extra_search(
+            prior_plan,
+            output_plan,
+            factor=extra_search_factor,
+            prior_plan_sha256=prior_plan_sha256,
+            prior_fit_attempts=prior_fit_attempts,
+            prior_fit_maxfev=prior_fit_maxfev,
+        )
+        sidecar_path = Path(args.write_analysis_plan).expanduser().resolve().with_suffix(
+            ".extra-search.json"
+        )
+        try:
+            with sidecar_path.open("x", encoding="utf-8") as stream:
+                stream.write(json.dumps(
+                    comparison, sort_keys=True, indent=2, allow_nan=False,
+                ))
+        except OSError as exc:
+            raise CLIUsageError(f"Cannot write --extra-search sidecar {sidecar_path}: {exc}") from exc
+        print("STAGED_EXTRA_SEARCH: " + json.dumps(
+            {
+                "factor": extra_search_factor,
+                "fit_attempts": prior_fit_attempts * extra_search_factor,
+                "fit_maxfev": prior_fit_maxfev * extra_search_factor,
+                "summary": comparison["summary"],
+                "sidecar_path": str(sidecar_path),
+            },
+            sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ))
     return outcome
 
 
@@ -2779,6 +2914,7 @@ def main(argv: list[str] | None = None) -> int:
     if not argv:
         args.gui = True
     try:
+        _preflight_extra_search(args)
         _preflight_decision_mode(args)
         if args.matplotlib_backend:
             try:
