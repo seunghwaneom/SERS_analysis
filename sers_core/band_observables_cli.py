@@ -141,7 +141,13 @@ def render_summary_markdown(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def write_figure(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
+def write_figure(
+    path: Path,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    window: str = "W_full",
+    background: str = "B_none",
+) -> None:
     """Object-oriented Agg under the shared lock, without changing the backend."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -161,15 +167,15 @@ def write_figure(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
             axis = axes.flat[index]
             primary = [
                 row for row in records
-                if row["spot_id"] == spot and row["window"] == "W_full"
-                and row["background"] == "B_none" and row["potential_v"] is not None
+                if row["spot_id"] == spot and row["window"] == window
+                and row["background"] == background and row["potential_v"] is not None
             ]
             for name, color, marker in (("C", "#0072B2", "o"), ("P", "#D55E00", "s")):
                 valid = [row for row in primary if row[name] is not None]
                 axis.errorbar(
                     [row["potential_v"] for row in valid], [row[name] for row in valid],
                     yerr=[row[f"{name}_se"] for row in valid], fmt=marker,
-                    color=color, capsize=3, label=f"{name} (B_none, W_full)",
+                    color=color, capsize=3, label=f"{name} ({background}, {window})",
                 )
             axis.set_title(f"SPOT {spot}")
             axis.set_xlabel("Recorded potential (V)")
@@ -225,6 +231,10 @@ def main(argv: list[str] | None = None) -> int:
                 write_csv(staging / "slopes.csv", slopes)
                 write_csv(staging / "comparison.csv", payload["comparison"])
                 write_figure(staging / "band_observables.png", records)
+                write_figure(
+                    staging / "band_observables_inner_endpoint.png", records,
+                    window="W_inner", background="B_endpoint",
+                )
                 with (staging / "band_observables_summary.md").open(
                     "x", encoding="utf-8", newline="\n",
                 ) as stream:

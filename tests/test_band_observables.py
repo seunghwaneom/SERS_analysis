@@ -224,7 +224,8 @@ def test_cli_writes_finite_guarded_report_and_refuses_nonempty_output(tmp_path, 
     assert parent.read_bytes() == before
     assert {path.name for path in output.iterdir()} == {
         "manifest.json", "band_observables.json", "records.csv", "slopes.csv",
-        "comparison.csv", "band_observables.png", "band_observables_summary.md",
+        "comparison.csv", "band_observables.png", "band_observables_inner_endpoint.png",
+        "band_observables_summary.md",
     }
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["parent_plan_sha256_before"] == manifest["parent_plan_sha256_after"] == sha256(before).hexdigest()
@@ -242,7 +243,8 @@ def test_cli_writes_finite_guarded_report_and_refuses_nonempty_output(tmp_path, 
     assert all(row["shape_shared_center_slope_cm1_per_v"] == 3.5 for row in payload["comparison"])
     keys = [(row["spot_id"], row["potential_v"]) for row in payload["records"]]
     assert keys == sorted(keys)
-    assert (output / "band_observables.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    for figure_name in ("band_observables.png", "band_observables_inner_endpoint.png"):
+        assert (output / figure_name).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     receipts = {path.name: path.read_bytes() for path in output.iterdir()}
     assert cli.main(args) == 2
     assert {path.name: path.read_bytes() for path in output.iterdir()} == receipts
