@@ -76,7 +76,10 @@ class ModelSection:
             description=tr("Select fitting regions first.", "피팅 영역을 먼저 지정해야 합니다."))
         self.assess_button.on_click(self._on_assess)
         self.extra_search_button = pn.widgets.Button(
-            label=tr("Search further (x2 starts and budget)", "같은 조건으로 더 탐색 (시작점·예산 ×2)"),
+            label=tr(
+                "Search further (x2 starts, x2 budget each ~ 4x work)",
+                "같은 조건으로 더 탐색 (시작점 ×2, 시작점당 예산 ×2 · 총 계산 약 4배)",
+            ),
             disabled=True, visible=False, stylesheets=action_css,
         )
         self.extra_search_button.on_click(lambda _event: self.state.execute(
@@ -220,8 +223,10 @@ class ModelSection:
             tr("Search further before confirming any model decisions.",
                "모델 선택을 확정하기 전에 추가 탐색하세요.")
             if draft is not None and draft.partial_decisions else
-            tr("Repeats the assessment with twice the starts and fitting budget.",
-               "시작점 수와 피팅 예산을 두 배로 늘려 같은 조건에서 다시 평가합니다.")
+            tr("Repeats the assessment under the same conditions with twice the starts "
+               "and twice the fitting budget per start, about four times the total work.",
+               "같은 조건에서 시작점 수와 시작점당 피팅 예산을 각각 두 배로 늘려 "
+               "다시 평가합니다. 총 계산량은 약 네 배입니다.")
         )
         self._render_extra_search(workflow.extra_search_comparison)
         self.evidence.object = (

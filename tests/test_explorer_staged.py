@@ -670,7 +670,7 @@ def test_assessment_table_ranks_models_and_exposes_decision_evidence_safely() ->
     assert rendered.index("asymmetric pseudo-Voigt · 1 component") < rendered.index(
         "asymmetric pseudo-Voigt · 2 components"
     )
-    assert "Recommended (lowest AICc)" in rendered
+    assert "Lowest AICc (not an approval)" in rendered
     assert "<strong>Confirmed model:</strong>" in rendered
     assert 'data-recommended="true"' in rendered
     assert 'data-recommended="false"' in rendered
@@ -724,7 +724,7 @@ def test_assessment_table_signal_reflects_aicc_bic_consensus_not_reduced_chi2() 
 
     rendered = build_staged_assessment_table_html((card,))
 
-    assert "Recommended (lowest AICc)" in rendered
+    assert "Lowest AICc (not an approval)" in rendered
     assert '<th scope="col">ΔAICc</th>' in rendered
     # Recommended row first, then the other eligible row by AICc, rejected last.
     assert rendered.index("pseudo-Voigt · 3 components") < rendered.index(
@@ -894,7 +894,7 @@ def test_assessment_table_keeps_the_korean_wording(korean_interface) -> None:
     assert '<table aria-label="모델 비교">' in rendered
     assert all(f'<th scope="col">{name}</th>' in rendered for name in
                ("모델", "축소 χ²", "AICc", "BIC", "ΔAICc", "경고", "상태"))
-    assert "권장 (AICc 최소)" in rendered
+    assert "AICc 최저 (승인 아님)" in rendered
     assert "pseudo-Voigt · 1개 성분" in rendered
     assert "asymmetric pseudo-Voigt · 2개 성분" in rendered
     assert re.search(r"<td>계산 불가[^<]*ROI 5점, 최소 6점 필요</td>", rendered)

@@ -81,6 +81,7 @@ from .config import (
     validate_resolved_analysis_plan,
 )
 from .candidate_discovery import BaselineMethodEvidence, decode_baseline_execution
+from .fit_status import assessment_status
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
 from .rejection_catalog import RejectionCategory, category_label, describe_rejection
 from .ui_text import tr
@@ -1081,7 +1082,7 @@ _EVIDENCE_QUANTITY_LABELS = {
     "fwhm_relative_span": ("relative FWHM spread across starts", "시작점 간 FWHM 상대 산포"),
     "mean_standardized_residual": ("mean standardized residual", "표준화 잔차 평균"),
     "std_standardized_residual": ("std of standardized residual", "표준화 잔차 표준편차"),
-    "lag1_adjusted_residual_std": ("residual std after lag-1 noise adjustment", "lag-1 잡음 보정 후 잔차 표준편차"),
+    "lag1_adjusted_residual_std": ("first-difference scale check: std * sqrt(1 - lag1)", "1차 차분 규모 점검: s·√(1−ρ₁)"),
     "lag1_autocorrelation": ("lag-1 autocorrelation", "lag-1 자기상관"),
     "max_abs_standardized_residual": ("max |standardized residual|", "최대 |표준화 잔차|"),
     "parameter_value": ("value", "값"),
@@ -1241,6 +1242,22 @@ def build_staged_assessment_table_html(
         rows: list[str] = []
         for assessment in sorted(card.assessments, key=rank_key):
             recommended = assessment.choice == card.recommendation
+            quantification = assessment_status(assessment, card.recommendation)
+            if quantification.center_quantification == "withheld":
+                reason_labels = ", ".join(
+                    describe_rejection(code).label for code in quantification.reasons
+                )
+                center_status = tr(
+                    f"Centers: withheld (reasons: {reason_labels})",
+                    f"중심 정량: 보류 (사유: {reason_labels})",
+                )
+            else:
+                center_status = tr("Centers: allowed", "중심 정량: 허용")
+            optimization_status = (
+                tr("repeat convergence not confirmed", "반복 수렴 미확인")
+                if quantification.optimization == "repeat_convergence_not_confirmed"
+                else tr("repeat convergence confirmed", "반복 수렴 확인")
+            )
             warnings = assessment_warning_codes(assessment)
             delta = (
                 finite_metric(assessment.aicc) - minimum_aicc
@@ -1265,8 +1282,12 @@ def build_staged_assessment_table_html(
                 + '" data-component-count="' + str(assessment.choice.component_count) + '">'
                 + '<span class="sers-assessment__model">'
                 + html.escape(_model_choice_label(assessment.choice)) + '</span>'
+                + '<div class="sers-assessment__quantification" '
+                + f'data-center-quantification="{quantification.center_quantification}" '
+                + f'data-optimization="{quantification.optimization}">'
+                + html.escape(f"{center_status} · {optimization_status}") + '</div>'
                 + ('<span class="sers-assessment__badge">'
-                   + html.escape(tr("Recommended (lowest AICc)", "권장 (AICc 최소)"))
+                   + html.escape(tr("Lowest AICc (not an approval)", "AICc 최저 (승인 아님)"))
                    + '</span>' if recommended else "")
                 + "</th><td>" + html.escape(format_number_ko(assessment.reduced_chi2, "chi2"))
                 + "</td><td>" + html.escape(aicc_text)
@@ -1347,6 +1368,7 @@ def build_staged_assessment_table_html(
 .sers-assessment__heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.sers-assessment__eyebrow{margin:0;color:var(--sers-ink,#173034);font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.sers-assessment h4{margin:2px 0 8px;font-size:16px}.sers-assessment__status{display:inline-block;border-radius:999px;padding:2px 8px;background:var(--sers-accent-soft,#D6EAE6);color:var(--sers-accent-dark,#075F5B);font-size:11px;font-weight:700}.sers-assessment__badge{display:inline-block;margin-left:6px;border-radius:999px;padding:1px 8px;background:var(--sers-signal,#E4A13A);color:var(--sers-ink,#173034);font-size:11px;font-weight:700}.sers-assessment table{width:100%;border-collapse:collapse;background:var(--sers-white,#FFFFFF)}.sers-assessment caption{text-align:left;padding:6px 0;color:var(--sers-ink,#173034)}.sers-assessment th,.sers-assessment td{border-top:1px solid var(--sers-border,#C8D0C8);padding:8px;text-align:left;vertical-align:top}.sers-assessment thead th{color:var(--sers-ink,#173034);font-size:11px;text-transform:uppercase}.sers-assessment tbody tr[data-recommended="true"]{background:var(--sers-canvas,#F2F0E9)}.sers-assessment__eligible{color:var(--sers-accent-dark,#075F5B);font-weight:700}.sers-assessment__excluded{color:var(--sers-danger,#A9473F);font-weight:700}.sers-assessment__rationale,.sers-assessment__decision{margin:9px 0 0}.sers-assessment__decision{border-left:3px solid var(--sers-accent,#087F78);padding-left:9px}@media(max-width:720px){.sers-assessment{overflow-x:auto}.sers-assessment table{min-width:680px}}
 .sers-assessment__table{overflow-x:auto}
 .sers-assessment__model{display:block;white-space:nowrap}
+.sers-assessment__quantification{font-size:12px;font-weight:400;overflow-wrap:anywhere}
 .sers-assessment__status-cell,.sers-assessment__warning-category{white-space:nowrap}
 .sers-assessment__warning-category{display:block}
 .sers-assessment caption .sers-assessment__warning-category{display:inline}

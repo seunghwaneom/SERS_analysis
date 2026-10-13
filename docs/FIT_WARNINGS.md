@@ -18,6 +18,27 @@ profile has a minimum prominence ratio of 3, minimum separation of 5 cm-1,
 minimum width of 0.5 cm-1, and maximum width of 40 cm-1. Those defaults are
 examples, not universal thresholds.
 
+## Model status in Step 4
+
+Step 4 derives three status values for every model. It shows center
+quantification and repeat-convergence status beneath each model name. The
+recommended model's badge reads **Lowest AICc (not an approval)**.
+
+- `model_comparison`: `lowest_finite_aicc`, `not_lowest`, or
+  `no_finite_aicc`.
+- `optimization`: `repeat_convergence_confirmed` or
+  `repeat_convergence_not_confirmed`. Repeat convergence is not confirmed when
+  the assessment contains `multi_start_no_common_basin`,
+  `budget_limited_best_finite`, `multi_start_excess_center_spread`, or
+  `multi_start_excess_fwhm_spread`.
+- `center_quantification`: `allowed` or `withheld`. It is withheld for
+  `multi_start_no_common_basin`, `multi_start_excess_center_spread`,
+  `ill_conditioned_covariance`, `covariance_unavailable`,
+  `insufficient_component_separation`, `below_minimum_prominence`,
+  `nonpositive_height`, `center_at_or_outside_bound`, `width_out_of_bounds`,
+  `component_identity_ambiguous`, `active_parameter_bound`, or `fit_failed`
+  when the assessment failed.
+
 ## Numerical and matrix execution warnings
 
 ### `multi_start_no_common_basin` , Multi-start disagreement
@@ -163,9 +184,12 @@ exact FWHM bounds.
 With `column_scaled`, the covariance test normalizes the normal matrix columns
 by `1 / sqrt(diagonal)` before judging rank and condition number against
 `1e12`, then transforms the covariance back to the original parameters. This
-can restore a covariance that raw conditioning rejected. It can also expose
-huge center standard errors for undetermined weak centers. Report those values
-as undetermined; do not use them for inference.
+can restore a covariance that raw conditioning rejected. In the voltage-matrix
+Schur path, it also checks the condition of the globally scaled normal matrix.
+Per-block scaled conditions can all be `1` while the whole matrix is
+near-singular. A computed covariance is a local linear approximation. Huge
+center standard errors mean the center is undetermined, so do not use them as
+error bars or weights.
 
 ### `nonpositive_height` , Non-positive height
 
@@ -304,9 +328,9 @@ as undetermined; do not use them for inference.
 | Item | Analyst reference |
 | --- | --- |
 | Rule | Standard deviation of standardized residuals is below `0.5` or above `2.0`. |
-| Evidence in Step 4 | Record subject, `std_standardized_residual`, observed standard deviation, and allowed range `0.5` to `2.0`. When lag-1 autocorrelation is finite, the same warning also shows `lag1_adjusted_residual_std`, labeled `residual std after lag-1 noise adjustment`, equal to `std * sqrt(1 - rho1)` with the implementation flooring the square-root input at zero. |
-| Likely causes | A mismatched noise estimate, residual structure, or positively correlated sampling noise. The first-difference MAD estimator divides the difference scale by `sqrt(2)`; with positive correlated noise, that estimate shrinks by `sqrt(1 - rho1)`. |
-| Next look or reanalysis | Check the lag-1 value and residual plot. An adjusted value inside `0.5` to `2.0` supports correlated noise as the explanation rather than a wrong model. This is a diagnostic only, not a correction to the fit, noise estimate, covariance, or reported uncertainties. |
+| Evidence in Step 4 | Record subject, `std_standardized_residual`, observed standard deviation, and allowed range `0.5` to `2.0`. When lag-1 autocorrelation is finite, the same warning also shows `lag1_adjusted_residual_std`, labeled `first-difference scale check: std * sqrt(1 - lag1)`, equal to `std * sqrt(1 - rho1)` with the implementation flooring the square-root input at zero. |
+| Likely causes | A mismatched noise estimate, residual structure, or positively correlated sampling noise. The first-difference MAD estimator divides the difference scale by `sqrt(2)`; with positive correlated noise, that estimate shrinks by `sqrt(1 - rho1)`. Smooth model misfit, such as a missing broad component or residual background, also raises the residual `rho1`, so a high `rho1` does not by itself identify correlated noise. |
+| Next look or reanalysis | Check the lag-1 value and residual plot. The adjusted value is a first-difference scale check: it shows whether the residual difference scale matches the first-difference noise estimate. It is compatible with correlated noise, smooth model misfit such as a missing broad component or residual background, or both, and cannot distinguish them. In a synthetic example, white noise plus an omitted broad peak 10 times the noise gave `std 3.59`, `rho1 0.92`, and adjusted value `0.99`. This is a diagnostic only, not a correction to the fit, noise estimate, covariance, or reported uncertainties. |
 | Do not conclude | Do not silently replace the reported residual standard deviation or call the model corrected. |
 
 ### `residual_lag1_autocorrelation` , Residual autocorrelation
@@ -370,8 +394,9 @@ not accept a model, relabel components, or change the source data.
   `--analysis-plan` and a distinct `--write-analysis-plan`. It cannot be
   combined with explicit decisions, replacement regions, `--fit-attempts`, or
   `--fit-maxfev`.
-- Panel: use **Search further (x2 starts and budget)** before confirming any
-  model decision.
+- Panel: use **Search further** before confirming any model decision. It
+  doubles starts and the evaluation budget per start, so it is about 4x the
+  total work.
 - Effect: the input plan is preserved. The new assessment uses the same
   regions, `FACTOR` times the prior starts, and `FACTOR` times the prior
   evaluation budget. The sidecar comparison classifies every model as

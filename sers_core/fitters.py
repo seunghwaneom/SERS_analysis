@@ -1118,6 +1118,36 @@ def _global_voltage_covariance(
             ])
             centers = covariance[np.ix_(center_indices, center_indices)]
         else:
+            global_condition = float("inf")
+            global_rank: int | None = None
+            if conditioning == "column_scaled":
+                sparse_jacobian = csr_matrix(jacobian)
+                full_normal = np.asarray(
+                    (sparse_jacobian.T @ sparse_jacobian).toarray(), dtype=float,
+                )
+                if not np.all(np.isfinite(full_normal)):
+                    return _VoltageCovariance(
+                        nan_records, None, method, global_condition, global_rank,
+                    )
+                diagonal = np.diag(full_normal)
+                if np.any(~np.isfinite(diagonal)) or np.any(diagonal <= 0.0):
+                    return _VoltageCovariance(
+                        nan_records, None, method, global_condition, global_rank,
+                    )
+                global_scale = 1.0 / np.sqrt(diagonal)
+                full_normal = (
+                    global_scale[:, None] * full_normal * global_scale[None, :]
+                )
+                global_rank = int(np.linalg.matrix_rank(full_normal))
+                global_condition = float(np.linalg.cond(full_normal))
+                if (
+                    global_rank < total_count
+                    or not np.isfinite(global_condition)
+                    or global_condition > 1e12
+                ):
+                    return _VoltageCovariance(
+                        nan_records, None, method, global_condition, global_rank,
+                    )
             local_inverses = []
             local_transfers = []
             schur = np.zeros((shared_size, shared_size), dtype=float)
@@ -1173,7 +1203,11 @@ def _global_voltage_covariance(
             shared_covariance = _validated_covariance_matrix(shared_inverse)
             if shared_covariance is None:
                 return _VoltageCovariance(nan_records, None, method, condition, rank)
-            condition = max(conditions + [condition])
+            condition = (
+                global_condition
+                if conditioning == "column_scaled"
+                else max(conditions + [condition])
+            )
             records = []
             for inverse, transfer in zip(local_inverses, local_transfers, strict=True):
                 cross = -transfer @ shared_covariance

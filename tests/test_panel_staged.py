@@ -886,7 +886,7 @@ def test_model_evidence_separates_readable_table_from_raw_reasons(session, tmp_p
     readable = re.sub(r"<details\b[^>]*>.*?</details>", "", rendered, flags=re.S)
     assert all(f"<th scope=\"col\">{name}</th>" in readable for name in
                ("Model", "Reduced χ²", "AICc", "BIC", "ΔAICc", "Warnings", "Status"))
-    assert "Recommended (lowest AICc)" in readable
+    assert "Lowest AICc (not an approval)" in readable
     assert "2.23" in readable and "2.22998" not in readable
     assert "active_parameter_bound" not in readable
     assert "aicc_near_tie" not in readable
