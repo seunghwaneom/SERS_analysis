@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Mapping
+from contextlib import redirect_stdout
 from dataclasses import replace
 from importlib.metadata import version
 from hashlib import sha256
 import csv
 import json
+from io import StringIO
 import os
 from pathlib import Path
 import platform
@@ -39,6 +42,9 @@ from sers_core.types import SpectralRecord, canonical_json_bytes, freeze_json_ma
 
 PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1.md"
 VARIANT_PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1-arpls-convergence.md"
+AUDIT_PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1-accuracy-audit.md"
+AUDIT_REFERENCE = ROOT / ".omc/state/band-v2.1-identifiability-arpls500-20261014"
+AUDIT_TOLERANCES = (1e-6, 1e-8, 1e-10)
 PARENT_RESULTS = ROOT / ".omc/state/band-v2.1-identifiability-20261014-r2"
 EXT_MANIFEST = ROOT / ".omc/state/band-v2-20261013/extension1/manifest.json"
 REPLICATES = 200
@@ -129,6 +135,37 @@ class AuditedProvider(ProjectBaselineProvider):
         return result
 
 
+class AccuracyAuditProvider(AuditedProvider):
+    """Independent registered termination level; the generator is never changed."""
+
+    def __init__(self, maximum_spacing_ratio: float, tol: float) -> None:
+        if tol not in AUDIT_TOLERANCES:
+            raise ValueError("Only the registered accuracy-audit ladder is accepted.")
+        super().__init__(maximum_spacing_ratio, 2000)
+        self.tol = tol
+
+    def estimate(self, x, y, spec, *, cancel_check=None):
+        parent = dict(spec.parameters)
+        spec = replace(spec, parameters=freeze_json_mapping({**parent, "tol": self.tol}.items()))
+        result = super().estimate(x, y, spec, cancel_check=cancel_check)
+        diagnostics = json.loads(canonical_json_bytes(result.diagnostics))
+        auxiliary = bool(diagnostics["irregular_grid_interpolated"])
+        self.audit.update(
+            parent_preprocessing_parameters=parent, negative_residual_sd_ddof=0,
+            negative_residual_statistics_source=(
+                "auxiliary_provider_grid_rerun" if auxiliary else "descriptor_producing_run"),
+            auxiliary_provider_grid_rerun={
+                "executed": auxiliary, "separate_from_descriptor_producing_run": True,
+                "effective_preprocessing_parameters": self.audit["effective_preprocessing_parameters"],
+                "negative_residual_count": self.audit["negative_residual_count"] if auxiliary else None,
+                "negative_residual_mean": self.audit["negative_residual_mean"] if auxiliary else None,
+                "negative_residual_sd": self.audit["negative_residual_sd"] if auxiliary else None,
+                "negative_residual_sd_ddof": 0,
+            },
+        )
+        return result
+
+
 def parameter_names(model: int) -> tuple[str, ...]:
     return PARAMETERS if model == 1 else (*PARAMETERS[:4], "ratio", *PARAMETERS[4:])
 
@@ -194,7 +231,7 @@ def pipeline_state(
         if not isinstance(provider, AuditedProvider):
             raise
         parent_parameters = dict(plan.acquisition_profile.discovery.baseline.parameters)
-        return {
+        failure = {
             "label": label, "theta": theta, "seed": seed,
             "values": np.full(len(DESCRIPTORS), np.nan),
             "reasons": ["provider_failed"] * len(DESCRIPTORS),
@@ -213,6 +250,15 @@ def pipeline_state(
                 "effective_preprocessing_parameters": {**parent_parameters, "max_iter": provider.max_iter},
             },
         }
+        if isinstance(provider, AccuracyAuditProvider):
+            failure["termination_audit"].update(
+                negative_residual_sd_ddof=0, negative_residual_statistics_source="unavailable",
+                auxiliary_provider_grid_rerun={"executed": None,
+                                              "separate_from_descriptor_producing_run": True},
+                effective_preprocessing_parameters={
+                    **parent_parameters, "max_iter": 2000, "tol": provider.tol},
+            )
+        return failure
     x, mask = inputs.x_values[0], inputs.fit_masks[0]
     source_mask = context.inputs.fit_masks[context.inputs.record_ids.index(source.filepath)]
     if not np.array_equal(x, grid) or not np.array_equal(mask, source_mask):
@@ -265,6 +311,9 @@ def pipeline_state(
             parent_equivalent_raw_input_sha256=raw_identity(parent_equivalent),
             reestimated_sigma=inputs.sigma_values[0],
         )
+    if isinstance(provider, AccuracyAuditProvider):
+        result.update(native_grid_sha256=array_sha256(x),
+                      native_mask_sha256=array_sha256(mask))
     return result
 
 
@@ -362,6 +411,448 @@ def precision(matrix: np.ndarray, scales: np.ndarray) -> Row:
         ],
         "parameters": parameters,
     }
+
+
+def spectral_norm(matrix: np.ndarray) -> float:
+    return float(np.linalg.norm(matrix, ord=2)) if matrix.size else 0.0
+
+
+def audit_environment() -> Row:
+    stream = StringIO()
+    with redirect_stdout(stream):
+        np.show_config()
+    return {
+        "numpy": version("numpy"), "scipy": version("scipy"),
+        "pybaselines": version("pybaselines"), "python": platform.python_version(),
+        "platform": platform.platform(), "numpy_blas_lapack_configuration": stream.getvalue(),
+        "thread_settings": {key: os.environ.get(key) for key in (
+            "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+            "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")},
+    }
+
+
+def audit_cutoff_geometry(
+    G: np.ndarray, c: float, delta_null_projection_threshold: float = 1e-8,
+) -> Row:
+    """Separate cutoff-specific null space; never relabel parent precision()."""
+    result: Row = {
+        "svd_relative_cutoff": c,
+        "delta_null_projection_threshold": delta_null_projection_threshold,
+        "dtype": str(G.dtype), "environment": audit_environment(),
+        "status": "matrix_not_comparable", "rank_c": None, "delta_label": None,
+    }
+    if G.ndim != 2 or not np.all(np.isfinite(G)) or G.shape[1] == 0:
+        return result
+    u, s, vh = np.linalg.svd(G, full_matrices=True)
+    maximum = float(s[0]) if s.size else 0.0
+    rank = int(np.count_nonzero(s > c * maximum)) if maximum else 0
+    null = vh[rank:].T
+    projector = null @ null.T
+    projection = float(np.linalg.norm(projector[:, 0]))
+    extended = np.pad(s, (0, G.shape[1] - s.size))
+    cut_gap = float(extended[rank - 1] - extended[rank]) if 0 < rank < len(extended) else None
+    k = s.size
+    result.update(
+        status="available", singular_values=s, rank_c=rank, V0_c=null, P_c=projector,
+        p_c=projection,
+        delta_label="not_estimable" if projection > delta_null_projection_threshold else "estimable",
+        singular_value_gap_at_cut=cut_gap,
+        singular_value_gap_at_cut_reason=(
+            None if cut_gap is not None else "full_column_rank" if rank == G.shape[1]
+            else "no_retained_singular_value"),
+        svd_reconstruction_residual=spectral_norm(G - (u[:, :k] * s) @ vh[:k]),
+        U_orthogonality_error=spectral_norm(u.T @ u - np.eye(u.shape[1])),
+        V_orthogonality_error=spectral_norm(vh @ vh.T - np.eye(vh.shape[0])),
+        reference_scale=maximum, gap_c=float(np.min(np.abs(extended - c * maximum))),
+    )
+    return result
+
+
+def audit_scope_margins(
+    G0: np.ndarray, matrices: list[np.ndarray | None], c: float, eta: float | None,
+    *, finalized: bool = True,
+) -> Row:
+    reference = audit_cutoff_geometry(G0, c)
+    comparable = all(g is not None and g.shape == G0.shape and np.all(np.isfinite(g))
+                     for g in matrices) and reference["status"] == "available"
+    geometries = [audit_cutoff_geometry(g, c) for g in matrices if g is not None] if comparable else []
+    ranks = [g["rank_c"] for g in geometries]
+    labels = [g["delta_label"] for g in geometries]
+    result: Row = {
+        "observed_rank_consistency": ("unchanged" if len(set(ranks)) == 1 else "changed")
+        if comparable else "unavailable",
+        "observed_delta_label_consistency": ("unchanged" if len(set(labels)) == 1 else "changed")
+        if comparable else "unavailable",
+        "observed_ranks": ranks, "observed_delta_labels": labels,
+        # Informational only (not a protocol status): None unless the scope has one common rank.
+        "reference_rank_differs_from_scope": (
+            ranks[0] != reference["rank_c"] if comparable and len(set(ranks)) == 1 else None),
+        "p_c": [g["p_c"] for g in geometries], "p_c_reference": reference.get("p_c"),
+        "eta": eta, "gap_c": reference.get("gap_c"), "weyl_margin_ratio_c": None,
+        "rank_margin_diagnostic": "not_evaluable",
+        "m_delta_c": None, "Delta_p_obs": None, "Delta_P_obs": None, "xi_delta_obs": None,
+        "delta_projection_margin_diagnostic": "not_evaluable",
+        "margins_finalized": False, "reason": None,
+    }
+    if not comparable or eta is None or not np.isfinite(eta):
+        result["reason"] = "matrix_not_comparable"
+        return result
+    if not finalized:
+        result["reason"] = "provider_nonconverged_provisional"
+        return result
+    result["margins_finalized"] = True
+    gap = reference["gap_c"]
+    if reference["reference_scale"] == 0:
+        result["rank_margin_diagnostic"] = "zero_reference_scale"
+    elif gap == 0:
+        result["rank_margin_diagnostic"] = "on_rank_cutoff"
+    else:
+        ratio = (1 + c) * eta / gap
+        result.update(weyl_margin_ratio_c=ratio, rank_margin_diagnostic=(
+            "outside_observed_variation_envelope" if ratio < 1 else
+            "overlaps_observed_variation_envelope"))
+    if len(set(ranks)) > 1:
+        result["delta_projection_margin_diagnostic"] = "nullspace_dimension_changed"
+        return result
+    margin = abs(reference["p_c"] - 1e-8)
+    differences = [g["P_c"] - reference["P_c"] for g in geometries]
+    xi = max(float(np.linalg.norm(p[:, 0])) for p in differences)
+    result.update(
+        m_delta_c=margin, Delta_p_obs=max(abs(g["p_c"] - reference["p_c"]) for g in geometries),
+        Delta_P_obs=max(spectral_norm(p) for p in differences), xi_delta_obs=xi,
+        delta_projection_margin_diagnostic=(
+            "on_estimability_threshold" if margin == 0 else
+            "outside_observed_projection_variation" if xi < margin else
+            "overlaps_observed_projection_variation"),
+    )
+    return result
+
+
+def audit_variations(
+    G0: np.ndarray, grid: Mapping[tuple[float, float], np.ndarray | None],
+    provisional: set[tuple[float, float]],
+) -> Row:
+    def distance(first, second):
+        if first is None or second is None or first.shape != second.shape:
+            return None
+        return spectral_norm(first - second) if np.all(np.isfinite(first - second)) else None
+
+    def radius(values):
+        return max(values) if values and all(v is not None for v in values) else None
+
+    primary = {tau: grid[tau, 0.5] for tau in AUDIT_TOLERANCES}
+    eta_tol = radius([distance(primary[tau], G0) for tau in AUDIT_TOLERANCES[1:]])
+    eta_grid = radius([distance(g, G0) for g in grid.values()])
+    step = {str(tau): {str(a): distance(grid[tau, a], primary[tau]) for a in (0.25, 1.0)}
+            for tau in AUDIT_TOLERANCES}
+    interaction = {}
+    for tau in AUDIT_TOLERANCES:
+        for a in (0.25, 1.0):
+            first, second, third, fourth = grid[tau, a], primary[tau], grid[1e-6, a], primary[1e-6]
+            interaction[f"{tau}/{a}"] = (
+                spectral_norm((first - second) - (third - fourth))
+                if first is not None and second is not None and third is not None and fourth is not None
+                else None)
+    column_rows = []
+    for j in range(G0.shape[1]):
+        values = []
+        for tau in AUDIT_TOLERANCES[1:]:
+            matrix = primary[tau]
+            values.append(float(np.linalg.norm(matrix[:, j] - G0[:, j])) if matrix is not None else None)
+        error = radius(values)
+        threshold = 0.01 * max(1, float(np.linalg.norm(G0[:, j])))
+        column_rows.append({"index": j, "E_col_j": error, "threshold": threshold,
+                            "tolerance_sensitive_column": error > threshold if error is not None else None})
+    scopes = {
+        "tolerance_at_primary_step": ([(tau, 0.5) for tau in AUDIT_TOLERANCES], eta_tol),
+        "joint_registered_grid": (list(grid), eta_grid),
+    }
+    for tau in AUDIT_TOLERANCES:
+        scopes[f"step_at_each_tolerance/{tau}"] = (
+            [(tau, a) for a in STEPS], radius(list(step[str(tau)].values())))
+    cutoffs = {}
+    for c in AUDIT_TOLERANCES:
+        rows = {}
+        for scope, (keys, eta) in scopes.items():
+            rows[scope] = audit_scope_margins(
+                G0, [grid[key] for key in keys], c, eta,
+                finalized=not any(key in provisional for key in keys))
+        rows["step_at_each_tolerance"] = {
+            str(tau): rows.pop(f"step_at_each_tolerance/{tau}") for tau in AUDIT_TOLERANCES}
+        cutoffs[str(c)] = rows
+    return {
+        "eta_6_8": distance(primary[1e-6], primary[1e-8]),
+        "eta_8_10": distance(primary[1e-8], primary[1e-10]),
+        "eta_6_10": distance(primary[1e-6], primary[1e-10]),
+        "eta_tol": eta_tol, "eta_grid": eta_grid, "registered_grid_variation": eta_grid,
+        "step_variation": step, "interaction_norms": interaction,
+        "column_diagnostics": column_rows, "cutoff_results": cutoffs,
+    }
+
+
+def audit_response(states: list[Row], reference: Row, a: float) -> Row:
+    """Subtract retained descriptor values first; no dropping or zero filling."""
+    indices = [DESCRIPTORS.index(tuple(d)) for d in reference["descriptor_order"]]
+    names = reference["parameter_order"]
+    axis = {s["label"]: s for s in states}
+    required = [axis["base"]]
+    for name in names:
+        required.extend(axis[f"{name}/{signed}"] for signed in (a, -a))
+    if not all(np.all(np.isfinite(np.asarray(s["values"], float)[indices])) for s in required):
+        return {"status": "unavailable", "reason": "incomplete_descriptor_refusal",
+                "R_det_S_theta": None, "R_det": None, "G": None}
+    response = np.column_stack([
+        (axis[f"{name}/{a}"]["values"][indices] - axis[f"{name}/{-a}"]["values"][indices]) / (2 * a)
+        for name in names])
+    l = np.asarray(reference["whitening"]["L"], float)
+    status = ("available" if all(s["termination_audit"]["termination"] == "converged" for s in required)
+              else "provider_nonconverged_provisional")
+    return {"status": status, "reason": None, "R_det_S_theta": response,
+            "R_det": response / np.asarray(reference["scales"])[None, :], "G": l @ response}
+
+
+def audit_reference_replay(states: list[Row], reference: Row, response: Row) -> Row:
+    expected = [s for s in reference["states"] if not s["label"].startswith("weakest/")]
+    stages = []
+    for field in ("raw_input_sha256",):
+        if [s[field] for s in states] != [s[field] for s in expected]:
+            return {"status": "input_mismatch", "stage": field, "checked": stages}
+        stages.append(field)
+    # pipeline_state checks x and mask against the same immutable source context.
+    stages.extend(("native_grid", "native_mask"))
+    if len(states) != len(expected):
+        return {"status": "reference_replay_mismatch", "stage": "state_order", "checked": stages}
+    for actual, frozen in zip(states, expected):
+        if actual["label"] != frozen["label"] or actual["theta"] != frozen["theta"]:
+            return {"status": "reference_replay_mismatch", "stage": "state_order", "checked": stages}
+        first, second = np.asarray(actual["values"], float), np.asarray(frozen["values"], float)
+        finite = np.isfinite(second)
+        if (not np.array_equal(np.isfinite(first), finite) or
+                first[finite].tobytes() != second[finite].tobytes()):
+            return {"status": "reference_replay_mismatch", "stage": "descriptor_values",
+                    "state_label": actual["label"], "actual_values": first,
+                    "reference_values": second, "checked": stages}
+        for field in ("selections", "maxima", "reasons"):
+            if actual[field] != frozen[field]:
+                return {"status": "reference_replay_mismatch", "stage": field, "checked": stages}
+    stages.extend(("descriptor_values", "selections", "maxima", "reasons"))
+    for field, other in (("R_det_S_theta", "R_det_S_theta"), ("R_det", "R_det"), ("G", "A")):
+        actual = response[field]
+        frozen = np.asarray(reference[other], float)
+        if actual is None or actual.shape != frozen.shape or actual.tobytes() != frozen.tobytes():
+            return {"status": "reference_replay_mismatch", "stage": field, "checked": stages}
+        stages.append(field)
+    return {"status": "bit_for_bit", "checked": stages}
+
+
+def accuracy_audit_case(
+    context: SensitivityInputs, setup: Setup, model: int, spot: str, reference: Row,
+) -> Row:
+    started = perf_counter()
+    names = parameter_names(model)
+    case: Row = {
+        "model": f"K{model}", "spot": spot, "descriptor_order": reference["descriptor_order"],
+        "parameter_order": reference["parameter_order"], "scales": reference["scales"],
+        "L_star": reference["whitening"]["L"], "G0": reference["A"],
+        "whitening_source": "cap500 reference", "whitening_reestimated": False,
+        "precision_scope": "reference retained covariance subspace",
+        "reference_covariance_uncertainty_assessed_here": False,
+        "descriptor_derivative_accuracy_status": "not_certified_by_finite_grid_audit",
+        "audit_completeness": "complete", "levels": {},
+    }
+    grid: dict[tuple[float, float], np.ndarray | None] = {}
+    provisional: set[tuple[float, float]] = set()
+    expected = {s["label"]: s for s in reference["states"] if not s["label"].startswith("weakest/")}
+    expected_grid = array_sha256(setup[1])
+    expected_mask = array_sha256(context.inputs.fit_masks[
+        context.inputs.record_ids.index(setup[0].filepath)])
+    case.update(native_grid_sha256=expected_grid, native_mask_sha256=expected_mask,
+                native_mask_reference_source="immutable reference source and analysis plan")
+    for tau in AUDIT_TOLERANCES:
+        provider = AccuracyAuditProvider(
+            context.plan.acquisition_profile.discovery.maximum_spacing_ratio, tau)
+        states = [pipeline_state(context, setup, provider, model, spot, {}, "base")]
+        for name in names:
+            for a in STEPS:
+                for signed in (a, -a):
+                    states.append(pipeline_state(
+                        context, setup, provider, model, spot,
+                        {name: signed * SCALES[name]}, f"{name}/{signed}"))
+        for state in states:
+            if state["raw_input_sha256"] != expected[state["label"]]["raw_input_sha256"]:
+                case.update(audit_completeness="input_mismatch",
+                            input_mismatch_state=state["label"])
+                return case
+            if state["termination_audit"]["termination"] != "provider_failed" and (
+                    state["native_grid_sha256"] != expected_grid or
+                    state["native_mask_sha256"] != expected_mask):
+                case.update(audit_completeness="input_mismatch",
+                            input_mismatch_state=state["label"], input_mismatch_stage="native_grid_or_mask")
+                return case
+        level: Row = {"states": states, "matrices": {}}
+        case["levels"][str(tau)] = level
+        for a in STEPS:
+            result = audit_response(states, reference, a)
+            level["matrices"][str(a)] = result
+            grid[tau, a] = result["G"]
+            if result["status"] == "unavailable":
+                case["audit_completeness"] = "incomplete_descriptor_refusal"
+            elif result["status"] == "provider_nonconverged_provisional":
+                provisional.add((tau, a))
+                if case["audit_completeness"] == "complete":
+                    case["audit_completeness"] = "incomplete_nonconvergence"
+        if tau == 1e-6:
+            replay = audit_reference_replay(states, reference, level["matrices"]["0.5"])
+            case["reference_replay"] = replay
+            if replay["status"] != "bit_for_bit":
+                case["audit_completeness"] = replay["status"]
+                return case
+        l = np.asarray(reference["whitening"]["L"], float)
+        indices = [DESCRIPTORS.index(tuple(d)) for d in reference["descriptor_order"]]
+        axis = {s["label"]: s for s in states}
+        finite = []
+        for j, name in enumerate(names):
+            q = {a: l @ (axis[f"{name}/{a}"]["values"][indices] - states[0]["values"][indices])
+                 for a in (*STEPS, *(-a for a in STEPS))}
+            finite.append({"parameter": name, **finite_changes(q)} if all(
+                np.all(np.isfinite(value)) for value in q.values()) else {
+                    "parameter": name, "status": "unavailable", "reason": "incomplete_descriptor_refusal"})
+        level["finite_changes"] = finite
+        for a in STEPS:
+            result = level["matrices"][str(a)]
+            matrix = result["G"]
+            if matrix is None:
+                result.update(cutoff_geometry=None, precision_proxies=None)
+                continue
+            result["cutoff_geometry"] = {str(c): audit_cutoff_geometry(matrix, c) for c in AUDIT_TOLERANCES}
+            summary = precision(matrix, np.asarray(reference["scales"]))
+            nuisance = np.linalg.svd(matrix[:, 1:], compute_uv=False)
+            delta = summary["parameters"][0]
+            result["precision_proxies"] = {
+                "policy": "parent precision() at 1e-8", "precision": summary,
+                "sd_delta_conditional": delta["sd_conditional"],
+                "sd_delta_nuisance_free": delta["sd_nuisance_free"], "VIF_delta": delta["VIF"],
+                "nuisance_submatrix_singular_values": nuisance,
+                "nuisance_submatrix_rank": int(np.count_nonzero(nuisance > 1e-8 * nuisance[0]))
+                if nuisance.size else 0,
+            }
+    case.update(audit_variations(np.asarray(reference["A"]), grid, provisional))
+    case["elapsed_seconds"] = perf_counter() - started
+    return case
+
+
+def run_accuracy_audit(output: Path, argv: list[str]) -> int:
+    started = perf_counter()
+    reference_manifest = json.loads((AUDIT_REFERENCE / "manifest.json").read_text(encoding="utf-8"))
+    immutable = {}
+    for directory in (PARENT_RESULTS, AUDIT_REFERENCE):
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        immutable.update({str(directory / name): digest for name, digest in manifest["outputs_sha256"].items()})
+        immutable[str(directory / "manifest.json")] = file_sha256(directory / "manifest.json")
+    for path, digest in immutable.items():
+        if file_sha256(path) != digest:
+            raise ValueError(f"Immutable parent/reference evidence mismatch: {path}")
+    protocols = {str(p): file_sha256(p) for p in (PROTOCOL, VARIANT_PROTOCOL, AUDIT_PROTOCOL)}
+    code = {str(p): file_sha256(p) for p in (
+        Path(__file__), ROOT / "tests/test_band_v2_identifiability.py",
+        *(Path(p) for p in reference_manifest["code_sha256"]))}
+    parent = reference_manifest["parent_plan"]
+    context = load_sensitivity_inputs(parent["path"], parent["base_dir"], "nir", parent["region_id"])
+    if context.parent_plan_file_sha256 != parent["sha256"]:
+        raise ValueError("Immutable reference analysis plan mismatch.")
+    setups = {spot: extension.source_setup(context, spot) for spot in "ABCDEFG"}
+    for path, digest in reference_manifest["source_sha256"].items():
+        if file_sha256(path) != digest:
+            raise ValueError(f"Reference source input mismatch: {path}")
+    output.mkdir(parents=True, exist_ok=False)
+    cases = []
+    tables: dict[str, list[Row]] = {name: [] for name in (
+        "variation_measures", "column_diagnostics", "cutoff_geometry", "margins",
+        "precision_proxies", "termination", "finite_changes")}
+    mismatch = False
+    for model in (1, 2):
+        for spot in "ABCDEFG":
+            print(f"AUDIT START K{model} SPOT{spot}", flush=True)
+            setup = setups[spot]
+            generator = reference_manifest["generator"][spot]
+            frozen = json.loads((AUDIT_REFERENCE / f"K{model}-SPOT{spot}.json").read_text(encoding="utf-8"))
+            case: Row
+            if (array_sha256(setup[1]) != generator["native_grid_sha256"] or
+                    array_sha256(setup[2]) != generator["source_background_sha256"] or
+                    setup[3] != generator["injected_noise_sigma"]):
+                case = {"model": f"K{model}", "spot": spot, "audit_completeness": "input_mismatch",
+                        "descriptor_derivative_accuracy_status": "not_certified_by_finite_grid_audit"}
+            else:
+                case = accuracy_audit_case(context, setup, model, spot, frozen)
+            write_json(output / f"K{model}-SPOT{spot}.json", case)
+            cases.append(case)
+            tags = {"model": f"K{model}", "spot": spot}
+            print(f"AUDIT DONE K{model} SPOT{spot} {case['audit_completeness']}", flush=True)
+            if case["audit_completeness"] in ("input_mismatch", "reference_replay_mismatch"):
+                mismatch = True
+                break
+            tables["variation_measures"].append({**tags, **{key: case[key] for key in (
+                "audit_completeness", "eta_6_8", "eta_8_10", "eta_6_10", "eta_tol", "eta_grid",
+                "registered_grid_variation", "step_variation", "interaction_norms")}})
+            tables["column_diagnostics"].extend({**tags, **row} for row in case["column_diagnostics"])
+            for cutoff, scopes in case["cutoff_results"].items():
+                for scope, row in scopes.items():
+                    entries = row.items() if scope == "step_at_each_tolerance" else [(None, row)]
+                    for tau, entry in entries:
+                        tables["margins"].append({**tags, "cutoff": cutoff, "scope": scope,
+                                                  "tau": tau, **entry})
+            for tau, level in case["levels"].items():
+                tables["termination"].extend({**tags, "tau": tau, "label": s["label"],
+                                               **s["termination_audit"]} for s in level["states"])
+                tables["finite_changes"].extend({**tags, "tau": tau, **row}
+                                                 for row in level["finite_changes"])
+                for a, matrix in level["matrices"].items():
+                    if matrix["cutoff_geometry"] is not None:
+                        tables["cutoff_geometry"].extend(
+                            {**tags, "tau": tau, "a": a, "cutoff": c, **g}
+                            for c, g in matrix["cutoff_geometry"].items())
+                    tables["precision_proxies"].append(
+                        {**tags, "tau": tau, "a": a, "matrix_status": matrix["status"],
+                         **(matrix["precision_proxies"] or {})})
+        if mismatch:
+            break
+    for name, rows in tables.items():
+        write_table(output / f"{name}.csv", rows)
+    assert_parent_plan_unchanged(context.parent_plan_path, context.parent_plan_file_sha256)
+    for path, digest in {**immutable, **protocols, **code}.items():
+        if file_sha256(path) != digest:
+            raise ValueError(f"Frozen evidence/code changed during audit: {path}")
+    manifest = {
+        "protocol_sha256": protocols, "code_sha256": code,
+        "reference_manifest_sha256": file_sha256(AUDIT_REFERENCE / "manifest.json"),
+        "immutable_parent_reference_sha256": immutable,
+        "raw_input_sha256": {
+            f"{c['model']}/SPOT{c['spot']}": {
+                tau: {s["label"]: s["raw_input_sha256"] for s in level["states"]}
+                for tau, level in c.get("levels", {}).items()} for c in cases},
+        "source_sha256": {s[0].filepath: file_sha256(s[0].filepath) for s in setups.values()},
+        "native_grid_sha256": {spot: array_sha256(s[1]) for spot, s in setups.items()},
+        "native_mask_sha256": {spot: array_sha256(context.inputs.fit_masks[
+            context.inputs.record_ids.index(s[0].filepath)]) for spot, s in setups.items()},
+        "environment": audit_environment(), "tolerances": AUDIT_TOLERANCES, "steps": STEPS,
+        "max_iter": 2000, "whitening_source": "cap500 reference", "whitening_reestimated": False,
+        "reference_replay_status": "mismatch_stopped" if mismatch else "bit_for_bit",
+        "elapsed_seconds": perf_counter() - started,
+        "command": [sys.executable, str(Path(__file__)), *argv],
+        "outputs_sha256": {p.name: file_sha256(p) for p in output.iterdir() if p.is_file()},
+    }
+    wording = AUDIT_PROTOCOL.read_text(encoding="utf-8").split('## Reporting wording (fixed)\n\n"')[1]
+    wording = wording.split('"\nWhen citing')[0].replace("\n", " ")
+    (output / "README.md").write_text(
+        "software_status: " + ("REFERENCE_REPLAY_STOPPED" if mismatch else "RUN_COMPLETE") +
+        " (manifest.json; NODE_REPORT.md).\n"
+        "scientific_status: SYNTHETIC_DETERMINISTIC_NUMERICAL_SENSITIVITY_AUDIT "
+        "(K*-SPOT*.json; margins.csv).\n"
+        "native_gui_status: NOT_APPLICABLE.\n\n" + wording + "\n", encoding="utf-8")
+    manifest["outputs_sha256"]["README.md"] = file_sha256(output / "README.md")
+    write_json(output / "manifest.json", manifest)
+    print(f"AUDIT COMPLETE output={output} elapsed_seconds={perf_counter() - started:.3f}", flush=True)
+    return 1 if mismatch else 0
 
 
 LARGER_FINITE = "finite -> larger finite (numerical cutoff artifact)"
@@ -834,10 +1325,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True)
     parser.add_argument("--arpls-max-iter", type=int, choices=(500,))
+    parser.add_argument("--accuracy-audit", action="store_true")
     args = parser.parse_args(argv)
+    if args.accuracy_audit and args.arpls_max_iter is not None:
+        parser.error("--accuracy-audit accepts only tol {1e-6,1e-8,1e-10} and max_iter 2000.")
     output = Path(args.output).expanduser().resolve()
     if output.exists():
         parser.error("--output must be NEW; existing destinations are never replaced.")
+    if args.accuracy_audit:
+        return run_accuracy_audit(output, argv if argv is not None else sys.argv[1:])
     started = perf_counter()
     reference = json.loads(EXT_MANIFEST.read_text(encoding="utf-8"))
     command = reference["command"]
