@@ -714,3 +714,256 @@ def test_cli_explicit_v1_is_byte_identical_to_default(tmp_path, monkeypatch):
     assert {path.name: path.read_bytes() for path in output.iterdir()} == {
         path.name: path.read_bytes() for path in explicit.iterdir()
     }
+
+
+def _evaluate_v2_1(x, y, sigma, fit_mask=None):
+    return band.evaluate_record(
+        x, y, sigma, fit_mask, protocol_version="v2.1",
+        native_indices=np.arange(x.size), acquisition_grid=x,
+    )
+
+
+@pytest.mark.parametrize("background", band.BACKGROUNDS)
+def test_v2_1_symmetric_gaussian_second_moment_equals_sigma_squared(background):
+    x = np.linspace(2199.0, 2253.0, 541)
+    width = 2.2
+    row = _primary(_evaluate_v2_1(x, _gaussian(x, 2225.6, width), 0.0), background)
+    assert row["M2_signed"] == pytest.approx(width**2, rel=1e-6)
+    assert row["M2_signed_se"] == 0.0
+    assert row["M2_signed_reason"] is None
+    assert not row["negative_M2_flag"]
+
+
+def test_v2_1_negative_signed_second_moment_is_flagged_not_converted():
+    x = np.linspace(2200.0, 2251.2, 11)
+    y = np.full(x.size, -0.4)
+    y[5] = 10.0
+    row = _primary(_evaluate_v2_1(x, y, 0.1))
+    expected = np.trapezoid((x - row["C"])**2 * y, x) / np.trapezoid(y, x)
+    assert row["A"] > 0
+    assert row["M2_signed"] == pytest.approx(expected)
+    assert row["M2_signed"] < 0 and row["negative_M2_flag"]
+    assert row["M2_signed_reason"] is None
+    assert row["M2_signed_se"] > 0
+
+
+@pytest.mark.parametrize("background", band.BACKGROUNDS)
+def test_v2_1_moment_refuses_when_area_refuses(background):
+    x = _native_grid()
+    mask = np.ones(x.size, dtype=bool)
+    mask[np.argmin(abs(x - 2205.0))] = False
+    row = _primary(_evaluate_v2_1(x, _gaussian(x), 0.04, mask), background)
+    assert row["A"] is row["C"] is row["M2_signed"] is row["M2_signed_se"] is None
+    assert row["M2_signed_reason"] == row["A_reason"] == "incomplete_window_support"
+    assert not row["negative_M2_flag"]
+
+
+@pytest.mark.parametrize("binding", ["none", "grid_only", "indices_only"])
+def test_v2_1_unbound_support_withholds_supplementary_descriptors(binding):
+    x = _native_grid()
+    options = {}
+    if binding == "grid_only":
+        options["acquisition_grid"] = x
+    elif binding == "indices_only":
+        options["native_indices"] = np.arange(x.size)
+    rows = band.evaluate_record(x, _gaussian(x), 0.04, protocol_version="v2.1", **options)
+    for row in rows:
+        for name in band.supplementary_observables(row["window"], row["background"]):
+            assert row[name] is row[f"{name}_se"] is None
+            assert row[f"{name}_reason"] == "acquisition_grid_unbound"
+
+
+def test_v2_1_moment_refuses_with_centroid_and_endpoint_reasons():
+    x = np.linspace(2200.0, 2251.2, 11)
+    row = _primary(_evaluate_v2_1(x, -np.ones(x.size), 0.1))
+    assert row["A"] < 0
+    assert row["M2_signed"] is row["M2_signed_se"] is None
+    assert row["M2_signed_reason"] == row["C_reason"] == "non_positive_area"
+    row = _primary(_evaluate_v2_1(x[[0, -1]], np.ones(2), 0.1), "B_endpoint")
+    assert row["M2_signed"] is row["M2_signed_se"] is None
+    assert row["M2_signed_reason"] == row["A_reason"] == "endpoint_requires_five_native_points"
+
+
+def test_v2_1_core_ratio_known_native_split_and_reporting_grid():
+    x = np.asarray([2199.0, 2200.0, 2210.0, 2220.0, 2241.0, 2251.2, 2252.0])
+    rows = _evaluate_v2_1(x, np.full(x.size, 2.0), 0.1)
+    full, inner = _primary(rows), _primary(rows, window="W_inner")
+    assert full["R_core"] == pytest.approx(31.0 / 51.2)
+    assert full["R_core"] == inner["A"] / full["A"]
+    assert full["R_core_reason"] is None
+    assert not full["ratio_outside_unit_interval_flag"]
+    for row in rows:
+        assert ("M2_signed" in row) == (row["window"] == "W_full")
+        assert ("R_core" in row) == (row["window"] == "W_full" and row["background"] == "B_none")
+
+
+@pytest.mark.parametrize("outside", ["below_zero", "above_one"])
+def test_v2_1_signed_core_ratio_outside_unit_interval_is_not_clipped(outside):
+    x = np.linspace(2199.0, 2253.0, 541)
+    inner = (x >= 2210.0) & (x <= 2241.0)
+    y = np.where(inner, -1.0, 4.0) if outside == "below_zero" else np.where(inner, 4.0, -1.0)
+    rows = _evaluate_v2_1(x, y, 0.1)
+    full = _primary(rows)
+    assert full["R_core"] == _primary(rows, window="W_inner")["A"] / full["A"]
+    assert full["R_core"] < 0 if outside == "below_zero" else full["R_core"] > 1
+    assert full["ratio_outside_unit_interval_flag"]
+    assert full["R_core_reason"] is None
+
+
+@pytest.mark.parametrize("masked_x", [2205.0, 2220.0])
+def test_v2_1_core_ratio_refuses_if_either_area_is_unavailable(masked_x):
+    x = _native_grid()
+    mask = np.ones(x.size, dtype=bool)
+    mask[np.argmin(abs(x - masked_x))] = False
+    rows = _evaluate_v2_1(x, _gaussian(x), 0.04, mask)
+    full = _primary(rows)
+    assert full["R_core"] is full["R_core_se"] is None
+    assert full["R_core_reason"] == "incomplete_window_support"
+    inner = _primary(rows, window="W_inner")
+    assert (inner["A"] is None) == (masked_x == 2220.0)
+
+
+def test_v2_1_core_ratio_refuses_nonpositive_full_area_and_too_few_inner_points():
+    x = np.linspace(2200.0, 2251.2, 11)
+    row = _primary(_evaluate_v2_1(x, -np.ones(x.size), 0.1))
+    assert row["R_core"] is row["R_core_se"] is None
+    assert row["R_core_reason"] == "non_positive_area"
+    x = np.asarray([2200.0, 2225.0, 2251.2])
+    row = _primary(_evaluate_v2_1(x, np.ones(x.size), 0.1))
+    assert row["R_core"] is row["R_core_se"] is None
+    assert row["R_core_reason"] == "fewer_than_two_native_points"
+
+
+def test_v2_1_correlated_core_ratio_se_matches_4000_seeded_draws():
+    x = _native_grid()
+    y = _gaussian(x, width=10.0)
+    sigma = 0.4 * (1.0 + 0.2 * np.sin(np.arange(x.size)))
+    rows = _evaluate_v2_1(x, y, sigma)
+    full, inner_row = _primary(rows), _primary(rows, window="W_inner")
+    rng = np.random.default_rng(20261014)
+    draws = y + rng.normal(size=(4000, x.size)) * sigma
+    full_mask = (x >= 2200.0) & (x <= 2251.2)
+    inner_mask = (x >= 2210.0) & (x <= 2241.0)
+    ratios = (
+        np.trapezoid(draws[:, inner_mask], x[inner_mask], axis=1)
+        / np.trapezoid(draws[:, full_mask], x[full_mask], axis=1)
+    )
+    assert np.std(ratios, ddof=1) == pytest.approx(full["R_core_se"], rel=0.10)
+    independent_se = np.hypot(
+        inner_row["A_se"] / full["A"],
+        inner_row["A"] * full["A_se"] / full["A"]**2,
+    )
+    assert independent_se > 1.3 * full["R_core_se"]
+
+
+@pytest.mark.parametrize("background", band.BACKGROUNDS)
+def test_v2_1_second_moment_se_includes_endpoint_transform(background):
+    x = np.arange(2200.0, 2251.2, 0.4)
+    y = _gaussian(x)
+    sigma = 0.04 * (1.0 + 0.2 * np.sin(np.arange(x.size)))
+    transform = None
+    if background == "B_endpoint":
+        y, transform = band.endpoint_background(x, y)
+    predicted = band.signed_second_moment(x, y, sigma, noise_transform=transform)
+    rng = np.random.default_rng(20261014)
+    noise = rng.normal(size=(4000, x.size)) * sigma
+    if transform is not None:
+        noise = noise @ transform.T
+    draws = y + noise
+    areas = np.trapezoid(draws, x, axis=1)
+    centers = x[0] + np.trapezoid((x - x[0]) * draws, x, axis=1) / areas
+    moments = np.trapezoid((x - centers[:, None])**2 * draws, x, axis=1) / areas
+    assert np.std(moments, ddof=1) == pytest.approx(predicted.se, rel=0.10)
+
+
+def test_v2_serialization_is_byte_identical_to_pre_v2_1_fixture():
+    records = _v2_series()
+    payload = {
+        "records": records, "slopes": band.slope_rows(records, protocol_version="v2"),
+        "common": band.common_record_comparison_rows(records),
+        "peak": band.peak_failure_rows(records),
+    }
+    serialized = json.dumps(payload, sort_keys=True, indent=2, allow_nan=False).encode()
+    assert sha256(serialized).hexdigest() == "ab9249a2e080686a89fa420997d5ed258e5874bb831a3d8a4dc25e20d59a7aad"
+
+
+def test_v2_1_preserves_all_v2_record_fields_and_existing_summaries():
+    x = _native_grid()
+    old_records, new_records = [], []
+    for index, potential in enumerate((-0.5, 0.0, 0.5)):
+        y = _gaussian(x, 2225.3 + 1.5 * potential)
+        old, new = _evaluate_v2(x, y, 0.04), _evaluate_v2_1(x, y, 0.04)
+        for before, after in zip(old, new, strict=True):
+            assert after["protocol_version"] == "v2.1"
+            assert {key: after[key] for key in before if key != "protocol_version"} == {
+                key: value for key, value in before.items() if key != "protocol_version"
+            }
+            metadata = dict(region_id="synthetic", spot_id="A", record_id=str(index), potential_v=potential)
+            old_records.append(dict(**metadata, **before))
+            new_records.append(dict(**metadata, **after))
+    new_slopes = band.slope_rows(new_records, protocol_version="v2.1")
+    assert [row for row in new_slopes if row["observable"] not in ("M2_signed", "R_core")] == (
+        band.slope_rows(old_records, protocol_version="v2")
+    )
+    comparisons = band.common_record_comparison_rows(new_records, protocol_version="v2.1")
+    assert [row for row in comparisons if row["observable"] not in ("M2_signed", "R_core")] == (
+        band.common_record_comparison_rows(old_records)
+    )
+    supplementary = [row for row in new_slopes if row["observable"] in ("M2_signed", "R_core")]
+    assert len(supplementary) == 3
+    for row in supplementary:
+        assert row["summary_order"] == ["OLS", "WLS"]
+        assert row["n_ols"] == row["n_wls"] == 3
+        assert row["ols_slope"] is not None and row["weighted_slope"] is not None
+        assert row["units"] == ("(cm-1)^2 / V" if row["observable"] == "M2_signed" else "1 / V")
+    supplementary_common = [
+        row for row in comparisons if row["observable"] in ("M2_signed", "R_core")
+    ]
+    assert len(supplementary_common) == 3
+    for row in supplementary_common:
+        assert row["n_common"] == 3
+        assert row["reference_ols"]["record_ids"] == row["descriptor_ols"]["record_ids"]
+        assert row["slope_difference"] is None
+        assert row["difference_reason"] == "dimensionally_incompatible_descriptors"
+        assert all(difference["difference"] is None for difference in row["record_differences"])
+
+
+def test_cli_v2_1_binds_frozen_protocol_and_reports_all_supplementary_values(tmp_path, monkeypatch):
+    parent, _, output, args = _cli_fixture(tmp_path, monkeypatch)
+    before = parent.read_bytes()
+    assert cli.main([*args, "--protocol-version", "v2.1"]) == 0
+    assert parent.read_bytes() == before
+    payload = json.loads((output / "band_observables.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert payload["protocol_version"] == manifest["protocol_version"] == "v2.1"
+    assert payload["protocol_path"] == manifest["protocol_path"] == str(cli.V2_1_PROTOCOL_PATH)
+    assert payload["protocol_sha256"] == manifest["protocol_sha256"] == (
+        sha256(cli.V2_1_PROTOCOL_PATH.read_bytes()).hexdigest()
+    )
+    assert payload["base_protocol_sha256"] == manifest["base_protocol_sha256"] == (
+        sha256(cli.V2_PROTOCOL_PATH.read_bytes()).hexdigest()
+    )
+    assert len(payload["slopes"]) == 2 * 25
+    assert len(payload["supplementary_descriptors"]) == 3
+    assert payload["supplementary_descriptors"] == manifest["supplementary_descriptors"]
+    assert payload["supplementary_4ab_status"] == "post-hoc exploratory"
+    assert all(row["summary_order"] == ["OLS", "WLS"] for row in payload["slopes"])
+    header = (output / "records.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert {"M2_signed", "M2_signed_se", "negative_M2_flag", "R_core", "R_core_se",
+            "ratio_outside_unit_interval_flag"} <= set(header)
+    assert (output / "band_observables_supplementary.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    json.dumps(payload, allow_nan=False)
+
+
+def test_cli_v2_1_unavailable_support_keeps_new_withholding_reasons(tmp_path, monkeypatch):
+    _, _, output, args = _cli_fixture(tmp_path, monkeypatch)
+    context = cli.load_sensitivity_inputs("unused", "unused", "nir", "synthetic")
+    context.records_by_id.clear()
+    assert cli.main([*args, "--protocol-version", "v2.1"]) == 0
+    payload = json.loads((output / "band_observables.json").read_text(encoding="utf-8"))
+    for receipt in payload["mask_policy"]["records"]:
+        supplementary = [
+            row for row in receipt["withholding_reasons"] if row["observable"] in ("M2_signed", "R_core")
+        ]
+        assert len(supplementary) == 3
+        assert all(row["reason"] == "acquisition_grid_unbound" for row in supplementary)

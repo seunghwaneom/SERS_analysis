@@ -107,6 +107,47 @@ def centroid(
     return _centroid(x, y, sigma, np.arange(x.size), noise_transform)
 
 
+def signed_second_moment(
+    x: np.ndarray, y: np.ndarray, noise_sigma: float | np.ndarray,
+    *, noise_transform: np.ndarray | None = None,
+) -> Observable:
+    """Signed second central moment; conditional native-noise delta-method SE."""
+    x, y, sigma = _samples(x, y, noise_sigma)
+    area = band_area(x, y, sigma, noise_transform=noise_transform)
+    if area.value is None:
+        return Observable(None, None, area.reason)
+    center = _centroid_v2(x, y, sigma, np.arange(x.size), noise_transform)
+    if center.value is None:
+        return Observable(None, None, center.reason)
+    weights = _weights(x)
+    squared = (x - center.value)**2
+    value = float((weights * squared) @ y / area.value)
+    gradient = weights * (squared - value) / area.value
+    return _measurement(value, gradient, sigma, noise_transform)
+
+
+def core_area_ratio(
+    x: np.ndarray, y: np.ndarray, noise_sigma: float | np.ndarray,
+) -> Observable:
+    """Inner/full signed area ratio with covariance from shared native points."""
+    x, y, sigma = _samples(x, y, noise_sigma)
+    full = (x >= WINDOWS["W_full"][0]) & (x <= WINDOWS["W_full"][1])
+    inner = (x >= WINDOWS["W_inner"][0]) & (x <= WINDOWS["W_inner"][1])
+    full_area = band_area(x[full], y[full], sigma[full])
+    inner_area = band_area(x[inner], y[inner], sigma[inner])
+    if full_area.value is None or inner_area.value is None:
+        return Observable(None, None, full_area.reason or inner_area.reason)
+    if full_area.value <= 0:
+        return Observable(None, None, "non_positive_area")
+    full_weights, inner_weights = np.zeros(x.size), np.zeros(x.size)
+    full_weights[full], inner_weights[inner] = _weights(x[full]), _weights(x[inner])
+    value = inner_area.value / full_area.value
+    # Var(R) includes -2*A_inner*Cov(A_inner, A_full)/A_full**3:
+    # both area gradients are embedded in the same independent native-noise basis.
+    gradient = (inner_weights - value * full_weights) / full_area.value
+    return _measurement(value, gradient, sigma, None)
+
+
 def half_height_centroid(
     x: np.ndarray, y: np.ndarray, noise_sigma: float | np.ndarray,
     *, noise_transform: np.ndarray | None = None,
@@ -183,12 +224,16 @@ def evaluate_record(
     acquisition_grid: np.ndarray | None = None,
 ) -> list[Row]:
     """Evaluate the fixed window/background grid using only masked native data."""
+    if protocol_version == "v2.1":
+        return _evaluate_record_v2_1(
+            x, y, noise_sigma, fit_mask, native_indices, acquisition_grid,
+        )
     if protocol_version == "v2":
         return _evaluate_record_v2(
             x, y, noise_sigma, fit_mask, native_indices, acquisition_grid,
         )
     if protocol_version != "v1":
-        raise ValueError("Protocol version must be v1 or v2.")
+        raise ValueError("Protocol version must be v1, v2 or v2.1.")
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
     sigma = np.broadcast_to(np.asarray(noise_sigma, dtype=float), x.shape)
@@ -245,7 +290,7 @@ def evaluate_records(
         spot, voltage = identities[record_id]
         potential = float(voltage) if np.isfinite(voltage) else None
         options: Row = {}
-        if protocol_version == "v2":
+        if protocol_version in ("v2", "v2.1"):
             source = getattr(context, "records_by_id", {}).get(record_id)
             if source is not None:
                 grid = np.sort(np.asarray(source.wavenumbers, dtype=float))
@@ -309,10 +354,10 @@ def slope_rows(
     records: Sequence[Mapping[str, Any]], *, protocol_version: str = "v1",
 ) -> list[Row]:
     """Descriptive WLS and OLS slopes for every SPOT/window/background/observable."""
-    if protocol_version == "v2":
-        return _slope_rows_v2(records)
+    if protocol_version in ("v2", "v2.1"):
+        return _slope_rows_v2(records, protocol_version=protocol_version)
     if protocol_version != "v1":
-        raise ValueError("Protocol version must be v1 or v2.")
+        raise ValueError("Protocol version must be v1, v2 or v2.1.")
     rows = []
     groups = sorted({(row["region_id"], row["spot_id"]) for row in records})
     for region, spot in groups:
@@ -592,6 +637,60 @@ def _evaluate_record_v2(
     return rows
 
 
+def _evaluate_record_v2_1(
+    x: np.ndarray, y: np.ndarray, noise_sigma: float | np.ndarray,
+    fit_mask: np.ndarray | None, native_indices: np.ndarray | None,
+    acquisition_grid: np.ndarray | None,
+) -> list[Row]:
+    rows = _evaluate_record_v2(x, y, noise_sigma, fit_mask, native_indices, acquisition_grid)
+    x = np.asarray(x, dtype=float)
+    sigma = np.broadcast_to(np.asarray(noise_sigma, dtype=float), x.shape)
+    native = _native_indices(x, native_indices)
+    for row in rows:
+        row["protocol_version"] = "v2.1"
+        if row["window"] != "W_full":
+            continue
+        selected = np.isin(native, row["native_indices"])
+        xx, yy, ss = x[selected], np.asarray(row["native_corrected_intensity"]), sigma[selected]
+        reason = row["A_reason"] or row["C_reason"]
+        if reason:
+            moment = Observable(None, None, reason)
+        else:
+            values, transform = (
+                endpoint_background(xx, yy) if row["background"] == "B_endpoint" else (yy, None)
+            )
+            moment = signed_second_moment(xx, values, ss, noise_transform=transform)
+        row.update({
+            "M2_signed": moment.value, "M2_signed_se": moment.se,
+            "M2_signed_reason": moment.reason, "M2_signed_se_reason": moment.se_reason,
+            "negative_M2_flag": moment.value is not None and moment.value < 0,
+        })
+        if row["background"] == "B_none":
+            inner = next(
+                member for member in rows
+                if member["window"] == "W_inner" and member["background"] == "B_none"
+            )
+            reason = row["A_reason"] or inner["A_reason"]
+            ratio = (
+                Observable(None, None, reason) if reason else core_area_ratio(xx, yy, ss)
+            )
+            row.update({
+                "R_core": ratio.value, "R_core_se": ratio.se,
+                "R_core_reason": ratio.reason, "R_core_se_reason": ratio.se_reason,
+                "ratio_outside_unit_interval_flag": ratio.value is not None and not (
+                    0 <= ratio.value <= 1
+                ),
+            })
+    return rows
+
+
+def supplementary_observables(window: str, background: str) -> tuple[str, ...]:
+    """The v2.1 supplementary reporting grid, never a primary fallback."""
+    if window != "W_full":
+        return ()
+    return ("M2_signed", "R_core") if background == "B_none" else ("M2_signed",)
+
+
 def _eligible_reason(row: Mapping[str, Any], name: str, *, weighted: bool = False) -> str | None:
     if row["potential_v"] is None or not np.isfinite(row["potential_v"]):
         return "non_finite_potential"
@@ -641,7 +740,9 @@ def _slope_details(
     }
 
 
-def _slope_rows_v2(records: Sequence[Mapping[str, Any]]) -> list[Row]:
+def _slope_rows_v2(
+    records: Sequence[Mapping[str, Any]], *, protocol_version: str = "v2",
+) -> list[Row]:
     rows = []
     for region, spot in sorted({(row["region_id"], row["spot_id"]) for row in records}):
         for window in WINDOWS:
@@ -651,12 +752,20 @@ def _slope_rows_v2(records: Sequence[Mapping[str, Any]]) -> list[Row]:
                     if (row["region_id"], row["spot_id"], row["window"], row["background"])
                     == (region, spot, window, background)
                 ]
-                for name in (*OBSERVABLES, *(FRACTIONS if window == "W_full" else ())):
+                for name in (
+                    *OBSERVABLES, *(FRACTIONS if window == "W_full" else ()),
+                    *(supplementary_observables(window, background)
+                      if protocol_version == "v2.1" else ()),
+                ):
                     ols, wls = _slope_details(members, name), _slope_details(members, name, weighted=True)
                     row: Row = {
                         "region_id": region, "spot_id": spot, "window": window,
                         "background": background, "observable": name,
-                        "units": "native intensity * cm-1 / V" if name == "A" else "cm-1 / V",
+                        "units": (
+                            "native intensity * cm-1 / V" if name == "A" else
+                            "(cm-1)^2 / V" if name == "M2_signed" else
+                            "1 / V" if name == "R_core" else "cm-1 / V"
+                        ),
                         "default_summary": "OLS with intercept",
                         "sensitivity_summary": "WLS with intercept; conditional on supplied SE model",
                         "summary_order": ["OLS", "WLS"], "record_set": "all_eligible",
@@ -674,7 +783,9 @@ def _slope_rows_v2(records: Sequence[Mapping[str, Any]]) -> list[Row]:
     return rows
 
 
-def common_record_comparison_rows(records: Sequence[Mapping[str, Any]]) -> list[Row]:
+def common_record_comparison_rows(
+    records: Sequence[Mapping[str, Any]], *, protocol_version: str = "v2",
+) -> list[Row]:
     """Compare C definitions by OLS on their shared eligible records, without difference SEs."""
     rows = []
     for region, spot in sorted({(row["region_id"], row["spot_id"]) for row in records}):
@@ -690,7 +801,11 @@ def common_record_comparison_rows(records: Sequence[Mapping[str, Any]]) -> list[
                     if (row["region_id"], row["spot_id"], row["window"], row["background"])
                     == (region, spot, window, background)
                 ]
-                for name in ("C", "C_half", *(FRACTIONS if window == "W_full" else ())):
+                for name in (
+                    "C", "C_half", *(FRACTIONS if window == "W_full" else ()),
+                    *(supplementary_observables(window, background)
+                      if protocol_version == "v2.1" else ()),
+                ):
                     if (window, background, name) == ("W_full", "B_none", "C"):
                         continue
                     common = [
@@ -700,7 +815,8 @@ def common_record_comparison_rows(records: Sequence[Mapping[str, Any]]) -> list[
                     ]
                     source = [primary[row["record_id"]] for row in common]
                     left, right = _slope_details(source, "C"), _slope_details(common, name)
-                    rows.append({
+                    dimensionally_compatible = name not in ("M2_signed", "R_core")
+                    row: Row = {
                         "region_id": region, "spot_id": spot, "window": window,
                         "background": background, "observable": name,
                         "reference_window": "W_full", "reference_background": "B_none",
@@ -722,17 +838,28 @@ def common_record_comparison_rows(records: Sequence[Mapping[str, Any]]) -> list[
                         "reference_ols": left, "descriptor_ols": right,
                         "slope_difference": (
                             right["slope"] - left["slope"]
-                            if right["slope"] is not None and left["slope"] is not None else None
+                            if dimensionally_compatible and right["slope"] is not None
+                            and left["slope"] is not None else None
                         ),
                         "difference_se": None,
                         "difference_se_reason": "joint_uncertainty_not_modelled",
                         "record_differences": [
                             {"record_id": row["record_id"], "potential_v": row["potential_v"],
                              "reference_C": primary[row["record_id"]]["C"], "descriptor": row[name],
-                             "difference": row[name] - primary[row["record_id"]]["C"]}
+                             "difference": (
+                                 row[name] - primary[row["record_id"]]["C"]
+                                 if dimensionally_compatible else None
+                             )}
                             for row in common
                         ],
-                    })
+                    }
+                    if not dimensionally_compatible:
+                        row.update({
+                            "reference_units": "cm-1",
+                            "descriptor_units": "(cm-1)^2" if name == "M2_signed" else "dimensionless",
+                            "difference_reason": "dimensionally_incompatible_descriptors",
+                        })
+                    rows.append(row)
     return rows
 
 

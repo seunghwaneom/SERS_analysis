@@ -30,6 +30,7 @@ from .band_observables import (
     evaluate_records,
     peak_failure_rows,
     slope_rows,
+    supplementary_observables,
 )
 
 
@@ -38,6 +39,7 @@ PROTOCOL_PATH = (
     / ".omc/state/band-observables-20261013/PROTOCOL.md"
 )
 V2_PROTOCOL_PATH = Path(__file__).resolve().parent.parent / "docs/protocols/band-descriptor-v2.md"
+V2_1_PROTOCOL_PATH = Path(__file__).resolve().parent.parent / "docs/protocols/band-descriptor-v2.1.md"
 DECISION_PATH = Path(__file__).resolve().parent.parent / "docs/decisions/2026-10-13-band-descriptor.md"
 SCOPE_SENTENCE = (
     "These are model-independent band descriptors; no Stark tuning rate or significance is claimed."
@@ -78,7 +80,7 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
 
 def render_summary_markdown(payload: Mapping[str, Any]) -> str:
     """English descriptive tables without categories, decisions or inference."""
-    if payload.get("protocol_version") == "v2":
+    if payload.get("protocol_version") in ("v2", "v2.1"):
         return _render_v2_summary(payload)
     lines = [
         "# Model-independent band observables", "", SCOPE_SENTENCE, "",
@@ -152,7 +154,7 @@ def render_summary_markdown(payload: Mapping[str, Any]) -> str:
 
 def _render_v2_summary(payload: Mapping[str, Any]) -> str:
     lines = [
-        "# Native band descriptors - protocol v2", "", SCOPE_SENTENCE, "",
+        f'# Native band descriptors - protocol {payload["protocol_version"]}', "", SCOPE_SENTENCE, "",
         "Primary: Fixed-window CN-envelope centroid (signed arPLS-corrected intensity, "
         "2200.0-2251.2 cm-1; no additional endpoint subtraction).",
         "The centroid describes the intensity distribution, not an individual vibrational frequency.",
@@ -183,6 +185,37 @@ def _render_v2_summary(payload: Mapping[str, Any]) -> str:
             for row in payload["records"]
         ],
     ))
+    if payload["protocol_version"] == "v2.1":
+        lines.extend((
+            "## Supplementary signed descriptors", "",
+            "M2_signed is a signed second central moment in (cm-1)^2, never a width. "
+            "R_core is the signed inner/full area ratio, not clipped to [0, 1]. "
+            "Both are post-hoc exploratory for 4AB and prospective supplementary descriptors "
+            "for data acquired after the v2.1 protocol commit.", "",
+        ))
+        lines.extend(_table(
+            ("SPOT", "Potential (V)", "Record", "Background", "Descriptor", "Value",
+             "Units", "Negative M2 flag", "Ratio outside [0, 1] flag"),
+            [
+                [row["spot_id"], row["potential_v"], row["record_id"], row["background"], name,
+                 _metric(row[name], row[f"{name}_se"], row[f"{name}_reason"]),
+                 "(cm-1)^2" if name == "M2_signed" else "dimensionless",
+                 row.get("negative_M2_flag"), row.get("ratio_outside_unit_interval_flag")]
+                for row in payload["records"]
+                for name in supplementary_observables(row["window"], row["background"])
+            ],
+        ))
+        lines.extend((
+            "Conditional M2 SE uses the same native-point noise and complete endpoint "
+            "transformation as C. R_core SE includes the covariance of the two native "
+            "trapezoid areas from their shared samples.", "",
+            "## Interpretations", "",
+            "R_core is attached to W_full/B_none; both its full and inner areas must be "
+            "available. Negative inner area is allowed; non-positive full area is refused. "
+            "Supplementary common-record summaries use the primary-C eligible population, "
+            "but cross-unit slope and record differences are withheld as dimensionally "
+            "incompatible.", "",
+        ))
     lines.extend(("## Fraction curves and native selection diagnostics", ""))
     lines.extend(_table(
         ("SPOT", "Potential (V)", "Record", "Window", "Background", "Descriptor",
@@ -273,11 +306,11 @@ def write_figure(
     protocol_version: str = "v1",
 ) -> None:
     """Object-oriented Agg under the shared lock, without changing the backend."""
-    if protocol_version == "v2":
+    if protocol_version in ("v2", "v2.1"):
         _write_v2_figure(path, records, window, background)
         return
     if protocol_version != "v1":
-        raise ValueError("Protocol version must be v1 or v2.")
+        raise ValueError("Protocol version must be v1, v2 or v2.1.")
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
@@ -319,6 +352,7 @@ def write_figure(
 
 def _write_v2_figure(
     path: Path, records: Sequence[Mapping[str, Any]], window: str, background: str,
+    *, supplementary: bool = False,
 ) -> None:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -328,18 +362,24 @@ def _write_v2_figure(
     spots = sorted({row["spot_id"] for row in records})
     if not spots:
         raise ValueError("No SPOT records are available for the band-observable figure.")
+    descriptors = [
+        ("C", "Centroid (cm-1)", "#0072B2", background),
+        ("A", "Area (native intensity * cm-1)", "#D55E00", background),
+    ] if not supplementary else [
+        ("M2_signed", "Signed second moment ((cm-1)^2)", "#0072B2", "B_none"),
+        ("M2_signed", "Signed second moment ((cm-1)^2)", "#D55E00", "B_endpoint"),
+        ("R_core", "Inner/full signed area ratio", "#009E73", "B_none"),
+    ]
     with MATPLOTLIB_LOCK:
-        figure = Figure(figsize=(11.0, 3.4 * len(spots)), layout="constrained")
+        figure = Figure(figsize=(5.5 * len(descriptors), 3.4 * len(spots)), layout="constrained")
         canvas = FigureCanvasAgg(figure)
-        axes = figure.subplots(len(spots), 2, squeeze=False)
+        axes = figure.subplots(len(spots), len(descriptors), squeeze=False)
         for index, spot in enumerate(spots):
-            primary = [
-                row for row in records if row["spot_id"] == spot and row["window"] == window
-                and row["background"] == background and row["potential_v"] is not None
-            ]
-            for column, (name, units, color) in enumerate((
-                ("C", "Centroid (cm-1)", "#0072B2"), ("A", "Area (native intensity * cm-1)", "#D55E00"),
-            )):
+            for column, (name, units, color, column_background) in enumerate(descriptors):
+                primary = [
+                    row for row in records if row["spot_id"] == spot and row["window"] == window
+                    and row["background"] == column_background and row["potential_v"] is not None
+                ]
                 axis = axes[index, column]
                 valid = [row for row in primary if row[name] is not None]
                 with_se = [row for row in valid if row[f"{name}_se"] is not None]
@@ -353,7 +393,7 @@ def _write_v2_figure(
                     "o", color=color,
                 )
                 failed = [row for row in primary if row[name] is None]
-                axis.set_title(f"SPOT {spot}: {name} ({background}, {window}); unavailable {len(failed)}/{len(primary)}")
+                axis.set_title(f"SPOT {spot}: {name} ({column_background}, {window}); unavailable {len(failed)}/{len(primary)}")
                 if failed:
                     axis.text(
                         0.02, 0.02,
@@ -375,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--region-id", required=True)
     parser.add_argument("--shape-sidecar-dir", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--protocol-version", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--protocol-version", choices=("v1", "v2", "v2.1"), default="v1")
     args = parser.parse_args(argv)
     published: list[Path] = []
     try:
@@ -393,12 +433,12 @@ def main(argv: list[str] | None = None) -> int:
             shape_hash = file_sha256(shape_path)
             shape = json.loads(shape_path.read_text(encoding="utf-8"))
             records = (
-                evaluate_records(context, protocol_version="v2")
-                if args.protocol_version == "v2" else evaluate_records(context)
+                evaluate_records(context, protocol_version=args.protocol_version)
+                if args.protocol_version in ("v2", "v2.1") else evaluate_records(context)
             )
             slopes = (
-                slope_rows(records, protocol_version="v2")
-                if args.protocol_version == "v2" else slope_rows(records)
+                slope_rows(records, protocol_version=args.protocol_version)
+                if args.protocol_version in ("v2", "v2.1") else slope_rows(records)
             )
             payload: Row = {
                 "schema": "model_independent_band_observables", "schema_version": 1,
@@ -408,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
                 "inference_allowed": False, "records": records, "slopes": slopes,
                 "comparison": comparison_rows(slopes, shape),
             }
-            if args.protocol_version == "v2":
+            if args.protocol_version in ("v2", "v2.1"):
                 from .pipeline import _thaw_staged_json
 
                 plan = getattr(context, "plan", None)
@@ -441,13 +481,14 @@ def main(argv: list[str] | None = None) -> int:
                             for row in members
                             for name in ("A", "C", "C_half", "P", *(
                                 FRACTIONS if row["window"] == "W_full" else ()
-                            ))
+                            ), *(supplementary_observables(row["window"], row["background"])
+                                 if args.protocol_version == "v2.1" else ()))
                             if row[f"{name}_reason"] is not None
                         ],
                     })
                 generator_sha256 = file_sha256(Path(__file__).resolve().parent / "pipeline.py")
                 payload.update({
-                    "schema_version": 2, "protocol_version": "v2",
+                    "schema_version": 2, "protocol_version": args.protocol_version,
                     "protocol_path": str(V2_PROTOCOL_PATH),
                     "protocol_sha256": (
                         file_sha256(V2_PROTOCOL_PATH) if V2_PROTOCOL_PATH.is_file() else "pending"
@@ -457,7 +498,9 @@ def main(argv: list[str] | None = None) -> int:
                     "primary_descriptor": {"window": "W_full", "background": "B_none", "observable": "C"},
                     "default_slope_summary": "OLS with intercept",
                     "sensitivity_slope_summary": "WLS with intercept; conditional on supplied SE model",
-                    "common_record_comparison": common_record_comparison_rows(records),
+                    "common_record_comparison": common_record_comparison_rows(
+                        records, protocol_version=args.protocol_version,
+                    ),
                     "peak_failures": peak_failure_rows(records),
                     "preprocessing_provenance": (
                         _thaw_staged_json(plan.preprocessing_provenance) if plan is not None else None
@@ -499,6 +542,21 @@ def main(argv: list[str] | None = None) -> int:
                         "records": mask_records,
                     },
                 })
+                if args.protocol_version == "v2.1":
+                    payload.update({
+                        "base_protocol_path": str(V2_PROTOCOL_PATH),
+                        "base_protocol_sha256": file_sha256(V2_PROTOCOL_PATH),
+                        "protocol_path": str(V2_1_PROTOCOL_PATH),
+                        "protocol_sha256": file_sha256(V2_1_PROTOCOL_PATH),
+                        "supplementary_descriptors": [
+                            {"window": window, "background": background, "observable": name,
+                             "units": "(cm-1)^2" if name == "M2_signed" else "dimensionless"}
+                            for window in WINDOWS for background in BACKGROUNDS
+                            for name in supplementary_observables(window, background)
+                        ],
+                        "supplementary_4ab_status": "post-hoc exploratory",
+                        "core_ratio_covariance": "shared native-point trapezoid area gradients",
+                    })
             json.dumps(payload, allow_nan=False, sort_keys=True)
             output.parent.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(prefix=".band-observables-", dir=output.parent) as temporary:
@@ -509,15 +567,23 @@ def main(argv: list[str] | None = None) -> int:
                 write_csv(
                     staging / "comparison.csv",
                     [*payload["comparison"], *payload["common_record_comparison"]]
-                    if args.protocol_version == "v2" else payload["comparison"],
+                    if args.protocol_version in ("v2", "v2.1") else payload["comparison"],
                 )
-                figure_options = {"protocol_version": "v2"} if args.protocol_version == "v2" else {}
+                figure_options = (
+                    {"protocol_version": args.protocol_version}
+                    if args.protocol_version in ("v2", "v2.1") else {}
+                )
                 write_figure(staging / "band_observables.png", records, **figure_options)
                 write_figure(
                     staging / "band_observables_inner_endpoint.png", records,
                     window="W_inner", background="B_endpoint",
                     **figure_options,
                 )
+                if args.protocol_version == "v2.1":
+                    _write_v2_figure(
+                        staging / "band_observables_supplementary.png", records,
+                        "W_full", "B_none", supplementary=True,
+                    )
                 with (staging / "band_observables_summary.md").open(
                     "x", encoding="utf-8", newline="\n",
                 ) as stream:
@@ -545,9 +611,9 @@ def main(argv: list[str] | None = None) -> int:
                     "region_id": args.region_id,
                     "record_ids": list(context.inputs.record_ids),
                 }
-                if args.protocol_version == "v2":
+                if args.protocol_version in ("v2", "v2.1"):
                     manifest.update({
-                        "schema_version": 2, "protocol_version": "v2",
+                        "schema_version": 2, "protocol_version": args.protocol_version,
                         **{key: payload[key] for key in (
                             "protocol_path", "protocol_sha256", "decision_path", "decision_sha256",
                             "mask_policy",
@@ -557,6 +623,14 @@ def main(argv: list[str] | None = None) -> int:
                             for name in ("band_observables.py", "band_observables_cli.py")
                         },
                     })
+                    if args.protocol_version == "v2.1":
+                        manifest.update({
+                            key: payload[key] for key in (
+                                "base_protocol_path", "base_protocol_sha256",
+                                "supplementary_descriptors", "supplementary_4ab_status",
+                                "core_ratio_covariance",
+                            )
+                        })
                 _write_json(staging / "manifest.json", manifest)
                 assert_parent_plan_unchanged(parent, parent_before)
                 output.mkdir(exist_ok=True)
