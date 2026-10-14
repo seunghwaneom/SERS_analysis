@@ -34,6 +34,8 @@ def immutable_parent_evidence():
     for directory in (study.PARENT_RESULTS, study.AUDIT_REFERENCE):
         path = str(directory / "manifest.json")
         paths[path] = study.file_sha256(path)
+    paths.update(study.followup_immutable_hashes())
+    paths[str(study.FOLLOWUP_PROTOCOL)] = study.file_sha256(study.FOLLOWUP_PROTOCOL)
     for path, digest in paths.items():
         assert study.file_sha256(path) == digest
     yield
@@ -121,12 +123,247 @@ def test_parent_cli_numerical_reproduction(tmp_path):
     result = subprocess.run(command, capture_output=True, text=True, timeout=300, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     manifest = json.loads((study.PARENT_RESULTS / "manifest.json").read_text(encoding="utf-8"))
-    # These files contain every numerical result. Manifests bind changed code,
-    # elapsed time and temporary command paths, so are intentionally excluded.
+    # Every numerical output must retain the registered byte identity.
     numerical = [name for name in manifest["outputs_sha256"] if name.endswith((".json", ".csv"))]
     for name in numerical:
         assert study.file_sha256(output / name) == manifest["outputs_sha256"][name], name
     print(f"\nPARENT_REPRODUCTION path={output} numerical_files={len(numerical)} byte_identical=True")
+
+
+def test_followup_full_iteration_indexing_capture_and_downstream():
+    code = """
+import json
+import numpy as np
+from scripts import band_v2_identifiability as s
+c, setups, manifest = s.followup_inputs()
+r = json.loads((s.AUDIT_REFERENCE / "K1-SPOTA.json").read_text())
+t = s.followup_capture_state(c, setups["A"], 1, "A", r["states"][0], r)
+assert t["trace_status"] == "full_requested_trace_captured", t["capture_checks"]
+assert len(t["baselines"]) == 2001
+assert len(t["o"]) == 2000
+assert t["iteration_index"].tolist() == list(range(2001))
+assert [r["status"] for r in t["capture_checks"]] == ["bit_for_bit"] * 3
+assert t["d"].dtype == np.float64 and t["baselines"].dtype == np.float64
+assert t["weights"].dtype == np.float64
+for tau in s.FOLLOWUP_TOLERANCES:
+    hit = t["weight_threshold_facts"][str(tau)]["weight_threshold_first_hit_index"]
+    p = s.FollowupProvider(c.plan.acquisition_profile.discovery.maximum_spacing_ratio, tau)
+    a = s.pipeline_state(c, setups["A"], p, 1, "A", {}, "base")
+    assert hit is not None
+    assert a["values"].tobytes() == t["d"][hit].tobytes()
+    assert len(a["termination_audit"]["tol_history"]) == hit + 1
+"""
+    result = subprocess.run([sys.executable, "-c", code], cwd=study.ROOT,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=180, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_followup_reexceedance_after_first_hit():
+    facts = study.followup_weight_facts(np.array([2.0, 0.5, 2.0, 0.4, 0.3, 2.0]), 1.0)
+    assert facts == {"weight_threshold_first_hit_index": 1,
+                     "post_hit_threshold_exceedance_count": 2,
+                     "post_hit_observed_count": 4,
+                     "longest_below_threshold_run_after_first_hit": 2}
+    assert study.followup_weight_facts(np.ones(4), 1.0)["weight_threshold_first_hit_index"] is None
+
+
+@pytest.mark.parametrize("matrix", [False, True])
+def test_followup_window_boundaries(matrix):
+    sequence = np.zeros((51, 2, 2) if matrix else (51, 2))
+    result = study.followup_windows(sequence, np.zeros(50), 1e-3)
+    for window in result.values():
+        assert window["start"] == 1 and window["end"] == 50
+        assert window["post_window_observed_count"] == 0
+        assert window["post_window_max_excursion_from_window_anchor"] == "no_post_window_observations"
+    result = study.followup_windows(sequence[:50], np.zeros(49), 1e-3)
+    assert all(window["status"] == "not_reached_within_horizon" for window in result.values())
+
+
+@pytest.mark.parametrize("matrix", [False, True])
+def test_followup_cumulative_drift_and_late_departure(matrix):
+    threshold = 1e-3
+    drift = (0.5 * threshold * np.arange(101))[:, None]
+    if matrix:
+        drift = drift[:, :, None]
+    result = study.followup_windows(drift, np.full(100, 0.5 * threshold), threshold)
+    assert result["first_small_increment_window"]["start"] == 1
+    assert result["first_small_excursion_window"]["status"] == "not_reached_within_horizon"
+    quiet = np.zeros((101, 1, 1) if matrix else (101, 1))
+    quiet[70:] = 2 * threshold
+    increments = np.zeros(100)
+    increments[69] = 2 * threshold
+    result = study.followup_windows(quiet, increments, threshold)
+    for window in result.values():
+        assert window["start"] == 1
+        assert window["post_window_observed_count"] == 50
+        assert window["post_window_increment_exceedance_count"] == 1
+        assert window["post_window_max_excursion_from_window_anchor"] == 2 * threshold
+
+
+def test_followup_asynchronous_combination_and_part_a_link():
+    reference = {"descriptor_order": [study.DESCRIPTORS[0]], "parameter_order": ["delta"],
+                 "whitening": {"L": [[1.0]]}, "scales": [1.0]}
+    traces = {"delta/0.5": {"d": np.array([[1.0], [2.0], [3.0]])},
+              "delta/-0.5": {"d": np.array([[1.0], [2.0], [3.0]])}}
+    same = study.followup_response_from_trace(traces, reference, {label: 1 for label in traces})
+    different = study.followup_response_from_trace(
+        traces, reference, {"delta/0.5": 2, "delta/-0.5": 0})
+    np.testing.assert_array_equal(same, [[0.0]])
+    states = [{"label": "base", "values": np.array([0.0]),
+               "termination_audit": {"termination": "converged"}}]
+    for label, index in (("delta/0.5", 2), ("delta/-0.5", 0)):
+        states.append({"label": label, "values": traces[label]["d"][index],
+                       "termination_audit": {"termination": "converged"}})
+    stop = study.audit_response(states, reference, 0.5)["G"]
+    assert different is not None
+    assert different.tobytes() == stop.tobytes()
+    np.testing.assert_array_equal(different, [[2.0]])
+
+
+def test_followup_scope_reference_cannot_pass_rank_change():
+    global_reference = np.diag([1.0, 2.00e-8])
+    tau_center = np.diag([1.0, 1.01e-8])
+    other_step = np.diag([1.0, 0.99e-8])
+    grid = {(tau, a): global_reference.copy() for tau in study.FOLLOWUP_TOLERANCES for a in study.STEPS}
+    grid[1e-7, 0.5] = tau_center
+    grid[1e-7, 0.25] = other_step
+    grid[1e-7, 1.0] = tau_center
+    result = study.followup_variations(grid, set())["cutoff_results"]["1e-08"]["step_at_each_tolerance/1e-07"]
+    assert result["observed_rank_consistency"] == "changed"
+    assert result["delta_projection_margin_diagnostic"] == "nullspace_dimension_changed"
+    assert result["rank_margin_diagnostic"] == "overlaps_observed_variation_envelope"
+    assert result["gap_c"] == study.audit_cutoff_geometry(tau_center, 1e-8)["gap_c"]
+    assert result["eta"] == study.spectral_norm(other_step - tau_center)
+    assert result["weyl_margin_ratio_c"] >= 1.0
+
+
+def test_followup_lists_stay_separate():
+    assert study.FOLLOWUP_TOLERANCES == (1e-6, 1e-7, 1e-8)
+    assert study.RANK_CUTOFFS == (1e-6, 1e-8, 1e-10)
+    study.FollowupProvider(1.01, 1e-7)
+    with pytest.raises(ValueError):
+        study.AccuracyAuditProvider(1.01, 1e-7)
+    with pytest.raises(ValueError):
+        study.FollowupProvider(1.01, 1e-10)
+
+
+def test_followup_incomplete_traces_are_not_filled():
+    reference = {"descriptor_order": [study.DESCRIPTORS[0]], "parameter_order": ["delta"],
+                 "whitening": {"L": [[1.0]]}}
+    short = np.array([[0.0], [1.0]])
+    traces = {"delta/0.5": {"d": short.copy()}, "delta/-0.5": {"d": np.ones((3, 1))}}
+    assert study.followup_response_from_trace(traces, reference, {label: 2 for label in traces}) is None
+    traces["delta/0.5"]["d"][1, 0] = np.nan
+    assert study.followup_response_from_trace(traces, reference, {label: 1 for label in traces}) is None
+    assert len(traces["delta/0.5"]["d"]) == 2
+    np.testing.assert_array_equal(traces["delta/0.5"]["d"][0], short[0])
+    late = study.followup_late_window(np.zeros((501, 1, 1)))
+    assert late["max_distance_from_final_iterate"] is None
+    for result in late["cutoff_results"].values():
+        assert result["observed_rank_consistency_over_late_window"] == "unavailable"
+        assert result["margins"]["reason"] == "scope_reference_unavailable"
+    sequence = np.full((51, 1, 1), np.nan)
+    result = study.followup_windows(sequence, np.full(50, np.nan), 1e-3)
+    assert all(window["status"] == "not_reached_within_horizon" for window in result.values())
+
+
+def test_followup_trace_adapter_restores_installed_functions_on_error(frozen_source, monkeypatch):
+    import pybaselines
+    from pybaselines import _weighting
+    context, setup = frozen_source
+    original_weight = _weighting._arpls
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("test capture failure")
+
+    monkeypatch.setattr(pybaselines.Baseline, "arpls", failed)
+    provider = study.FollowupTraceProvider(1.01)
+    with pytest.raises(RuntimeError, match="test capture failure"):
+        study.pipeline_state(context, setup, provider, 1, "A", {}, "base")
+    assert pybaselines.Baseline.arpls is failed
+    assert _weighting._arpls is original_weight
+
+
+@pytest.mark.parametrize("extra", [
+    ["--accuracy-audit"], ["--arpls-max-iter", "500"], ["--tol", "1e-9"],
+    ["--max-iter", "100"], ["--steps", "0.125"],
+])
+def test_followup_refuses_unregistered_options(tmp_path, monkeypatch, extra):
+    def forbidden(*args):
+        pytest.fail("Invalid flags must be refused before reading inputs.")
+
+    monkeypatch.setattr(study, "followup_inputs", forbidden)
+    with pytest.raises(SystemExit) as error:
+        study.main(["--followup-1", "--output", str(tmp_path / "new"), *extra])
+    assert error.value.code == 2
+
+
+def test_followup_lossless_float64_storage(tmp_path):
+    values = np.array([0.0, np.nextafter(1.0, np.inf), 1e-300, 1e300], dtype=np.float64)
+    path = tmp_path / "trace.npz"
+    np.savez_compressed(path, d=values)
+    with np.load(path, allow_pickle=False) as trace:
+        assert trace["d"].dtype == np.float64
+        assert trace["d"].tobytes() == values.tobytes()
+
+
+@pytest.mark.parametrize("failure", ["refusal", "early_exit", "replay_mismatch", "input_mismatch"])
+def test_followup_part_a_incomplete_and_replay_stop(frozen_source, monkeypatch, failure):
+    context, setup = frozen_source
+    reference = _audit_mock_reference(monkeypatch)
+    original = study.pipeline_state
+    frozen_states = reference["states"]
+    frozen = {str(a): study.audit_response(frozen_states, reference, a) for a in study.STEPS}
+    audit = {"levels": {str(tau): {"states": frozen_states, "matrices": frozen}
+                        for tau in (1e-6, 1e-8)}}
+    calls = []
+
+    def state(*args):
+        provider, label = args[2], args[6]
+        calls.append(provider.tol)
+        result = original(*args)
+        result["termination_audit"]["tol_history"] = [provider.tol / 2]
+        if failure == "refusal" and provider.tol == 1e-7 and label == "delta/0.25":
+            result["values"][0] = np.nan
+        if failure == "early_exit" and provider.tol == 1e-7:
+            result["termination_audit"]["termination"] = "degenerate_early_exit"
+        if failure == "replay_mismatch" and label == "delta/0.5":
+            result["values"][0] += 1
+        if failure == "input_mismatch" and label == "base":
+            result["raw_input_sha256"] = "changed"
+        return result
+
+    monkeypatch.setattr(study, "pipeline_state", state)
+    case = study.followup_part_a(context, setup, 1, "A", reference, audit)
+    expected = {"refusal": "incomplete_descriptor_refusal", "early_exit": "incomplete_nonconvergence",
+                "replay_mismatch": "reference_replay_mismatch", "input_mismatch": "input_mismatch"}[failure]
+    assert case["completeness"] == expected
+    if failure in ("replay_mismatch", "input_mismatch"):
+        assert set(calls) == {1e-6}
+    else:
+        assert len(case["levels"]["1e-07"]["states"]) == 37
+    if failure == "refusal":
+        matrix = case["levels"]["1e-07"]["matrices"]["0.25"]
+        assert matrix["G"] is None
+        assert case["cutoff_results"]["1e-08"]["joint_registered_grid"]["observed_rank_consistency"] == "unavailable"
+    if failure == "early_exit":
+        assert not case["cutoff_results"]["1e-08"]["step_at_each_tolerance/1e-07"]["margins_finalized"]
+
+
+def test_followup_late_window_statistics_use_final_reference():
+    matrices = np.repeat(np.diag([1.0, 2e-8])[None, :, :], 2001, axis=0)
+    matrices[1000:1500, 1, 1] = 0.5e-8
+    result = study.followup_late_window(matrices)
+    cutoff = result["cutoff_results"]["1e-08"]
+    assert cutoff["rank_count_by_value"] == {2: 1301, 1: 500}
+    assert cutoff["rank_iteration_fraction"]["1"] == 500 / 1801
+    assert cutoff["first_rank_change_index"] == 1000
+    assert cutoff["rank_transition_count"] == 2
+    assert cutoff["observed_rank_consistency_over_late_window"] == "changed"
+    assert cutoff["observed_delta_label_consistency_over_late_window"] == "unchanged"
+    assert result["max_distance_from_final_iterate"] == study.spectral_norm(matrices[1000] - matrices[2000])
+    assert cutoff["margins"]["weyl_margin_ratio_c"] >= 1
 
 
 def test_equal_response_has_no_finite_individual_sd():

@@ -12,6 +12,7 @@ from importlib.metadata import version
 from hashlib import sha256
 import csv
 import json
+import inspect
 from io import StringIO
 import os
 from pathlib import Path
@@ -45,6 +46,14 @@ VARIANT_PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1
 AUDIT_PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1-accuracy-audit.md"
 AUDIT_REFERENCE = ROOT / ".omc/state/band-v2.1-identifiability-arpls500-20261014"
 AUDIT_TOLERANCES = (1e-6, 1e-8, 1e-10)
+FOLLOWUP_PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1-followup-1.md"
+FOLLOWUP_AUDIT = ROOT / ".omc/state/band-v2.1-identifiability-accuracy-audit-20261014-r2"
+FOLLOWUP_TOLERANCES = (1e-6, 1e-7, 1e-8)
+RANK_CUTOFFS = (1e-6, 1e-8, 1e-10)
+DELTA_NULL_THRESHOLD = 1e-8
+OUTPUT_THRESHOLDS = (1e-2, 1e-3, 1e-4, 1e-5, 1e-6)
+WINDOW = 50
+LATE_WINDOW = (200, 2000)
 PARENT_RESULTS = ROOT / ".omc/state/band-v2.1-identifiability-20261014-r2"
 EXT_MANIFEST = ROOT / ".omc/state/band-v2-20261013/extension1/manifest.json"
 REPLICATES = 200
@@ -855,6 +864,627 @@ def run_accuracy_audit(output: Path, argv: list[str]) -> int:
     return 1 if mismatch else 0
 
 
+class FollowupProvider(AccuracyAuditProvider):
+    """The new ladder is isolated from the registered audit provider."""
+
+    def __init__(self, maximum_spacing_ratio: float, tol: float) -> None:
+        if tol not in FOLLOWUP_TOLERANCES:
+            raise ValueError("Only FOLLOWUP_TOLERANCES are accepted.")
+        AuditedProvider.__init__(self, maximum_spacing_ratio, 2000)
+        self.tol = tol
+
+
+class FollowupTraceProvider(ProjectBaselineProvider):
+    """Read-only capture of the installed solver; production validation is unchanged."""
+
+    def __init__(self, maximum_spacing_ratio: float, cap: int = 2000, capture: bool = True):
+        super().__init__(maximum_spacing_ratio=maximum_spacing_ratio)
+        self.cap = cap
+        self.capture = capture
+        self.trace: Row = {}
+
+    def estimate(self, x, y, spec, *, cancel_check=None):
+        import pybaselines
+        from pybaselines import _weighting
+
+        original_call = pybaselines.Baseline.arpls
+        original_weight = _weighting._arpls
+        baselines, weights, early = [], [], []
+        trace = self.trace
+        trace.update(x=np.asarray(x).copy(), y=np.asarray(y).copy())
+
+        def record_weight(data, baseline):
+            result = original_weight(data, baseline)
+            baselines.append(baseline.copy())
+            weights.append(result[0].copy())
+            early.append(bool(result[1]))
+            return result
+
+        def call_installed(self, data, lam=1e5, diff_order=2, max_iter=50, tol=1e-3, weights=None):
+            effective = {"lam": lam, "diff_order": diff_order, "weights": weights,
+                         "tol": 0, "max_iter": provider.cap}
+            trace.update(provider_x=np.asarray(self.x).copy(),
+                         provider_y=np.asarray(data).copy(), effective_parameters=effective)
+            if provider.capture:
+                _weighting._arpls = record_weight
+            try:
+                result = original_call(self, data, **effective)
+            finally:
+                _weighting._arpls = original_weight
+            trace["tol_history"] = np.asarray(result[1]["tol_history"], dtype=np.float64).copy()
+            return result
+
+        provider = self
+        pybaselines.Baseline.arpls = call_installed
+        try:
+            result = super().estimate(x, y, spec, cancel_check=cancel_check)
+        finally:
+            pybaselines.Baseline.arpls = original_call
+        trace.update(baselines=np.asarray(baselines, dtype=np.float64),
+                     weights=np.asarray(weights, dtype=np.float64), early_degenerate=any(early),
+                     irregular=json.loads(canonical_json_bytes(result.diagnostics))[
+                         "irregular_grid_interpolated"])
+        return result
+
+
+def followup_descriptors(context, setup: Setup, corrected: np.ndarray) -> Row:
+    """Use the exact native descriptor and re-estimated-noise contracts."""
+    from sers_core.preprocess import first_difference_mad_sigma
+
+    source, x, _, _ = setup
+    mask = context.inputs.fit_masks[context.inputs.record_ids.index(source.filepath)]
+    full = np.sort(np.asarray(source.wavenumbers, dtype=float))
+    sigma = np.full(corrected.shape, first_difference_mad_sigma(corrected[mask]), dtype=np.float64)
+    rows = evaluate_record(x, corrected, sigma, mask, protocol_version="v2.1",
+                           native_indices=np.searchsorted(full, x), acquisition_grid=full)
+    indexed = {(r["window"], r["background"]): r for r in rows}
+    values, reasons, selections, maxima = [], [], [], []
+    for window, background, name in DESCRIPTORS:
+        row = indexed[window, background]
+        value = row.get(name)
+        values.append(float(value) if value is not None else float("nan"))
+        reasons.append(row.get(f"{name}_reason"))
+        selection = maximum = None
+        if name.startswith("C_f") or name == "C_half":
+            selection = [row[f"{name}_first_native_index"], row[f"{name}_last_native_index"]]
+            maximum = row[f"{name}_maximum_native_index"]
+        elif name == "P":
+            yy = np.asarray(row["native_corrected_intensity"], dtype=float)
+            xx = np.asarray(row["native_x_cm1"], dtype=float)
+            if yy.size and background == "B_endpoint":
+                yy, _ = endpoint_background(xx, yy)
+            if yy.size:
+                index = int(np.argmax(yy))
+                native = row["native_indices"]
+                maximum = native[index]
+                selection = native[index - 2:index + 3] if 2 <= index < yy.size - 2 else []
+        selections.append(selection)
+        maxima.append(maximum)
+    return {"values": np.asarray(values, dtype=np.float64), "reasons": reasons,
+            "selections": selections, "maxima": maxima, "sigma": sigma}
+
+
+def followup_weight_facts(history: np.ndarray, tol: float) -> Row:
+    hits = np.flatnonzero(history < tol)
+    first = int(hits[0]) if hits.size else None
+    after = history[first + 1:] if first is not None else np.asarray([])
+    longest = current = 0
+    for value in after:
+        current = current + 1 if value < tol else 0
+        longest = max(current, longest)
+    return {"weight_threshold_first_hit_index": first,
+            "post_hit_threshold_exceedance_count": int(np.count_nonzero(after >= tol))
+            if first is not None else None,
+            "post_hit_observed_count": int(after.size) if first is not None else None,
+            "longest_below_threshold_run_after_first_hit": longest if first is not None else None}
+
+
+def followup_windows(sequence: np.ndarray, increments: np.ndarray, threshold: float) -> Row:
+    """Strict finite-prefix windows; NaNs break a window and are never filled."""
+    matrix = sequence.ndim == 3
+
+    def distances(anchor, values):
+        differences = values - anchor
+        if not matrix:
+            return np.linalg.norm(differences, axis=-1)
+        finite = np.all(np.isfinite(differences), axis=(1, 2))
+        norms = np.full(len(differences), np.nan)
+        norms[finite] = np.linalg.norm(differences[finite], ord=2, axis=(-2, -1))
+        return norms
+
+    result: Row = {}
+    for name in ("first_small_increment_window", "first_small_excursion_window"):
+        found = None
+        for start in range(1, len(sequence) - WINDOW + 1):
+            end = start + WINDOW - 1
+            values = (increments[start - 1:end] if name == "first_small_increment_window"
+                      else distances(sequence[start - 1], sequence[start - 1:end + 1]))
+            if np.all(np.isfinite(values)) and np.all(values < threshold):
+                after = increments[end:]
+                excursion = distances(sequence[start - 1], sequence[end + 1:])
+                finite = np.isfinite(after) & np.isfinite(excursion)
+                found = {
+                    "status": "reached", "start": start, "end": end,
+                    "post_window_observed_count": int(np.count_nonzero(finite)),
+                    "post_window_increment_exceedance_count": int(np.count_nonzero(
+                        after[finite] >= threshold)),
+                    "post_window_max_excursion_from_window_anchor": float(np.max(excursion[finite]))
+                    if np.any(finite) else "no_post_window_observations",
+                }
+                break
+        result[name] = found or {"status": "not_reached_within_horizon"}
+    return result
+
+
+def followup_scope(reference: np.ndarray | None, matrices: list[np.ndarray | None],
+                   cutoff: float, finalized: bool = True) -> Row:
+    if reference is None:
+        return {"observed_rank_consistency": "unavailable",
+                "observed_delta_label_consistency": "unavailable",
+                "rank_margin_diagnostic": "not_evaluable",
+                "delta_projection_margin_diagnostic": "not_evaluable", "eta": None,
+                "weyl_margin_ratio_c": None, "reason": "scope_reference_unavailable"}
+    all_matrices = [reference, *matrices]
+    comparable = all(g is not None and g.shape == reference.shape and np.all(np.isfinite(g))
+                     for g in all_matrices)
+    eta = max(spectral_norm(g - reference) for g in all_matrices if g is not None) if comparable else None
+    result = audit_scope_margins(reference, all_matrices, cutoff, eta, finalized=finalized)
+    result["scope_reference_sha256"] = array_sha256(reference)
+    return result
+
+
+def followup_variations(grid: Mapping[tuple[float, float], np.ndarray | None],
+                        provisional: set[tuple[float, float]]) -> Row:
+    center = grid[1e-6, 0.5]
+    scopes = {"tolerance_at_primary_step": (center, [(tau, 0.5) for tau in FOLLOWUP_TOLERANCES]),
+              "joint_registered_grid": (center, list(grid))}
+    scopes.update({f"step_at_each_tolerance/{tau}": (grid[tau, 0.5], [(tau, a) for a in STEPS])
+                   for tau in FOLLOWUP_TOLERANCES})
+    cutoff_results = {str(c): {
+        name: followup_scope(ref, [grid[key] for key in keys], c,
+                             not any(key in provisional for key in keys))
+        for name, (ref, keys) in scopes.items()} for c in RANK_CUTOFFS}
+
+    def distance(first, second):
+        return spectral_norm(first - second) if first is not None and second is not None else None
+
+    columns = []
+    if center is not None:
+        for j in range(center.shape[1]):
+            errors = []
+            for tau in FOLLOWUP_TOLERANCES[1:]:
+                matrix = grid[tau, 0.5]
+                errors.append(float(np.linalg.norm(matrix[:, j] - center[:, j])) if matrix is not None else None)
+            error = max(v for v in errors if v is not None) if all(v is not None for v in errors) else None
+            threshold = 0.01 * max(1, float(np.linalg.norm(center[:, j])))
+            columns.append({"index": j, "E_col_j": error, "threshold": threshold,
+                            "tolerance_sensitive_column": error > threshold if error is not None else None})
+    interactions = {}
+    for tau in FOLLOWUP_TOLERANCES:
+        for a in (0.25, 1.0):
+            first, second, third = grid[tau, a], grid[tau, 0.5], grid[1e-6, a]
+            interactions[f"{tau}/{a}"] = spectral_norm((first - second) - (third - center)) if (
+                first is not None and second is not None and third is not None and center is not None) else None
+    return {"cutoff_results": cutoff_results, "column_diagnostics": columns,
+            "eta_tol": cutoff_results["1e-08"]["tolerance_at_primary_step"]["eta"],
+            "eta_grid": cutoff_results["1e-08"]["joint_registered_grid"]["eta"],
+            "registered_grid_variation": cutoff_results["1e-08"]["joint_registered_grid"]["eta"],
+            "tolerance_pair_distances": {f"{a}/{b}": distance(grid[a, 0.5], grid[b, 0.5])
+                                        for a, b in ((1e-6, 1e-7), (1e-7, 1e-8), (1e-6, 1e-8))},
+            "step_variation": {str(tau): {str(a): distance(grid[tau, a], grid[tau, 0.5])
+                                        for a in (0.25, 1.0)} for tau in FOLLOWUP_TOLERANCES},
+            "interaction_norms": interactions}
+
+
+def followup_part_a(context, setup, model: int, spot: str, reference: Row, audit: Row) -> Row:
+    case: Row = {"completeness": "complete", "levels": {},
+                 "descriptor_derivative_accuracy_status": "not_certified_by_finite_grid_audit"}
+    expected = {s["label"]: s for s in audit["levels"]["1e-06"]["states"]}
+    grid: dict[tuple[float, float], np.ndarray | None] = {}
+    provisional: set[tuple[float, float]] = set()
+    for tau in FOLLOWUP_TOLERANCES:
+        provider = FollowupProvider(context.plan.acquisition_profile.discovery.maximum_spacing_ratio, tau)
+        states = [pipeline_state(context, setup, provider, model, spot, s["theta"], s["label"])
+                  for s in expected.values()]
+        if any(s["raw_input_sha256"] != expected[s["label"]]["raw_input_sha256"] for s in states):
+            case["completeness"] = "input_mismatch"
+            return case
+        level: Row = {"states": states, "matrices": {}, "criterion_met_at_first_hit": {
+            s["label"]: bool(s["termination_audit"]["termination"] == "converged" and
+                             s["termination_audit"]["tol_history"][-1] < tau) for s in states}}
+        case["levels"][str(tau)] = level
+        for a in STEPS:
+            response = audit_response(states, reference, a)
+            level["matrices"][str(a)] = response
+            grid[tau, a] = response["G"]
+            if response["status"] == "unavailable":
+                case["completeness"] = "incomplete_descriptor_refusal"
+            elif response["status"] != "available":
+                provisional.add((tau, a))
+                if case["completeness"] == "complete":
+                    case["completeness"] = "incomplete_nonconvergence"
+            if tau in (1e-6, 1e-8):
+                frozen = audit["levels"][str(tau)]["matrices"][str(a)]["G"]
+                actual = response["G"]
+                if actual is None or frozen is None or actual.tobytes() != np.asarray(frozen, float).tobytes():
+                    case.update(completeness="reference_replay_mismatch", mismatch_tau=tau, mismatch_step=a)
+                    return case
+            if response["G"] is not None:
+                response["cutoff_geometry"] = {
+                    str(c): audit_cutoff_geometry(response["G"], c, DELTA_NULL_THRESHOLD) for c in RANK_CUTOFFS}
+                summary = precision(response["G"], np.asarray(reference["scales"]))
+                nuisance = np.linalg.svd(response["G"][:, 1:], compute_uv=False)
+                delta = summary["parameters"][0]
+                response["precision_proxies"] = {
+                    "policy": "parent precision() at 1e-8", "precision": summary,
+                    "sd_delta_conditional": delta["sd_conditional"],
+                    "sd_delta_nuisance_free": delta["sd_nuisance_free"], "VIF_delta": delta["VIF"],
+                    "nuisance_submatrix_singular_values": nuisance,
+                    "nuisance_submatrix_rank": int(np.count_nonzero(nuisance > 1e-8 * nuisance[0]))
+                    if nuisance.size else 0,
+                }
+        if tau == 1e-6:
+            replay = audit_reference_replay(states, reference, level["matrices"]["0.5"])
+            case["reference_replay"] = replay
+            if replay["status"] != "bit_for_bit":
+                case["completeness"] = replay["status"]
+                return case
+        indices = [DESCRIPTORS.index(tuple(d)) for d in reference["descriptor_order"]]
+        l = np.asarray(reference["whitening"]["L"], float)
+        axis = {s["label"]: s for s in states}
+        level["finite_changes"] = []
+        for name in reference["parameter_order"]:
+            q = {
+                a: l @ (axis[f"{name}/{a}"]["values"][indices] - states[0]["values"][indices])
+                for a in (*STEPS, *(-a for a in STEPS))}
+            level["finite_changes"].append({"parameter": name, **finite_changes(q)} if all(
+                np.all(np.isfinite(value)) for value in q.values()) else {
+                    "parameter": name, "status": "unavailable", "reason": "incomplete_descriptor_refusal"})
+    case.update(followup_variations(grid, provisional))
+    return case
+
+
+def followup_capture_state(context, setup, model: int, spot: str, state: Row, reference: Row) -> Row:
+    started = perf_counter()
+    provider = FollowupTraceProvider(context.plan.acquisition_profile.discovery.maximum_spacing_ratio)
+    pipeline_state(context, setup, provider, model, spot, state["theta"], state["label"])
+    trace = provider.trace
+    x, y = trace["x"], trace["y"]
+    indices = [DESCRIPTORS.index(tuple(d)) for d in reference["descriptor_order"]]
+    l = np.asarray(reference["whitening"]["L"], float)
+    native_baselines = (np.asarray([np.interp(x, trace["provider_x"], b) for b in trace["baselines"]])
+                        if trace["irregular"] else trace["baselines"].copy())
+    corrected = y[None, :] - native_baselines
+    descriptors = [followup_descriptors(context, setup, yy) for yy in corrected]
+    d = np.asarray([row["values"] for row in descriptors], dtype=np.float64)
+    d_ref = np.asarray(state["values"], dtype=np.float64)[np.asarray(indices, dtype=np.int64)]
+    q = np.asarray([l @ (np.take(row, indices) - d_ref) for row in d], dtype=np.float64)
+    o = np.asarray([float(np.linalg.norm(l @ (d[k, indices] - d[k - 1, indices])))
+                    for k in range(1, len(d))], dtype=np.float64)
+    checks = []
+    status = "early_degenerate_exit" if trace["early_degenerate"] or len(d) != 2001 else "full_requested_trace_captured"
+    for k in (30, 500, 2000):
+        if k >= len(d):
+            checks.append({"index": k, "status": "unavailable", "reason": "early_degenerate_exit"})
+            continue
+        untraced = FollowupTraceProvider(provider.maximum_spacing_ratio, k, False)
+        actual = pipeline_state(context, setup, untraced, model, spot, state["theta"], state["label"])
+        other = untraced.trace
+        import pybaselines
+        baseline, _ = pybaselines.Baseline(x_data=other["provider_x"]).arpls(
+            other["provider_y"], **other["effective_parameters"])
+        native = np.interp(x, other["provider_x"], baseline) if other["irregular"] else baseline
+        detail = followup_descriptors(context, setup, y - native)
+        equal = all(np.asarray(a).tobytes() == np.asarray(b).tobytes() for a, b in (
+            (trace["baselines"][k], baseline), (native_baselines[k], native),
+            (corrected[k], y - native), (d[k], actual["values"]),
+            (detail["sigma"], descriptors[k]["sigma"])))
+        equal = equal and all(descriptors[k][field] == actual[field] for field in ("selections", "maxima", "reasons"))
+        checks.append({"index": k, "status": "bit_for_bit" if equal else "capture_mismatch"})
+        if not equal:
+            status = "capture_mismatch"
+            break
+    return {"label": state["label"], "trace_status": status, "capture_checks": checks,
+            "raw_input_sha256": raw_identity(raw_record(setup, model, spot, state["theta"], state["label"], None)),
+            "stationarity_assumed": False, "iteration_index": np.arange(len(d), dtype=np.int64),
+            **trace, "native_baselines": native_baselines, "corrected": corrected, "d": d, "q": q, "o": o,
+            "sigma": np.asarray([row["sigma"] for row in descriptors]),
+            "descriptor_selections": [row["selections"] for row in descriptors],
+            "descriptor_maxima": [row["maxima"] for row in descriptors],
+            "descriptor_reasons": [row["reasons"] for row in descriptors],
+            "descriptor_refusal_iteration_indices": [k for k, row in enumerate(d) if not np.all(
+                np.isfinite(np.take(row, indices)))],
+            "valid_prefix_facts": status != "full_requested_trace_captured",
+            "weight_threshold_facts": {str(tau): followup_weight_facts(trace["tol_history"], tau)
+                                       for tau in FOLLOWUP_TOLERANCES},
+            "finite_window_output_stability": {str(t): followup_windows(q, o, t) for t in OUTPUT_THRESHOLDS},
+            "elapsed_seconds": perf_counter() - started}
+
+
+def followup_response_from_trace(traces: Mapping[str, Row], reference: Row,
+                                 indices: Mapping[str, int]) -> np.ndarray | None:
+    rows = [DESCRIPTORS.index(tuple(d)) for d in reference["descriptor_order"]]
+    columns = []
+    for name in reference["parameter_order"]:
+        plus, minus = f"{name}/0.5", f"{name}/-0.5"
+        if any(label not in indices or indices[label] >= len(traces[label]["d"]) for label in (plus, minus)):
+            return None
+        columns.append(traces[plus]["d"][indices[plus], rows] - traces[minus]["d"][indices[minus], rows])
+    response = np.asarray(reference["whitening"]["L"], float) @ np.column_stack(columns)
+    return response if np.all(np.isfinite(response)) else None
+
+
+def followup_late_window(matrices: np.ndarray) -> Row:
+    finite = np.all(np.isfinite(matrices), axis=(1, 2))
+    valid = [k for k in range(200, min(len(matrices), 2001)) if finite[k]]
+    final = matrices[2000] if len(matrices) > 2000 and finite[2000] else None
+    radius = max(spectral_norm(matrices[k] - final) for k in valid) if final is not None and valid else None
+    result: Row = {"max_distance_from_final_iterate": radius, "stationarity_assumed": False,
+                  "late_window": LATE_WINDOW, "valid_iteration_indices": valid, "cutoff_results": {}}
+    for cutoff in RANK_CUTOFFS:
+        geometry = [audit_cutoff_geometry(matrices[k], cutoff) for k in valid]
+        ranks, labels = [r["rank_c"] for r in geometry], [r["delta_label"] for r in geometry]
+        changes = [valid[i] for i in range(1, len(valid)) if valid[i] == valid[i - 1] + 1 and ranks[i] != ranks[i - 1]]
+        counts = dict(Counter(ranks))
+        complete = len(valid) == 1801
+        result["cutoff_results"][str(cutoff)] = {
+            "rank_by_iteration": ranks, "delta_label_by_iteration": labels,
+            "observed_rank_consistency_over_late_window":
+                ("unchanged" if len(set(ranks)) == 1 else "changed") if complete else "unavailable",
+            "observed_delta_label_consistency_over_late_window":
+                ("unchanged" if len(set(labels)) == 1 else "changed") if complete else "unavailable",
+            "rank_count_by_value": counts,
+            "rank_iteration_fraction": {str(rank): count / len(valid) for rank, count in counts.items()},
+            "first_rank_change_index": changes[0] if changes else None,
+            "rank_transition_count": len(changes),
+            "delta_label_transition_count": sum(
+                labels[i] != labels[i - 1] for i in range(1, len(labels)) if valid[i] == valid[i - 1] + 1),
+            "valid_prefix_facts": not complete,
+            "margins": followup_scope(final, [matrices[k] for k in valid], cutoff, complete),
+        }
+    return result
+
+
+def followup_inputs():
+    manifest = json.loads((AUDIT_REFERENCE / "manifest.json").read_text(encoding="utf-8"))
+    parent = manifest["parent_plan"]
+    context = load_sensitivity_inputs(parent["path"], parent["base_dir"], "nir", parent["region_id"])
+    if context.parent_plan_file_sha256 != parent["sha256"]:
+        raise ValueError("Immutable reference analysis plan mismatch.")
+    setups = {spot: extension.source_setup(context, spot) for spot in "ABCDEFG"}
+    for path, digest in manifest["source_sha256"].items():
+        if file_sha256(path) != digest:
+            raise ValueError(f"Reference source input mismatch: {path}")
+    for spot, setup in setups.items():
+        generator = manifest["generator"][spot]
+        if (array_sha256(setup[1]) != generator["native_grid_sha256"] or
+                array_sha256(setup[2]) != generator["source_background_sha256"] or
+                setup[3] != generator["injected_noise_sigma"]):
+            raise ValueError(f"Generator input_mismatch: SPOT{spot}")
+    return context, setups, manifest
+
+
+def followup_immutable_hashes() -> dict[str, str]:
+    paths = {}
+    for directory in (PARENT_RESULTS, AUDIT_REFERENCE, FOLLOWUP_AUDIT,
+                      ROOT / ".omc/state/band-v2.1-identifiability-accuracy-audit-20261014"):
+        manifest_path = directory / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        paths.update({str(directory / name): digest for name, digest in manifest["outputs_sha256"].items()})
+        paths[str(manifest_path)] = file_sha256(manifest_path)
+    audit = json.loads((FOLLOWUP_AUDIT / "manifest.json").read_text(encoding="utf-8"))
+    paths.update({p: digest for p, digest in audit["code_sha256"].items()
+                  if Path(p).resolve() not in (Path(__file__).resolve(),
+                                              (ROOT / "tests/test_band_v2_identifiability.py").resolve())})
+    for path, digest in paths.items():
+        if file_sha256(path) != digest:
+            raise ValueError(f"Immutable evidence/code mismatch: {path}")
+    return paths
+
+
+def run_followup(output: Path, argv: list[str]) -> int:
+    import pybaselines
+    from pybaselines import _weighting
+
+    started = perf_counter()
+    immutable = followup_immutable_hashes()
+    context, setups, reference_manifest = followup_inputs()
+    protocols = {str(p): file_sha256(p) for p in (
+        PROTOCOL, VARIANT_PROTOCOL, AUDIT_PROTOCOL, FOLLOWUP_PROTOCOL,
+        extension.PROTOCOL, extension.DESCRIPTOR_PROTOCOL)}
+    code = {str(p): file_sha256(p) for p in (
+        Path(__file__), ROOT / "tests/test_band_v2_identifiability.py",
+        *(Path(p) for p in reference_manifest["code_sha256"]))}
+    source_paths = (Path(inspect.getfile(pybaselines.Baseline.arpls)),
+                    Path(inspect.getfile(inspect.unwrap(pybaselines.Baseline.arpls))),
+                    Path(inspect.getfile(_weighting._arpls)))
+    installed = {str(p): file_sha256(p) for p in source_paths}
+    output.mkdir(parents=True, exist_ok=False)
+    references, cases = {}, []
+    tables: dict[str, list[Row]] = {name: [] for name in (
+        "part_a_matrices", "part_a_margins", "part_a_termination", "part_a_variation",
+        "part_b_states", "part_b_windows", "part_b_late_window", "part_a_b_link")}
+    mismatch = False
+    # Replay every case before the costly trace; stop immediately at a mismatch.
+    for model in (1, 2):
+        for spot in "ABCDEFG":
+            tag = f"K{model}-SPOT{spot}"
+            reference = json.loads((AUDIT_REFERENCE / f"{tag}.json").read_text(encoding="utf-8"))
+            audit = json.loads((FOLLOWUP_AUDIT / f"{tag}.json").read_text(encoding="utf-8"))
+            references[tag] = reference
+            print(f"FOLLOWUP PART A START {tag}", flush=True)
+            part_a = followup_part_a(context, setups[spot], model, spot, reference, audit)
+            case: Row = {"model": f"K{model}", "spot": spot, "part_a": part_a,
+                         "descriptor_order": reference["descriptor_order"],
+                         "parameter_order": reference["parameter_order"], "scales": reference["scales"],
+                         "L_star": reference["whitening"]["L"], "whitening_reestimated": False,
+                         "descriptor_derivative_accuracy_status": "not_certified_by_finite_grid_audit"}
+            cases.append(case)
+            write_json(output / f"{tag}.json", case)
+            print(f"FOLLOWUP PART A DONE {tag} {part_a['completeness']}", flush=True)
+            if part_a["completeness"] in ("input_mismatch", "reference_replay_mismatch"):
+                mismatch = True
+                break
+        if mismatch:
+            break
+    for case in cases:
+        tags = {"model": case["model"], "spot": case["spot"]}
+        part_a = case["part_a"]
+        for tau, level in part_a["levels"].items():
+            tables["part_a_termination"].extend({
+                **tags, "tau": tau, "label": s["label"], **s["termination_audit"],
+                "criterion_met_at_first_hit": level["criterion_met_at_first_hit"][s["label"]],
+                "part_b_status": "traced_in_part_B" if s["label"] == "base" or s["label"].endswith(
+                    ("/0.5", "/-0.5")) else "not_traced_in_part_B"} for s in level["states"])
+            tables["part_a_matrices"].extend({**tags, "tau": tau, "a": a, **value}
+                                            for a, value in level["matrices"].items())
+        if "cutoff_results" in part_a:
+            tables["part_a_margins"].extend({**tags, "cutoff": c, "scope": scope, **value}
+                                           for c, scopes in part_a["cutoff_results"].items()
+                                           for scope, value in scopes.items())
+            tables["part_a_variation"].append({**tags, **{key: value for key, value in part_a.items()
+                                                        if key not in ("levels", "cutoff_results")}})
+    if not mismatch:
+        for case in cases:
+            model, spot = int(case["model"][1:]), case["spot"]
+            tag = f"K{model}-SPOT{spot}"
+            reference = references[tag]
+            tags = {"model": case["model"], "spot": spot}
+            states = [s for s in reference["states"] if s["label"] == "base" or
+                      (not s["label"].startswith("weakest/") and s["label"].endswith(("/0.5", "/-0.5")))]
+            traces: dict[str, Row] = {}
+            summaries = []
+            for number, state in enumerate(states):
+                print(f"FOLLOWUP TRACE START {tag} {state['label']}", flush=True)
+                try:
+                    trace = followup_capture_state(context, setups[spot], model, spot, state, reference)
+                except Exception as error:
+                    trace = {"label": state["label"], "trace_status": "provider_failed",
+                             "reason": f"{type(error).__name__}: {error}"}
+                if trace.get("raw_input_sha256") not in (None, state["raw_input_sha256"]):
+                    trace["trace_status"] = "input_mismatch"
+                arrays = {key: value for key, value in trace.items() if isinstance(value, np.ndarray)}
+                if arrays:
+                    np.savez_compressed(output / f"{tag}-state{number:02d}.npz", allow_pickle=False, **arrays)
+                summary = {key: value for key, value in trace.items() if not isinstance(value, np.ndarray)}
+                summary["trace_file"] = f"{tag}-state{number:02d}.npz" if arrays else None
+                summary["baseline_count"] = len(trace.get("baselines", []))
+                summary["adjacent_change_count"] = len(trace.get("o", []))
+                summaries.append(summary)
+                tables["part_b_states"].append({**tags, **{key: value for key, value in summary.items()
+                                                          if not key.startswith("descriptor_")}})
+                tables["part_b_windows"].extend({**tags, "label": state["label"], "T": t, **value}
+                                               for t, value in trace.get("finite_window_output_stability", {}).items())
+                traces[state["label"]] = trace
+                print(f"FOLLOWUP TRACE DONE {tag} {state['label']} {trace['trace_status']} "
+                      f"seconds={trace.get('elapsed_seconds')}", flush=True)
+                if trace["trace_status"] in ("capture_mismatch", "input_mismatch"):
+                    mismatch = True
+                    break
+            case["part_b"] = {"states": summaries, "stationarity_assumed": False}
+            if mismatch:
+                write_json(output / f"{tag}.json", case)
+                break
+            # Do not truncate or complete a short state trace. Each common index
+            # is evaluated only when all axis observations at that index exist.
+            horizon = max((len(t.get("d", [])) for t in traces.values()), default=0)
+            shape = (len(reference["whitening"]["L"]), len(reference["parameter_order"]))
+            matrices = np.full((horizon, *shape), np.nan, dtype=np.float64)
+            for k in range(horizon):
+                if all("d" in trace for trace in traces.values()):
+                    matrix = followup_response_from_trace(traces, reference, {label: k for label in traces})
+                    if matrix is not None:
+                        matrices[k] = matrix
+            increments = np.linalg.norm(np.diff(matrices, axis=0), ord=2, axis=(1, 2)) if (
+                np.all(np.isfinite(matrices))) else np.asarray([
+                    spectral_norm(matrices[k] - matrices[k - 1])
+                    if np.all(np.isfinite(matrices[k - 1:k + 1])) else np.nan
+                    for k in range(1, len(matrices))])
+            np.savez_compressed(output / f"{tag}-response-trace.npz", G=matrices, g=increments,
+                                iteration_index=np.arange(horizon, dtype=np.int64))
+            windows = {str(t): followup_windows(matrices, increments, t) for t in OUTPUT_THRESHOLDS}
+            late = followup_late_window(matrices)
+            case["part_b"].update(
+                response_trace_file=f"{tag}-response-trace.npz",
+                finite_window_output_stability=windows, late_window=late,
+                trace_status="full_requested_trace_captured" if all(
+                    t["trace_status"] == "full_requested_trace_captured" for t in traces.values())
+                else "provider_failed" if any(t["trace_status"] == "provider_failed" for t in traces.values())
+                else "early_degenerate_exit")
+            tables["part_b_windows"].extend({**tags, "label": "response_matrix", "T": t, **value}
+                                           for t, value in windows.items())
+            tables["part_b_late_window"].extend({
+                **tags, "cutoff": c, "max_distance_from_final_iterate": late["max_distance_from_final_iterate"],
+                **value} for c, value in late["cutoff_results"].items())
+            link = {}
+            for tau in FOLLOWUP_TOLERANCES:
+                hits = {label: trace.get("weight_threshold_facts", {}).get(str(tau), {}).get(
+                    "weight_threshold_first_hit_index") for label, trace in traces.items()}
+                all_hit = all(hit is not None for hit in hits.values())
+                stop = followup_response_from_trace(traces, reference, hits) if all_hit else None
+                part_a = case["part_a"]["levels"][str(tau)]["matrices"]["0.5"]["G"]
+                equal = stop is not None and part_a is not None and stop.tobytes() == part_a.tobytes()
+                final = matrices[2000] if len(matrices) > 2000 and np.all(np.isfinite(matrices[2000])) else None
+                row = {"tau": tau, "status": "bit_for_bit" if equal else
+                       "unavailable" if stop is None else "reference_replay_mismatch",
+                       "first_hit_indices": hits,
+                       "first_hit_index_min": min(hits.values()) if all_hit else None,
+                       "first_hit_index_max": max(hits.values()) if all_hit else None,
+                       "all_first_hits_in_late_window": all(200 <= hit <= 2000 for hit in hits.values()) if all_hit else None,
+                       "distance_stop_to_G_2000": spectral_norm(stop - final) if stop is not None and final is not None else None,
+                       "G_stop_from_trace": stop,
+                       "cutoff_geometry": {str(c): audit_cutoff_geometry(stop, c) for c in RANK_CUTOFFS}
+                       if stop is not None else None}
+                link[str(tau)] = row
+                tables["part_a_b_link"].append({**tags, **row})
+                if row["status"] == "reference_replay_mismatch":
+                    mismatch = True
+                    break
+            case["part_a_b_link"] = link
+            write_json(output / f"{tag}.json", case)
+            print(f"FOLLOWUP CASE DONE {tag}", flush=True)
+            if mismatch:
+                break
+    for name, rows in tables.items():
+        write_table(output / f"{name}.csv", rows)
+    wording = FOLLOWUP_PROTOCOL.read_text(encoding="utf-8").split('## Reporting wording (fixed)\n\n"')[1]
+    wording = wording.split('"\nNever:')[0].replace("\n", " ")
+    (output / "README.md").write_text(
+        f"software_status: {'MISMATCH_STOPPED' if mismatch else 'RUN_COMPLETE'} "
+        "(manifest.json; NODE_REPORT.md).\n"
+        "scientific_status: SYNTHETIC_DETERMINISTIC_NUMERICAL_SENSITIVITY_STUDY "
+        "(K*-SPOT*.json; part_a_margins.csv; part_b_late_window.csv).\n"
+        "native_gui_status: NOT_APPLICABLE.\n\n" + wording + "\n", encoding="utf-8")
+    for path, digest in {**immutable, **protocols, **code, **installed}.items():
+        if file_sha256(path) != digest:
+            raise ValueError(f"Frozen evidence/code changed during followup: {path}")
+    assert_parent_plan_unchanged(context.parent_plan_path, context.parent_plan_file_sha256)
+    manifest = {
+        "protocol_sha256": protocols, "code_sha256": code, "installed_arpls_source_sha256": installed,
+        "installed_arpls_callable_sha256": sha256(inspect.getsource(pybaselines.Baseline.arpls).encode()).hexdigest(),
+        "capture_method": "Temporarily wrap installed _weighting._arpls read-only; copy baseline and returned weights; "
+        "restore in finally; installed arpls computes tol_history; production provider grid conversion unchanged.",
+        "reference_manifest_sha256": file_sha256(AUDIT_REFERENCE / "manifest.json"),
+        "audit_manifest_sha256": file_sha256(FOLLOWUP_AUDIT / "manifest.json"),
+        "immutable_parent_reference_audit_production_sha256": immutable,
+        "parent_plan": reference_manifest["parent_plan"], "source_sha256": reference_manifest["source_sha256"],
+        "generator": reference_manifest["generator"],
+        "raw_input_sha256": {f"{c['model']}/SPOT{c['spot']}": {
+            tau: {s["label"]: s["raw_input_sha256"] for s in level["states"]}
+            for tau, level in c["part_a"]["levels"].items()} for c in cases},
+        "environment": audit_environment(), "FOLLOWUP_TOLERANCES": FOLLOWUP_TOLERANCES,
+        "RANK_CUTOFFS": RANK_CUTOFFS, "DELTA_NULL_THRESHOLD": DELTA_NULL_THRESHOLD,
+        "OUTPUT_THRESHOLDS": OUTPUT_THRESHOLDS, "WINDOW": WINDOW, "LATE_WINDOW": LATE_WINDOW,
+        "max_iter_argument": 2000, "trace_tol": 0, "stationarity_assumed": False,
+        "whitening_reestimated": False, "elapsed_seconds": perf_counter() - started,
+        "command": [sys.executable, str(Path(__file__)), *argv], "mismatch_stopped": mismatch,
+        "outputs_sha256": {p.name: file_sha256(p) for p in output.iterdir() if p.is_file()},
+    }
+    write_json(output / "manifest.json", manifest)
+    print(f"FOLLOWUP COMPLETE seconds={perf_counter() - started:.3f} mismatch={mismatch}", flush=True)
+    return 1 if mismatch else 0
+
+
 LARGER_FINITE = "finite -> larger finite (numerical cutoff artifact)"
 LOST_ESTIMABILITY = "estimable -> nonestimable when fixed (numerical cutoff artifact)"
 
@@ -1326,12 +1956,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", required=True)
     parser.add_argument("--arpls-max-iter", type=int, choices=(500,))
     parser.add_argument("--accuracy-audit", action="store_true")
+    parser.add_argument("--followup-1", action="store_true")
     args = parser.parse_args(argv)
+    if args.followup_1 and (args.accuracy_audit or args.arpls_max_iter is not None):
+        parser.error("--followup-1 accepts only the frozen followup constants.")
     if args.accuracy_audit and args.arpls_max_iter is not None:
         parser.error("--accuracy-audit accepts only tol {1e-6,1e-8,1e-10} and max_iter 2000.")
     output = Path(args.output).expanduser().resolve()
     if output.exists():
         parser.error("--output must be NEW; existing destinations are never replaced.")
+    if args.followup_1:
+        return run_followup(output, argv if argv is not None else sys.argv[1:])
     if args.accuracy_audit:
         return run_accuracy_audit(output, argv if argv is not None else sys.argv[1:])
     started = perf_counter()
