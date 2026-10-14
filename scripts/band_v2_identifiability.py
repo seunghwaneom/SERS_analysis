@@ -7,6 +7,7 @@ import argparse
 from collections import Counter
 from dataclasses import replace
 from importlib.metadata import version
+from hashlib import sha256
 import csv
 import json
 import os
@@ -16,6 +17,7 @@ import subprocess
 import sys
 from time import perf_counter
 from typing import Any
+import warnings
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
@@ -33,9 +35,11 @@ from sers_core.fitters import _component_fwhm_cm1
 from sers_core.models import composite_pseudo_voigt
 from sers_core.pipeline import _build_staged_region_input, _prepare_staged_working_records
 from sers_core.preprocess import ProjectBaselineProvider
-from sers_core.types import SpectralRecord, canonical_json_bytes
+from sers_core.types import SpectralRecord, canonical_json_bytes, freeze_json_mapping
 
 PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1.md"
+VARIANT_PROTOCOL = ROOT / "docs/protocols/band-descriptor-v2.1-identifiability-1-arpls-convergence.md"
+PARENT_RESULTS = ROOT / ".omc/state/band-v2.1-identifiability-20261014-r2"
 EXT_MANIFEST = ROOT / ".omc/state/band-v2-20261013/extension1/manifest.json"
 REPLICATES = 200
 BOOTSTRAPS = 500
@@ -57,6 +61,72 @@ DESCRIPTORS = tuple(
 )
 Row = dict[str, Any]
 Setup = tuple[SpectralRecord, np.ndarray, np.ndarray, float]
+
+
+def array_sha256(*arrays: np.ndarray) -> str:
+    digest = sha256()
+    for array in arrays:
+        value = np.ascontiguousarray(array, dtype="<f8")
+        digest.update(canonical_json_bytes(list(value.shape)))
+        digest.update(value.tobytes())
+    return digest.hexdigest()
+
+
+def termination_class(termination: str, finite: bool, history: list[float], tol: float) -> str:
+    if not finite or termination == "provider_failed":
+        return "provider_failed"
+    if termination == "insufficient_negative_residuals":
+        return "degenerate_early_exit"
+    if history and history[-1] < tol:
+        return "converged"
+    return "iteration_limit" if termination == "iteration_limit" else "degenerate_early_exit"
+
+
+class AuditedProvider(ProjectBaselineProvider):
+    """Override only synthetic processing; source_setup never receives this provider."""
+
+    def __init__(self, maximum_spacing_ratio: float, max_iter: int) -> None:
+        super().__init__(maximum_spacing_ratio=maximum_spacing_ratio)
+        self.max_iter = max_iter
+        self.audit: Row = {}
+
+    def estimate(self, x, y, spec, *, cancel_check=None):
+        parent = dict(spec.parameters)
+        effective = {**parent, "max_iter": self.max_iter}
+        if any(key.startswith("stability_") for key in effective):
+            raise ValueError("The registered variant excludes output-stability policy.")
+        spec = replace(spec, parameters=freeze_json_mapping(effective.items()))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = super().estimate(x, y, spec, cancel_check=cancel_check)
+        diagnostics = json.loads(canonical_json_bytes(result.diagnostics))
+        history = diagnostics.get("tol_history", [])
+        finite = bool(np.all(np.isfinite(result.baseline)) and np.all(np.isfinite(result.corrected)))
+        # Reconstruct exactly the provider grid used before baseline interpolation.
+        if diagnostics["irregular_grid_interpolated"]:
+            from sers_core.preprocess import _uniform_grid
+            px, py, _ = _uniform_grid(x, y, float(np.median(np.diff(x))))
+            import pybaselines
+            pb, _ = pybaselines.Baseline(x_data=px).arpls(py, **effective)
+            residual = py - pb
+        else:
+            residual = result.corrected
+        negative = residual[residual < 0]
+        self.audit = {
+            "parent_preprocessing_parameters": parent,
+            "effective_preprocessing_parameters": effective,
+            "max_iter_argument": self.max_iter, "n_tol_evaluations": len(history),
+            "tol_history": history, "last_weight_relative_change": history[-1] if history else None,
+            "termination": termination_class(result.termination, finite, history, effective["tol"]),
+            "provider_converged": result.converged,
+            "negative_residual_count": int(negative.size),
+            "negative_residual_mean": float(np.mean(negative)) if negative.size else None,
+            "negative_residual_sd": float(np.std(negative)) if negative.size else None,
+            "warnings": [{"type": type(w.message).__name__, "message": str(w.message)} for w in caught],
+            "baseline_finite": bool(np.all(np.isfinite(result.baseline))),
+            "corrected_finite": bool(np.all(np.isfinite(result.corrected))),
+        }
+        return result
 
 
 def parameter_names(model: int) -> tuple[str, ...]:
@@ -83,10 +153,7 @@ def synthetic_signal(x: np.ndarray, model: int, theta: Row) -> np.ndarray:
     )
 
 
-def pipeline_state(
-    context: SensitivityInputs, setup: Setup, provider: ProjectBaselineProvider,
-    model: int, spot: str, theta: Row, label: str, seed: int | None = None,
-) -> Row:
+def raw_record(setup: Setup, model: int, spot: str, theta: Row, label: str, seed: int | None):
     source, grid, background, sigma = setup
     low, high = WINDOWS["W_full"]
     ramp = theta.get("bg_offset", 0.0) + theta.get("bg_tilt", 0.0) * (
@@ -98,6 +165,19 @@ def pipeline_state(
         source, grid, background + synthetic_signal(grid, model, theta) + ramp + noise,
         condition, 0, label,
     )
+    return raw
+
+
+def raw_identity(raw: SpectralRecord) -> str:
+    return array_sha256(raw.wavenumbers, raw.intensities)
+
+
+def pipeline_state(
+    context: SensitivityInputs, setup: Setup, provider: ProjectBaselineProvider,
+    model: int, spot: str, theta: Row, label: str, seed: int | None = None,
+) -> Row:
+    raw = raw_record(setup, model, spot, theta, label, seed)
+    source, grid, _, _ = setup
     plan = context.plan
     assert plan.candidates is not None
     synthetic_plan = replace(plan, candidates=replace(
@@ -106,9 +186,33 @@ def pipeline_state(
     working = _prepare_staged_working_records(
         [raw], context.config, plan.acquisition_profile, cancel_check=None,
     )
-    inputs = _build_staged_region_input(
-        working, context.region, synthetic_plan, provider, cancel_check=None,
-    )
+    try:
+        inputs = _build_staged_region_input(
+            working, context.region, synthetic_plan, provider, cancel_check=None,
+        )
+    except Exception as error:
+        if not isinstance(provider, AuditedProvider):
+            raise
+        parent_parameters = dict(plan.acquisition_profile.discovery.baseline.parameters)
+        return {
+            "label": label, "theta": theta, "seed": seed,
+            "values": np.full(len(DESCRIPTORS), np.nan),
+            "reasons": ["provider_failed"] * len(DESCRIPTORS),
+            "selections": [None] * len(DESCRIPTORS), "maxima": [None] * len(DESCRIPTORS),
+            "preprocessing": {"termination": "provider_failed", "iterations": None},
+            "pipeline_derivative_unresolved": True, "raw_input_sha256": raw_identity(raw),
+            "reestimated_sigma": None,
+            "termination_audit": {
+                "termination": "provider_failed", "max_iter_argument": provider.max_iter,
+                "n_tol_evaluations": 0, "tol_history": [], "last_weight_relative_change": None,
+                "provider_converged": False, "negative_residual_count": None,
+                "negative_residual_mean": None, "negative_residual_sd": None,
+                "warnings": [], "exception_type": type(error).__name__, "exception_message": str(error),
+                "baseline_finite": False, "corrected_finite": False,
+                "parent_preprocessing_parameters": parent_parameters,
+                "effective_preprocessing_parameters": {**parent_parameters, "max_iter": provider.max_iter},
+            },
+        }
     x, mask = inputs.x_values[0], inputs.fit_masks[0]
     source_mask = context.inputs.fit_masks[context.inputs.record_ids.index(source.filepath)]
     if not np.array_equal(x, grid) or not np.array_equal(mask, source_mask):
@@ -144,7 +248,7 @@ def pipeline_state(
         selections.append(selection)
         maxima.append(maximum)
     baseline = json.loads(canonical_json_bytes(inputs.baseline_provenance))["records"][0]
-    return {
+    result = {
         "label": label, "theta": theta, "seed": seed, "values": np.asarray(values),
         "reasons": reasons, "selections": selections, "maxima": maxima,
         "preprocessing": baseline,
@@ -152,6 +256,16 @@ def pipeline_state(
         # termination-error bound. Conservatively flag it rather than invent one.
         "pipeline_derivative_unresolved": baseline["termination"] != "converged",
     }
+    if isinstance(provider, AuditedProvider):
+        parent_equivalent = raw_record(setup, model, spot, theta, label, seed)
+        if raw_identity(raw) != raw_identity(parent_equivalent):
+            raise ValueError("Synthetic raw input differs from parent-equivalent construction.")
+        result.update(
+            raw_input_sha256=raw_identity(raw), termination_audit=provider.audit.copy(),
+            parent_equivalent_raw_input_sha256=raw_identity(parent_equivalent),
+            reestimated_sigma=inputs.sigma_values[0],
+        )
+    return result
 
 
 def whitening(covariance: np.ndarray, response_scaled: np.ndarray) -> tuple[np.ndarray, Row]:
@@ -391,11 +505,144 @@ def write_table(path: Path, rows: list[Row]) -> None:
             })
 
 
-def analyze_case(context: SensitivityInputs, setup: Setup, model: int, spot: str, spot_index: int) -> Row:
+def state_key(state: Row) -> tuple[bytes, str]:
+    return canonical_json_bytes(state["theta"]), state["raw_input_sha256"]
+
+
+def variant_status(case: Row) -> Row:
+    deterministic = Counter(s["termination_audit"]["termination"] for s in case["states"])
+    noise = Counter(s["termination_audit"]["termination"] for s in case["noise_states"])
+    status = "all_deterministic_states_converged"
+    for termination, label in (
+        ("iteration_limit", "deterministic_iteration_limit_present"),
+        ("degenerate_early_exit", "deterministic_degenerate_exit_present"),
+        ("provider_failed", "provider_failure_present"),
+    ):
+        if deterministic[termination] or (termination == "provider_failed" and noise[termination]):
+            status = label
+    unresolved = any(s["preprocessing"]["termination"] != "converged" for s in case["states"])
+    return {
+        "arpls_termination_status": status, "deterministic_termination_counts": dict(deterministic),
+        "legacy_pipeline_derivative_unresolved": unresolved,
+        "legacy_flag_scope": "arpls_termination_only",
+        "descriptor_derivative_accuracy_status": "not_assessed_by_iteration_cap_variant",
+        "noise_counts": {
+            "requested": len(case["noise_states"]), "converged": noise["converged"],
+            "iteration_limited": noise["iteration_limit"],
+            "degenerate_exit": noise["degenerate_early_exit"], "provider_failed": noise["provider_failed"],
+            "descriptor_evaluable": sum(np.all(np.isfinite(s["values"])) for s in case["noise_states"]),
+            "used_in_covariance": case.get("n_complete", 0),
+        },
+    }
+
+
+def paired_comparison(parent: Row, variant: Row, setup: Setup) -> Row:
+    """Compare identical inputs, never adaptive directions by their labels."""
+    model, spot = int(parent["model"][1:]), parent["spot"]
+    for state in parent["states"] + parent["noise_states"]:
+        raw = raw_record(setup, model, spot, state["theta"], state["label"], state["seed"])
+        state["raw_input_sha256"] = raw_identity(raw)
+    parent_states = {state_key(s): s for s in parent["states"] + parent["noise_states"]
+                     if not s["label"].startswith("weakest/")}
+    paired, unmatched = [], []
+    for state in variant["states"] + variant["noise_states"]:
+        other = parent_states.get(state_key(state))
+        if state["label"].startswith("weakest/"):
+            unmatched.append({"label": state["label"], "theta": state["theta"],
+                              "raw_input_sha256": state["raw_input_sha256"],
+                              "status": "unpaired_adaptive_direction"})
+        elif other is None:
+            raise ValueError("Fixed generator raw input differs from parent-equivalent construction.")
+        else:
+            paired.append({
+                "theta": state["theta"], "raw_input_sha256": state["raw_input_sha256"],
+                "parent_label": other["label"], "variant_label": state["label"],
+                "descriptor_difference": np.asarray(state["values"]) - np.asarray(other["values"], float),
+                "selection_changed": state["selections"] != other["selections"],
+                "refusal_status_changed": state["reasons"] != other["reasons"],
+            })
+    common = [d for d in parent["descriptor_order"] if d in serializable(variant["descriptor_order"])]
+    pi = [parent["descriptor_order"].index(d) for d in common]
+    vi = [serializable(variant["descriptor_order"]).index(d) for d in common]
+    di = [DESCRIPTORS.index(tuple(d)) for d in common]
+    r30 = np.asarray(parent["R_det_S_theta"])[pi]
+    r500 = np.asarray(variant["R_det_S_theta"])[vi]
+    cov30 = np.asarray(parent["whitening"]["Sigma_d"])[np.ix_(pi, pi)]
+    cov500 = np.asarray(variant["whitening"]["Sigma_d"])[np.ix_(vi, vi)]
+    l30, _ = whitening(cov30, r30)
+    l500, _ = whitening(cov500, r500)
+    pn = np.asarray([s["values"] for s in parent["noise_states"]], float)[:, di]
+    vn = np.asarray([s["values"] for s in variant["noise_states"]], float)[:, di]
+    complete = np.all(np.isfinite(pn), axis=1) & np.all(np.isfinite(vn), axis=1)
+    ids = np.flatnonzero(complete)
+    p, v = pn[complete], vn[complete]
+    difference = v - p
+    scales = np.asarray(variant["scales"])
+    products = {}
+    for name, l, r in (("L30_R30_S", l30, r30), ("L30_R500_S", l30, r500),
+                       ("L500_R30_S", l500, r30), ("L500_R500_S", l500, r500)):
+        matrix = l @ r
+        products[name] = {"matrix": matrix, "precision": precision(matrix, scales),
+                          "reading": "cross_metric_diagnostic" if name in
+                          ("L30_R500_S", "L500_R30_S") else "local_linear_precision_proxy"}
+    weak = []
+    a30, a500 = l30 @ r30, l500 @ r500
+    _, s30, vh30 = np.linalg.svd(a30, full_matrices=True)
+    _, s500, vh500 = np.linalg.svd(a500, full_matrices=True)
+    for cutoff in (1e-6, 1e-8, 1e-10, "registered_scale_1"):
+        rank30 = int(np.count_nonzero(s30 >= 1)) if isinstance(cutoff, str) else int(
+            np.count_nonzero(s30 > cutoff * s30[0]))
+        rank500 = int(np.count_nonzero(s500 >= 1)) if isinstance(cutoff, str) else int(
+            np.count_nonzero(s500 > cutoff * s500[0]))
+        b30, b500 = vh30[rank30:].T, vh500[rank500:].T
+        cosine = np.linalg.svd(b30.T @ b500, compute_uv=False)
+        weak.append({"cutoff": cutoff, "parent_dimension": b30.shape[1],
+                     "variant_dimension": b500.shape[1],
+                     "principal_angles_radians": np.arccos(np.clip(cosine, 0, 1)),
+                     "parent_basis": b30, "variant_basis": b500})
+    bootstrap = []
+    rng = np.random.default_rng(20261016)
+    for b in range(BOOTSTRAPS):
+        draw = rng.integers(0, len(ids), size=len(ids))
+        entry: Row = {"bootstrap": b, "common_replicate_ids_drawn": ids[draw]}
+        for label, values, response in (("parent", p, r30), ("variant", v, r500)):
+            cov = np.atleast_2d(np.cov(values[draw], rowvar=False, ddof=1))
+            l, _ = whitening(cov, response)
+            entry[label] = precision(l @ response, scales)
+        bootstrap.append(entry)
+    return {
+        "model": parent["model"], "spot": spot, "paired_states": paired,
+        "unpaired_states": unmatched,
+        "state_counts": {"parent": len(parent["states"]), "variant": len(variant["states"]),
+                         "difference_attribution": "adaptive branch/refusal-driven direction recomputation",
+                         "parent_adaptive": sum(s["label"].startswith("weakest/") for s in parent["states"]),
+                         "variant_adaptive": len(unmatched)},
+        "common_descriptor_order": common, "common_complete_replicate_ids": ids,
+        "n_common_complete": len(ids), "paired_difference_mean": np.mean(difference, axis=0),
+        "paired_difference_sd": np.std(difference, axis=0, ddof=1),
+        "covariance_difference_common_complete": np.cov(v, rowvar=False) - np.cov(p, rowvar=False),
+        "parent_own_complete_covariance_common_descriptors": cov30,
+        "variant_own_complete_covariance_common_descriptors": cov500,
+        "selection_changed_count": sum(row["selection_changed"] for row in paired),
+        "refusal_status_changed_count": sum(row["refusal_status_changed"] for row in paired),
+        "R30": np.asarray(parent["R_det"])[pi], "R500": np.asarray(variant["R_det"])[vi],
+        "R30_S": r30, "R500_S": r500, "Delta_g": l30 @ (r500 - r30),
+        "standardized_response_difference": (r500 - r30) / np.sqrt(np.diag(cov30))[:, None],
+        "cross_metric_decomposition": products, "weak_subspace": weak,
+        "paired_bootstrap": bootstrap,
+    }
+
+
+def analyze_case(
+    context: SensitivityInputs, setup: Setup, model: int, spot: str, spot_index: int,
+    arpls_max_iter: int | None = None,
+) -> Row:
     names = parameter_names(model)
     scales = np.asarray([SCALES[name] for name in names])
     provider = ProjectBaselineProvider(
         maximum_spacing_ratio=context.plan.acquisition_profile.discovery.maximum_spacing_ratio,
+    ) if arpls_max_iter is None else AuditedProvider(
+        context.plan.acquisition_profile.discovery.maximum_spacing_ratio, arpls_max_iter,
     )
     base = pipeline_state(context, setup, provider, model, spot, {}, "base")
     states = [base]
@@ -586,6 +833,7 @@ def analyze_case(context: SensitivityInputs, setup: Setup, model: int, spot: str
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--arpls-max-iter", type=int, choices=(500,))
     args = parser.parse_args(argv)
     output = Path(args.output).expanduser().resolve()
     if output.exists():
@@ -598,6 +846,16 @@ def main(argv: list[str] | None = None) -> int:
     region_id = command[command.index("--region-id") + 1]
     context = load_sensitivity_inputs(str(ROOT / plan_path), base_dir, "nir", region_id)
     setups = {spot: extension.source_setup(context, spot) for spot in "ABCDEFG"}
+    parent_manifest = json.loads((PARENT_RESULTS / "manifest.json").read_text(encoding="utf-8"))
+    immutable = {
+        str(PARENT_RESULTS / name): digest
+        for name, digest in parent_manifest["outputs_sha256"].items()
+    }
+    immutable[str(context.parent_plan_path)] = context.parent_plan_file_sha256
+    immutable[str(PROTOCOL)] = file_sha256(PROTOCOL)
+    for path, digest in immutable.items():
+        if file_sha256(path) != digest:
+            raise ValueError(f"Immutable parent evidence mismatch: {path}")
     code_paths = [
         Path(__file__), ROOT / "tests/test_band_v2_identifiability.py",
         *[ROOT / p for p in reference["code_sha256"]],
@@ -605,6 +863,7 @@ def main(argv: list[str] | None = None) -> int:
     hashes = {str(p): file_sha256(p) for p in dict.fromkeys(code_paths)}
     protocol_paths = (
         PROTOCOL, extension.PROTOCOL, extension.DESCRIPTOR_PROTOCOL,
+        *((VARIANT_PROTOCOL,) if args.arpls_max_iter else ()),
     )
     protocol_hashes = {str(p): file_sha256(p) for p in protocol_paths}
     source_hashes = {setup[0].filepath: file_sha256(setup[0].filepath) for setup in setups.values()}
@@ -616,7 +875,13 @@ def main(argv: list[str] | None = None) -> int:
     for model in (1, 2):
         for spot_index, spot in enumerate("ABCDEFG", 1):
             print(f"START K{model} SPOT {spot}", flush=True)
-            case = analyze_case(context, setups[spot], model, spot, spot_index)
+            case = analyze_case(context, setups[spot], model, spot, spot_index, args.arpls_max_iter)
+            if args.arpls_max_iter:
+                case.update(variant_status(case))
+                parent_case = json.loads(
+                    (PARENT_RESULTS / f"K{model}-SPOT{spot}.json").read_text(encoding="utf-8"))
+                comparison = paired_comparison(parent_case, case, setups[spot])
+                write_json(output / f"comparison-K{model}-SPOT{spot}.json", comparison)
             write_json(output / f"K{model}-SPOT{spot}.json", case)
             cases.append(case)
             if "precision" not in case:
@@ -634,6 +899,11 @@ def main(argv: list[str] | None = None) -> int:
                 "sd_delta_nuisance_free": delta["sd_nuisance_free"], "VIF_delta": delta["VIF"],
                 "flags": case["flags"], "applicability_status": case["applicability_status"],
                 "n_complete": case["n_complete"], "m": len(case["descriptor_order"]),
+                **({key: case[key] for key in (
+                    "arpls_termination_status", "legacy_pipeline_derivative_unresolved",
+                    "legacy_flag_scope", "descriptor_derivative_accuracy_status",
+                    "deterministic_termination_counts", "noise_counts",
+                )} if args.arpls_max_iter else {}),
             })
             for i, descriptor in enumerate(case["descriptor_order"]):
                 for j, parameter in enumerate(case["parameter_order"]):
@@ -677,7 +947,7 @@ def main(argv: list[str] | None = None) -> int:
         for c in cases
     ])
     assert_parent_plan_unchanged(context.parent_plan_path, context.parent_plan_file_sha256)
-    for path, digest in {**hashes, **protocol_hashes, **source_hashes}.items():
+    for path, digest in {**hashes, **protocol_hashes, **source_hashes, **immutable}.items():
         if file_sha256(path) != digest:
             raise ValueError(f"Frozen code/protocol/source changed during study: {path}")
     git_head = subprocess.check_output(
@@ -724,6 +994,28 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "outputs_sha256": {p.name: file_sha256(p) for p in output.iterdir() if p.is_file()},
     }
+    if args.arpls_max_iter:
+        parent_parameters = dict(context.plan.acquisition_profile.discovery.baseline.parameters)
+        manifest.update({
+            "arpls_max_iter": args.arpls_max_iter,
+            "parent_preprocessing_parameters": parent_parameters,
+            "effective_preprocessing_parameters": {**parent_parameters, "max_iter": 500},
+            "immutable_parent_sha256": immutable,
+            "generator": {
+                spot: {
+                    "generator_spec_sha256": sha256(canonical_json_bytes({
+                        "grid_sha256": array_sha256(setup[1]),
+                        "source_background_sha256": array_sha256(setup[2]),
+                        "injected_noise_sigma": setup[3], "parent_parameters": parent_parameters,
+                        "source_record_id": setup[0].filepath,
+                        "source_raw_sha256": raw_identity(setup[0]),
+                    })).hexdigest(),
+                    "source_background_sha256": array_sha256(setup[2]),
+                    "native_grid_sha256": array_sha256(setup[1]),
+                    "injected_noise_sigma": setup[3],
+                } for spot, setup in setups.items()
+            },
+        })
     write_json(output / "manifest.json", manifest)
     counts = Counter(flag for case in cases for flag in case.get("applicability_status", []))
     readme = (
@@ -758,6 +1050,30 @@ def main(argv: list[str] | None = None) -> int:
         "No graph refresh or shared session_handoff update is made under the two-file write scope.\n\n"
         f"{readme_findings(cases)}"
     )
+    if args.arpls_max_iter:
+        nonconverged = any(
+            s["termination_audit"]["termination"] != "converged"
+            for c in cases for s in c["states"] + c["noise_states"])
+        other_limits = any(
+            any(flag in c["flags"] for flag in ("step_dependent", "nonlinear_flagged")) or
+            len(set(c["precision"]["local_numerical_ranks"].values())) > 1 for c in cases)
+        outcome = (
+            "raising the fixed cap alone did not secure normal termination" if nonconverged else
+            "termination issues decreased, other limits of the local linear interpretation remain"
+            if other_limits else "the precision proxy was sensitive to the iteration-cap choice"
+        )
+        readme = (
+            "# Synthetic sensitivity analysis of the arPLS iteration cap\n\n"
+            "software_status: RUN_COMPLETE (manifest.json; NODE_REPORT.md).\n"
+            "scientific_status: SYNTHETIC_EXPLORATORY (headline.csv; comparison-K*-SPOT*.json).\n"
+            "native_gui_status: NOT_APPLICABLE.\n\n"
+            "A synthetic sensitivity analysis of the arPLS iteration cap; convergence means the "
+            "pybaselines 1.2.1 weight-change criterion was met, not that the baseline is correct "
+            "or that the response matrix is accurate enough; differences are reported as "
+            "sensitivity to the cap; other limitations are assessed separately.\n\n"
+            f"{outcome}.\n\n"
+            "descriptor_derivative_accuracy_status: not_assessed_by_iteration_cap_variant.\n"
+        )
     (output / "README.md").write_text(readme, encoding="utf-8")
     print(f"COMPLETE output={output} cases={len(cases)} elapsed_seconds={perf_counter() - started:.3f}",
           flush=True)

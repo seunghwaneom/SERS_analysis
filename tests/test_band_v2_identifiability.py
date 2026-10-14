@@ -2,8 +2,125 @@
 
 import numpy as np
 import pytest
+import json
+import subprocess
+import sys
 
 from scripts import band_v2_identifiability as study
+
+
+@pytest.fixture(scope="module")
+def frozen_source():
+    manifest = json.loads(study.EXT_MANIFEST.read_text(encoding="utf-8"))
+    command = manifest["command"]
+    context = study.load_sensitivity_inputs(
+        str(study.ROOT / command[command.index("--analysis-plan") + 1]),
+        command[command.index("--base-dir") + 1], "nir",
+        command[command.index("--region-id") + 1],
+    )
+    return context, study.extension.source_setup(context, "A")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def immutable_parent_evidence():
+    manifest = json.loads((study.PARENT_RESULTS / "manifest.json").read_text(encoding="utf-8"))
+    paths = {str(study.PARENT_RESULTS / name): digest
+             for name, digest in manifest["outputs_sha256"].items()}
+    paths[manifest["parent_plan"]["path"]] = manifest["parent_plan"]["sha256"]
+    paths[str(study.PROTOCOL)] = manifest["protocol_sha256"][str(study.PROTOCOL)]
+    for path, digest in paths.items():
+        assert study.file_sha256(path) == digest
+    yield
+    for path, digest in paths.items():
+        assert study.file_sha256(path) == digest
+
+
+def test_option_refuses_other_caps_before_loading_inputs(tmp_path):
+    with pytest.raises(SystemExit) as error:
+        study.main(["--output", str(tmp_path / "new"), "--arpls-max-iter", "30"])
+    assert error.value.code == 2
+
+
+def test_fixed_generator_and_parent_reproduction(frozen_source):
+    context, setup = frozen_source
+    parent = json.loads((study.PARENT_RESULTS / "K1-SPOTA.json").read_text(encoding="utf-8"))
+    provider = study.ProjectBaselineProvider(
+        maximum_spacing_ratio=context.plan.acquisition_profile.discovery.maximum_spacing_ratio)
+    variant = study.AuditedProvider(provider.maximum_spacing_ratio, 500)
+    # r2 noise states have normally terminated within 30; select by receipt, not timing.
+    converged = next(s for s in parent["noise_states"] if s["preprocessing"]["termination"] == "converged")
+    for reference in (parent["states"][0], parent["states"][1], converged):
+        args = (context, setup, provider, 1, "A", reference["theta"], reference["label"], reference["seed"])
+        actual = study.pipeline_state(*args)
+        np.testing.assert_array_equal(actual["values"], np.asarray(reference["values"], float))
+        raw30 = study.raw_record(setup, 1, "A", reference["theta"], reference["label"], reference["seed"])
+        changed = study.pipeline_state(
+            context, setup, variant, 1, "A", reference["theta"], reference["label"], reference["seed"])
+        assert changed["raw_input_sha256"] == study.raw_identity(raw30)
+        assert changed["termination_audit"]["max_iter_argument"] == 500
+        assert dict(context.plan.acquisition_profile.discovery.baseline.parameters)["max_iter"] == 30
+        if reference is converged:
+            np.testing.assert_array_equal(actual["values"], changed["values"])
+            assert changed["termination_audit"]["tol_history"] == reference["preprocessing"]["diagnostics"]["tol_history"]
+
+
+def test_override_covers_every_processed_state_not_generator(frozen_source, monkeypatch):
+    context, setup = frozen_source
+    background = setup[2].copy()
+    monkeypatch.setattr(study, "REPLICATES", 4)
+    monkeypatch.setattr(study, "BOOTSTRAPS", 2)
+    case = study.analyze_case(context, setup, 1, "A", 1, 500)
+    assert any(s["label"].startswith("weakest/") for s in case["states"])
+    assert len(case["noise_states"]) == 4
+    for state in case["states"] + case["noise_states"]:
+        assert state["termination_audit"]["effective_preprocessing_parameters"]["max_iter"] == 500
+        assert state["termination_audit"]["parent_preprocessing_parameters"]["max_iter"] == 30
+    np.testing.assert_array_equal(background, setup[2])
+    assert study.array_sha256(study.extension.source_setup(context, "A")[2]) == study.array_sha256(background)
+    parent = json.loads((study.PARENT_RESULTS / "K1-SPOTA.json").read_text(encoding="utf-8"))
+    parent["noise_states"] = parent["noise_states"][:4]
+    comparison = study.paired_comparison(parent, case, setup)
+    assert all(s["status"] == "unpaired_adaptive_direction" for s in comparison["unpaired_states"])
+    assert not any(s["variant_label"].startswith("weakest/") for s in comparison["paired_states"])
+    assert len(comparison["paired_states"]) == 41
+    common_indices = [study.DESCRIPTORS.index(tuple(d)) for d in comparison["common_descriptor_order"]]
+    expected_ids = [
+        i for i, (p, v) in enumerate(zip(parent["noise_states"], case["noise_states"]))
+        if all(p["values"][j] is not None and np.isfinite(v["values"][j]) for j in common_indices)
+    ]
+    np.testing.assert_array_equal(comparison["common_complete_replicate_ids"], expected_ids)
+    assert comparison["n_common_complete"] == len(expected_ids)
+
+
+def test_degenerate_exit_never_converged_and_accuracy_never_passes():
+    assert study.termination_class("insufficient_negative_residuals", True, [0.0], 1e-6) == "degenerate_early_exit"
+    assert study.termination_class("converged", False, [0.0], 1e-6) == "provider_failed"
+    state = {"preprocessing": {"termination": "converged"},
+             "termination_audit": {"termination": "converged"}, "values": np.ones(2)}
+    result = study.variant_status({"states": [state], "noise_states": [state], "n_complete": 1})
+    assert result["legacy_pipeline_derivative_unresolved"] is False
+    assert result["descriptor_derivative_accuracy_status"] == "not_assessed_by_iteration_cap_variant"
+
+
+def test_different_weakest_theta_never_pairs_by_label():
+    first = {"label": "weakest/0/0.5", "theta": {"delta": 0.1}, "raw_input_sha256": "a"}
+    second = {**first, "theta": {"delta": 0.2}}
+    assert study.state_key(first) != study.state_key(second)
+
+
+def test_parent_cli_numerical_reproduction(tmp_path):
+    output = tmp_path / "parent-reproduction"
+    command = [sys.executable, str(study.ROOT / "scripts/band_v2_identifiability.py"),
+               "--output", str(output)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=300, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((study.PARENT_RESULTS / "manifest.json").read_text(encoding="utf-8"))
+    # These files contain every numerical result. Manifests bind changed code,
+    # elapsed time and temporary command paths, so are intentionally excluded.
+    numerical = [name for name in manifest["outputs_sha256"] if name.endswith((".json", ".csv"))]
+    for name in numerical:
+        assert study.file_sha256(output / name) == manifest["outputs_sha256"][name], name
+    print(f"\nPARENT_REPRODUCTION path={output} numerical_files={len(numerical)} byte_identical=True")
 
 
 def test_equal_response_has_no_finite_individual_sd():
