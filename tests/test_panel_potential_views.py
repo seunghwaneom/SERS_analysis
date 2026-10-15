@@ -36,10 +36,12 @@ def test_spots_weigh_equally_whatever_their_replicate_count():
     ]}
     view = views.spot_mean_view(payload, "R")
     row = _row(view, 0.0)
-    assert np.allclose(row["mean_observed"], 2.0)
-    assert np.allclose(row["mean_fitted"], 1.5)
+    # Each SPOT is first divided by its own mean fitted peak (A: 1, B: 2).
+    assert view["spot_scales"] == pytest.approx({"A": 1.0, "B": 2.0})
+    assert np.allclose(row["mean_observed"], (1.0 + 3.0 / 2.0) / 2)
+    assert np.allclose(row["mean_fitted"], 1.0)
     assert np.allclose(row["mean_residual"], row["mean_observed"] - row["mean_fitted"])
-    assert np.allclose(row["spot_sd"], np.std([1.0, 3.0], ddof=1))
+    assert np.allclose(row["spot_sd"], np.std([1.0, 1.5], ddof=1))
     assert (row["spot_count"], row["record_count"]) == (2, 4)
 
 
@@ -109,8 +111,9 @@ def test_recorded_background_is_subtracted_from_observed_and_fit_alike():
     view = views.spot_mean_view({"groups": [_group("A", [record])]}, "R")
     row = _row(view, 0.0)
     assert view["background_subtracted"] is True
-    assert np.allclose(row["mean_observed"], [1, 3, 1])
-    assert np.allclose(row["mean_residual"], [0, 1, 0])
+    # Background removed first, then divided by the SPOT's fitted peak (2).
+    assert np.allclose(row["mean_observed"], [0.5, 1.5, 0.5])
+    assert np.allclose(row["mean_residual"], [0, 0.5, 0])
 
 
 def test_step_five_draws_display_views_first_and_never_the_cc_envelope(tmp_path):

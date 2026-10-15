@@ -541,10 +541,12 @@ def test_spot_mean_voltage_view_is_an_equal_weight_mean_of_records():
     for row in rows:
         np.testing.assert_allclose(row["mean_residual"], row["mean_observed"] - row["mean_fitted"])
         fits = [fit for fit in result.region_results[0].fits if fit.voltage == row["voltage"]]
+        scales = [view["spot_scales"][plotting._fit_spot_identity(fit)] for fit in fits]
         curves = [plotting._fit_curve_xy(fit) for fit in fits]
-        np.testing.assert_allclose(row["mean_fitted"], np.mean([c[2] for c in curves], axis=0))
+        np.testing.assert_allclose(row["mean_fitted"], np.mean([c[2] / s for c, s in zip(curves, scales)], axis=0))
         if row["spot_count"] > 1:
-            np.testing.assert_allclose(row["spot_sd"], np.std([c[1] for c in curves], axis=0, ddof=1))
+            np.testing.assert_allclose(row["spot_sd"],
+                                       np.std([c[1] / s for c, s in zip(curves, scales)], axis=0, ddof=1))
 
 
 def test_all_spots_fits_by_potential_shows_the_spot_mean_and_residual_map_builds():
@@ -588,3 +590,15 @@ def test_protocol_observables_and_shape_summary_build_without_touching_results()
             assert any(word in text for word in expected for text in texts)
         finally:
             close_figure(figure)
+
+
+def test_within_spot_scales_make_spot_means_independent_of_each_spot_intensity():
+    x = np.linspace(0.0, 1.0, 5)
+    peak = np.array([0.0, 1.0, 2.0, 1.0, 0.0])
+    curves = {(volt, spot): [(x, factor * (1 + volt) * peak, factor * (1 + volt) * peak)]
+              for volt in (0.0, 1.0) for spot, factor in (("A", 1.0), ("B", 10.0))}
+    scales = plotting.within_spot_scales(curves, ["A", "B"], [0.0, 1.0])
+    assert scales["B"] == pytest.approx(10.0 * scales["A"])
+    for volt in (0.0, 1.0):
+        a, b = (curves[(volt, spot)][0][2] / scales[spot] for spot in ("A", "B"))
+        np.testing.assert_allclose(a, b)

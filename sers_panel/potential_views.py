@@ -19,7 +19,7 @@ from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-from sers_core.plotting import spot_style
+from sers_core.plotting import spot_style, within_spot_scales
 from sers_core.potential_response_plotting import (
     MODEL_ORDER,
     _diagnostic_points,
@@ -154,6 +154,14 @@ def spot_mean_view(payload: Mapping[str, Any], model_id: str) -> dict[str, Any]:
     view["common_spots"] = common
     view["excluded_spots"] = {key: "no fitted curve at every potential"
                               for key in view["observed_spots"] if key not in common}
+    # Laser power can differ between SPOTs: each SPOT is divided by its own
+    # mean fitted peak over potentials, so only within-SPOT change is compared.
+    scales = within_spot_scales(curves, common, voltages)
+    view["excluded_spots"] |= {key: "no positive fitted peak to scale within SPOT"
+                               for key in common if key not in scales}
+    common = [key for key in common if key in scales]
+    view["common_spots"] = common
+    view["spot_scales"] = scales
     for voltage in voltages:
         means: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         reason = None
@@ -163,8 +171,8 @@ def spot_mean_view(payload: Mapping[str, Any], model_id: str) -> dict[str, Any]:
             if any(not np.array_equal(x, x0) for x, _y, _f in replicates):
                 reason = f"replicate grids differ for SPOT {view['spot_names'][key]}"
                 break
-            means.append((x0, np.mean([y for _x, y, _f in replicates], axis=0),
-                          np.mean([f for _x, _y, f in replicates], axis=0)))
+            means.append((x0, np.mean([y for _x, y, _f in replicates], axis=0) / scales[key],
+                          np.mean([f for _x, _y, f in replicates], axis=0) / scales[key]))
         if reason is None and means and any(not np.array_equal(x, means[0][0]) for x, _y, _f in means):
             reason = "native grids differ between SPOTs (no interpolation)"
         if reason is not None or not means:
@@ -191,7 +199,9 @@ def spot_mean_notes(view: Mapping[str, Any]) -> list[str]:
     notes = [
         f"SPOT equal-weight mean · common SPOTs {len(view['common_spots'])}/{len(view['observed_spots'])}"
         f" · records {used}/{view['records_total']} · model {view['model_id']}"
-        " · native grid, no interpolation, no extra normalization",
+        " · native grid, no interpolation",
+        "each SPOT ÷ its own mean fitted peak over potentials (laser power differs between SPOTs;"
+        " compare changes within a SPOT, not absolute intensity)",
         "fit = mean of per-record fitted curves (no refit) · band = SPOT-to-SPOT ±1 SD (ddof=1),"
         " not SE, CI or fit uncertainty · display only",
         "each record's recorded fitted background is subtracted from observed and fit alike"
@@ -225,12 +235,16 @@ def spot_mean_figure(view: Mapping[str, Any]) -> Figure:
         return figure
     cmap = colormaps["viridis"]
     norm = Normalize(min(row["voltage"] for row in rows), max(row["voltage"] for row in rows))
-    # One step clears most of a neighbour's mean ± SD envelope.
-    step = 0.75 * max(
-        float(np.ptp(row["mean_observed"])) if row["spot_sd"] is None else
-        float(np.max(row["mean_observed"] + row["spot_sd"]) - np.min(row["mean_observed"] - row["spot_sd"]))
-        for row in rows) or 1.0
-    residual_span = max(float(np.ptp(row["mean_residual"])) for row in rows) or 1.0
+    # One step clears most of a neighbour's mean ± SD envelope; percentiles keep
+    # a one-point spike from setting the spacing for the whole stack.
+    def envelope(row: Mapping[str, Any]) -> float:
+        sd = 0.0 if row["spot_sd"] is None else row["spot_sd"]
+        return float(np.percentile(row["mean_observed"] + sd, 99.5)
+                     - np.percentile(row["mean_observed"] - sd, 0.5))
+
+    step = 0.75 * max(envelope(row) for row in rows) or 1.0
+    residual_span = max(float(np.percentile(row["mean_residual"], 99.5)
+                              - np.percentile(row["mean_residual"], 0.5)) for row in rows) or 1.0
     for index, row in enumerate(rows):
         color = cmap(norm(row["voltage"]))
         offset = index * step
@@ -254,8 +268,8 @@ def spot_mean_figure(view: Mapping[str, Any]) -> Figure:
     ), fontsize=7.5, loc="upper left")
     figure.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=stack_axis, fraction=0.04, pad=0.02,
                     label="Potential (V)")
-    stack_axis.set_ylabel("Mean observed − fitted background (counts) + offset"
-                          if view["background_subtracted"] else "Mean observed counts + offset")
+    stack_axis.set_ylabel("Relative (observed − fitted background) + offset"
+                          if view["background_subtracted"] else "Relative observed + offset")
     stack_axis.set_title(f"Offset {step:.3g} per potential · common intensity scale", fontsize=9)
     residual_axis.set_ylabel("Mean residual + offset")
     residual_axis.set_xlabel("Raman shift (cm⁻¹)")

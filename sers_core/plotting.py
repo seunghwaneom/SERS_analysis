@@ -2216,6 +2216,26 @@ def _model_label(region_result: RegionAnalysisResult | None) -> str:
     return f"{choice.family.replace('_', ' ')} · K={choice.component_count}"
 
 
+def within_spot_scales(
+    curves: Mapping[tuple[float, str], list[tuple[np.ndarray, np.ndarray, np.ndarray]]],
+    spots: list[str], voltages: list[float],
+) -> dict[str, float]:
+    """Each SPOT's mean over potentials of its fitted peak maximum (replicates first).
+
+    SPOTs may be acquired at different laser powers, so intensities are
+    compared only within a SPOT: each SPOT is divided by this one number.
+    SPOTs without a positive finite scale are left out of the mapping.
+    """
+    scales: dict[str, float] = {}
+    for spot in spots:
+        peaks = [float(np.mean([np.max(fitted) for _x, _y, fitted in curves[(voltage, spot)]]))
+                 for voltage in voltages]
+        value = float(np.mean(peaks)) if peaks else float("nan")
+        if np.isfinite(value) and value > 0:
+            scales[spot] = value
+    return scales
+
+
 def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, Any]:
     """Equal-weight SPOT means of observed spectra and per-record fitted curves at each potential."""
     fits = [fit for (key_region, _label), group in group_voltage_fits(result, global_only=True).items()
@@ -2230,6 +2250,9 @@ def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, 
     fitted_spots = sorted({spot for _voltage, spot in curves})
     common = [spot for spot in fitted_spots if all((voltage, spot) in curves for voltage in voltages)]
     excluded = {spot: "no fitted curve at every potential" for spot in observed_spots if spot not in common}
+    scales = within_spot_scales(curves, common, voltages)
+    excluded |= {spot: "no positive fitted peak to scale within SPOT" for spot in common if spot not in scales}
+    common = [spot for spot in common if spot in scales]
     rows: list[dict[str, Any]] = []
     for voltage in voltages:
         spot_means: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
@@ -2240,8 +2263,8 @@ def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, 
             if any(not np.array_equal(x, x0) for x, _y, _f in replicates):
                 reason = f"replicate grids differ for SPOT {spot}"
                 break
-            spot_means.append((x0, np.mean([y for _x, y, _f in replicates], axis=0),
-                               np.mean([f for _x, _y, f in replicates], axis=0)))
+            spot_means.append((x0, np.mean([y for _x, y, _f in replicates], axis=0) / scales[spot],
+                               np.mean([f for _x, _y, f in replicates], axis=0) / scales[spot]))
         if reason is None and spot_means and any(not np.array_equal(x, spot_means[0][0]) for x, _y, _f in spot_means):
             reason = "native grids differ between SPOTs (no interpolation)"
         if reason is not None or not spot_means:
@@ -2261,6 +2284,8 @@ def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, 
     return {"display_only": True, "region_id": region_id, "rows": rows, "common_spots": common,
             "observed_spots": observed_spots, "excluded_spots": excluded,
             "records_total": len(fits), "averaging_unit": "replicates within SPOT, then SPOTs equally",
+            "spot_scales": scales,
+            "within_spot_scale": "each SPOT divided by its mean fitted peak maximum over potentials",
             "spread_definition": "SPOT-to-SPOT sample SD (ddof=1)", "grid_policy": "native grid, no interpolation",
             "registered_aggregation_unchanged": True}
 
@@ -2311,7 +2336,7 @@ def build_spot_mean_voltage_fit_figure(
         ), fontsize=7.5, loc="upper left")
         figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
                         label="Potential (V)")
-        stack_axis.set_ylabel(intensity_axis_label(result, "Mean corrected intensity + offset"))
+        stack_axis.set_ylabel("Relative intensity (÷ SPOT mean fitted peak) + offset")
         stack_axis.set_title(f"Offset {span * 0.35:.3g} per potential · common intensity scale",
                              fontsize=visual.subtitle_size)
         residual_axis.set_ylabel("Mean residual + offset")
@@ -2323,7 +2348,9 @@ def build_spot_mean_voltage_fit_figure(
         used = sum(row["record_count"] for row in rows)
         notes = [
             f"SPOT equal-weight mean · common SPOTs {len(view['common_spots'])}/{len(view['observed_spots'])}"
-            f" · records {used}/{view['records_total']} · native grid, no interpolation, no extra normalization",
+            f" · records {used}/{view['records_total']} · native grid, no interpolation",
+            "each SPOT ÷ its own mean fitted peak over potentials (laser power differs between SPOTs;"
+            " compare changes within a SPOT, not absolute intensity)",
             f"model: {_model_label(_region_result(result, region_id))} · display only; registered aggregates unchanged",
         ]
         if view["excluded_spots"]:
@@ -2503,6 +2530,11 @@ def build_protocol_observables_figure(
                 values = np.array([np.nan if row[key] is None else row[key] for row in series], dtype=float)
                 errors = np.array([np.nan if row[f"{key}_se"] is None else row[f"{key}_se"] for row in series],
                                   dtype=float)
+                if key == "A":
+                    # Laser power can differ between SPOTs: A is shown relative
+                    # to the SPOT's own mean over potentials.
+                    scale = float(np.nanmean(values)) if np.isfinite(values).any() else float("nan")
+                    values, errors = values / scale, errors / scale
                 axis.errorbar(v, values, yerr=np.where(np.isfinite(errors), errors, 0.0), marker=spot_marker, lw=1.0,
                               color=color, capsize=2, label=f"SPOT {spot}")
             centers = np.array([np.nan if row["model_center"] is None else row["model_center"] for row in series],
@@ -2511,8 +2543,8 @@ def build_protocol_observables_figure(
                 m_axis.plot(v, centers, marker="s", ls="--", lw=1.0, color=color, label=f"SPOT {spot}")
         c_axis.set_title("C: fixed-window band centroid (protocol v2.1)", fontsize=visual.subtitle_size)
         c_axis.set_ylabel(f"C ({CM_INV})")
-        a_axis.set_title("A: fixed-window band area", fontsize=visual.subtitle_size)
-        a_axis.set_ylabel(intensity_axis_label(result, "A") + f" · {CM_INV}")
+        a_axis.set_title("A ÷ SPOT mean over potentials (within-SPOT change)", fontsize=visual.subtitle_size)
+        a_axis.set_ylabel("A ÷ SPOT mean (dimensionless)")
         m_axis.set_title("Model center (fit) · different quantity", fontsize=visual.subtitle_size)
         m_axis.set_ylabel(f"Model center ({CM_INV})")
         for axis in axes[0]:
@@ -2575,7 +2607,8 @@ def build_shape_summary_figure(
                 spot_widths = [w for w in (_half_height_width(grid, c) for c in curves) if w is not None]
                 widths.append(float(np.median(spot_widths)) if spot_widths else np.nan)
                 labels.append(spot)
-                areas = [float(np.trapezoid(c, grid)) for c in curves]
+                areas = np.array([float(np.trapezoid(c, grid)) for c in curves])
+                areas = areas / float(np.mean(areas)) if areas.size and np.mean(areas) > 0 else areas
                 area_axis.plot([fit.voltage for fit in series], areas, marker=spot_style(spot)[1], lw=1.0,
                                color=spot_style(spot)[0], ls=style_c["ls"],
                                label=f"SPOT {spot}" + (f" · P{component_index + 1}" if count > 1 else ""))
@@ -2585,7 +2618,7 @@ def build_shape_summary_figure(
         width_axis.set_xlabel(f"FWHM, half-height crossings ({CM_INV})")
         width_axis.set_title("Shared FWHM per SPOT (shape shared across potential)", fontsize=visual.subtitle_size)
         area_axis.set_xlabel("Potential (V)")
-        area_axis.set_ylabel(intensity_axis_label(result, "ROI model area") + f" · {CM_INV}")
+        area_axis.set_ylabel("Model area ÷ SPOT mean over potentials")
         area_axis.set_title("Component model area over the region", fontsize=visual.subtitle_size)
         for axis in (width_axis, area_axis):
             axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")

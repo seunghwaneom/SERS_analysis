@@ -40,3 +40,13 @@ def test_low_r2_checkbox_only_shows_for_all_spot_slopes():
         assert section.exclude_low_r2.visible is False
     finally:
         session.workflow.close()
+
+
+def test_selected_figure_downloads_as_vector_files():
+    session, section = _section()
+    try:
+        assert section.download_pdf.visible and section.download_pdf.filename.endswith(".pdf")
+        assert section._figure_file("pdf").read(5) == b"%PDF-"
+        assert b"<svg" in section._figure_file("svg").read()
+    finally:
+        session.workflow.close()

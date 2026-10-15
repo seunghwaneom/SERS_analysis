@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 from html import escape
 import io
+import re
 import json
 from pathlib import Path
 from typing import Any
@@ -168,6 +169,15 @@ class ResultSection:
             label=tr("Highlight low-R² SPOTs (median − 3×MAD · mean unchanged)",
                      "R²가 낮은 SPOT 강조 (중앙값 − 3×MAD · 평균은 그대로)"),
             value=False, visible=False, stylesheets=css)
+        # The figure on screen as a vector file; built on demand, display only.
+        self.download_pdf = pn.widgets.FileDownload(
+            callback=lambda: self._figure_file("pdf"), filename="figure.pdf",
+            label=tr("Download PDF", "PDF 내려받기"), color="light", embed=False,
+            visible=False, stylesheets=css)
+        self.download_svg = pn.widgets.FileDownload(
+            callback=lambda: self._figure_file("svg"), filename="figure.svg",
+            label=tr("Download SVG", "SVG 내려받기"), color="light", embed=False,
+            visible=False, stylesheets=css)
         for widget in (self.region_select, self.category_select):
             widget.param.watch(lambda _e: self._sync_gallery_options(), "value")
         for widget in (self.figure_select, self.spot_select, self.voltage_select,
@@ -1057,6 +1067,31 @@ class ResultSection:
             }
         self.render_preview()
 
+    def _figure_file(self, fmt: str) -> io.BytesIO:
+        """Rebuild the selected figure and save it as a vector file (white background)."""
+        from matplotlib import pyplot as plt
+
+        from sers_core.gallery_rendering import GallerySelection
+        from sers_core.plotting import MATPLOTLIB_LOCK
+
+        category, name = self._selected_figure()
+        registry = self._registry
+        buffer = io.BytesIO()
+        if registry is None or category is None or not name or not self.region_select.value:
+            return buffer
+        selection = GallerySelection(
+            self.region_select.value, category, name, self.spot_select.value,
+            self.voltage_select.value, highlight_low_r2_spots=bool(self.exclude_low_r2.value),
+        )
+        figure = registry.build(selection)
+        with MATPLOTLIB_LOCK:
+            try:
+                figure.savefig(buffer, format=fmt, facecolor="white", bbox_inches="tight")
+            finally:
+                plt.close(figure)
+        buffer.seek(0)
+        return buffer
+
     def _selected_figure(self) -> tuple[str | None, str | None]:
         value = self.figure_select.value
         if not value or "|" not in str(value):
@@ -1081,6 +1116,7 @@ class ResultSection:
         self.exclude_low_r2.visible = name == "spot-mean-slope"
         if registry is None or not self.region_select.value or not name or category is None:
             self.preview.object = ""
+            self.download_pdf.visible = self.download_svg.visible = False
             return
         if category == "publication" and registry.diagnostics_not_run(self.region_select.value, name):
             self.preview.object = (
@@ -1131,6 +1167,9 @@ class ResultSection:
         )
         self._preview_key = key
         self._preview_html = self.preview.object
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{self.region_select.value}_{name}")[:90]
+        self.download_pdf.filename, self.download_svg.filename = f"{stem}.pdf", f"{stem}.svg"
+        self.download_pdf.visible = self.download_svg.visible = True
 
     def review_layout(self) -> pn.Column:
         css = [theme.component_css()]
@@ -1147,6 +1186,7 @@ class ResultSection:
                    stylesheets=css),
             self.exclude_low_r2,
             self.preview,
+            pn.Row(self.download_pdf, self.download_svg, stylesheets=css),
             pn.pane.HTML('<h3 class="sers-heading">'
                          + tr("Component results by record", "기록별 성분 결과")
                          + '</h3>', stylesheets=css),
