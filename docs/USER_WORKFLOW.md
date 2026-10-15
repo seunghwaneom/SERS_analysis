@@ -89,6 +89,25 @@ cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 
    reference를 준비하고 **Approve current result and evidence review**(현재 결과·근거
    검토 승인)를 누른다.
 
+### Optional cohort comparison
+
+Step 4's result review includes **Current cohort** and **Compare cohorts** tabs.
+The comparison tab shows each experiment cohort independently and does not
+change the current cohort selection, fit, review approval, or save state. Load a
+saved comparison, or submit a request JSON and a new output folder to run one.
+See [MULTICOHORT.md](MULTICOHORT.md) for request creation, execution, figure
+rendering, and definitions of the four quantities.
+
+The Run path fits each requested cohort once, independently, then recomputes
+region-window C/A and dependent quantities from the retained native corrected
+observations using the selected-region intersection for each literal molecule.
+This reprojection does not refit. Loading or rendering a saved comparison is
+source-free replay and does not open raw spectra. When a window cannot be
+formed, C/A is unavailable with a reason. Model-centre slopes and shape retain
+the existing fit results. OCV and non-electrochemical references remain
+separate reference rows, never applied potential 0 V. The comparison is
+descriptive and does not pool data or grant publication approval.
+
 ## 5 · 전위별 정리 (+ 선택 joint 피팅)
 
 **Summary by potential**(전위별 요약)은 원자료 기록·전위·영역·성분 행 수를 맨 위에
