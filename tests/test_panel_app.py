@@ -388,6 +388,51 @@ def test_build_app_keeps_one_session_and_exposes_the_passive_flow_state(session)
     assert app.progress.state is session
 
 
+def test_comparison_wraps_the_original_review_without_changing_current_controls(session, monkeypatch):
+    from sers_panel.sections.results import ResultSection
+
+    captured = []
+    original = ResultSection.review_layout
+
+    def review(section):
+        layout = original(section)
+        captured.append(layout)
+        return layout
+
+    monkeypatch.setattr(ResultSection, "review_layout", review)
+    app = build_app(session)
+    tabs = getattr(app, "review_tabs")
+    comparison = getattr(app, "comparison")
+    steps = getattr(app, "steps")
+    sections = getattr(app, "sections")
+    navigator = getattr(app, "navigator")
+    try:
+        assert tabs[0] is captured[0]
+        assert tabs[1] is comparison.layout()
+        assert steps["review"][2] is tabs
+        assert sections["results"].final_button in tabs[0].select(pn.widgets.Button)
+        assert comparison.state.workflow is not session.workflow
+        assert getattr(app, "save_lanes").state is session
+        navigator.show("review")
+        assert not navigator.is_open("review")
+        assert not steps["review"].visible
+        assert getattr(app, "comparison_host").visible
+        assert tabs not in steps["review"].objects
+        assert sections["results"].final_button.disabled
+        assert not navigator.is_open("save")
+        tabs.active = 1
+        assert not steps["review"][0].visible
+        assert not steps["review"][1].visible
+        tabs.active = 0
+        assert steps["review"][0].visible
+        assert steps["review"][1].visible
+        navigator.show("source")
+        assert tabs in steps["review"].objects
+        assert not getattr(app, "comparison_host").visible
+    finally:
+        comparison.state.close()
+
+
 def test_markup_never_inlines_a_font_stack(session, shell):
     """A quoted font stack inside style="..." truncates the attribute.
 

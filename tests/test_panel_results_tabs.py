@@ -1,6 +1,7 @@
 from sers_core.session_workflow import SessionWorkflow
 from sers_panel.sections.results import RESULT_TAB_FIGURES, ResultSection
 from sers_panel.state import SessionState
+from test_reference_records import reference_result
 
 from test_plot_quality_rendering import scientific_result
 
@@ -48,5 +49,31 @@ def test_selected_figure_downloads_as_vector_files():
         assert section.download_pdf.visible and section.download_pdf.filename.endswith(".pdf")
         assert section._figure_file("pdf").read(5) == b"%PDF-"
         assert b"<svg" in section._figure_file("svg").read()
+    finally:
+        session.workflow.close()
+
+
+def test_review_record_options_distinguish_ocv_and_missing_potential():
+    session = SessionState(SessionWorkflow())
+    result = reference_result()
+    region = result.region_results[0]
+    from dataclasses import replace
+    region.fits = (*region.fits, replace(
+        region.fits[-1], filepath="C:/synthetic/A/none.asc", voltage_label="unknown",
+    ))
+    session.workflow._state.result = result
+    try:
+        section = ResultSection(session)
+        section._sync_reviewed_scope()
+        section.figure_region_select.value = region.region.region_id
+        section._sync_reviewed_scope()
+        options = section.figure_record_select.options
+        by_path = {path: label for label, path in options.items()}
+        assert "OCV" in by_path[region.fits[-2].filepath]
+        assert "전위 기록 없음" in by_path[region.fits[-1].filepath] or (
+            "no potential recorded" in by_path[region.fits[-1].filepath]
+        )
+        assert "0 V" not in by_path[region.fits[-2].filepath]
+        assert "0 V" not in by_path[region.fits[-1].filepath]
     finally:
         session.workflow.close()

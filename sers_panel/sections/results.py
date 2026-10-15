@@ -360,11 +360,14 @@ class ResultSection:
             ), None)
             records = {}
             if region is not None:
-                open_circuit = tr("open-circuit potential", "개방회로 전위")
                 for index, fit in enumerate(region.fits, start=1):
+                    reference = (
+                        "OCV" if fit.voltage_label == "OCV" else
+                        tr("no potential recorded", "전위 기록 없음")
+                    )
                     label = (
                         f"{index} · {fit.spot_folder}/{Path(fit.filepath).name} · "
-                        f"{format_number_ko(fit.voltage, 'voltage') if fit.is_voltage_applied else open_circuit} · "
+                        f"{format_number_ko(fit.voltage, 'voltage') if fit.is_voltage_applied else reference} · "
                         f"{format_status_ko('fit', 'fit_success' if fit.success else 'fit_failed')}"
                     )
                     records[label] = fit.filepath

@@ -830,6 +830,8 @@ def _advanced_title(changed: int) -> str:
 def build_app(state: SessionState | None = None) -> pn.Column:
     """Build the console. Pass a state to drive it from a test."""
     from .sections.candidates import CandidateSection
+    from .comparison_state import ComparisonState
+    from .sections.comparison import ComparisonSection
     from .sections.models import ModelSection
     from .sections.potential import PotentialResponseSection
     from .sections.results import ResultSection
@@ -864,6 +866,13 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     review_progress = ReviewProgress(session)
     save_lanes = SaveLanes(session, sections["results"].save_layout(),
                            sections["potential"].save_layout())
+    comparison = ComparisonSection(ComparisonState())
+    current_review = sections["results"].review_layout()
+    review_tabs = pn.Tabs(
+        (tr("Current cohort", "현재 코호트"), current_review),
+        (tr("Compare cohorts", "코호트 비교"), comparison.layout()),
+        sizing_mode="stretch_width", stylesheets=css,
+    )
 
     # The section entry points are composed once in analyst order. Every step
     # stays in the document; no presentation control changes workflow state.
@@ -884,7 +893,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         "review": pn.Column(
             review_progress.layout(),
             sections["models"].layout(),
-            sections["results"].review_layout(),
+            review_tabs,
             sizing_mode="stretch_width",
             stylesheets=css,
         ),
@@ -899,6 +908,12 @@ def build_app(state: SessionState | None = None) -> pn.Column:
             stylesheets=css,
         ),
     }
+
+    def review_context(_event: Any = None) -> None:
+        for item in steps["review"].objects[:2]:
+            item.visible = review_tabs.active == 0
+
+    review_tabs.param.watch(review_context, "active")
     # Each existing widget has one parent. The submit/action buttons remain in
     # their numbered steps; editing an advanced input still uses its original
     # SubmitForm snapshot and workflow gate.
@@ -1147,6 +1162,26 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     refresh_advanced_titles()
     progress = UnifiedProgress(session)
     navigator = StepNavigator(session, steps)
+    comparison_host = pn.Column(sizing_mode="stretch_width", visible=False, stylesheets=css)
+
+    def place_comparison(_event: Any = None) -> None:
+        # Replay is independent of the current-cohort prerequisite. Keep every
+        # gated step hidden, and move the one tab widget into the locked-step
+        # notice area rather than duplicating it or opening a workflow gate.
+        locked_review = navigator.current == "review" and not navigator.is_open("review")
+        if locked_review:
+            steps["review"].objects = [item for item in steps["review"] if item is not review_tabs]
+            comparison_host.objects = [review_tabs]
+        else:
+            comparison_host.clear()
+            if review_tabs not in steps["review"].objects:
+                steps["review"].append(review_tabs)
+        current_review.visible = not locked_review
+        comparison_host.visible = locked_review
+
+    navigator.selector.param.watch(place_comparison, "value")
+    session.subscribe(place_comparison)
+    place_comparison()
 
     layout = shell.layout()
     rail = navigator.layout()
@@ -1155,6 +1190,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         navigator.header,
         navigator.locked_notice,
         *steps.values(),
+        comparison_host,
         navigator.footer(),
         styles={"flex": "999 1 640px", "min-width": "0"},
         stylesheets=css,
@@ -1171,6 +1207,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.append(body)
     layout.min_width = theme.MIN_VIEWPORT[0]
     session.start_polling()
+    comparison.state.start_polling()
     # Kept so a caller and the tests can reach the parts without rebuilding.
     layout.shell = shell  # type: ignore[attr-defined]
     layout.session = session  # type: ignore[attr-defined]
@@ -1182,6 +1219,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.navigator = navigator  # type: ignore[attr-defined]
     layout.advanced_rows = advanced_rows  # type: ignore[attr-defined]
     layout.advanced = advanced  # type: ignore[attr-defined]
+    layout.comparison = comparison  # type: ignore[attr-defined]
+    layout.review_tabs = review_tabs  # type: ignore[attr-defined]
+    layout.comparison_host = comparison_host  # type: ignore[attr-defined]
     return layout
 
 
