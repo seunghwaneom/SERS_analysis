@@ -463,3 +463,52 @@ def test_export_filesystem_callbacks_do_not_hold_matplotlib_lock(tmp_path: Path)
             plotting.export_staged_center_voltage_plots(result, destination)
     assert {"copy", "hash", "promote"} <= set(checked)
     assert (destination / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_low_r2_rule_flags_only_robust_outliers():
+    flags = plotting.flag_low_r2_spots({"A": 0.95, "B": 0.93, "C": 0.96, "D": 0.94, "E": 0.40})
+    assert flags["status"] == "applied" and flags["excluded"] == ("E",)
+    assert flags["threshold"] == pytest.approx(0.94 - 3 * 1.4826 * 0.01)
+    assert plotting.flag_low_r2_spots({"A": 0.9, "B": 0.1, "C": 0.8})["status"] == "too_few_spots"
+    zero = plotting.flag_low_r2_spots({"A": 0.9, "B": 0.9, "C": 0.9, "D": 0.2})
+    assert zero["status"] == "zero_spread" and zero["excluded"] == ()
+    assert plotting.flag_low_r2_spots({"A": 0.9, "B": None, "C": 0.8, "D": 0.85})["evaluated_spots"] == 3
+
+
+def _mean_marker_x(figure):
+    axis = figure.axes[0]
+    marker = next(line for line in axis.lines if line.get_marker() == "D")
+    return float(marker.get_xdata()[0])
+
+
+def test_spot_mean_slope_excludes_low_r2_spot_only_when_requested():
+    region = scientific_result(correlated=False).region_results[0]
+    template = next(item for item in region.spot_slopes if item.slope is not None)
+    slopes = {"A": 1.0, "B": 1.2, "C": 0.9, "D": 1.1, "E": 5.0}
+    spots = tuple(replace(template, spot_id=spot, slope=value) for spot, value in slopes.items())
+    r2 = {"A": 0.95, "B": 0.93, "C": 0.96, "D": 0.94, "E": 0.40}
+    region = replace(region, spot_slopes=spots)
+    trends = {item.identity: {"r2": r2[item.spot_id]} for item in spots}
+    with patch.object(plotting, "_region_center_trends", return_value=trends):
+        kept = plotting.build_spot_mean_slope_figure(region)
+        dropped = plotting.build_spot_mean_slope_figure(region, exclude_low_r2_spots=True)
+    try:
+        assert _mean_marker_x(kept) == pytest.approx(np.mean(list(slopes.values())))
+        assert _mean_marker_x(dropped) == pytest.approx(np.mean([1.0, 1.2, 0.9, 1.1]))
+        assert "excluded" in dropped._suptitle.get_text()
+        assert "excluded" not in kept._suptitle.get_text()
+    finally:
+        close_figure(kept)
+        close_figure(dropped)
+
+
+def test_registry_passes_low_r2_option_to_mean_slope_figure():
+    registry = AnalysisGalleryRegistry(scientific_result())
+    assert "spot-mean-slope" in dict(registry.choices("voltage", "region-one"))
+    for flag in (False, True):
+        figure = registry.build(GallerySelection("region-one", "voltage", "spot-mean-slope",
+                                                 exclude_low_r2_spots=flag))
+        try:
+            assert ("excluded" in figure._suptitle.get_text()) is flag
+        finally:
+            close_figure(figure)

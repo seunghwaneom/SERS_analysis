@@ -16,11 +16,13 @@ MATPLOTLIB_LOCK = plotting.MATPLOTLIB_LOCK
 GALLERY_CATEGORIES = (("quality", "Fit quality"), ("voltage", "Voltage changes"),
                       ("evidence", "Model & preprocessing"),
                       ("publication", "Publication figures"))
+INTERACTIVE_ONLY_FIGURE_NAMES = ("spot-mean-slope",)
 _CATEGORY_CHOICES = {
     "quality": (("representative-fit-residual", "Observed, fit & residual"),),
     "voltage": (("global-fit-voltage-set", "Voltage overview"),
                 ("spot-slope-small-multiples", "Spot center trends"),
-                ("aggregate-slope-forest", "Combined slopes")),
+                ("aggregate-slope-forest", "Combined slopes"),
+                ("spot-mean-slope", "Mean spot slope")),
     "evidence": (("global-model-evidence", "Model comparison"),
                  ("voltage-matrix-qc", "Voltage & preprocessing quality")),
 }
@@ -34,6 +36,7 @@ class GallerySelection:
     spot_id: str | None = None
     voltage: float | None = None
     representative: str = "default"
+    exclude_low_r2_spots: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +77,7 @@ class AnalysisGalleryRegistry:
             for region_id in self.selectable_region_ids
             for category in _CATEGORY_CHOICES
             for figure_name, _label in self.choices(category, region_id)
+            if figure_name not in INTERACTIVE_ONLY_FIGURE_NAMES
         )
 
     def choices(self, category: str, region_id: str) -> tuple[tuple[str, str], ...]:
@@ -194,6 +198,9 @@ class AnalysisGalleryRegistry:
             axis.text(0.5, 0.5, "선택한 기록에 유한한 피팅 결과가 없습니다.",
                       ha="center", va="center", transform=axis.transAxes)
             return figure
+        if name == "spot-mean-slope":
+            return plotting.build_spot_mean_slope_figure(
+                region, exclude_low_r2_spots=selection.exclude_low_r2_spots)
         if name == "spot-slope-small-multiples" and selection.spot_id is not None:
             region = replace(region, spot_slopes=tuple(
                 slope for slope in region.spot_slopes if slope.spot_id == selection.spot_id))

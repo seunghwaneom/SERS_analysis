@@ -2004,6 +2004,160 @@ def build_spot_slope_small_multiples_figure(
         raise
 
 
+def flag_low_r2_spots(
+    r2_by_spot: Mapping[str, float | None],
+    *,
+    mad_multiplier: float = 3.0,
+    minimum_spots: int = 4,
+) -> dict[str, Any]:
+    """Flag spots whose center-trend R² lies below median - k * scaled MAD of the other spots."""
+    finite = {spot: float(value) for spot, value in r2_by_spot.items() if value is not None and np.isfinite(value)}
+    summary: dict[str, Any] = {
+        "rule": f"R² < median - {mad_multiplier:g} x 1.4826 MAD",
+        "evaluated_spots": len(finite),
+        "median": None,
+        "scaled_mad": None,
+        "threshold": None,
+        "excluded": (),
+    }
+    if len(finite) < minimum_spots:
+        return summary | {"status": "too_few_spots"}
+    values = np.asarray(list(finite.values()), dtype=float)
+    median = float(np.median(values))
+    scaled_mad = 1.4826 * float(np.median(np.abs(values - median)))
+    summary |= {"median": median, "scaled_mad": scaled_mad}
+    if scaled_mad <= 0.0:
+        return summary | {"status": "zero_spread"}
+    threshold = median - mad_multiplier * scaled_mad
+    excluded = tuple(sorted(spot for spot, value in finite.items() if value < threshold))
+    return summary | {"status": "applied", "threshold": threshold, "excluded": excluded}
+
+
+@_serialized_matplotlib
+def build_spot_mean_slope_figure(
+    region_result: RegionAnalysisResult,
+    *,
+    style: VisualStyle | None = None,
+    exclude_low_r2_spots: bool = False,
+    r2_mad_multiplier: float = 3.0,
+) -> Figure:
+    visual = _scientific_style(style)
+    diagnostics = _region_center_trends(region_result)
+    groups: dict[tuple[str, str], list[SpotSlopeResult]] = {}
+    for slope in region_result.spot_slopes:
+        groups.setdefault((slope.candidate_id, slope.component_id), []).append(slope)
+    keys = sorted(groups)
+    figure, axes = _subplots(
+        max(1, len(keys)),
+        2,
+        figsize=(12.0, 4.6 * max(1, len(keys))),
+        squeeze=False,
+        gridspec_kw={"width_ratios": [1.6, 1.0]},
+        constrained_layout=True,
+    )
+    try:
+        if not keys:
+            for axis in axes[0]:
+                axis.set_axis_off()
+            axes[0, 0].text(0.5, 0.5, "No spot-slope results available", ha="center", va="center",
+                            transform=axes[0, 0].transAxes)
+        for (slope_axis, r2_axis), key in zip(axes, keys):
+            spots = sorted((item for item in groups[key] if item.slope is not None), key=lambda item: item.spot_id)
+            r2 = {item.spot_id: (diagnostics.get(item.identity) or {}).get("r2") for item in spots}
+            flags = flag_low_r2_spots(r2, mad_multiplier=r2_mad_multiplier)
+            flagged = set(flags["excluded"])
+            included = [item for item in spots if not (exclude_low_r2_spots and item.spot_id in flagged)]
+            y_positions = np.arange(len(spots), 0, -1, dtype=float)
+            for y_value, item in zip(y_positions, spots):
+                low = item.spot_id in flagged
+                color = visual.error if low else visual.accent
+                xerr = item.standard_error if item.standard_error is not None else None
+                slope_axis.errorbar(
+                    [item.slope], [y_value], xerr=xerr,
+                    fmt="X" if low else "o", color=color, ecolor=color, markeredgecolor=visual.text, capsize=3,
+                    mfc="none" if low and exclude_low_r2_spots else color,
+                    label=("low-R² spot (excluded from mean)" if exclude_low_r2_spots else "low-R² spot (flagged, kept)")
+                    if low else "spot slope (±1 SE)",
+                )
+            values = np.asarray([item.slope for item in spots], dtype=float)
+            kept = np.asarray([item.slope for item in included], dtype=float)
+            text_lines = [f"spots: {len(spots)} · used in mean: {len(kept)}"]
+            if values.size:
+                mean_all = float(values.mean())
+                slope_axis.axvline(mean_all, color=visual.muted_text, linestyle=":", lw=1.2,
+                                   label=f"mean, all spots ({mean_all:.4g})")
+                text_lines.append(f"mean (all): {mean_all:.4g} {CM_INV}/V")
+            if kept.size:
+                mean_kept = float(kept.mean())
+                se_kept = float(kept.std(ddof=1) / np.sqrt(kept.size)) if kept.size > 1 else None
+                if se_kept is not None:
+                    slope_axis.axvspan(mean_kept - se_kept, mean_kept + se_kept, color=visual.success,
+                                       alpha=visual.fill_alpha, zorder=0)
+                slope_axis.plot([mean_kept], [0.0], marker="D", linestyle="None", markersize=8, color=visual.success,
+                                markeredgecolor=visual.text,
+                                label="mean, low-R² excluded ±1 SE" if exclude_low_r2_spots and flagged
+                                else "mean ±1 SE (between-spot SD/√n)")
+                text_lines.append(
+                    f"mean (used): {mean_kept:.4g} {CM_INV}/V"
+                    + ("" if se_kept is None else f" ± {se_kept:.2g} (SD/√n)")
+                )
+            text_lines.append(f"R² rule: {flags['rule']} · {flags['status']}")
+            if flagged:
+                text_lines.append("low-R² spots: " + ", ".join(sorted(flagged))
+                                  + (" (excluded)" if exclude_low_r2_spots else " (flagged only)"))
+            text_lines.append("equal-weight descriptive mean; not the report aggregate")
+            slope_axis.set_yticks(list(y_positions) + [0.0], [f"spot {item.spot_id}" for item in spots] + ["mean"])
+            slope_axis.axvline(0.0, color=visual.text, linestyle="--", lw=0.9)
+            slope_axis.set_xlabel(f"Center slope ({CM_INV} / V)")
+            slope_axis.set_title(_slope_peak_label(region_result, key[0], key[1]), fontsize=visual.subtitle_size)
+            slope_axis.text(0.0, -0.16, "\n".join(text_lines), transform=slope_axis.transAxes, va="top", fontsize=7.4,
+                            color=visual.text, bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background,
+                                                     "edgecolor": visual.edge, "alpha": 0.92})
+            slope_axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            _legend_unique(slope_axis, fontsize=visual.legend_fontsize)
+            legend = slope_axis.get_legend()
+            if legend is not None:
+                legend.set_loc("upper right")
+                legend.set_bbox_to_anchor((1.0, -0.16))
+
+            names = [item.spot_id for item in spots]
+            r2_values = [r2[name] for name in names]
+            heights = [np.nan if value is None else float(value) for value in r2_values]
+            colors = [visual.error if name in flagged else visual.accent for name in names]
+            r2_axis.barh(y_positions, np.nan_to_num(heights, nan=0.0), color=colors, edgecolor=visual.text, height=0.6)
+            for y_value, height in zip(y_positions, heights):
+                r2_axis.text(0.01 if not np.isfinite(height) else min(height, 1.0), y_value,
+                             " undefined" if not np.isfinite(height) else f" {height:.3f}", va="center", fontsize=7.4,
+                             color=visual.text)
+            if flags["threshold"] is not None:
+                r2_axis.axvline(flags["threshold"], color=visual.error, linestyle="--", lw=1.0,
+                                label=f"threshold {flags['threshold']:.3f}")
+            if flags["median"] is not None:
+                r2_axis.axvline(flags["median"], color=visual.muted_text, linestyle=":", lw=1.0,
+                                label=f"median {flags['median']:.3f}")
+            r2_axis.set_yticks(y_positions, [f"spot {name}" for name in names])
+            lower = min([0.0] + [value for value in heights if np.isfinite(value)]
+                        + ([flags["threshold"]] if flags["threshold"] is not None else []))
+            r2_axis.set_xlim(lower - 0.05 if lower < 0.0 else 0.0, 1.05)
+            r2_axis.set_xlabel("Unweighted R² of center vs potential")
+            r2_axis.set_title("Center-trend R² by spot", fontsize=visual.subtitle_size)
+            r2_axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            _legend_unique(r2_axis, fontsize=visual.legend_fontsize)
+            r2_legend = r2_axis.get_legend()
+            if r2_legend is not None:
+                r2_legend.set_loc("upper center")
+                r2_legend.set_bbox_to_anchor((0.5, -0.16))
+        figure.suptitle(
+            "Mean spot slope" + (" (low-R² spots excluded)" if exclude_low_r2_spots else ""),
+            fontsize=visual.title_size, color=visual.text, weight="semibold",
+        )
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
 @_serialized_matplotlib
 def build_aggregate_slope_forest_figure(
     region_result: RegionAnalysisResult,
