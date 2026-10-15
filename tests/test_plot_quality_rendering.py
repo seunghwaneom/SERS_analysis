@@ -176,7 +176,7 @@ def test_covariance_differences_include_cross_terms_and_reject_missing_scope():
 
 def test_voltage_summary_uses_spot_references_and_covariance_errorbars():
     result = scientific_result()
-    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage", "global-fit-voltage-set"))
     try:
         shift = next(axis for axis in figure.axes if axis.get_title().startswith("Relative peak shift"))
         series = [line for line in shift.lines if line.get_label().startswith("P")]
@@ -199,7 +199,7 @@ def test_voltage_summary_uses_spot_references_and_covariance_errorbars():
 
 def test_unavailable_covariance_is_named_and_not_drawn_as_zero():
     result = scientific_result(correlated=False)
-    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage", "global-fit-voltage-set"))
     try:
         for axis in figure.axes:
             if "±1 SE" in axis.get_title():
@@ -214,7 +214,7 @@ def test_voltage_map_interpolates_distinct_native_grids():
     changed = result.region_results[0].fits[1]
     changed.x_roi = changed.x_roi + 0.005
     changed.x_corrected = changed.x_roi
-    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage", "global-fit-voltage-set"))
     try:
         map_axis = next(axis for axis in figure.axes if axis.get_title() == "fitted intensity map")
         ordered = sorted(result.region_results[0].fits, key=lambda fit: (fit.voltage, fit.filepath))
@@ -253,7 +253,7 @@ def test_rmse_lines_never_join_spots_and_map_rows_keep_voltage_identity(nonunifo
     if nonuniform:
         for fit in result.region_results[0].fits:
             fit.voltage = {-1.0: -0.8, 0.0: 0.1, 1.0: 0.5}[fit.voltage]
-    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage"))
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one", "voltage", "global-fit-voltage-set"))
     try:
         axis = next(axis for axis in figure.axes if axis.get_title() == "Fit quality")
         assert {line.get_label() for line in axis.lines} == {"Spot A", "Spot B"}
@@ -293,7 +293,7 @@ def test_forest_bars_are_one_standard_error_and_unavailable_has_no_bar():
 
 def test_registry_spot_filter_can_skip_empty_voltage_sets():
     registry = AnalysisGalleryRegistry(scientific_result())
-    figure = registry.build(GallerySelection("region-one", "voltage", spot_id="missing"))
+    figure = registry.build(GallerySelection("region-one", "voltage", "global-fit-voltage-set", spot_id="missing"))
     try:
         assert not any(axis.has_data() for axis in figure.axes)
         assert any(text.get_text() for axis in figure.axes for text in axis.texts)
@@ -481,7 +481,7 @@ def _mean_marker_x(figure):
     return float(marker.get_xdata()[0])
 
 
-def test_spot_mean_slope_excludes_low_r2_spot_only_when_requested():
+def test_spot_mean_slope_highlights_low_r2_without_changing_the_mean():
     region = scientific_result(correlated=False).region_results[0]
     template = next(item for item in region.spot_slopes if item.slope is not None)
     slopes = {"A": 1.0, "B": 1.2, "C": 0.9, "D": 1.1, "E": 5.0}
@@ -490,16 +490,16 @@ def test_spot_mean_slope_excludes_low_r2_spot_only_when_requested():
     region = replace(region, spot_slopes=spots)
     trends = {item.identity: {"r2": r2[item.spot_id]} for item in spots}
     with patch.object(plotting, "_region_center_trends", return_value=trends):
-        kept = plotting.build_spot_mean_slope_figure(region)
-        dropped = plotting.build_spot_mean_slope_figure(region, exclude_low_r2_spots=True)
+        plain = plotting.build_spot_mean_slope_figure(region)
+        highlighted = plotting.build_spot_mean_slope_figure(region, highlight_low_r2_spots=True)
     try:
-        assert _mean_marker_x(kept) == pytest.approx(np.mean(list(slopes.values())))
-        assert _mean_marker_x(dropped) == pytest.approx(np.mean([1.0, 1.2, 0.9, 1.1]))
-        assert "excluded" in dropped._suptitle.get_text()
-        assert "excluded" not in kept._suptitle.get_text()
+        for figure in (plain, highlighted):
+            assert _mean_marker_x(figure) == pytest.approx(np.mean(list(slopes.values())))
+        assert any("low R²" in text.get_text() for text in highlighted.axes[0].texts)
+        assert not any("low R²" in text.get_text() for text in plain.axes[0].texts)
     finally:
-        close_figure(kept)
-        close_figure(dropped)
+        close_figure(plain)
+        close_figure(highlighted)
 
 
 def test_registry_passes_low_r2_option_to_mean_slope_figure():
@@ -507,9 +507,9 @@ def test_registry_passes_low_r2_option_to_mean_slope_figure():
     assert "spot-mean-slope" in dict(registry.choices("voltage", "region-one"))
     for flag in (False, True):
         figure = registry.build(GallerySelection("region-one", "voltage", "spot-mean-slope",
-                                                 exclude_low_r2_spots=flag))
+                                                 highlight_low_r2_spots=flag))
         try:
-            assert ("excluded" in figure._suptitle.get_text()) is flag
+            assert ("highlighted" in figure._suptitle.get_text()) is flag
         finally:
             close_figure(figure)
 
@@ -530,3 +530,32 @@ def test_spot_mean_slope_merges_candidates_sharing_a_component():
         assert "2 candidates merged" in figure.axes[0].get_title()
     finally:
         close_figure(figure)
+
+
+def test_spot_mean_voltage_view_is_an_equal_weight_mean_of_records():
+    result = scientific_result()
+    region_id = result.region_results[0].region.region_id
+    view = plotting.spot_mean_voltage_view(result, region_id)
+    rows = [row for row in view["rows"] if row["reason"] is None]
+    assert rows and view["display_only"] and view["registered_aggregation_unchanged"]
+    for row in rows:
+        np.testing.assert_allclose(row["mean_residual"], row["mean_observed"] - row["mean_fitted"])
+        fits = [fit for fit in result.region_results[0].fits if fit.voltage == row["voltage"]]
+        curves = [plotting._fit_curve_xy(fit) for fit in fits]
+        np.testing.assert_allclose(row["mean_fitted"], np.mean([c[2] for c in curves], axis=0))
+        if row["spot_count"] > 1:
+            np.testing.assert_allclose(row["spot_sd"], np.std([c[1] for c in curves], axis=0, ddof=1))
+
+
+def test_all_spots_fits_by_potential_shows_the_spot_mean_and_residual_map_builds():
+    registry = AnalysisGalleryRegistry(scientific_result())
+    assert dict(registry.choices("quality", "region-one"))["residual-atlas"]
+    for selection, title in (
+        (GallerySelection("region-one", "voltage", "spot-mean-voltage-fit"), "mean over SPOTs"),
+        (GallerySelection("region-one", "quality", "residual-atlas"), "Residual map"),
+    ):
+        figure = registry.build(selection)
+        try:
+            assert title in figure._suptitle.get_text()
+        finally:
+            close_figure(figure)

@@ -16,10 +16,12 @@ MATPLOTLIB_LOCK = plotting.MATPLOTLIB_LOCK
 GALLERY_CATEGORIES = (("quality", "Fit quality"), ("voltage", "Voltage changes"),
                       ("evidence", "Model & preprocessing"),
                       ("publication", "Publication figures"))
-INTERACTIVE_ONLY_FIGURE_NAMES = ("spot-mean-slope",)
+INTERACTIVE_ONLY_FIGURE_NAMES = ("spot-mean-slope", "residual-atlas", "spot-mean-voltage-fit")
 _CATEGORY_CHOICES = {
-    "quality": (("representative-fit-residual", "Observed, fit & residual"),),
-    "voltage": (("global-fit-voltage-set", "Voltage overview"),
+    "quality": (("representative-fit-residual", "Observed, fit & residual"),
+                ("residual-atlas", "Residual map")),
+    "voltage": (("spot-mean-voltage-fit", "Fits by potential · SPOT mean"),
+                ("global-fit-voltage-set", "Voltage overview"),
                 ("spot-slope-small-multiples", "Spot center trends"),
                 ("aggregate-slope-forest", "Combined slopes"),
                 ("spot-mean-slope", "Mean spot slope")),
@@ -36,7 +38,7 @@ class GallerySelection:
     spot_id: str | None = None
     voltage: float | None = None
     representative: str = "default"
-    exclude_low_r2_spots: bool = False
+    highlight_low_r2_spots: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +185,17 @@ class AnalysisGalleryRegistry:
             )
             return plotting.build_representative_fit_residual_figure(
                 region, fit, intensity_units=plotting._result_intensity_units(self.result))
+        if name == "residual-atlas":
+            return plotting.build_residual_atlas_figure(self.result, selection.region_id)
+        if name == "spot-mean-voltage-fit":
+            return plotting.build_spot_mean_voltage_fit_figure(self.result, selection.region_id)
+        if name == "global-fit-voltage-set" and selection.spot_id is None and sum(
+                key[0] == selection.region_id for key in self._voltage_groups) > 1:
+            figure, axis = plotting._subplots(figsize=(8.0, 3.0))
+            axis.set_axis_off()
+            axis.text(0.5, 0.5, "Several SPOT groups: choose a SPOT, or open 'Fits by potential · SPOT mean'.",
+                      ha="center", va="center", transform=axis.transAxes)
+            return figure
         if name == "global-fit-voltage-set":
             groups = {key: tuple(fit for fit in fits if selection.spot_id is None
                                 or plotting._fit_spot_identity(fit) == selection.spot_id)
@@ -200,7 +213,7 @@ class AnalysisGalleryRegistry:
             return figure
         if name == "spot-mean-slope":
             return plotting.build_spot_mean_slope_figure(
-                region, exclude_low_r2_spots=selection.exclude_low_r2_spots)
+                region, highlight_low_r2_spots=selection.highlight_low_r2_spots)
         if name == "spot-slope-small-multiples" and selection.spot_id is not None:
             region = replace(region, spot_slopes=tuple(
                 slope for slope in region.spot_slopes if slope.spot_id == selection.spot_id))

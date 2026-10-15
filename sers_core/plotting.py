@@ -22,6 +22,8 @@ import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from matplotlib.axes import Axes
 from matplotlib.colors import Normalize
+from matplotlib.layout_engine import ConstrainedLayoutEngine
+from matplotlib.patches import Patch
 from matplotlib.cm import ScalarMappable
 from matplotlib.lines import Line2D
 import numpy as np
@@ -2048,7 +2050,7 @@ def build_spot_mean_slope_figure(
     region_result: RegionAnalysisResult,
     *,
     style: VisualStyle | None = None,
-    exclude_low_r2_spots: bool = False,
+    highlight_low_r2_spots: bool = False,
     r2_mad_multiplier: float = 3.0,
 ) -> Figure:
     visual = _scientific_style(style)
@@ -2085,47 +2087,39 @@ def build_spot_mean_slope_figure(
             spots = sorted((item for item in groups[key] if item.slope is not None), key=lambda item: item.spot_id)
             r2 = {item.spot_id: (diagnostics.get(item.identity) or {}).get("r2") for item in spots}
             flags = flag_low_r2_spots(r2, mad_multiplier=r2_mad_multiplier)
-            flagged = set(flags["excluded"])
-            included = [item for item in spots if not (exclude_low_r2_spots and item.spot_id in flagged)]
+            flagged = set(flags["excluded"]) if highlight_low_r2_spots else set()
+            markers = ("o", "s", "^", "D", "v", "P", "X")
+            candidate_ids = sorted({item.candidate_id for item in spots})
             y_positions = np.arange(len(spots), 0, -1, dtype=float)
             for y_value, item in zip(y_positions, spots):
                 low = item.spot_id in flagged
                 color = visual.error if low else visual.accent
-                xerr = item.standard_error if item.standard_error is not None else None
+                marker = markers[candidate_ids.index(item.candidate_id) % len(markers)]
                 slope_axis.errorbar(
-                    [item.slope], [y_value], xerr=xerr,
-                    fmt="X" if low else "o", color=color, ecolor=color, markeredgecolor=visual.text, capsize=3,
-                    mfc="none" if low and exclude_low_r2_spots else color,
-                    label=("low-R² spot (excluded from mean)" if exclude_low_r2_spots else "low-R² spot (flagged, kept)")
-                    if low else "spot slope (±1 SE)",
+                    [item.slope], [y_value], xerr=item.standard_error, fmt=marker, color=color, ecolor=color,
+                    markeredgecolor=visual.text, capsize=3,
+                    label=(f"candidate {candidate_ids.index(item.candidate_id) + 1}"
+                           if len(candidate_ids) > 1 else "spot slope (±1 SE)"),
                 )
+                if low:
+                    slope_axis.annotate("low R² · review", (item.slope, y_value), xytext=(6, 6),
+                                        textcoords="offset points", fontsize=7, color=visual.error)
             values = np.asarray([item.slope for item in spots], dtype=float)
-            kept = np.asarray([item.slope for item in included], dtype=float)
-            text_lines = [f"spots: {len(spots)} · used in mean: {len(kept)}"]
+            text_lines = [f"spots: {len(spots)} (all used in the mean)"]
             if values.size:
                 mean_all = float(values.mean())
-                slope_axis.axvline(mean_all, color=visual.muted_text, linestyle=":", lw=1.2,
-                                   label=f"mean, all spots ({mean_all:.4g})")
-                text_lines.append(f"mean (all): {mean_all:.4g} {CM_INV}/V")
-            if kept.size:
-                mean_kept = float(kept.mean())
-                se_kept = float(kept.std(ddof=1) / np.sqrt(kept.size)) if kept.size > 1 else None
-                if se_kept is not None:
-                    slope_axis.axvspan(mean_kept - se_kept, mean_kept + se_kept, color=visual.success,
-                                       alpha=visual.fill_alpha, zorder=0)
-                slope_axis.plot([mean_kept], [0.0], marker="D", linestyle="None", markersize=8, color=visual.success,
-                                markeredgecolor=visual.text,
-                                label="mean, low-R² excluded ±1 SE" if exclude_low_r2_spots and flagged
-                                else "mean ±1 SE (between-spot SD/√n)")
-                text_lines.append(
-                    f"mean (used): {mean_kept:.4g} {CM_INV}/V"
-                    + ("" if se_kept is None else f" ± {se_kept:.2g} (SD/√n)")
-                )
+                slope_axis.plot([mean_all], [0.0], marker="D", linestyle="None", markersize=8, color=visual.success,
+                                markeredgecolor=visual.text, label="arithmetic mean of SPOT slopes")
+                slope_axis.axvline(mean_all, color=visual.muted_text, linestyle=":", lw=1.2)
+                text_lines.append(f"mean: {mean_all:.4g} {CM_INV}/V · median: {float(np.median(values)):.4g}")
+                if values.size > 1:
+                    text_lines.append(f"SPOT-to-SPOT SD: {float(values.std(ddof=1)):.3g} {CM_INV}/V (spread, not an SE)")
             text_lines.append(f"R² rule: {flags['rule']} · {flags['status']}")
             if flagged:
-                text_lines.append("low-R² spots: " + ", ".join(sorted(flagged))
-                                  + (" (excluded)" if exclude_low_r2_spots else " (flagged only)"))
-            text_lines.append("equal-weight descriptive mean; not the report aggregate")
+                text_lines.append("highlighted low-R² SPOTs: " + ", ".join(sorted(flagged)) + " (mean unchanged)")
+            if len(candidate_ids) > 1:
+                text_lines.append("marker = original candidate ID (assignment kept)")
+            text_lines.append("descriptive; not the registered GLS aggregate")
             slope_axis.set_yticks(list(y_positions) + [0.0], [f"spot {item.spot_id}" for item in spots] + ["mean"])
             slope_axis.axvline(0.0, color=visual.text, linestyle="--", lw=0.9)
             slope_axis.set_xlabel(f"Center slope ({CM_INV} / V)")
@@ -2175,9 +2169,207 @@ def build_spot_mean_slope_figure(
                 r2_legend.set_loc("upper center")
                 r2_legend.set_bbox_to_anchor((0.5, -0.16))
         figure.suptitle(
-            "Mean spot slope" + (" (low-R² spots excluded)" if exclude_low_r2_spots else ""),
+            "All SPOT slopes · candidate assignment kept" + (" · low-R² highlighted" if highlight_low_r2_spots else ""),
             fontsize=visual.title_size, color=visual.text, weight="semibold",
         )
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+def _region_result(result: AnalysisResult, region_id: str) -> RegionAnalysisResult | None:
+    return next((item for item in result.region_results if item.region.region_id == region_id), None)
+
+
+def _model_label(region_result: RegionAnalysisResult | None) -> str:
+    if region_result is None or region_result.final_decision is None:
+        return "model unavailable"
+    choice = region_result.final_decision.choice
+    return f"{choice.family.replace('_', ' ')} · K={choice.component_count}"
+
+
+def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, Any]:
+    """Equal-weight SPOT means of observed spectra and per-record fitted curves at each potential."""
+    fits = [fit for (key_region, _label), group in group_voltage_fits(result, global_only=True).items()
+            if key_region == region_id for fit in group]
+    curves: dict[tuple[float, str], list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+    for fit in fits:
+        values = _fit_curve_xy(fit)
+        if values is not None:
+            curves.setdefault((float(fit.voltage), _fit_spot_identity(fit)), []).append(values)
+    observed_spots = sorted({_fit_spot_identity(fit) for fit in fits})
+    voltages = sorted({voltage for voltage, _spot in curves})
+    fitted_spots = sorted({spot for _voltage, spot in curves})
+    common = [spot for spot in fitted_spots if all((voltage, spot) in curves for voltage in voltages)]
+    excluded = {spot: "no fitted curve at every potential" for spot in observed_spots if spot not in common}
+    rows: list[dict[str, Any]] = []
+    for voltage in voltages:
+        spot_means: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        reason = None
+        for spot in common:
+            replicates = curves[(voltage, spot)]
+            x0 = replicates[0][0]
+            if any(not np.array_equal(x, x0) for x, _y, _f in replicates):
+                reason = f"replicate grids differ for SPOT {spot}"
+                break
+            spot_means.append((x0, np.mean([y for _x, y, _f in replicates], axis=0),
+                               np.mean([f for _x, _y, f in replicates], axis=0)))
+        if reason is None and spot_means and any(not np.array_equal(x, spot_means[0][0]) for x, _y, _f in spot_means):
+            reason = "native grids differ between SPOTs (no interpolation)"
+        if reason is not None or not spot_means:
+            rows.append({"voltage": voltage, "reason": reason or "no SPOT means"})
+            continue
+        observed = np.asarray([y for _x, y, _f in spot_means], dtype=np.float64)
+        fitted = np.asarray([f for _x, _y, f in spot_means], dtype=np.float64)
+        mean_observed, mean_fitted = observed.mean(axis=0), fitted.mean(axis=0)
+        rows.append({
+            "voltage": voltage, "reason": None, "x": spot_means[0][0],
+            "mean_observed": mean_observed, "mean_fitted": mean_fitted,
+            "mean_residual": mean_observed - mean_fitted,
+            "spot_sd": observed.std(axis=0, ddof=1, dtype=np.float64) if len(spot_means) > 1 else None,
+            "spot_count": len(spot_means),
+            "record_count": sum(len(curves[(voltage, spot)]) for spot in common),
+        })
+    return {"display_only": True, "region_id": region_id, "rows": rows, "common_spots": common,
+            "observed_spots": observed_spots, "excluded_spots": excluded,
+            "records_total": len(fits), "averaging_unit": "replicates within SPOT, then SPOTs equally",
+            "spread_definition": "SPOT-to-SPOT sample SD (ddof=1)", "grid_policy": "native grid, no interpolation",
+            "registered_aggregation_unchanged": True}
+
+
+@_serialized_matplotlib
+def build_spot_mean_voltage_fit_figure(
+    result: AnalysisResult, region_id: str, *, style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    view = spot_mean_voltage_view(result, region_id)
+    rows = [row for row in view["rows"] if row["reason"] is None]
+    figure, (stack_axis, residual_axis) = _subplots(
+        2, 1, figsize=(8.6, 9.0), sharex=True, gridspec_kw={"height_ratios": [3.0, 1.6]},
+        constrained_layout=True,
+    )
+    try:
+        if not rows:
+            stack_axis.set_axis_off()
+            residual_axis.set_axis_off()
+            stack_axis.text(0.5, 0.5, "SPOT mean unavailable\n" + "\n".join(
+                f"{row['voltage']:g} V: {row['reason']}" for row in view["rows"]) or "no fitted voltage sets",
+                ha="center", va="center", transform=stack_axis.transAxes)
+            return figure
+        colors = plt.get_cmap("viridis")
+        norm = Normalize(min(row["voltage"] for row in rows), max(row["voltage"] for row in rows))
+        span = max(float(np.ptp(row["mean_observed"])) for row in rows) or 1.0
+        residual_span = max(float(np.ptp(row["mean_residual"])) for row in rows) or 1.0
+        for index, row in enumerate(rows):
+            color = colors(norm(row["voltage"]))
+            offset = index * span * 0.35
+            x = row["x"]
+            if row["spot_sd"] is not None:
+                stack_axis.fill_between(x, row["mean_observed"] - row["spot_sd"] + offset,
+                                        row["mean_observed"] + row["spot_sd"] + offset,
+                                        color=color, alpha=0.18, lw=0)
+            stack_axis.plot(x, row["mean_observed"] + offset, color=color, lw=1.1)
+            stack_axis.plot(x, row["mean_fitted"] + offset, color=visual.text, lw=1.0, ls="--")
+            stack_axis.text(x[-1], row["mean_observed"][-1] + offset,
+                            f" {row['voltage']:+.2f} V · n={row['spot_count']}", fontsize=7, va="center",
+                            color=color)
+            residual_offset = index * residual_span * 1.2
+            residual_axis.axhline(residual_offset, color=visual.muted_text, lw=0.6, ls=":")
+            residual_axis.plot(x, row["mean_residual"] + residual_offset, color=color, lw=1.0)
+        stack_axis.legend(handles=(
+            Line2D([], [], color="#334155", lw=1.1, label="mean observed"),
+            Line2D([], [], color=visual.text, lw=1.0, ls="--", label="mean of per-record fits (no refit)"),
+            Patch(color="#334155", alpha=0.18, label="SPOT-to-SPOT ±1 SD (not SE, CI or fit uncertainty)"),
+        ), fontsize=7.5, loc="upper left")
+        figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
+                        label="Potential (V)")
+        stack_axis.set_ylabel(intensity_axis_label(result, "Mean corrected intensity + offset"))
+        stack_axis.set_title(f"Offset {span * 0.35:.3g} per potential · common intensity scale",
+                             fontsize=visual.subtitle_size)
+        residual_axis.set_ylabel("Mean residual + offset")
+        residual_axis.set_xlabel(f"Raman shift ({CM_INV})")
+        residual_axis.set_title("Mean observed − mean fit (same SPOTs; can hide cancelling residuals)",
+                                fontsize=visual.subtitle_size)
+        for axis in (stack_axis, residual_axis):
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+        used = sum(row["record_count"] for row in rows)
+        notes = [
+            f"SPOT equal-weight mean · common SPOTs {len(view['common_spots'])}/{len(view['observed_spots'])}"
+            f" · records {used}/{view['records_total']} · native grid, no interpolation, no extra normalization",
+            f"model: {_model_label(_region_result(result, region_id))} · display only; registered aggregates unchanged",
+        ]
+        if view["excluded_spots"]:
+            notes.append("excluded: " + "; ".join(f"{spot} ({why})" for spot, why in view["excluded_spots"].items()))
+        refused = [row for row in view["rows"] if row["reason"] is not None]
+        if refused:
+            notes.append("not averaged: " + "; ".join(f"{row['voltage']:g} V ({row['reason']})" for row in refused))
+        engine = figure.get_layout_engine()
+        if isinstance(engine, ConstrainedLayoutEngine):
+            engine.set(rect=(0.0, 0.025 * (len(notes) + 1), 1.0, 1.0 - 0.025 * (len(notes) + 1)))
+        figure.text(0.01, 0.005, "\n".join(notes), ha="left", va="bottom", fontsize=7.4, color=visual.muted_text)
+        figure.suptitle("Fits by potential · mean over SPOTs", fontsize=visual.title_size, color=visual.text,
+                        weight="semibold")
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def build_residual_atlas_figure(
+    result: AnalysisResult, region_id: str, *, style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    region_result = _region_result(result, region_id)
+    fits = sorted((fit for fit in (region_result.fits if region_result is not None else ())
+                   if fit.fit_strategy == "global_voltage_set" and fit.is_voltage_applied),
+                  key=lambda fit: (_fit_spot_identity(fit), float(fit.voltage), fit.filepath))
+    figure, axis = _subplots(figsize=(10.0, max(4.0, 0.16 * len(fits) + 1.8)), constrained_layout=True)
+    try:
+        if not fits:
+            axis.set_axis_off()
+            axis.text(0.5, 0.5, "No fitted records", ha="center", va="center", transform=axis.transAxes)
+            return figure
+        cmap = plt.get_cmap("RdBu_r").copy()
+        norm = Normalize(-3.0, 3.0)
+        labels, extreme, over, unavailable = [], 0.0, 0, []
+        mesh = None
+        for row, fit in enumerate(fits):
+            spot = _fit_spot_identity(fit)
+            labels.append(f"{spot} · {fit.voltage:+.2f} V")
+            values = _fit_curve_xy(fit) if fit.success else None
+            sigma = None if fit.sigma is None else np.asarray(fit.sigma, dtype=float)
+            if values is None or sigma is None or sigma.shape != values[2].shape or not np.all(sigma > 0):
+                unavailable.append(labels[-1])
+                axis.text(0.5, row, "unavailable", transform=axis.get_yaxis_transform(), ha="center",
+                          va="center", fontsize=6.5, color=visual.error)
+                continue
+            x, y, fitted = values
+            z = (y - fitted) / sigma
+            extreme = max(extreme, float(np.nanmax(np.abs(z))))
+            over += int(np.count_nonzero(np.abs(z) > 3.0))
+            edges = np.concatenate(([x[0] - (x[1] - x[0]) / 2], (x[1:] + x[:-1]) / 2,
+                                    [x[-1] + (x[-1] - x[-2]) / 2]))
+            mesh = axis.pcolormesh(edges, [row - 0.5, row + 0.5], z[None, :], cmap=cmap, norm=norm,
+                                   shading="flat")
+        spots = [_fit_spot_identity(fit) for fit in fits]
+        for row in range(1, len(fits)):
+            if spots[row] != spots[row - 1]:
+                axis.axhline(row - 0.5, color=visual.text, lw=0.8)
+        axis.set_yticks(range(len(fits)), labels, fontsize=6.5)
+        axis.set_ylim(len(fits) - 0.5, -0.5)
+        axis.set_xlabel(f"Raman shift ({CM_INV})")
+        if mesh is not None:
+            figure.colorbar(mesh, ax=axis, fraction=0.03, pad=0.01,
+                            label="(observed − fit) / noise σ  (display scale ±3, saturated)")
+        axis.set_title(
+            f"max |z| {extreme:.2f} · cells |z|>3: {over} · unavailable rows: {len(unavailable)}"
+            " · display scale, not a test or exclusion rule", fontsize=visual.subtitle_size)
+        figure.suptitle("Residual map · every record", fontsize=visual.title_size, color=visual.text,
+                        weight="semibold")
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:

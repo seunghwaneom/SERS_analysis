@@ -141,8 +141,8 @@ class ResultSection:
         self.voltage_select = pn.widgets.Select(label=tr("Potential", "전위"), options={},
                                                 stylesheets=css)
         self.exclude_low_r2 = AccessibleCheckbox(
-            label=tr("Exclude low-R² SPOTs from the mean (median − 3×MAD)",
-                     "R²가 낮은 SPOT을 평균에서 제외 (중앙값 − 3×MAD)"),
+            label=tr("Highlight low-R² SPOTs (median − 3×MAD · mean unchanged)",
+                     "R²가 낮은 SPOT 강조 (중앙값 − 3×MAD · 평균은 그대로)"),
             value=False, visible=False, stylesheets=css)
         for widget in (self.region_select, self.category_select):
             widget.param.watch(lambda _e: self._sync_gallery_options(), "value")
@@ -946,12 +946,14 @@ class ResultSection:
         region = self.region_select.value
         if region:
             figure_names = {
-                "representative-fit-residual": tr("Observed · fit · residual",
-                                                  "관측값·피팅·잔차"),
+                "residual-atlas": tr("Residual map · all records", "전체 기록 잔차 지도"),
+                "spot-mean-voltage-fit": tr("Fits by potential · SPOT mean", "전위별 피팅 · SPOT 평균"),
+                "representative-fit-residual": tr("Selected record: observed · fit · residual",
+                                                  "선택 기록: 관측·피팅·잔차"),
                 "global-fit-voltage-set": tr("Fits by potential", "전위별 피팅"),
                 "spot-slope-small-multiples": tr("Center shift by SPOT", "SPOT별 중심 변화"),
                 "aggregate-slope-forest": tr("Center shift summary", "중심 변화 모음"),
-                "spot-mean-slope": tr("Mean SPOT slope", "SPOT 평균 기울기"),
+                "spot-mean-slope": tr("All SPOT slopes", "전체 SPOT 기울기"),
                 "global-model-evidence": tr("Model comparison", "모델 비교"),
                 "voltage-matrix-qc": tr("Potential · preprocessing quality",
                                         "전위·전처리 품질"),
@@ -1002,7 +1004,7 @@ class ResultSection:
                 self.region_select.value, self.category_select.value,
                 self.figure_select.value, self.spot_select.value,
                 self.voltage_select.value,
-                exclude_low_r2_spots=bool(self.exclude_low_r2.value),
+                highlight_low_r2_spots=bool(self.exclude_low_r2.value),
             )
             key = (
                 id(registry), self.region_select.value, self.category_select.value,
