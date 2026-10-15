@@ -2033,6 +2033,16 @@ def flag_low_r2_spots(
     return summary | {"status": "applied", "threshold": threshold, "excluded": excluded}
 
 
+def _component_position(region_result: RegionAnalysisResult, candidate_id: str, component_id: str) -> int | None:
+    for fit in region_result.fits:
+        if not fit.success:
+            continue
+        for index, component in enumerate(fit.components):
+            if component.candidate_id == candidate_id and component.component_id == component_id:
+                return index + 1
+    return None
+
+
 @_serialized_matplotlib
 def build_spot_mean_slope_figure(
     region_result: RegionAnalysisResult,
@@ -2043,9 +2053,19 @@ def build_spot_mean_slope_figure(
 ) -> Figure:
     visual = _scientific_style(style)
     diagnostics = _region_center_trends(region_result)
-    groups: dict[tuple[str, str], list[SpotSlopeResult]] = {}
+    by_component: dict[str, list[SpotSlopeResult]] = {}
     for slope in region_result.spot_slopes:
-        groups.setdefault((slope.candidate_id, slope.component_id), []).append(slope)
+        position = _component_position(region_result, slope.candidate_id, slope.component_id)
+        by_component.setdefault(f"{position:03d}" if position is not None else f"id:{slope.component_id}",
+                                []).append(slope)
+    groups: dict[tuple[str, ...], list[SpotSlopeResult]] = {}
+    for component_key, members in by_component.items():
+        spot_ids = [item.spot_id for item in members]
+        if len(spot_ids) == len(set(spot_ids)):
+            groups[(component_key,)] = members
+        else:
+            for item in members:
+                groups.setdefault((component_key, item.candidate_id), []).append(item)
     keys = sorted(groups)
     figure, axes = _subplots(
         max(1, len(keys)),
@@ -2109,7 +2129,14 @@ def build_spot_mean_slope_figure(
             slope_axis.set_yticks(list(y_positions) + [0.0], [f"spot {item.spot_id}" for item in spots] + ["mean"])
             slope_axis.axvline(0.0, color=visual.text, linestyle="--", lw=0.9)
             slope_axis.set_xlabel(f"Center slope ({CM_INV} / V)")
-            slope_axis.set_title(_slope_peak_label(region_result, key[0], key[1]), fontsize=visual.subtitle_size)
+            pairs = sorted({(item.candidate_id, item.component_id) for item in groups[key]})
+            labels = [_slope_peak_label(region_result, candidate, component) for candidate, component in pairs]
+            title = labels[0]
+            if len(labels) > 1:
+                suffix = labels[0].split(" · ", 1)[1] if " · " in labels[0] else ""
+                title = (" / ".join(label.split(" · ")[0] for label in labels)
+                         + (f" · {suffix}" if suffix else "") + f" · {len(labels)} candidates merged")
+            slope_axis.set_title(title, fontsize=visual.subtitle_size)
             slope_axis.text(0.0, -0.16, "\n".join(text_lines), transform=slope_axis.transAxes, va="top", fontsize=7.4,
                             color=visual.text, bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background,
                                                      "edgecolor": visual.edge, "alpha": 0.92})

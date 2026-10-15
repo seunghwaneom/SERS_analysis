@@ -512,3 +512,21 @@ def test_registry_passes_low_r2_option_to_mean_slope_figure():
             assert ("excluded" in figure._suptitle.get_text()) is flag
         finally:
             close_figure(figure)
+
+
+def test_spot_mean_slope_merges_candidates_sharing_a_component():
+    region = scientific_result(correlated=False).region_results[0]
+    template = next(item for item in region.spot_slopes if item.slope is not None)
+    spots = tuple(replace(template, spot_id=spot, slope=value,
+                          candidate_id=template.candidate_id if spot in "ABC" else "candidate-other")
+                  for spot, value in {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0}.items())
+    region = replace(region, spot_slopes=spots)
+    with patch.object(plotting, "_region_center_trends", return_value={}), \
+            patch.object(plotting, "_component_position", return_value=1):
+        figure = plotting.build_spot_mean_slope_figure(region)
+    try:
+        assert len(figure.axes) == 2
+        assert _mean_marker_x(figure) == pytest.approx(2.5)
+        assert "2 candidates merged" in figure.axes[0].get_title()
+    finally:
+        close_figure(figure)
