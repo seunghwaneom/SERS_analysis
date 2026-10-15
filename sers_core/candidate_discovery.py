@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import ceil
 import json
 from typing import TYPE_CHECKING, Mapping, cast
@@ -294,10 +294,28 @@ class _WorkingRecord:
 @dataclass(slots=True)
 class _ObservationCluster:
     by_record: dict[str, PeakObservation]
+    _median_center: float | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def median_center(self) -> float:
-        return float(np.median([item.center_cm1 for item in self.by_record.values()]))
+        if self._median_center is None:
+            self._median_center = float(
+                np.median([item.center_cm1 for item in self.by_record.values()])
+            )
+        return self._median_center
+
+    def select(self, observation: PeakObservation) -> None:
+        self.by_record[observation.record_id] = observation
+        self._median_center = None
+
+    def merge(self, other: _ObservationCluster) -> None:
+        self.by_record.update(other.by_record)
+        self._median_center = None
+        other.clear()
+
+    def clear(self) -> None:
+        self.by_record.clear()
+        self._median_center = None
 
 
 def _check_cancel(cancel_check: CancelCheck | None) -> None:
@@ -915,7 +933,7 @@ def _aggregate_candidates(
             previous.center_cm1,
             previous.sample_index,
         ):
-            cluster.by_record[observation.record_id] = observation
+            cluster.select(observation)
 
     # A voltage-dependent broad band can straddle the fixed clustering radius.
     # Join adjacent pieces only when no spectrum resolves both, their measured
@@ -941,8 +959,7 @@ def _aggregate_candidates(
                 continue
             if separation > 0.5 * min(float(np.median(values)) for values in widths):
                 continue
-            left.by_record.update(right.by_record)
-            right.by_record.clear()
+            left.merge(right)
 
     if total_record_count == 1:
         minimum_support = 1
