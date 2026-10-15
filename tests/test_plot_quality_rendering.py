@@ -559,3 +559,32 @@ def test_all_spots_fits_by_potential_shows_the_spot_mean_and_residual_map_builds
             assert title in figure._suptitle.get_text()
         finally:
             close_figure(figure)
+
+
+def test_final_status_rows_count_fits_and_quantification():
+    result = scientific_result()
+    rows = plotting.final_status_rows(result)
+    region = result.region_results[0]
+    assert len(rows) == len(result.region_results)
+    row = rows[0]
+    assert row["region_id"] == region.region.region_id
+    assert row["fitted"] == sum(1 for fit in region.fits if fit.success)
+    assert row["failed"] == sum(1 for fit in region.fits if not fit.success)
+    assert row["center_quantification"] in {"allowed", "withheld", "unavailable"}
+    assert row["qc_fully_normal"] == (row["failed"] == 0 and row["duplicates"] == 0
+                                      and row["baseline_criterion_unmet"] == 0
+                                      and row["center_quantification"] == "allowed")
+
+
+def test_protocol_observables_and_shape_summary_build_without_touching_results():
+    registry = AnalysisGalleryRegistry(scientific_result())
+    for category, name, expected in (("voltage", "protocol-observables", ("C(V) and A(V)", "not computed")),
+                                     ("evidence", "shape-summary", ("Shape summary",))):
+        assert name in dict(registry.choices(category, "region-one"))
+        figure = registry.build(GallerySelection("region-one", category, name))
+        try:
+            texts = [figure._suptitle.get_text() if figure._suptitle is not None else ""]
+            texts += [text.get_text() for axis in figure.axes for text in axis.texts]
+            assert any(word in text for word in expected for text in texts)
+        finally:
+            close_figure(figure)

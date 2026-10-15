@@ -16,7 +16,9 @@ MATPLOTLIB_LOCK = plotting.MATPLOTLIB_LOCK
 GALLERY_CATEGORIES = (("quality", "Fit quality"), ("voltage", "Voltage changes"),
                       ("evidence", "Model & preprocessing"),
                       ("publication", "Publication figures"))
-INTERACTIVE_ONLY_FIGURE_NAMES = ("spot-mean-slope", "residual-atlas", "spot-mean-voltage-fit")
+INTERACTIVE_ONLY_FIGURE_NAMES = (
+    "spot-mean-slope", "residual-atlas", "spot-mean-voltage-fit", "protocol-observables", "shape-summary",
+)
 _CATEGORY_CHOICES = {
     "quality": (("representative-fit-residual", "Observed, fit & residual"),
                 ("residual-atlas", "Residual map")),
@@ -24,9 +26,11 @@ _CATEGORY_CHOICES = {
                 ("global-fit-voltage-set", "Voltage overview"),
                 ("spot-slope-small-multiples", "Spot center trends"),
                 ("aggregate-slope-forest", "Combined slopes"),
-                ("spot-mean-slope", "Mean spot slope")),
+                ("spot-mean-slope", "Mean spot slope"),
+                ("protocol-observables", "C(V) and A(V) observables")),
     "evidence": (("global-model-evidence", "Model comparison"),
-                 ("voltage-matrix-qc", "Voltage & preprocessing quality")),
+                 ("voltage-matrix-qc", "Voltage & preprocessing quality"),
+                 ("shape-summary", "Shape summary")),
 }
 
 
@@ -116,6 +120,15 @@ class AnalysisGalleryRegistry:
             self._publication_context = build_stark_publication_context(self.result)
         return self._publication_context
 
+    def diagnostics_not_run(self, region_id: str, asset_key: str) -> bool:
+        """True for an M4 choice whose measured diagnostics were never computed."""
+        if not asset_key.startswith("M4:"):
+            return False
+        from .stark_inference_figures import stark_inference_panel_choices
+
+        return any(item["asset_key"] == asset_key and not item["group"]
+                   for item in stark_inference_panel_choices(self.publication_context, region_id=region_id))
+
     def caption(self, selection: GallerySelection) -> str:
         return self._captions.get(selection, "")
 
@@ -185,6 +198,10 @@ class AnalysisGalleryRegistry:
             )
             return plotting.build_representative_fit_residual_figure(
                 region, fit, intensity_units=plotting._result_intensity_units(self.result))
+        if name == "protocol-observables":
+            return plotting.build_protocol_observables_figure(self.result, selection.region_id)
+        if name == "shape-summary":
+            return plotting.build_shape_summary_figure(self.result, selection.region_id)
         if name == "residual-atlas":
             return plotting.build_residual_atlas_figure(self.result, selection.region_id)
         if name == "spot-mean-voltage-fit":

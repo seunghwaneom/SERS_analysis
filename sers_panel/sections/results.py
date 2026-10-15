@@ -32,6 +32,30 @@ from sers_core.workspace_ux import (
 )
 
 
+#: Result tabs: summary first, then anomalies, interpretation, evidence and the
+#: registered report. Each entry is a (registry category, figure name) pair.
+RESULT_TAB_FIGURES: dict[str, tuple[tuple[str, str], ...]] = {
+    "overview": (("voltage", "spot-mean-voltage-fit"), ("voltage", "joint-center-voltage")),
+    "fits": (("quality", "residual-atlas"), ("quality", "representative-fit-residual"),
+             ("voltage", "global-fit-voltage-set"), ("quality", "joint-component-overlay")),
+    "dependence": (("voltage", "protocol-observables"), ("voltage", "spot-slope-small-multiples"),
+                   ("voltage", "spot-mean-slope")),
+    "evidence": (("evidence", "global-model-evidence"), ("evidence", "shape-summary"),
+                 ("evidence", "voltage-matrix-qc")),
+    "report": (("voltage", "aggregate-slope-forest"),),
+}
+
+
+def result_tab_labels() -> dict[str, str]:
+    return {
+        "overview": tr("Overall trend", "전체 흐름"),
+        "fits": tr("Fits and anomalies", "피팅·이상 기록"),
+        "dependence": tr("Potential dependence", "전위 의존성"),
+        "evidence": tr("Model and preprocessing evidence", "모델·전처리 근거"),
+        "report": tr("Registered report and publication", "등록 보고서·출판"),
+    }
+
+
 def _csv_rows(data: bytes | None) -> int | None:
     """Data rows in a prepared CSV (header excluded), or None without one."""
     if data is None:
@@ -132,7 +156,7 @@ class ResultSection:
 
         self.region_select = pn.widgets.Select(label=tr("Result region", "결과 영역"),
                                                options={}, stylesheets=css)
-        self.category_select = pn.widgets.Select(label=tr("Figure type", "그림 종류"),
+        self.category_select = pn.widgets.Select(label=tr("Result view", "결과 보기"),
                                                  options={}, stylesheets=css)
         self.figure_select = pn.widgets.Select(label=tr("Figure", "그림"), options={},
                                                sizing_mode="stretch_width",
@@ -151,6 +175,8 @@ class ResultSection:
             widget.param.watch(lambda _e: self.render_preview(), "value")
 
         self.preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.status_strip = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self._status_rows: list[dict[str, Any]] = []
 
         self.export_path = pn.widgets.TextInput(
             label=tr("New output folder", "새 저장 폴더"), value=default_export_dir(),
@@ -902,8 +928,48 @@ class ResultSection:
             "details": detail(row),
         } for row in failures), columns=self.failed_fit_ledger.value.columns)
 
+    def _tab_figures(self, registry: Any, region: str) -> dict[str, list[tuple[str, str]]]:
+        available = {(category, name) for category in ("quality", "voltage", "evidence", "publication")
+                     for name, _label in registry.choices(category, region)}
+        status = next((row for row in self._status_rows if row["region_id"] == region), None)
+        tabs: dict[str, list[tuple[str, str]]] = {}
+        for key, pairs in RESULT_TAB_FIGURES.items():
+            chosen = [pair for pair in pairs if pair in available]
+            if key == "evidence" and status is not None and status["qc_fully_normal"]:
+                chosen = [pair for pair in chosen if pair[1] != "voltage-matrix-qc"]
+            if key == "report":
+                chosen += [("publication", name) for name, _label in registry.choices("publication", region)]
+            if chosen:
+                tabs[key] = chosen
+        return tabs
+
+    def _render_status_strip(self, region: str | None) -> None:
+        row = next((item for item in self._status_rows if item["region_id"] == region), None)
+        if row is None:
+            self.status_strip.object = ""
+            return
+        quant = (tr("centre quantification allowed", "중심 정량 허용")
+                 if row["center_quantification"] == "allowed"
+                 else tr("centre quantification withheld", "중심 정량 보류")
+                 + (f" ({', '.join(row['quantification_reasons'])})" if row["quantification_reasons"] else ""))
+        parts = [
+            tr(f"observed {row['observed']}", f"관측 {row['observed']}"),
+            tr(f"fitted {row['fitted']}/{row['observed']}", f"피팅 {row['fitted']}/{row['observed']}"),
+            tr(f"failed {row['failed']}", f"실패 {row['failed']}"),
+            tr(f"duplicates {row['duplicates']}", f"중복 {row['duplicates']}"),
+            tr(f"baseline criterion unmet {row['baseline_criterion_unmet']}/{row['baseline_records']}",
+               f"baseline 종료 기준 미충족 {row['baseline_criterion_unmet']}/{row['baseline_records']}"),
+            quant,
+            tr(f"selected model {row['selected_model']}", f"선택 모델 {row['selected_model']}"),
+            tr(f"lowest AICc {row['lowest_aicc_model']}", f"AICc 최저 {row['lowest_aicc_model']}"),
+        ]
+        folded = (tr(" · QC figure folded: everything normal", " · 모두 정상이라 QC 그림을 접었습니다")
+                  if row["qc_fully_normal"] else "")
+        self.status_strip.object = (
+            '<p class="sers-evidence" data-status-strip="1">' + escape(" · ".join(parts) + folded) + "</p>")
+
     def _sync_gallery_options(self) -> None:
-        from sers_core.gallery_rendering import GALLERY_CATEGORIES
+        from sers_core.plotting import final_status_rows
 
         registry = self._registry
         if registry is None:
@@ -912,8 +978,12 @@ class ResultSection:
                            self.voltage_select):
                 widget.options = {}
                 widget.value = None
+            self._status_rows = []
+            self.status_strip.object = ""
             self.render_preview()
             return
+        result = self.state.workflow.result
+        self._status_rows = final_status_rows(result) if result is not None else []
 
         bounds_by_region = {
             item.region.region_id: item.region.bounds_cm1
@@ -931,19 +1001,16 @@ class ResultSection:
             if self.region_select.value not in regions.values():
                 self.region_select.value = next(iter(regions.values()), None)
 
-        category_names = {
-            "quality": tr("Fit quality", "피팅 품질"),
-            "voltage": tr("Change with potential", "전위 변화"),
-            "evidence": tr("Model · preprocessing evidence", "모델·전처리 근거"),
-            "publication": tr("Publication figures", "출판 그림"),
-        }
-        categories = {category_names[key]: key for key, _label in GALLERY_CATEGORIES}
+        region = self.region_select.value
+        tab_figures = self._tab_figures(registry, region) if region else {}
+        tab_labels = result_tab_labels()
+        categories = {tab_labels[key]: key for key in RESULT_TAB_FIGURES if key in tab_figures}
         if categories != self.category_select.options:
             self.category_select.options = categories
             if self.category_select.value not in categories.values():
                 self.category_select.value = next(iter(categories.values()), None)
+        self._render_status_strip(region)
 
-        region = self.region_select.value
         if region:
             figure_names = {
                 "residual-atlas": tr("Residual map · all records", "전체 기록 잔차 지도"),
@@ -951,9 +1018,11 @@ class ResultSection:
                 "representative-fit-residual": tr("Selected record: observed · fit · residual",
                                                   "선택 기록: 관측·피팅·잔차"),
                 "global-fit-voltage-set": tr("Fits by potential", "전위별 피팅"),
-                "spot-slope-small-multiples": tr("Center shift by SPOT", "SPOT별 중심 변화"),
-                "aggregate-slope-forest": tr("Center shift summary", "중심 변화 모음"),
+                "spot-slope-small-multiples": tr("Model center by SPOT", "SPOT별 모델 중심"),
+                "aggregate-slope-forest": tr("Registered aggregate slope (GLS)", "등록 집계 기울기 (GLS)"),
                 "spot-mean-slope": tr("All SPOT slopes", "전체 SPOT 기울기"),
+                "protocol-observables": tr("C(V) · A(V) band observables", "C(V)·A(V) 밴드 관측량"),
+                "shape-summary": tr("Shape summary", "형상 요약"),
                 "global-model-evidence": tr("Model comparison", "모델 비교"),
                 "voltage-matrix-qc": tr("Potential · preprocessing quality",
                                         "전위·전처리 품질"),
@@ -962,12 +1031,18 @@ class ResultSection:
                 "joint-center-voltage": tr("Change with potential by region",
                                            "영역별 전위 변화"),
             }
-            figures = {
-                figure_names.get(name, tr(f"Publication figure {index}",
-                                          f"출판 그림 {index}")): name
-                for index, (name, _label) in enumerate(
-                    registry.choices(self.category_select.value, region), start=1)
-            }
+            publication_labels = dict(registry.choices("publication", region)) if region != "all-regions" else {}
+            figures = {}
+            for category, name in tab_figures.get(self.category_select.value, []):
+                if category == "publication":
+                    label = publication_labels.get(name, name)
+                    if registry.diagnostics_not_run(region, name):
+                        label = tr("M4 · diagnostics not run (status)", "M4 · 진단 미실행 (상태)")
+                    else:
+                        label = tr(f"Publication · {label}", f"출판 · {label}")
+                else:
+                    label = figure_names.get(name, name)
+                figures[label] = f"{category}|{name}"
             self.figure_select.options = figures
             if self.figure_select.value not in figures.values():
                 self.figure_select.value = next(iter(figures.values()), None)
@@ -982,6 +1057,13 @@ class ResultSection:
             }
         self.render_preview()
 
+    def _selected_figure(self) -> tuple[str | None, str | None]:
+        value = self.figure_select.value
+        if not value or "|" not in str(value):
+            return None, None
+        category, name = str(value).split("|", 1)
+        return category, name
+
     def render_preview(self) -> None:
         from sers_core.gallery_rendering import GallerySelection
         from sers_core.preview_views import gallery_preview
@@ -995,20 +1077,32 @@ class ResultSection:
             )
             return
         registry = self._registry
-        self.exclude_low_r2.visible = self.figure_select.value == "spot-mean-slope"
-        if registry is None or not self.region_select.value or not self.figure_select.value:
+        category, name = self._selected_figure()
+        self.exclude_low_r2.visible = name == "spot-mean-slope"
+        if registry is None or not self.region_select.value or not name or category is None:
             self.preview.object = ""
+            return
+        if category == "publication" and registry.diagnostics_not_run(self.region_select.value, name):
+            self.preview.object = (
+                '<div class="sers-gate-note" data-status-card="m4" role="status">' + escape(tr(
+                    "M4 · diagnostics not run. This is not a zero sensitivity: the variant, "
+                    "leave-one-potential-out, trend-residual and decomposition diagnostics were "
+                    "never computed. Run the frozen diagnostic settings to populate M4.",
+                    "M4 · 진단 미실행. 민감도가 0이라는 뜻이 아닙니다. 변형·전위 하나 제외·추세 잔차·"
+                    "분해 진단을 계산하지 않았습니다. 고정 진단 설정을 실행하면 M4가 채워집니다.",
+                )) + '</div>'
+            )
+            self._preview_key = None
             return
         try:
             selection = GallerySelection(
-                self.region_select.value, self.category_select.value,
-                self.figure_select.value, self.spot_select.value,
+                self.region_select.value, category, name, self.spot_select.value,
                 self.voltage_select.value,
                 highlight_low_r2_spots=bool(self.exclude_low_r2.value),
             )
             key = (
-                id(registry), self.region_select.value, self.category_select.value,
-                self.figure_select.value, self.spot_select.value, self.voltage_select.value,
+                id(registry), self.region_select.value, category,
+                name, self.spot_select.value, self.voltage_select.value,
                 bool(self.exclude_low_r2.value),
             )
             if key == self._preview_key:
@@ -1047,6 +1141,7 @@ class ResultSection:
             self.final_button,
             self.final_reason,
             self.summary,
+            self.status_strip,
             pn.Row(self.region_select, self.category_select, stylesheets=css),
             pn.Row(self.figure_select, self.spot_select, self.voltage_select,
                    stylesheets=css),

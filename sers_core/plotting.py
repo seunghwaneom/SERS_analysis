@@ -16,7 +16,7 @@ import re
 import secrets
 import shutil
 import stat
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
@@ -2370,6 +2370,212 @@ def build_residual_atlas_figure(
             " · display scale, not a test or exclusion rule", fontsize=visual.subtitle_size)
         figure.suptitle("Residual map · every record", fontsize=visual.title_size, color=visual.text,
                         weight="semibold")
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+def final_status_rows(result: AnalysisResult) -> list[dict[str, Any]]:
+    """Per-region counts for the results status strip; display only."""
+    from .fit_status import assessment_status
+
+    rows = []
+    for region in result.region_results:
+        fits = [fit for fit in region.fits if fit.fit_strategy == "global_voltage_set" or not region.voltage_matrices]
+        keys = [(_fit_spot_identity(fit), float(fit.voltage)) for fit in fits]
+        duplicates = sum(count - 1 for count in (keys.count(key) for key in set(keys)) if count > 1)
+        baseline_unmet = 0
+        provenance = next((fit.baseline_provenance for fit in fits if fit.baseline_provenance), None)
+        records_value = dict(provenance).get("records") if provenance else None
+        records = list(records_value) if isinstance(records_value, (list, tuple)) else []
+        for item in records:
+            entry: dict[str, Any] = dict(cast(Any, item))
+            stability = dict(cast(Any, entry.get("diagnostics") or {})).get("output_stability")
+            stable = isinstance(stability, Mapping) and stability.get("passed") is True
+            if entry.get("termination") not in {"converged", None} and not stable:
+                baseline_unmet += 1
+        decision = region.final_decision
+        recommendation = region.recommendation
+        selected = decision.choice if decision is not None else None
+        assessment = next((item for item in recommendation.assessments if item.choice == selected), None)
+        status = assessment_status(assessment, recommendation.recommendation) if assessment is not None else None
+        failed = sum(1 for fit in fits if not fit.success)
+        rows.append({
+            "region_id": region.region.region_id,
+            "observed": len({fit.filepath for fit in fits}),
+            "fitted": sum(1 for fit in fits if fit.success),
+            "failed": failed,
+            "duplicates": duplicates,
+            "baseline_criterion_unmet": baseline_unmet,
+            "baseline_records": len(records),
+            "selected_model": _model_label(region),
+            "lowest_aicc_model": (f"{recommendation.recommendation.family.replace('_', ' ')} · "
+                                  f"K={recommendation.recommendation.component_count}"
+                                  if recommendation.recommendation is not None else "none"),
+            "model_comparison": status.model_comparison if status else "unavailable",
+            "center_quantification": status.center_quantification if status else "unavailable",
+            "quantification_reasons": status.reasons if status else (),
+            "qc_fully_normal": failed == 0 and duplicates == 0 and baseline_unmet == 0
+                               and (status is not None and status.center_quantification == "allowed"),
+        })
+    return rows
+
+
+def _protocol_rows(result: AnalysisResult, region: RegionAnalysisResult) -> list[dict[str, Any]]:
+    from .band_observables import evaluate_record
+    from .preprocess import first_difference_mad_sigma
+
+    records = {record.filepath: record for record in result.records}
+    rows = []
+    for fit in region.fits:
+        if fit.fit_strategy != "global_voltage_set" or fit.x_corrected is None or fit.y_corrected is None \
+                or fit.fit_mask is None or fit.filepath not in records:
+            continue
+        x = np.asarray(fit.x_corrected, dtype=float)
+        y = np.asarray(fit.y_corrected, dtype=float)
+        mask = np.asarray(fit.fit_mask, dtype=bool)
+        if x.shape != y.shape or mask.shape != x.shape or not np.any(mask):
+            continue
+        full = np.sort(np.asarray(records[fit.filepath].wavenumbers, dtype=float))
+        sigma = np.full(y.shape, first_difference_mad_sigma(y[mask]), dtype=np.float64)
+        evaluated = evaluate_record(x, y, sigma, mask, protocol_version="v2.1",
+                                    native_indices=np.searchsorted(full, x), acquisition_grid=full)
+        row = next((item for item in evaluated if (item["window"], item["background"]) == ("W_full", "B_none")), None)
+        if row is None:
+            continue
+        centers = [component.center_cm1 for component in fit.components if np.isfinite(component.center_cm1)]
+        rows.append({"spot": _fit_spot_identity(fit), "voltage": float(fit.voltage),
+                     "C": row.get("C"), "C_se": row.get("C_se"), "A": row.get("A"), "A_se": row.get("A_se"),
+                     "model_center": centers[0] if len(centers) == 1 else None})
+    return rows
+
+
+@_serialized_matplotlib
+def build_protocol_observables_figure(
+    result: AnalysisResult, region_id: str, *, style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    region = _region_result(result, region_id)
+    rows = _protocol_rows(result, region) if region is not None else []
+    figure, axes = _subplots(1, 3, figsize=(14.0, 4.6), squeeze=False, constrained_layout=True)
+    try:
+        c_axis, a_axis, m_axis = axes[0]
+        if not rows:
+            for axis in axes[0]:
+                axis.set_axis_off()
+            c_axis.text(0.5, 0.5, "Protocol observables not computed for this result", ha="center",
+                        va="center", transform=c_axis.transAxes)
+            return figure
+        spots = sorted({row["spot"] for row in rows})
+        for index, spot in enumerate(spots):
+            color = plt.get_cmap("tab10")(index % 10)
+            series = sorted((row for row in rows if row["spot"] == spot), key=lambda row: row["voltage"])
+            v = np.array([row["voltage"] for row in series])
+            for axis, key in ((c_axis, "C"), (a_axis, "A")):
+                values = np.array([np.nan if row[key] is None else row[key] for row in series], dtype=float)
+                errors = np.array([np.nan if row[f"{key}_se"] is None else row[f"{key}_se"] for row in series],
+                                  dtype=float)
+                axis.errorbar(v, values, yerr=np.where(np.isfinite(errors), errors, 0.0), marker="o", lw=1.0,
+                              color=color, capsize=2, label=f"SPOT {spot}")
+            centers = np.array([np.nan if row["model_center"] is None else row["model_center"] for row in series],
+                               dtype=float)
+            if np.isfinite(centers).any():
+                m_axis.plot(v, centers, marker="s", ls="--", lw=1.0, color=color, label=f"SPOT {spot}")
+        c_axis.set_title("C: fixed-window band centroid (protocol v2.1)", fontsize=visual.subtitle_size)
+        c_axis.set_ylabel(f"C ({CM_INV})")
+        a_axis.set_title("A: fixed-window band area", fontsize=visual.subtitle_size)
+        a_axis.set_ylabel(intensity_axis_label(result, "A") + f" · {CM_INV}")
+        m_axis.set_title("Model center (fit) · different quantity", fontsize=visual.subtitle_size)
+        m_axis.set_ylabel(f"Model center ({CM_INV})")
+        for axis in axes[0]:
+            axis.set_xlabel("Potential (V)")
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+        c_axis.legend(fontsize=7, ncol=2)
+        figure.suptitle("C(V) and A(V) beside model centers · computed on demand from the final corrected spectra; "
+                        "conditional SE bars; display only, not in the registered report",
+                        fontsize=visual.title_size - 2, color=visual.text, weight="semibold")
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+def _half_height_width(x: np.ndarray, y: np.ndarray) -> float | None:
+    if y.size < 3 or not np.isfinite(y).all():
+        return None
+    peak = int(np.argmax(y))
+    half = y[peak] / 2.0
+    if half <= 0:
+        return None
+    left = np.flatnonzero(y[:peak] < half)
+    right = np.flatnonzero(y[peak:] < half)
+    if not left.size or not right.size:
+        return None
+    i, j = left[-1], peak + right[0]
+    x_left = np.interp(half, [y[i], y[i + 1]], [x[i], x[i + 1]])
+    x_right = np.interp(half, [y[j], y[j - 1]], [x[j], x[j - 1]])
+    return float(x_right - x_left)
+
+
+@_serialized_matplotlib
+def build_shape_summary_figure(
+    result: AnalysisResult, region_id: str, *, style: VisualStyle | None = None,
+) -> Figure:
+    visual = _scientific_style(style)
+    region = _region_result(result, region_id)
+    fits = [fit for fit in (region.fits if region is not None else ())
+            if fit.success and fit.fit_strategy == "global_voltage_set" and fit.components]
+    figure, (width_axis, area_axis) = _subplots(1, 2, figsize=(12.0, 4.6), constrained_layout=True)
+    try:
+        if not fits or region is None:
+            width_axis.set_axis_off()
+            area_axis.set_axis_off()
+            width_axis.text(0.5, 0.5, "No fitted shapes", ha="center", va="center", transform=width_axis.transAxes)
+            return figure
+        low, high = region.region.bounds_cm1
+        grid = np.linspace(low, high, 2001)
+        choice = region.final_decision.choice if region.final_decision is not None else None
+        count = len(fits[0].components)
+        spots = sorted({_fit_spot_identity(fit) for fit in fits})
+        for component_index in range(count):
+            style_c = component_style(component_index)
+            widths, labels = [], []
+            for index, spot in enumerate(spots):
+                series = sorted((fit for fit in fits if _fit_spot_identity(fit) == spot), key=lambda fit: fit.voltage)
+                curves = [component_curve(fit, fit.components[component_index], grid) for fit in series]
+                spot_widths = [w for w in (_half_height_width(grid, c) for c in curves) if w is not None]
+                widths.append(float(np.median(spot_widths)) if spot_widths else np.nan)
+                labels.append(spot)
+                areas = [float(np.trapezoid(c, grid)) for c in curves]
+                area_axis.plot([fit.voltage for fit in series], areas, marker="o", lw=1.0,
+                               color=plt.get_cmap("tab10")(index % 10), ls=style_c["ls"],
+                               label=f"SPOT {spot}" + (f" · P{component_index + 1}" if count > 1 else ""))
+            width_axis.plot(widths, range(len(labels)), marker="o", ls="None", color=style_c["color"],
+                            label=f"P{component_index + 1}")
+            width_axis.set_yticks(range(len(labels)), [f"SPOT {spot}" for spot in labels])
+        width_axis.set_xlabel(f"FWHM, half-height crossings ({CM_INV})")
+        width_axis.set_title("Shared FWHM per SPOT (shape shared across potential)", fontsize=visual.subtitle_size)
+        area_axis.set_xlabel("Potential (V)")
+        area_axis.set_ylabel(intensity_axis_label(result, "ROI model area") + f" · {CM_INV}")
+        area_axis.set_title("Component model area over the region", fontsize=visual.subtitle_size)
+        for axis in (width_axis, area_axis):
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+        area_axis.legend(fontsize=7, ncol=2)
+        notes = []
+        if choice is not None and not choice.family.startswith("asymmetric"):
+            notes.append("asymmetry fixed at 0 (symmetric model)")
+        if count == 1:
+            notes.append("single component: area fraction is 1 by construction")
+        notes.append("FWHM shared within each SPOT across potential: shown once per SPOT")
+        figure.suptitle("Shape summary · model-fixed panels replaced by constraint notes", fontsize=visual.title_size,
+                        color=visual.text, weight="semibold")
+        engine = figure.get_layout_engine()
+        if isinstance(engine, ConstrainedLayoutEngine):
+            engine.set(rect=(0.0, 0.06, 1.0, 0.94))
+        figure.text(0.01, 0.01, " · ".join(notes), ha="left", va="bottom", fontsize=7.4, color=visual.muted_text)
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
