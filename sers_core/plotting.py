@@ -2476,14 +2476,20 @@ def final_status_rows(result: AnalysisResult) -> list[dict[str, Any]]:
     return rows
 
 
-def _protocol_rows(result: AnalysisResult, region: RegionAnalysisResult) -> list[dict[str, Any]]:
+def _protocol_rows(
+    result: AnalysisResult, region: RegionAnalysisResult, *, references: bool = False,
+) -> list[dict[str, Any]]:
     from .band_observables import evaluate_record
     from .preprocess import first_difference_mad_sigma
 
     records = {record.filepath: record for record in result.records}
     rows = []
     for fit in region.fits:
-        if fit.fit_strategy != "global_voltage_set" or fit.x_corrected is None or fit.y_corrected is None \
+        eligible = (
+            fit.success and fit.fit_strategy == "individual" and not fit.is_voltage_applied
+            if references else fit.fit_strategy == "global_voltage_set" and fit.is_voltage_applied
+        )
+        if not eligible or fit.x_corrected is None or fit.y_corrected is None \
                 or fit.fit_mask is None or fit.filepath not in records:
             continue
         x = np.asarray(fit.x_corrected, dtype=float)
@@ -2499,8 +2505,10 @@ def _protocol_rows(result: AnalysisResult, region: RegionAnalysisResult) -> list
         if row is None:
             continue
         centers = [component.center_cm1 for component in fit.components if np.isfinite(component.center_cm1)]
-        rows.append({"spot": _fit_spot_identity(fit), "voltage": float(fit.voltage),
+        rows.append({"spot": _fit_spot_identity(fit), "voltage": None if references else float(fit.voltage),
+                     "label": "OCV" if fit.voltage_label == "OCV" else "no potential recorded",
                      "C": row.get("C"), "C_se": row.get("C_se"), "A": row.get("A"), "A_se": row.get("A_se"),
+                     "C_reason": row.get("C_reason"), "A_reason": row.get("A_reason"),
                      "model_center": centers[0] if len(centers) == 1 else None})
     return rows
 
@@ -2512,20 +2520,37 @@ def build_protocol_observables_figure(
     visual = _scientific_style(style)
     region = _region_result(result, region_id)
     rows = _protocol_rows(result, region) if region is not None else []
+    references = _protocol_rows(result, region, references=True) if region is not None else []
     figure, axes = _subplots(1, 3, figsize=(14.0, 4.6), squeeze=False, constrained_layout=True)
     try:
         c_axis, a_axis, m_axis = axes[0]
-        if not rows:
+        if not rows and not references:
             for axis in axes[0]:
                 axis.set_axis_off()
             c_axis.text(0.5, 0.5, "Protocol observables not computed for this result", ha="center",
                         va="center", transform=c_axis.transAxes)
             return figure
-        spots = sorted({row["spot"] for row in rows})
+        reference_axes = []
+        labels = list(dict.fromkeys(row["label"] for row in references))
+        if references:
+            for axis in axes[0]:
+                spec = axis.get_subplotspec().subgridspec(1, 2, width_ratios=(4, 1))
+                axis.set_subplotspec(spec[0, 0])
+                ref_axis = figure.add_subplot(spec[0, 1], sharey=axis)
+                ref_axis.set_gid("reference")
+                ref_axis.set_xticks(range(len(labels)), [
+                    "OCV" if label == "OCV" else "no potential\nrecorded" for label in labels
+                ], fontsize=6)
+                ref_axis.set_xlim(-0.6, len(labels) - 0.4)
+                ref_axis.set_xlabel("Reference\nnot a potential", fontsize=7)
+                ref_axis.tick_params(axis="y", labelleft=False)
+                reference_axes.append(ref_axis)
+        spots = sorted({row["spot"] for row in (*rows, *references)})
         for index, spot in enumerate(spots):
             color, spot_marker = spot_style(spot)
             series = sorted((row for row in rows if row["spot"] == spot), key=lambda row: row["voltage"])
             v = np.array([row["voltage"] for row in series])
+            scale = float("nan")
             for axis, key in ((c_axis, "C"), (a_axis, "A")):
                 values = np.array([np.nan if row[key] is None else row[key] for row in series], dtype=float)
                 errors = np.array([np.nan if row[f"{key}_se"] is None else row[f"{key}_se"] for row in series],
@@ -2535,12 +2560,28 @@ def build_protocol_observables_figure(
                     # to the SPOT's own mean over potentials.
                     scale = float(np.nanmean(values)) if np.isfinite(values).any() else float("nan")
                     values, errors = values / scale, errors / scale
+                if references:
+                    ref_axis = reference_axes[0 if key == "C" else 1]
+                    for row in references:
+                        value = row[key]
+                        if row["spot"] != spot or value is None:
+                            continue
+                        if key == "A":
+                            value = value / scale if np.isfinite(scale) and scale > 0 else None
+                        if value is not None:
+                            ref_axis.plot(labels.index(row["label"]), value, marker="D", mfc="none",
+                                          ls="None", color=color)
                 axis.errorbar(v, values, yerr=np.where(np.isfinite(errors), errors, 0.0), marker=spot_marker, lw=1.0,
                               color=color, capsize=2, label=f"SPOT {spot}")
             centers = np.array([np.nan if row["model_center"] is None else row["model_center"] for row in series],
                                dtype=float)
             if np.isfinite(centers).any():
                 m_axis.plot(v, centers, marker="s", ls="--", lw=1.0, color=color, label=f"SPOT {spot}")
+            if references:
+                for row in references:
+                    if row["spot"] == spot and row["model_center"] is not None:
+                        reference_axes[2].plot(labels.index(row["label"]), row["model_center"],
+                                               marker="D", mfc="none", ls="None", color=color)
         c_axis.set_title("C: fixed-window band centroid (protocol v2.1)", fontsize=visual.subtitle_size)
         c_axis.set_ylabel(f"C ({CM_INV})")
         a_axis.set_title("A ÷ SPOT mean over potentials (within-SPOT change)", fontsize=visual.subtitle_size)
@@ -2548,8 +2589,52 @@ def build_protocol_observables_figure(
         m_axis.set_title("Model center (fit) · different quantity", fontsize=visual.subtitle_size)
         m_axis.set_ylabel(f"Model center ({CM_INV})")
         for axis in axes[0]:
+            axis.set_gid("potential")
             axis.set_xlabel("Potential (V)")
             axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+        for index, (axis, key) in enumerate(((c_axis, "C"), (a_axis, "A"), (m_axis, "model_center"))):
+            if any(np.isfinite(np.asarray(line.get_ydata(), dtype=float)).any() for line in axis.lines):
+                continue
+            reasons = sorted({
+                row.get(f"{key}_reason") or "unavailable_observable"
+                for row in (rows if rows else references) if row[key] is None
+            })
+            explanation = "\n".join(
+                "Incomplete fixed-window coverage" if reason == "incomplete_window_support"
+                else reason.replace("_", " ")
+                for reason in reasons
+            )
+            if rows:
+                message = f"Unavailable\n{explanation or 'No finite values'}"
+                potentials = [row["voltage"] for row in rows]
+                if min(potentials) < max(potentials):
+                    axis.set_xlim(min(potentials), max(potentials))
+                status = "unavailable"
+            else:
+                message = "No applied records"
+                if explanation:
+                    message += f"\nUnavailable: {explanation}"
+                elif key == "A":
+                    message += "\nRelative A unavailable: no applied series"
+                else:
+                    message += "\nReference spectra shown separately"
+                axis.set_xticks([])
+                axis.set_xlabel("No applied series")
+                status = "no_applied_series"
+            annotation = axis.text(0.5, 0.5, message, ha="center", va="center",
+                                   transform=axis.transAxes, fontsize=8, color=visual.muted_text,
+                                   wrap=True)
+            annotation.set_gid(f"{status}:{','.join(reasons)}")
+            if not references or not any(
+                np.isfinite(np.asarray(line.get_ydata(), dtype=float)).any()
+                for line in reference_axes[index].lines
+            ):
+                axis.set_yticks([])
+                if references:
+                    reference_axes[index].text(
+                        0.5, 0.5, "Unavailable", ha="center", va="center", rotation=90,
+                        transform=reference_axes[index].transAxes, fontsize=7, color=visual.muted_text,
+                    )
         c_axis.legend(fontsize=7, ncol=2)
         figure.suptitle("C(V) and A(V) beside model centers · computed on demand from the final corrected spectra; "
                         "conditional SE bars; display only, not in the registered report",
@@ -2996,7 +3081,8 @@ def _display_representative_rows(region: RegionAnalysisResult):
     rows = _gallery_representative_rows(region)
     if rows or region.voltage_matrices or region.final_fit_provenance:
         return rows
-    fits = [fit for fit in region.fits if fit.success and _fit_curve_xy(fit) is not None]
+    fits = [fit for fit in region.fits
+            if fit.success and fit.is_voltage_applied and _fit_curve_xy(fit) is not None]
     if not fits or any(fit.fit_strategy != "individual" for fit in fits):
         return ()
     return tuple((region.region.region_id, len(_fit_curve_xy(fit)[0]), float(fit.voltage),

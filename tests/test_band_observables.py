@@ -196,7 +196,8 @@ def _cli_fixture(tmp_path: Path, monkeypatch):
     )
     x = _native_grid()
     identities = [
-        SimpleNamespace(record_id=f"{spot}-{index}", spot_id=spot, voltage=float(potential))
+        SimpleNamespace(record_id=f"{spot}-{index}", spot_id=spot, voltage=float(potential),
+                        row_status="included_global")
         for spot in ("B", "A")
         for index, potential in reversed(list(enumerate(np.linspace(-0.6, 0.6, 7))))
     ]
@@ -309,6 +310,26 @@ def test_comparison_keeps_missing_shape_values_unavailable(tmp_path, monkeypatch
     assert len(rows) == 24
     assert all(row["shape_shared_center_slope_cm1_per_v"] is None for row in rows)
     assert all(row["shape_shared_reason"] == "missing_shape_sidecar_row" for row in rows)
+
+
+def test_evaluate_records_excludes_reference_zero_from_potential_and_slopes(tmp_path, monkeypatch):
+    _cli_fixture(tmp_path, monkeypatch)
+    context = cli.load_sensitivity_inputs("unused", "unused", "nir", "synthetic")
+    identity = next(row for row in context.matrices[0].rows if row.voltage == 0.0)
+    before = band.evaluate_records(context)
+    monkeypatch.setattr(identity, "row_status", "individual_only_non_applied")
+    after = band.evaluate_records(context)
+    reference = [row for row in after if row["record_id"] == identity.record_id]
+    assert reference and all(row["potential_v"] is None for row in reference)
+    assert all(row["potential_reason"] == "non_applied_potential" for row in reference)
+    assert any(row["potential_v"] == 0.0 for row in after)
+    expected = band.slope_rows([
+        row for row in before if row["record_id"] != identity.record_id
+    ])
+    actual = band.slope_rows(after)
+    for left, right in zip(actual, expected, strict=True):
+        for field in ("ols_slope", "ols_se", "n_ols", "weighted_slope", "weighted_se", "n_wls"):
+            assert left[field] == right[field]
 
 
 def test_v1_synthetic_serialization_matches_before_edit_golden():

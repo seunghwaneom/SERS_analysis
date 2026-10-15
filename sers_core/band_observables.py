@@ -276,7 +276,7 @@ def evaluate_records(
 ) -> list[Row]:
     """Use loader-rebuilt intensities and its recorded SPOT/potential identities."""
     identities = {
-        row.record_id: (row.spot_id, row.voltage)
+        row.record_id: (row.spot_id, row.voltage, row.row_status)
         for matrix in context.matrices for row in matrix.rows
     }
     rows = []
@@ -287,8 +287,9 @@ def evaluate_records(
     ):
         if record_id not in identities:
             raise ValueError(f"Loader matrix has no SPOT/potential identity for {record_id!r}.")
-        spot, voltage = identities[record_id]
-        potential = float(voltage) if np.isfinite(voltage) else None
+        spot, voltage, status = identities[record_id]
+        applied = status != "individual_only_non_applied"
+        potential = float(voltage) if applied and np.isfinite(voltage) else None
         options: Row = {}
         if protocol_version in ("v2", "v2.1"):
             source = getattr(context, "records_by_id", {}).get(record_id)
@@ -299,7 +300,10 @@ def evaluate_records(
             rows.append({
                 "region_id": context.region.region_id, "spot_id": spot,
                 "record_id": record_id, "potential_v": potential,
-                "potential_reason": None if potential is not None else "non_finite_potential",
+                "potential_reason": (
+                    "non_applied_potential" if not applied else
+                    None if potential is not None else "non_finite_potential"
+                ),
                 **values,
             })
     return sorted(rows, key=lambda row: (
