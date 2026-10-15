@@ -19,6 +19,7 @@ from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
+from sers_core.plotting import spot_style
 from sers_core.potential_response_plotting import (
     MODEL_ORDER,
     _diagnostic_points,
@@ -443,8 +444,9 @@ def fixed_width_figure(view: Mapping[str, Any]) -> Figure:
                 width_axis.text(0.5, y, "not recorded", transform=width_axis.get_yaxis_transform(),
                                 ha="center", va="center", fontsize=7, color="#b91c1c")
                 continue
-            width_axis.plot(row["fwhm_cm1"], y, marker="o", linestyle="none",
-                            color=colors(MODEL_ORDER.index(model_id) % 10), label=f"model {model_id}")
+            color, marker = spot_style(row["spot"])
+            width_axis.plot(row["fwhm_cm1"], y, marker=marker, linestyle="none",
+                            color=color, label=f"model {model_id}")
             width_axis.annotate(f"{row['fwhm_cm1']:.2f}", (row["fwhm_cm1"], y), xytext=(6, 0),
                                 textcoords="offset points", va="center", fontsize=7)
     width_axis.set_yticks(range(len(spots)), spots, fontsize=8)
@@ -509,11 +511,10 @@ def center_trajectory_figure(payload: Mapping[str, Any]) -> Figure | None:
         return None
     figure = Figure(figsize=(6.0 * len(series) + 3.6, 5.2), layout="constrained")
     axes = figure.subplots(1, len(series), squeeze=False)[0]
-    colors = colormaps["tab10"]
     for axis, (role, lines) in zip(axes, series.items()):
         for group_index, label, points, linestyle, marker in lines:
             axis.plot([voltage for voltage, _value in points], [value for _voltage, value in points],
-                      linestyle=linestyle, marker=marker, color=colors(group_index % 10),
+                      linestyle=linestyle, marker=marker, color=spot_style(label)[0],
                       alpha=0.78 if marker else 0.7, label=label)
         axis.set_title(role, fontsize=9)
         axis.set_xlabel("Applied voltage (V)")

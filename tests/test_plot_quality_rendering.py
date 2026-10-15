@@ -527,7 +527,7 @@ def test_spot_mean_slope_merges_candidates_sharing_a_component():
     try:
         assert len(figure.axes) == 2
         assert _mean_marker_x(figure) == pytest.approx(2.5)
-        assert "2 candidates merged" in figure.axes[0].get_title()
+        assert "2 candidates, assignments kept" in figure.axes[0].get_title()
     finally:
         close_figure(figure)
 

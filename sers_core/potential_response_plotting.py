@@ -832,7 +832,7 @@ def _plot_native_fit_residual(payload: Mapping[str, Any]) -> Figure:
                 else "Native point index"
             )
             axes[1].plot(
-                residual_x, residual, color=_COLORS[0], lw=0.9, label="residual"
+                residual_x, residual, color=_COLORS[0], lw=0.9, label="residual (observed − fit)"
             )
             acf_values = (
                 whitened
@@ -840,8 +840,12 @@ def _plot_native_fit_residual(payload: Mapping[str, Any]) -> Figure:
                 else residual
             )
             lag, acf = _acf(acf_values)
+            top_axis = axes[1]
             if whitened is not None and whitened.shape == residual.shape:
-                axes[1].plot(
+                # The whitened residual is dimensionless; the residual keeps
+                # intensity units, so each gets its own y axis.
+                whitened_axis = axes[1].twinx()
+                whitened_axis.plot(
                     residual_x,
                     whitened,
                     color="#AA8370",
@@ -849,16 +853,22 @@ def _plot_native_fit_residual(payload: Mapping[str, Any]) -> Figure:
                     alpha=0.75,
                     label="whitened residual",
                 )
+                whitened_axis.set_ylabel("Whitened residual (AR(1), ÷σ; dimensionless)")
+                whitened_axis.legend(fontsize=8, loc="lower left")
+                top_axis = whitened_axis
             axes[1].set_xlabel(residual_xlabel)
-            axes[1].set_ylabel("Residual / declared σ")
+            axes[1].set_ylabel("Residual (observed − fit, intensity units)")
             axes[1].grid(True, alpha=0.24)
-            inset = axes[1].inset_axes((0.68, 0.12, 0.29, 0.76))
+            # On the top axis so the twin's lines never cover the ACF.
+            inset = top_axis.inset_axes((0.68, 0.12, 0.29, 0.76))
             inset.stem(lag, acf, linefmt="#777777", markerfmt="o", basefmt=" ")
-            inset.set_title("ACF", fontsize=8)
+            inset.set_title(
+                "ACF (whitened)" if acf_values is whitened else "ACF (residual)", fontsize=8
+            )
             inset.set_xlabel("lag", fontsize=7)
             inset.set_ylabel("ρ", fontsize=7)
             inset.tick_params(labelsize=7)
-            axes[1].legend(fontsize=8)
+            axes[1].legend(fontsize=8, loc="upper left")
     _caption(
         figure,
         "Raw/background/fit/components and residual ACF use measured native points only; observed profile is uncalibrated conditional data.",

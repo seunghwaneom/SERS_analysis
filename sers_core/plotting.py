@@ -136,6 +136,20 @@ def export_nir_publication_figures(
     return _export_nir_publication_figures(assets, output_dir)
 
 
+#: One colour and marker per SPOT letter A-G, shared by display figures. The
+#: first six colours match the publication palette order; G uses dark grey
+#: instead of the low-contrast yellow.
+SPOT_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#4D4D4D")
+SPOT_MARKERS = ("o", "s", "^", "D", "v", "P", "X")
+
+
+def spot_style(spot: str) -> tuple[str, str]:
+    """Fixed (colour, marker) for a SPOT id such as "A", "SPOT A" or "SPOTA1"."""
+    match = re.search(r"SPOT\s*([A-Za-z])", spot) or re.match(r"\s*([A-Za-z])", spot)
+    index = (ord(match.group(1).upper()) - ord("A")) if match else sum(map(ord, spot))
+    return SPOT_COLORS[index % len(SPOT_COLORS)], SPOT_MARKERS[index % len(SPOT_MARKERS)]
+
+
 def component_style(index: int) -> dict[str, object]:
     return {"color": COMPONENT_COLORS[index % len(COMPONENT_COLORS)],
             "ls": COMPONENT_LINESTYLES[index % len(COMPONENT_LINESTYLES)],
@@ -1756,8 +1770,7 @@ def build_global_model_evidence_figure(
                 )
             axis.legend(frameon=False, fontsize=visual.legend_fontsize, loc="lower right")
             axis.set_title(
-                fill(f"Decision: {region_result.recommendation.status} · "
-                     f"{region_result.recommendation.rationale}", width=75),
+                fill(_model_evidence_subtitle(region_result), width=75),
                 loc="left",
                 pad=10,
                 fontsize=visual.subtitle_size,
@@ -2114,7 +2127,8 @@ def build_spot_mean_slope_figure(
                 text_lines.append(f"mean: {mean_all:.4g} {CM_INV}/V · median: {float(np.median(values)):.4g}")
                 if values.size > 1:
                     text_lines.append(f"SPOT-to-SPOT SD: {float(values.std(ddof=1)):.3g} {CM_INV}/V (spread, not an SE)")
-            text_lines.append(f"R² rule: {flags['rule']} · {flags['status']}")
+            if highlight_low_r2_spots:
+                text_lines.append(f"R² highlight rule: {flags['rule']} · {flags['status']}")
             if flagged:
                 text_lines.append("highlighted low-R² SPOTs: " + ", ".join(sorted(flagged)) + " (mean unchanged)")
             if len(candidate_ids) > 1:
@@ -2129,7 +2143,7 @@ def build_spot_mean_slope_figure(
             if len(labels) > 1:
                 suffix = labels[0].split(" · ", 1)[1] if " · " in labels[0] else ""
                 title = (" / ".join(label.split(" · ")[0] for label in labels)
-                         + (f" · {suffix}" if suffix else "") + f" · {len(labels)} candidates merged")
+                         + (f" · {suffix}" if suffix else "") + f" · {len(labels)} candidates, assignments kept")
             slope_axis.set_title(title, fontsize=visual.subtitle_size)
             slope_axis.text(0.0, -0.16, "\n".join(text_lines), transform=slope_axis.transAxes, va="top", fontsize=7.4,
                             color=visual.text, bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background,
@@ -2150,7 +2164,7 @@ def build_spot_mean_slope_figure(
                 r2_axis.text(0.01 if not np.isfinite(height) else min(height, 1.0), y_value,
                              " undefined" if not np.isfinite(height) else f" {height:.3f}", va="center", fontsize=7.4,
                              color=visual.text)
-            if flags["threshold"] is not None:
+            if highlight_low_r2_spots and flags["threshold"] is not None:
                 r2_axis.axvline(flags["threshold"], color=visual.error, linestyle="--", lw=1.0,
                                 label=f"threshold {flags['threshold']:.3f}")
             if flags["median"] is not None:
@@ -2158,7 +2172,8 @@ def build_spot_mean_slope_figure(
                                 label=f"median {flags['median']:.3f}")
             r2_axis.set_yticks(y_positions, [f"spot {name}" for name in names])
             lower = min([0.0] + [value for value in heights if np.isfinite(value)]
-                        + ([flags["threshold"]] if flags["threshold"] is not None else []))
+                        + ([flags["threshold"]] if highlight_low_r2_spots and flags["threshold"] is not None
+                           else []))
             r2_axis.set_xlim(lower - 0.05 if lower < 0.0 else 0.0, 1.05)
             r2_axis.set_xlabel("Unweighted R² of center vs potential")
             r2_axis.set_title("Center-trend R² by spot", fontsize=visual.subtitle_size)
@@ -2177,6 +2192,17 @@ def build_spot_mean_slope_figure(
     except BaseException:
         plt.close(figure)
         raise
+
+
+def _model_evidence_subtitle(region_result: RegionAnalysisResult) -> str:
+    """Name the lowest-AICc candidate and the selected model separately."""
+    recommendation = region_result.recommendation.recommendation
+    lowest = (f"{recommendation.family.replace('_', ' ')} K={recommendation.component_count}"
+              if recommendation is not None else "none")
+    decision = region_result.final_decision
+    selected = (f"{decision.choice.family.replace('_', ' ')} K={decision.choice.component_count}"
+                f" ({decision.origin.replace('_', ' ')})" if decision is not None else "not selected")
+    return f"Lowest finite AICc: {lowest} · Selected for analysis: {selected}"
 
 
 def _region_result(result: AnalysisResult, region_id: str) -> RegionAnalysisResult | None:
@@ -2470,14 +2496,14 @@ def build_protocol_observables_figure(
             return figure
         spots = sorted({row["spot"] for row in rows})
         for index, spot in enumerate(spots):
-            color = plt.get_cmap("tab10")(index % 10)
+            color, spot_marker = spot_style(spot)
             series = sorted((row for row in rows if row["spot"] == spot), key=lambda row: row["voltage"])
             v = np.array([row["voltage"] for row in series])
             for axis, key in ((c_axis, "C"), (a_axis, "A")):
                 values = np.array([np.nan if row[key] is None else row[key] for row in series], dtype=float)
                 errors = np.array([np.nan if row[f"{key}_se"] is None else row[f"{key}_se"] for row in series],
                                   dtype=float)
-                axis.errorbar(v, values, yerr=np.where(np.isfinite(errors), errors, 0.0), marker="o", lw=1.0,
+                axis.errorbar(v, values, yerr=np.where(np.isfinite(errors), errors, 0.0), marker=spot_marker, lw=1.0,
                               color=color, capsize=2, label=f"SPOT {spot}")
             centers = np.array([np.nan if row["model_center"] is None else row["model_center"] for row in series],
                                dtype=float)
@@ -2550,8 +2576,8 @@ def build_shape_summary_figure(
                 widths.append(float(np.median(spot_widths)) if spot_widths else np.nan)
                 labels.append(spot)
                 areas = [float(np.trapezoid(c, grid)) for c in curves]
-                area_axis.plot([fit.voltage for fit in series], areas, marker="o", lw=1.0,
-                               color=plt.get_cmap("tab10")(index % 10), ls=style_c["ls"],
+                area_axis.plot([fit.voltage for fit in series], areas, marker=spot_style(spot)[1], lw=1.0,
+                               color=spot_style(spot)[0], ls=style_c["ls"],
                                label=f"SPOT {spot}" + (f" · P{component_index + 1}" if count > 1 else ""))
             width_axis.plot(widths, range(len(labels)), marker="o", ls="None", color=style_c["color"],
                             label=f"P{component_index + 1}")
