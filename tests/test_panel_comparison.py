@@ -1,7 +1,10 @@
 """Independent comparison publication, replay, submitted forms and lazy figures."""
 
 from dataclasses import replace
+from datetime import datetime
+from html import escape
 from html.parser import HTMLParser
+from pathlib import Path
 from threading import Event
 
 import panel as pn
@@ -11,8 +14,12 @@ from sers_core import multicohort_workflow as lifecycle
 from sers_core.multicohort import ComparisonRun
 from sers_core.multicohort_store import ComparisonStore, StoredComparison
 from sers_core.multicohort_types import ComparisonRequest, ItemStatus
+from sers_panel.app import build_app
 from sers_panel.comparison_state import ComparisonState
+from sers_panel.sections import comparison as comparison_module
 from sers_panel.sections.comparison import ComparisonSection
+from sers_panel.sections.comparison_intake import display_label
+from sers_panel.state import SessionState
 from test_multicohort_types import _cohort, _projection, _reference_row, _request_fixture
 
 
@@ -271,3 +278,184 @@ def test_unavailable_intersection_and_reference_remain_explicit(state):
     assert "unsupported_native_coverage" in section.references.object
     assert "blocked" in section.window_note.object
     assert "needs_analyst_decision" in section.window_note.object
+
+
+class _TableText(HTMLParser):
+    """Text a reader sees inside tables, and the title attributes kept for tracing."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.depth, self.text, self.titles = 0, [], []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        self.depth += tag == "table"
+        title = dict(attrs).get("title")
+        if title is not None:
+            self.titles.append(title)
+
+    def handle_endtag(self, tag):
+        self.depth -= tag == "table"
+
+    def handle_data(self, data):
+        if self.depth:
+            self.text.append(data)
+
+    @property
+    def visible(self):
+        return " ".join(self.text)
+
+
+def test_results_tables_show_friendly_labels_and_keep_raw_ids_traceable(state):
+    from types import MappingProxyType
+
+    shown, held = "0123456789abcdef", "fedcba9876543210"
+    cohort = _cohort(cohort_id=f"20260804|Au|BN EG|{shown}")
+    blocked = _cohort(cohort_id=f"20260805|Au|BN EG|{held}", date="20260805",
+                      member_paths=("SPOTB1/bn -0.1V.asc",))
+    request = ComparisonRequest("panel-test", "profile", (cohort, blocked))
+    audit = MappingProxyType({
+        "molecule": "BN EG", "common_bounds_cm1": (2220.0, 2270.0), "unavailable_reason": None,
+        "contributors": (cohort.cohort_id,), "excluded_items": (
+            MappingProxyType({"item_id": blocked.cohort_id, "state": "needs_analyst_decision",
+                              "reason": "needs_analyst_decision"}),
+        ),
+    })
+    state.request = request
+    state.stored = StoredComparison(request, (), {}, {},
+                                    MappingProxyType({cohort.cohort_id: audit}))
+    section = ComparisonSection(state)
+    table = _TableText(section.cohort_table.object)
+    window = _TableText(section.window_note.object)
+    for rendered in (table, window):
+        assert display_label(cohort) in rendered.visible
+        assert display_label(blocked) in rendered.visible
+        assert shown not in rendered.visible
+        assert held not in rendered.visible
+        assert cohort.cohort_id in rendered.titles
+        assert blocked.cohort_id in rendered.titles
+    # Machine-readable ids are unchanged.
+    assert f'data-cohort-id="{escape(cohort.cohort_id, quote=True)}"' in section.cohort_table.object
+    assert set(_WindowAttributes(section.window_note.object).items) == {cohort.cohort_id}
+
+
+def test_legacy_saved_ids_render_with_friendly_labels(state, saved):
+    section = ComparisonSection(state)
+    state.load(str(saved))
+    request = state.stored.request
+    table = _TableText(section.cohort_table.object)
+    for entry in request.cohorts:
+        assert entry.cohort_id.endswith("|NO_SERIES_FOLDER")
+        assert display_label(entry) in table.visible
+        assert entry.cohort_id not in table.visible
+        assert entry.cohort_id in table.titles
+    reference = request.references[0]
+    assert display_label(reference) in section.references.object
+    assert f'title="{escape(reference.reference_id, quote=True)}"' in section.references.object
+
+
+def test_run_and_results_layouts_split_while_layout_keeps_both(state):
+    reviews = pn.Column()
+    section = ComparisonSection(state, model_reviews=reviews)
+    run, results = section.run_layout(), section.results_layout()
+    for item in (reviews, section.output, section.form.submit_button, section.run_reason,
+                 section.cancel_button):
+        assert item in run.objects
+    for item in (section.notice, section.cohort_table, section.drafts, section.window_note,
+                 section.figure_tabs, section.references):
+        assert item in results.objects
+    assert section.metal in results.select(pn.widgets.Select)
+    assert section.molecule in results.select(pn.widgets.Select)
+    assert section.output not in results.select(pn.widgets.TextInput)
+    assert section.figure_tabs not in run.select(pn.Tabs)
+    assert [id(item) for item in section.layout().objects] == [
+        id(section.load_path), id(section.load_button), id(run), id(results),
+    ]
+
+
+def test_default_output_folder_is_new_and_unique(state, monkeypatch, tmp_path):
+    monkeypatch.setattr(comparison_module, "workspace_root", lambda: tmp_path)
+    base = tmp_path / "output" / "comparisons"
+    now = datetime(2026, 10, 15, 9, 30, 5)
+    first = Path(comparison_module.default_output_folder(now))
+    assert first == base / "comparison-20261015-093005"
+    assert not first.exists()
+    first.mkdir(parents=True)
+    second = Path(comparison_module.default_output_folder(now))
+    assert second == base / "comparison-20261015-093005-2"
+    assert not second.exists()
+    prefilled = Path(ComparisonSection(state).output.value)
+    assert prefilled.parent == base
+    assert prefilled.name.startswith("comparison-")
+    assert not prefilled.exists()
+
+
+def test_multiple_mode_header_cancel_and_finished_run_open_step_five(monkeypatch, tmp_path):
+    entered, cancelled = Event(), Event()
+    request = ComparisonRequest("test", "profile", (_cohort(),))
+
+    def run(req, output_root, *, cancel, **kwargs):
+        Path(output_root).mkdir(parents=True)
+        cancel.subscribe(cancelled.set)
+        entered.set()
+        assert cancelled.wait(10)
+        status = ItemStatus(request.cohorts[0].cohort_id, "cohort", "cancelled", ("cancelled",))
+        return ComparisonRun(StoredComparison(request, (status,), {}, {}), ())
+
+    monkeypatch.setattr(lifecycle, "run_comparison", run)
+    monkeypatch.setattr(comparison_module, "workspace_root", lambda: tmp_path)
+    session = SessionState()
+    app = build_app(session)
+    intake, comparison, shell, navigator = (
+        app.comparison_intake, app.comparison, app.shell, app.navigator,
+    )
+    try:
+        intake.mode.value = "multiple"
+        assert shell.cancel_button.disabled
+        comparison.request_builder = lambda: request
+        used = comparison.output.value
+        comparison.form.submit()
+        assert entered.wait(10)
+        assert comparison.state.busy
+        assert not shell.cancel_button.disabled
+        assert not navigator.is_open("potential")
+        shell.cancel_button.clicks += 1
+        assert comparison.state.workflow.completion.wait(10)
+        comparison.state.refresh()
+        assert comparison.state.statuses[0].state == "cancelled"
+        assert shell.cancel_button.disabled
+        assert navigator.current == "potential"
+        assert app.steps["potential"].visible
+        assert comparison.output.value != used
+        assert Path(comparison.output.value).parent == Path(used).parent
+        assert not Path(comparison.output.value).exists()
+    finally:
+        intake.close()
+        comparison.state.close()
+        session.close()
+
+
+def test_saved_comparison_loads_from_step_one_and_opens_step_five(saved, tmp_path):
+    session = SessionState()
+    app = build_app(session)
+    intake, comparison, navigator = app.comparison_intake, app.comparison, app.navigator
+    try:
+        intake.mode.value = "multiple"
+        assert comparison.load_path in app.steps["source"].objects
+        comparison.load_path.value = str(tmp_path / "missing")
+        comparison.load_button.clicks += 1
+        assert navigator.current == "source"
+        assert app.shell.error.visible
+        assert 'role="alert"' in app.shell.error.object
+        comparison.load_path.value = str(saved)
+        comparison.load_button.clicks += 1
+        assert not app.shell.error.visible
+        assert navigator.current == "potential"
+        assert app.steps["potential"].visible
+        assert not navigator.is_open("review")
+        assert "Comparison results" in navigator.header.object
+        assert len(comparison.cohort_table.object.split("data-cohort-id=")) - 1 == 2
+    finally:
+        intake.close()
+        comparison.state.close()
+        session.close()

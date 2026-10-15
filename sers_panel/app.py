@@ -116,6 +116,9 @@ class ConsoleShell:
         self.reset_discard_notice = self.state.register_discard_notice(
             pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         )
+        #: Another surface that owns the header while it is shown, with its
+        #: own ``render`` and ``cancel``; ``None`` keeps the single session.
+        self.delegate: Any = None
 
         self.state.subscribe(self.render)
         self.render()
@@ -123,6 +126,9 @@ class ConsoleShell:
     # -- handlers ------------------------------------------------------
 
     def _on_cancel(self, _event: Any) -> None:
+        if self.delegate is not None:
+            self.delegate.cancel()
+            return
         self.state.workflow.cancel()
         self.state.refresh(force=True)
 
@@ -136,6 +142,9 @@ class ConsoleShell:
     # -- rendering -----------------------------------------------------
 
     def render(self) -> None:
+        if self.delegate is not None:
+            self.delegate.render()
+            return
         workflow = self.state.workflow
         notice = self.state.notice
         pending = self.state.pending_label
@@ -212,13 +221,64 @@ class ConsoleShell:
         )
 
 
+class ComparisonHeader:
+    """The header contract while the multi-dataset comparison is shown.
+
+    Cancel reaches the comparison run and every independent cohort review, and
+    never the single-dataset session. Reset stays hidden: the comparison and
+    each cohort review keep their own lifecycle. Presentation only.
+    """
+
+    def __init__(self, shell: ConsoleShell, intake: Any) -> None:
+        self.shell = shell
+        self.intake = intake
+
+    def cancellable(self) -> bool:
+        return bool(self.intake.comparison.busy or any(
+            review.state.busy for review in self.intake.reviews.values()
+        ))
+
+    def cancel(self) -> None:
+        self.intake.comparison.cancel()
+        for review in self.intake.reviews.values():
+            review.state.workflow.cancel()
+
+    def render(self) -> None:
+        shell, intake = self.shell, self.intake
+        busy = self.cancellable() or intake.loader.busy
+        shell.session_info.object = (
+            '<div class="sers-session">'
+            + escape(tr(
+                f"Comparison · {len(intake.confirmed)} confirmed items",
+                f"비교 · 확정 항목 {len(intake.confirmed)}개",
+            )) + "</div>"
+        )
+        shell.status.object = (
+            '<div class="sers-status" role="status" aria-live="polite">'
+            + escape(tr("Busy", "계산 중") if busy else tr("Ready", "준비됨"))
+            + "</div>"
+        )
+        # Run and load refusals happen in steps 1 and 4, before step 5 opens.
+        notice = intake.comparison.notice
+        shell.error.visible = bool(notice)
+        shell.error.object = (
+            '<div class="sers-error" role="alert">' + escape(tr("Comparison error", "비교 오류"))
+            + f'<details><summary>{escape(tr("Details", "상세"))}</summary>'
+            '<pre class="sers-evidence">' + escape(str(notice)) + "</pre></details></div>"
+            if notice else ""
+        )
+        shell.cancel_button.visible = True
+        shell.cancel_button.disabled = not self.cancellable()
+        shell.reset_button.visible = False
+
+
 #: Step keys in analyst order. Titles and purposes are looked up at call time
 #: so a changed interface language is honoured.
 STEP_KEYS = ("source", "background", "discovery", "review", "potential", "save")
 
 
-def step_titles() -> dict[str, str]:
-    return {
+def step_titles(multiple: bool = False) -> dict[str, str]:
+    titles = {
         "source": tr("Data & cohort", "자료·코호트"),
         "background": tr("Background & SPOT mean", "배경 제거·SPOT 평균"),
         "discovery": tr("Candidates & regions", "후보·영역"),
@@ -227,10 +287,13 @@ def step_titles() -> dict[str, str]:
                         "전위별 정리 (+ 선택 joint 피팅)"),
         "save": tr("Approve & save figure and data", "그림·데이터 승인·저장"),
     }
+    if multiple:
+        titles["potential"] = tr("Comparison results", "비교 결과")
+    return titles
 
 
-def step_purposes() -> dict[str, str]:
-    return {
+def step_purposes(multiple: bool = False) -> dict[str, str]:
+    purposes = {
         "source": tr(
             "Choose single-dataset analysis or add separate datasets for comparison. "
             "Different cohorts are never merged automatically.",
@@ -270,11 +333,25 @@ def step_purposes() -> dict[str, str]:
             "저장합니다. 저장은 다시 피팅하거나 그림을 다시 그리지 않습니다.",
         ),
     }
+    if multiple:
+        purposes["review"] = tr(
+            "Confirm one model per region for every cohort, then fit the reviewed "
+            "cohorts independently into a new output folder.",
+            "코호트마다 영역별 모델을 하나씩 확정한 뒤, 검토한 코호트를 새 저장 폴더에 "
+            "각각 독립적으로 피팅합니다.",
+        )
+        purposes["potential"] = tr(
+            "Review the descriptive comparison: each cohort's state, the shared C/A "
+            "window audit, figures and references. Nothing here refits or pools cohorts.",
+            "기술적 비교 결과를 검토합니다: 코호트별 상태, 공통 C/A 창 감사, 그림과 참조. "
+            "이 화면은 다시 피팅하거나 코호트를 합치지 않습니다.",
+        )
+    return purposes
 
 
-def step_label(key: str) -> str:
+def step_label(key: str, multiple: bool = False) -> str:
     """``"3 · Candidates & regions"``: the number and title of one step."""
-    return f"{STEP_KEYS.index(key) + 1} · {step_titles()[key]}"
+    return f"{STEP_KEYS.index(key) + 1} · {step_titles(multiple)[key]}"
 
 
 def unified_progress_flags(workflow: Any) -> tuple[bool, bool, bool, bool, bool, bool]:
@@ -561,6 +638,10 @@ class StepNavigator:
         self.keys = tuple(steps)
         self.current = self.keys[0]
         self.flags = unified_progress_flags(state.workflow)
+        #: The comparison result last seen; a new one moves the view to step 5.
+        self._stored = (
+            comparison_intake.comparison.stored if comparison_intake is not None else None
+        )
         self.selector = StepRail(
             value=self.current,
             label=tr("Analysis steps", "분석 단계"),
@@ -585,17 +666,28 @@ class StepNavigator:
     # -- state ---------------------------------------------------------
 
     @property
+    def multiple(self) -> bool:
+        """Whether the multi-dataset comparison steps are shown."""
+        return self.comparison_intake is not None and self.comparison_intake.multiple
+
+    @property
     def labels(self) -> dict[str, str]:
         """Each step's number and title, in the active language."""
-        return {key: step_label(key) for key in self.keys}
+        return {key: step_label(key, self.multiple) for key in self.keys}
 
     def is_open(self, key: str) -> bool:
         intake = self.comparison_intake
         if intake is not None and intake.multiple:
-            if key in {"source", "review"}:
+            if key == "source":
                 return True
             if key in {"background", "discovery"}:
                 return intake.membership_current
+            if key == "review":
+                # Model decisions and the run follow every cohort's regions.
+                return intake.membership_current and self.flags[2]
+            if key == "potential":
+                # A finished run or a loaded saved comparison, never a draft.
+                return intake.comparison.stored is not None
             return False
         index = _STEP_PREREQUISITE[key]
         return index is None or self.flags[index]
@@ -611,8 +703,12 @@ class StepNavigator:
         return self.labels["review" if index == 4 else self.keys[index]]
 
     def _unlock_hint(self, key: str) -> str:
-        if (self.comparison_intake is not None and self.comparison_intake.multiple
-                and key in {"potential", "save"}):
+        if self.multiple and key == "potential":
+            return tr(
+                "Run the comparison in step 4, or load a saved comparison in step 1.",
+                "4단계에서 비교를 실행하거나 1단계에서 저장된 비교를 불러오세요.",
+            )
+        if self.multiple and key == "save":
             return tr(
                 "Comparison packages are saved in step 4. Switch to Single dataset for "
                 "optional joint fitting and reviewed publication.",
@@ -633,6 +729,10 @@ class StepNavigator:
         done = tr("Done", "완료")
         intake = self.comparison_intake
         if intake is not None and intake.multiple:
+            stored = intake.comparison.stored
+            if key == "potential" and stored is not None:
+                return tr(f"{done} · {len(stored.statuses)} items in the result",
+                          f"{done} · 결과 항목 {len(stored.statuses)}개")
             return tr(
                 f"{done} · {len(intake.confirmed)} comparison items",
                 f"{done} · 비교 항목 {len(intake.confirmed)}개",
@@ -718,7 +818,7 @@ class StepNavigator:
             items.append({
                 "key": key,
                 "number": position + 1,
-                "title": step_titles()[key],
+                "title": step_titles(self.multiple)[key],
                 "status": status,
                 "note": note,
             })
@@ -740,6 +840,7 @@ class StepNavigator:
         intake = self.comparison_intake
         if intake is not None and intake.multiple:
             reviews = tuple(intake.reviews.values())
+            published = intake.comparison.stored is not None
             self.flags = (
                 intake.membership_current,
                 bool(reviews) and all(review.state.workflow.background is not None for review in reviews),
@@ -747,7 +848,7 @@ class StepNavigator:
                     review.state.workflow.draft is not None
                     and bool(review.state.workflow.draft.selected_regions) for review in reviews
                 ),
-                intake.comparison.stored is not None, False, False,
+                published, published, False,
             )
         else:
             self.flags = unified_progress_flags(self.state.workflow)
@@ -758,6 +859,11 @@ class StepNavigator:
             following = self.keys[position + 1]
             if self.is_open(following):
                 self.current = following
+        stored = intake.comparison.stored if intake is not None else None
+        if stored is not None and stored is not self._stored and self.multiple:
+            # A run has just finished or a saved comparison was loaded.
+            self.current = "potential"
+        self._stored = stored
         # A reset or an upstream change can close the viewed step.
         while not self.is_open(self.current):
             self.current = self.keys[self.keys.index(self.current) - 1]
@@ -784,8 +890,8 @@ class StepNavigator:
             f'<p class="sers-step-overline">'
             f'{escape(tr(f"Step {position + 1} of {len(self.keys)}", f"{position + 1}단계 / {len(self.keys)}"))}'
             '</p>'
-            f'<h1 class="sers-step-title">{escape(step_titles()[self.current])}</h1>'
-            f'<p class="sers-step-purpose">{escape(step_purposes()[self.current])}</p>'
+            f'<h1 class="sers-step-title">{escape(step_titles(self.multiple)[self.current])}</h1>'
+            f'<p class="sers-step-purpose">{escape(step_purposes(self.multiple)[self.current])}</p>'
             '</div>'
         )
         if open_:
@@ -955,8 +1061,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     }
 
     def review_context(_event: Any = None) -> None:
+        single = not comparison_intake.multiple
         for item in steps["review"].objects[:2]:
-            item.visible = review_tabs.active == 0
+            item.visible = single and review_tabs.active == 0
 
     review_tabs.param.watch(review_context, "active")
     # Each existing widget has one parent. The submit/action buttons remain in
@@ -1213,7 +1320,8 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         # Replay is independent of the current-cohort prerequisite. Keep every
         # gated step hidden, and move the one tab widget into the locked-step
         # notice area rather than duplicating it or opening a workflow gate.
-        locked_review = navigator.current == "review" and not navigator.is_open("review")
+        locked_review = (not comparison_intake.multiple and navigator.current == "review"
+                         and not navigator.is_open("review"))
         if locked_review:
             steps["review"].objects = [item for item in steps["review"] if item is not review_tabs]
             comparison_host.objects = [review_tabs]
@@ -1228,28 +1336,37 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     session.subscribe(place_comparison)
     place_comparison()
 
+    header = ComparisonHeader(shell, comparison_intake)
+    potential_summary = steps["potential"][0]
+    run_layout, results_layout = comparison.run_layout(), comparison.results_layout()
+    placed = {"multiple": False}
+
+    def place_comparison_parts(multiple: bool) -> None:
+        # One parent per widget. Multi-dataset mode moves the saved-comparison
+        # loader to step 1, the run controls to step 4 and the results to
+        # step 5; single-dataset mode keeps them together in the compare tab.
+        if multiple == placed["multiple"]:
+            return
+        placed["multiple"] = multiple
+        source, combined = steps["source"], comparison.layout()
+        loaders = [comparison.load_path, comparison.load_button]
+        if multiple:
+            combined.clear()
+            anchor = source.objects.index(comparison_intake.layout()) + 1
+            source.objects = [*source.objects[:anchor], *loaders, *source.objects[anchor:]]
+            steps["review"].append(run_layout)
+            steps["potential"].insert(0, results_layout)
+        else:
+            source.objects = [item for item in source.objects if item not in loaders]
+            steps["review"].remove(run_layout)
+            steps["potential"].remove(results_layout)
+            combined.objects = [*loaders, run_layout, results_layout]
+
     def comparison_context() -> None:
         multiple = comparison_intake.multiple
-        shell.cancel_button.visible = not multiple
+        shell.delegate = header if multiple else None
         shell.reset_button.visible = not multiple
-        if multiple:
-            busy = comparison_intake.comparison.busy or any(
-                review.state.busy for review in comparison_intake.reviews.values()
-            ) or comparison_intake.loader.busy
-            shell.session_info.object = (
-                '<div class="sers-session">'
-                + escape(tr(
-                    f"Comparison · {len(comparison_intake.confirmed)} confirmed items",
-                    f"비교 · 확정 항목 {len(comparison_intake.confirmed)}개",
-                )) + "</div>"
-            )
-            shell.status.object = (
-                '<div class="sers-status" role="status" aria-live="polite">'
-                + escape(tr("Busy", "계산 중") if busy else tr("Ready", "준비됨"))
-                + "</div>"
-            )
-        else:
-            shell.render()
+        shell.render()
         steps["source"][1].visible = not multiple
         comparison_intake.layout().visible = multiple
         steps["background"][0].visible = not multiple
@@ -1259,6 +1376,10 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         comparison_intake.discovery.visible = multiple
         advanced["source"].visible = not multiple
         advanced["background"].visible = not multiple
+        advanced["potential"].visible = not multiple
+        potential_summary.visible = not multiple
+        review_tabs.visible = not multiple
+        place_comparison_parts(multiple)
         if multiple:
             review_tabs.active = 1
         review_context()

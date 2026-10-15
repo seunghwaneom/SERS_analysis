@@ -110,17 +110,33 @@ ledger. Rendering does not refit.
 
 ## Start in Panel
 
-Start a new comparison in **Step 1 · Data & cohort**, rather than in the
-result viewer. Choose multiple-dataset analysis, add server-local folders, and
-review the separate cohort memberships. Panel constructs the comparison request
-internally; writing a request JSON is not part of the normal browser workflow.
-Review background and candidate/region choices for each cohort through steps
-2 and 3 before proceeding to model review and independent execution.
-Each confirmed cohort keeps a separate review tab. In Step 4, assess and confirm
-its models, then choose a new output folder and **Fit reviewed cohorts
-independently**. Editing membership or unapplied settings blocks that run until
-the corresponding review is current. Optional joint fitting and reviewed
-publication remain in single-dataset mode.
+In step 1, choose **Multiple datasets**. Add folders by typed path (**Add
+folder**) or from the **Browse server folders** card (**Add selected
+folders**), tick the items under **Cohorts and references to compare**, and
+press **Confirm comparison membership**. Panel builds the request internally;
+no request JSON is written by hand. Each confirmed cohort gets its own review
+tab in steps 2-4.
+
+- Step 2: **Apply to all cohorts** submits the **Shared settings for all
+  cohorts** through every cohort's own form. **Per-cohort override** changes
+  one cohort.
+- Step 3: **Find candidates in all cohorts**, build regions in one tab, then
+  **Copy regions to other cohorts of the same molecule**. Each copied range
+  is built from the target cohort's own candidates inside it; only a range
+  with no candidate inside becomes exact manual bounds. Copies never replace
+  or overlap existing regions.
+- Step 4: **Assess models in all cohorts**, then **Accept recommended models
+  where unambiguous**. Only recommendations with no auto-confirm blocking code
+  are accepted; the rest wait in **Needs your decision** for an explicit
+  analyst choice. **New comparison output folder** is prefilled with a new
+  `output/comparisons/comparison-YYYYMMDD-HHMMSS` path. Press **Fit reviewed
+  cohorts independently**.
+- Step 5: **Comparison results** opens when the run finishes.
+- Step 6 isn't used. Joint fitting and reviewed publication stay in
+  single-dataset mode.
+
+Editing membership or unapplied settings blocks the run until the matching
+review is current.
 
 Panel requests explicitly set `reviewed_per_cohort_profiles=true`: every applied
 cohort must supply a hash-bound decided plan, and that plan supplies its own
@@ -130,19 +146,19 @@ profile matching; legacy request bytes and stored hashes are unchanged.
 
 ## Load and compare results in Panel
 
-In Panel Step 4, open the **Compare cohorts** tab. Enter a saved comparison
-folder and choose **Load saved comparison** to replay it. Replay validates the
-hash-bound stored JSON and arrays; it does not open raw data or fit. The five
-figure tabs are **C slopes**, **Model-centre slopes**, **Relative A(V)**,
-**Mean shape**, and **Side by side**. Select the metal group and literal
-molecule to inspect cohort status and reasons, references, and any comparison
-window audit. New runs use the cohorts prepared from Step 1 and a new output
-folder; the active comparison can be cancelled while running.
+In multiple-dataset mode, enter a folder in step 1's **Saved comparison folder**
+and choose **Load saved comparison**; Panel then opens step 5, **Comparison
+results**. Replay validates the hash-bound stored JSON and arrays; it doesn't
+open raw data or fit. The five figure tabs are **C slopes**, **Model-centre
+slopes**, **Relative A(V)**, **Mean shape**, and **Side by side**. Select the
+metal group and literal molecule to inspect cohort status and reasons,
+references, and any comparison window audit. A running comparison stops with
+**Cancel comparison** in step 4 or the header **Cancel**.
 
 ```powershell
 .\.venv-panel\Scripts\python.exe "SERS data analysis panel.py" --no-show --port 5010
 ```
 
-The Current cohort and Compare cohorts tabs are separate. Loading or running a
-comparison does not replace the current cohort analysis, result review, or
-save approvals.
+Single-dataset mode keeps its step-4 **Current cohort** and **Compare cohorts**
+tabs. Loading or running a comparison there doesn't replace the current cohort
+analysis, result review, or save approvals.

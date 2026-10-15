@@ -1,7 +1,9 @@
 """Step-1 exact membership and independent reviews without analyst-authored JSON."""
 
 from dataclasses import replace
+from html import escape
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import panel as pn
@@ -12,8 +14,11 @@ from sers_core.multicohort_types import CohortEntry, ReferenceEntry
 from sers_core.scenarios import load_analysis_plan
 from sers_panel.app import build_app
 from sers_panel.comparison_state import ComparisonState
-from sers_panel.sections.comparison_intake import ComparisonIntake, comparison_items
+from sers_panel.sections.comparison_intake import (
+    SHARED_SETTINGS, ComparisonIntake, comparison_items, display_label,
+)
 from sers_panel.state import SessionState
+from test_explorer_staged import _recommendation
 from test_multicohort_summary import comparison_fixture
 from test_panel_qa_source import write_spot
 
@@ -130,9 +135,10 @@ def test_confirmation_preserves_independent_review_states(intake, tmp_path):
         assert review.state.workflow.draft is not None
         assert review.state.workflow.draft.candidates is None
     first, second = tuple(intake.reviews.values())
-    assert intake.background.objects == [first.background, second.background]
-    assert intake.discovery.objects == [first.discovery, second.discovery]
-    assert intake.models.objects == [first.model_review, second.model_review]
+    assert intake.background_tabs.objects == [first.background, second.background]
+    assert intake.discovery_tabs.objects == [first.discovery, second.discovery]
+    assert intake.model_tabs.objects == [first.model_review, second.model_review]
+    assert intake.model_tabs in intake.models.objects
     first.source.form.widgets["baseline"].value = "endpoint"
     first.source.form.submit()
     _publish(first.state)
@@ -157,7 +163,6 @@ def test_auto_built_request_snapshots_decisions_and_in_cohort_reference(intake, 
         entry, source_dir=str(tmp_path), member_paths=tuple(record.filepath for record in result.source_records),
     ))
     intake.items = {item.item_id: item}
-    intake.selection.options = {item.item_id: item.item_id}
     intake.selection.value = [item.item_id]
     intake.confirmed = (item.item_id,)
     intake.reviews[item.item_id] = SimpleNamespace(
@@ -190,24 +195,32 @@ def test_undecided_review_cannot_build_request(intake, tmp_path):
 def test_multiple_mode_places_controls_in_steps_and_preserves_single_session():
     state = SessionState()
     app = build_app(state)
-    intake = app.comparison_intake
+    intake, comparison, steps = app.comparison_intake, app.comparison, app.steps
     try:
-        assert intake.mode in app.steps["source"].objects
+        assert intake.mode in steps["source"].objects
         assert not intake.layout().visible
         single_workflow = state.workflow
         intake.mode.value = "multiple"
         assert intake.layout().visible
+        accordion = next(item for item in intake.layout() if isinstance(item, pn.Accordion))
+        assert intake.browser in accordion.objects[0].objects
         assert not app.shell.reset_button.visible
-        assert not app.shell.cancel_button.visible
-        assert intake.background in app.steps["background"].objects
-        assert intake.discovery in app.steps["discovery"].objects
-        assert intake.models in app.comparison.layout().objects
+        # The header Cancel now stops comparison and cohort-review work.
+        assert app.shell.cancel_button.visible
+        assert intake.background in steps["background"].objects
+        assert intake.discovery in steps["discovery"].objects
+        # Saved comparisons load in step 1, the run is in step 4, results in step 5.
+        assert comparison.load_path in steps["source"].objects
+        assert comparison.load_button in steps["source"].objects
+        assert intake.models in comparison.run_layout().objects
+        assert comparison.run_layout() in steps["review"].objects
+        assert comparison.results_layout() in steps["potential"].objects
+        assert comparison.layout().objects == []
         assert app.review_tabs.active == 1
-        assert not hasattr(app.comparison, "request_path")
+        assert not hasattr(comparison, "request_path")
         app.navigator.show("review")
-        assert app.steps["review"].visible
-        assert app.comparison.form.submit_button.disabled
-        assert len(app.comparison.layout().select(pn.widgets.TextInput)) == 2
+        assert not steps["review"].visible
+        assert comparison.form.submit_button.disabled
         intake.mode.value = "single"
         assert app.shell.reset_button.visible
         assert app.shell.cancel_button.visible
@@ -220,3 +233,200 @@ def test_multiple_mode_places_controls_in_steps_and_preserves_single_session():
         intake.close()
         app.comparison.state.close()
         state.close()
+
+
+def test_browser_adds_selected_folders_one_at_a_time_through_overlap_checks(
+    intake, tmp_path, monkeypatch,
+):
+    first, second = tmp_path / "20260804" / "Au", tmp_path / "20260805" / "Au"
+    for root in (first, second):
+        write_spot(root)
+    loads = []
+    load_folder = intake._load_folder
+
+    def recording(folder):
+        loads.append(folder)
+        load_folder(folder)
+
+    monkeypatch.setattr(intake, "_load_folder", recording)
+    child = first / "SPOT A1"
+    intake.browser.value = [str(first), str(child), str(second)]
+    intake.add_selected_button.clicks += 1
+    assert intake.loader.busy
+    assert intake.add_button.disabled and intake.add_selected_button.disabled
+    _publish(intake.loader)
+    # The first folder landed, its child was refused, and the second is loading.
+    assert intake.loader.busy
+    (first_key,) = intake.items
+    box = intake.item_checks[first_key]
+    _publish(intake.loader)
+    assert loads == [first.resolve(), second.resolve()]
+    assert intake.folders == {first.resolve(), second.resolve()}
+    assert len(intake.items) == 2
+    notice = intake.notice.object
+    assert notice.count('<div class="sers-error" role="alert">') == 1
+    assert "overlap" in notice
+    assert escape(str(child)) in notice
+    # A parent of an added folder is refused before anything is loaded.
+    intake.browser.value = [str(tmp_path / "20260804")]
+    intake.add_selected_button.clicks += 1
+    assert not intake.loader.busy
+    assert loads == [first.resolve(), second.resolve()]
+    assert "overlap" in intake.notice.object
+    # One readable, id-stable checkbox row per item; the id stays traceable.
+    assert intake.item_checks[first_key] is box
+    details = "".join(pane.object for pane in intake.items_list.select(pn.pane.HTML))
+    for key, item in intake.items.items():
+        label = intake.item_checks[key].label
+        assert label == display_label(item.entry)
+        assert key.rsplit("|", 1)[1] not in label
+        assert "(unconfirmed)" in label
+        assert escape(item.entry.source_dir) in details
+        assert escape(key) in details
+    second_key = next(key for key in intake.items if key != first_key)
+    assert intake.selection.value == [first_key, second_key]
+    intake.item_checks[second_key].value = False
+    assert intake.selection.value == [first_key]
+    intake.selection.value = [first_key, second_key]
+    assert intake.item_checks[second_key].value
+
+
+def _confirmed_reviews(intake, tmp_path, dates):
+    for date in dates:
+        root = tmp_path / date / "Au"
+        write_spot(root)
+        _add(intake, root)
+    intake.confirm_button.clicks += 1
+    return tuple(intake.reviews.values())
+
+
+def _discover_all(intake, reviews):
+    for review in reviews:
+        _publish(review.state)
+    intake.discover_all_button.clicks += 1
+    assert {code for code, _text in intake.outcomes["discovery"].values()} == {"started"}
+    for review in reviews:
+        _publish(review.state)
+        assert review.state.workflow.draft.lifecycle == "discovered"
+
+
+def _manual_region(review, low, high):
+    workflow = review.state.workflow
+    review.state.execute(lambda: workflow.select_manual_region(low, high), "test", background=False)
+    assert review.state.notice == ""
+
+
+def test_apply_to_all_submits_identical_settings_through_every_cohort_form(intake, tmp_path):
+    reviews = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805"))
+    shared = intake.shared_form.widgets
+    for review in reviews:
+        assert {name: review.source.form.value[name] for name in SHARED_SETTINGS} == {
+            name: shared[name].value for name in SHARED_SETTINGS
+        }
+        assert review.override.collapsed
+        _publish(review.state)
+    values = {
+        "low": 2190.0, "high": 2290.0, "baseline": "endpoint", "endpoint_leveling": True,
+        "assessment_fit_attempts": 3, "assessment_fit_maxfev": 1500, "auto_range": False,
+    }
+    for name, value in values.items():
+        shared[name].value = value
+    intake.shared_form.submit_button.clicks += 1
+    for review in reviews:
+        form = review.source.form
+        assert {name: form.value[name] for name in SHARED_SETTINGS} == values
+        assert intake.outcomes["settings"][review.item.item_id][0] == "applied"
+        _publish(review.state)
+        assert review.state.workflow.error is None
+        assert {name: form.widgets[name].value for name in SHARED_SETTINGS} == values
+        draft = review.state.workflow.draft
+        assert draft.acquisition_profile.region_search.search_range_cm1 == (2190.0, 2290.0)
+        assert draft.acquisition_profile.discovery.baseline.method == "endpoint"
+        fitting = dict(dict(draft.preprocessing_provenance)["fitting"])
+        assert (fitting["assessment_fit_attempts"], fitting["assessment_fit_maxfev"]) == (3, 1500)
+    # One busy cohort refuses the whole batch, so no cohort drifts from the others.
+    release = Event()
+    reviews[1].state.execute(lambda: release.wait(20), "hold")
+    before = [review.source.form.value for review in reviews]
+    shared["baseline"].value = "arpls"
+    intake.shared_form.submit_button.clicks += 1
+    release.set()
+    _publish(reviews[1].state)
+    assert [review.source.form.value for review in reviews] == before
+    assert intake.outcomes["settings"] == {}
+
+
+def test_copy_regions_reproduces_bounds_and_never_replaces_existing_regions(intake, tmp_path):
+    source, fresh, occupied = _confirmed_reviews(
+        intake, tmp_path, ("20260804", "20260805", "20260806"),
+    )
+    _discover_all(intake, (source, fresh, occupied))
+    # One bound holds this data's candidate, one holds none: the copy must seed
+    # the first from the target's own candidate and keep the second as bounds.
+    peak = float(fresh.state.workflow.draft.candidates.candidates[0].center_cm1)
+    seeded_bounds, empty_bounds = (peak - 15.0, peak + 15.0), (peak + 200.0, peak + 230.0)
+    assert not any(
+        empty_bounds[0] <= float(item.center_cm1) <= empty_bounds[1]
+        for item in fresh.state.workflow.draft.candidates.candidates
+    )
+    for low, high in (seeded_bounds, empty_bounds):
+        _manual_region(source, low, high)
+    _manual_region(occupied, peak - 5.0, peak + 5.0)
+    occupied_draft = occupied.state.workflow.draft
+    inside = tuple(
+        item.candidate_id for item in fresh.state.workflow.draft.candidates.candidates
+        if seeded_bounds[0] <= float(item.center_cm1) <= seeded_bounds[1]
+    )
+    assert inside
+    assert intake.discovery_tabs.objects[intake.discovery_tabs.active] is source.discovery
+    intake.copy_regions_button.clicks += 1
+    seeded, manual = fresh.state.workflow.draft.selected_regions
+    assert tuple(seeded.candidate_ids) == inside
+    assert seeded.selection_origin != "manual"
+    assert manual.bounds_cm1 == empty_bounds
+    assert manual.selection_origin == "manual"
+    assert occupied.state.workflow.draft is occupied_draft
+    assert intake.outcomes["copy"][fresh.item.item_id][0] == "copied"
+    assert intake.outcomes["copy"][occupied.item.item_id][0] == "skipped"
+    # Copying again neither duplicates nor replaces what the first copy made.
+    fresh_draft = fresh.state.workflow.draft
+    intake.copy_regions_button.clicks += 1
+    assert fresh.state.workflow.draft is fresh_draft
+    assert occupied.state.workflow.draft is occupied_draft
+    assert intake.outcomes["copy"][fresh.item.item_id][0] == "skipped"
+
+
+def test_accept_unambiguous_leaves_a_blocking_recommendation_to_the_analyst(intake, tmp_path):
+    clean, blocked = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805"))
+    _discover_all(intake, (clean, blocked))
+    for review in (clean, blocked):
+        workflow = review.state.workflow
+        ids = (workflow.draft.candidates.candidates[0].candidate_id,)
+        review.state.execute(lambda: workflow.add_candidate_regions(ids), "test", background=False)
+        assert review.state.notice == ""
+    # Deterministic one-candidate recommendations through the controller seam
+    # test_panel_staged uses; only the blocked cohort carries a blocking code.
+    clean.state.workflow.controller._assess_regions = lambda _paths, draft: tuple(
+        _recommendation(region.region_id) for region in draft.selected_regions
+    )
+    blocked.state.workflow.controller._assess_regions = lambda _paths, draft: tuple(
+        replace(_recommendation(region.region_id), warning_codes=("near_crossing",))
+        for region in draft.selected_regions
+    )
+    intake.assess_all_button.clicks += 1
+    for review in (clean, blocked):
+        _publish(review.state)
+        assert review.state.workflow.error is None
+        assert review.state.workflow.draft.lifecycle in {"assessed", "awaiting_decisions"}
+    assert 'data-reasons="near_crossing"' in intake.decision_list.object
+    intake.accept_all_button.clicks += 1
+    assert [item.origin for item in clean.state.workflow.draft.partial_decisions] == [
+        "analyst_accept",
+    ]
+    assert blocked.state.workflow.draft.partial_decisions == ()
+    assert intake.outcomes["accept"][clean.item.item_id][0] == "accepted"
+    assert intake.outcomes["accept"][blocked.item.item_id][0] == "skipped"
+    listed = intake.decision_list.object
+    assert f'data-cohort="{escape(blocked.item.item_id)}"' in listed
+    assert f'data-cohort="{escape(clean.item.item_id)}"' not in listed
+    assert 'data-reasons="near_crossing"' in listed

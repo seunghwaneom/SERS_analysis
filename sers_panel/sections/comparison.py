@@ -1,9 +1,10 @@
-"""Step-4 comparison presentation over published, independent cohort evidence."""
+"""Comparison run and results presentation over published, independent cohort evidence."""
 
 from __future__ import annotations
 
 import hashlib
 import io
+from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import Any, Callable
@@ -20,9 +21,36 @@ from sers_core.multicohort_types import ComparisonRequest, metal_group
 from sers_core.plotting import MATPLOTLIB_LOCK
 from sers_core.ui_text import tr
 
-from .. import theme
+from .. import theme, workspace_root
 from ..comparison_state import ComparisonState
 from ..state import SubmitForm
+from .comparison_intake import display_label
+
+
+def default_output_folder(now: datetime | None = None) -> str:
+    """A comparison folder under the checkout that does not exist yet."""
+    base = workspace_root() / "output" / "comparisons"
+    stem = "comparison-" + (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    folder, suffix = base / stem, 1
+    while folder.exists():
+        suffix += 1
+        folder = base / f"{stem}-{suffix}"
+    return str(folder)
+
+
+def _display_names(*requests: ComparisonRequest | None) -> dict[str, str]:
+    """Readable labels by item id; an id no request names shows as itself."""
+    names: dict[str, str] = {}
+    for request in requests:
+        if request is not None:
+            names.update((entry.cohort_id, display_label(entry)) for entry in request.cohorts)
+            names.update((entry.reference_id, display_label(entry)) for entry in request.references)
+    return names
+
+
+def _named_cell(text: str, ids: str) -> str:
+    """A table cell showing a readable label, with the raw ids kept in its title."""
+    return '<td title="' + escape(ids, quote=True) + '">' + escape(text) + "</td>"
 
 
 class ComparisonSection:
@@ -40,8 +68,10 @@ class ComparisonSection:
         css = [theme.component_css()]
         self.output = pn.widgets.TextInput(
             label=tr("New comparison output folder", "새 비교 저장 폴더"),
-            sizing_mode="stretch_width", stylesheets=css,
+            value=default_output_folder(), sizing_mode="stretch_width", stylesheets=css,
         )
+        #: The folder of the started run, until that run has finished.
+        self._run_output: str | None = None
         self.form = SubmitForm(
             {"output": self.output},
             submit_label=tr("Fit reviewed cohorts independently", "검토한 코호트 독립 피팅"),
@@ -76,17 +106,7 @@ class ComparisonSection:
         self.metal.param.watch(self._selection_changed, "value")
         self.molecule.param.watch(self._selection_changed, "value")
         self.figure_tabs.param.watch(self._selection_changed, "active")
-        self._layout = pn.Column(
-            pn.pane.HTML(
-                '<p class="sers-muted-note">' + escape(tr(
-                    "Descriptive comparison only. No pooling across SPOTs, cohorts, metals or molecules. "
-                    "Metal from folder name, unconfirmed. References have no applied potential. "
-                    "Current-cohort review and publication approvals remain separate.",
-                    "기술적 비교 전용입니다. SPOT·코호트·금속·분자 간 통합 추정은 하지 않습니다. "
-                    "금속은 폴더명이며 미확인입니다. 참조에는 인가 전위가 없습니다. "
-                    "현재 코호트 검토·출판 승인은 별개입니다.",
-                )) + "</p>", stylesheets=css),
-            self.load_path, self.load_button,
+        self._run_layout = pn.Column(
             pn.pane.HTML("<h3>" + tr("Per-cohort model decisions", "코호트별 모델 확정") + "</h3>",
                          stylesheets=css),
             model_reviews if model_reviews is not None else pn.Column(),
@@ -97,9 +117,27 @@ class ComparisonSection:
                 "사용하며 미해결 참조는 비교값을 제공하지 않습니다.",
             ), sizing_mode="stretch_width"),
             self.output, self.form.submit_button, self.run_reason, self.cancel_button,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self._results_layout = pn.Column(
+            pn.pane.HTML(
+                '<p class="sers-muted-note">' + escape(tr(
+                    "Descriptive comparison only. No pooling across SPOTs, cohorts, metals or molecules. "
+                    "Metal from folder name, unconfirmed. References have no applied potential. "
+                    "Current-cohort review and publication approvals remain separate.",
+                    "기술적 비교 전용입니다. SPOT·코호트·금속·분자 간 통합 추정은 하지 않습니다. "
+                    "금속은 폴더명이며 미확인입니다. 참조에는 인가 전위가 없습니다. "
+                    "현재 코호트 검토·출판 승인은 별개입니다.",
+                )) + "</p>", stylesheets=css),
             self.notice, self.cohort_table, self.drafts, self.window_note,
             pn.FlexBox(self.metal, self.molecule, flex_wrap="wrap", sizing_mode="stretch_width"),
             self.figure_tabs, self.references,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        # Single-dataset mode and replay show every part in one tab; the
+        # multi-dataset console moves them into steps 1, 4 and 5 instead.
+        self._layout = pn.Column(
+            self.load_path, self.load_button, self._run_layout, self._results_layout,
             sizing_mode="stretch_width", stylesheets=css,
         )
         state.subscribe(self.render)
@@ -113,22 +151,31 @@ class ComparisonSection:
                 raise ValueError("Select and review comparison cohorts in steps 1-3.")
             request = self.request_builder()
             self.state.run(request, submitted["output"])
+            self._run_output = submitted["output"].strip()
         except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
             self.state.notice = str(exc)
-            self.render()
+            # Every view of this state, a console header included, shows it.
+            self.state._notify()
 
     def _load(self, _event: Any = None) -> None:
         try:
             self.state.load(self.load_path.value)
         except (ValueError, TypeError, KeyError, OSError) as exc:
             self.state.notice = str(exc)
-            self.render()
+            self.state._notify()
 
     def _selection_changed(self, _event: Any) -> None:
         if not self._rendering:
             self._render_figure()
 
     def render(self) -> None:
+        if self._run_output is not None and not self.state.busy:
+            # The finished run owns its folder; the next run needs a new one.
+            current = self.output.value.strip()
+            if ((current == self._run_output and self.state.stored is not None)
+                    or (current and Path(current).exists())):
+                self.output.value = default_output_folder()
+            self._run_output = None
         self._rendering = True
         try:
             reason = self.blocked_reason() if self.blocked_reason is not None else (
@@ -148,6 +195,7 @@ class ComparisonSection:
             )
             request, stored = self.state.request, self.state.stored
             entries = () if request is None else request.cohorts
+            names = _display_names(request, stored.request if stored else None)
             statuses = {s.item_id: s for s in self.state.statuses}
             rows = []
             for entry in entries:
@@ -156,8 +204,9 @@ class ComparisonSection:
                 spots = len({s.spot_id for r in projection.regions for s in r.spots}) if projection else None
                 rows.append(
                     '<tr data-cohort-id="' + escape(entry.cohort_id, quote=True) + '">'
+                    + _named_cell(display_label(entry), entry.cohort_id)
                     + "".join("<td>" + escape(str(value)) + "</td>" for value in (
-                        entry.cohort_id, entry.molecule, entry.date,
+                        entry.molecule, entry.date,
                         f"{metal_group(entry.metal_folder_label)} (folder name, unconfirmed)",
                         len(entry.member_paths), spots if spots is not None else "unavailable",
                         entry.plan_source, status.state if status else "pending",
@@ -167,7 +216,7 @@ class ComparisonSection:
             self.cohort_table.object = (
                 '<div style="overflow-x:auto"><table><thead><tr>'
                 + "".join("<th>" + escape(label) + "</th>" for label in (
-                    "Cohort ID", "Molecule", "Date", "Metal", "Members", "SPOTs", "Plan", "State", "Reason",
+                    "Cohort", "Molecule", "Date", "Metal", "Members", "SPOTs", "Plan", "State", "Reason",
                 )) + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
                 if entries else "<p>" + tr("Select datasets in step 1 or load a saved comparison.",
                                          "1단계에서 자료를 선택하거나 저장된 비교를 불러오세요.") + "</p>"
@@ -184,7 +233,8 @@ class ComparisonSection:
                             pn.pane.Str(str(draft), sizing_mode="stretch_width"),
                             pn.widgets.FileDownload(
                                 callback=lambda path=draft: io.BytesIO(Path(path).read_bytes()),
-                                filename="draft.json", label=f"Download draft: {status.item_id}",
+                                filename="draft.json",
+                                label=f"Download draft: {names.get(status.item_id, status.item_id)}",
                             ),
                         ))
             self.drafts.objects = draft_widgets
@@ -196,8 +246,10 @@ class ComparisonSection:
                             reason for reason in (row.reason, row.a_rel_reason) if reason is not None
                         ))
                         ref_rows.append(
-                            '<li data-reference-kind="' + escape(row.kind, quote=True) + '">'
-                            + escape(f"{owner} | {row.spot_id} | {row.label} | no applied potential")
+                            '<li data-reference-kind="' + escape(row.kind, quote=True)
+                            + '" title="' + escape(owner, quote=True) + '">'
+                            + escape(f"{names.get(owner, owner)} | {row.spot_id} | {row.label} | "
+                                     "no applied potential")
                             + (" | " + escape("; ".join(reasons)) if reasons else "")
                             + "</li>"
                         )
@@ -217,17 +269,24 @@ class ComparisonSection:
                         if bounds is not None else
                         ' data-unavailable-reason="' + escape(str(reason), quote=True) + '"'
                     )
+                    excluded = audit["excluded_items"]
                     exclusions = "; ".join(
-                        f'{item["item_id"]}: {item["state"]} ({item["reason"]})'
-                        for item in audit["excluded_items"]
+                        f'{names.get(item["item_id"], item["item_id"])}: {item["state"]} ({item["reason"]})'
+                        for item in excluded
                     )
+                    contributors = audit["contributors"]
                     audit_rows.append(
                         '<tr data-window-item-id="' + escape(item_id, quote=True) + '"' + attributes + ">"
+                        + _named_cell(names.get(item_id, item_id), item_id)
                         + "".join("<td>" + escape(str(value)) + "</td>" for value in (
-                            item_id, audit["molecule"],
+                            audit["molecule"],
                             f"{bounds[0]} to {bounds[1]} cm-1" if bounds is not None else f"unavailable: {reason}",
-                            ", ".join(audit["contributors"]), exclusions or "none",
-                        )) + "</tr>"
+                        ))
+                        + _named_cell(", ".join(str(names.get(item, item)) for item in contributors),
+                                      ", ".join(str(item) for item in contributors))
+                        + _named_cell(exclusions or "none",
+                                      "; ".join(item["item_id"] for item in excluded))
+                        + "</tr>"
                     )
                 self.window_note.object = (
                     '<div data-window-policy="' + escape(stored.window_policy, quote=True) + '"><p>'
@@ -291,5 +350,14 @@ class ComparisonSection:
             column.append(pn.pane.PNG(image.getvalue(), sizing_mode="stretch_width"))
         self._figure_key = key
 
+    def run_layout(self) -> pn.Column:
+        """Per-cohort model decisions, the new output folder, run and cancel."""
+        return self._run_layout
+
+    def results_layout(self) -> pn.Column:
+        """The published or loaded comparison: states, windows, figures, references."""
+        return self._results_layout
+
     def layout(self) -> pn.Column:
+        """Loader, run and results together, for the single-dataset compare tab."""
         return self._layout

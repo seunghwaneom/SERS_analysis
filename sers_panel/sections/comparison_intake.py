@@ -10,10 +10,15 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 import panel as pn
+import param
 
-from sers_core.config import built_in_acquisition_profile, resolve_analysis_plan
+from sers_core.config import (
+    RegionProposal, built_in_acquisition_profile, can_accept_recommended_decisions,
+    resolve_analysis_plan,
+)
 from sers_core.io import AdmissionResult, InputAdmissionError
 from sers_core.multicohort_types import CohortEntry, ComparisonRequest, ReferenceEntry
+from sers_core.pipeline import auto_confirm_blocking_codes
 from sers_core.scenarios import analysis_plan_to_dict
 from sers_core.spot_summary import summary_cohort_id
 from sers_core.types import canonical_json_bytes
@@ -21,11 +26,21 @@ from sers_core.ui_text import tr
 
 from .. import theme
 from ..comparison_state import ComparisonState
-from ..state import SessionState
+from ..display import region_names
+from ..state import SessionState, SubmitForm
+from ..widgets import AccessibleCheckbox
 from .candidates import CandidateSection
 from .models import ModelSection
-from .source import SourceSection
+from .source import SourceSection, baselines, browse_root, browse_roots
 from .summary import SummarySection
+
+
+#: Settings the shared step-2 form submits through every cohort's own form.
+#: ``auto_range`` comes last because editing a bound turns it off.
+SHARED_SETTINGS = (
+    "low", "high", "baseline", "endpoint_leveling",
+    "assessment_fit_attempts", "assessment_fit_maxfev", "auto_range",
+)
 
 
 @dataclass(frozen=True)
@@ -70,6 +85,83 @@ def comparison_items(admission: AdmissionResult) -> tuple[IntakeItem, ...]:
     return tuple(items)
 
 
+def display_label(entry: CohortEntry | ReferenceEntry) -> str:
+    """A readable name for a comparison item, for display only.
+
+    ``<date> · <metal> (unconfirmed) · <molecule> · <n> records · cohort|reference``.
+    It is built from the entry's literal fields and never parsed from its id,
+    so ids stay the stable keys and saved stores with an older id format
+    (``20250911|BN EG|Au|NO_SERIES_FOLDER``) render the same way.
+    """
+    label = entry.metal_folder_label
+    metal = (tr("no metal folder", "금속 폴더 없음") if label is None
+             else tr(f"{label} (unconfirmed)", f"{label} (미확인)"))
+    count = len(entry.member_paths)
+    records = tr(f"{count} record" + ("" if count == 1 else "s"), f"기록 {count}개")
+    kind = (tr("reference", "참조") if isinstance(entry, ReferenceEntry)
+            else tr("cohort", "코호트"))
+    return " · ".join((entry.date, metal, entry.molecule, records, kind))
+
+
+def _error_html(message: str) -> str:
+    """The console's alert style, as the comparison notice renders it."""
+    return '<div class="sers-error" role="alert">' + escape(message) + "</div>"
+
+
+class MembershipSelection(param.Parameterized):
+    """Step-1 item ids chosen for the comparison, in the order items were added.
+
+    Each item's own checkbox writes here, and setting ``value`` ticks the boxes.
+    """
+
+    value = param.List(default=[], item_type=str)
+
+
+def auto_accept_blockers(draft: Any) -> dict[str, tuple[str, ...]]:
+    """Each undecided region and why its recommendation is not accepted unattended.
+
+    This is the CLI automatic rule that ``sers_core.multicohort.run_item``
+    reports: only a ``recommended`` status with a model and no
+    ``auto_confirm_blocking_codes`` qualifies. An empty tuple means unambiguous.
+    """
+    decided = {item.region_id for item in draft.partial_decisions}
+    recommendations = {item.region_id: item for item in draft.recommendations}
+    blockers: dict[str, tuple[str, ...]] = {}
+    for region in draft.selected_regions:
+        if region.region_id in decided:
+            continue
+        recommendation = recommendations.get(region.region_id)
+        if recommendation is None:
+            blockers[region.region_id] = ("not_assessed",)
+            continue
+        if recommendation.status != "recommended":
+            reasons = [recommendation.status]
+        elif recommendation.recommendation is None:
+            reasons = ["no_recommended_model"]
+        else:
+            reasons = []
+        reasons.extend(auto_confirm_blocking_codes(recommendation))
+        blockers[region.region_id] = tuple(reasons)
+    return blockers
+
+
+def _busy_reason() -> str:
+    return tr("An operation is running in this cohort.", "이 코호트에서 작업이 실행 중입니다.")
+
+
+def _unsaved_reason() -> str:
+    return tr("Unsaved results would be discarded; see this cohort's tab.",
+              "저장하지 않은 결과가 폐기됩니다. 이 코호트 탭을 확인하세요.")
+
+
+def _outcome_word(code: str) -> str:
+    return {
+        "applied": tr("Applied", "적용"), "started": tr("Started", "시작"),
+        "copied": tr("Copied", "복사"), "accepted": tr("Accepted", "수락"),
+        "skipped": tr("Skipped", "건너뜀"), "failed": tr("Failed", "실패"),
+    }[code]
+
+
 class CohortReview:
     """One independently published cohort, with the existing step-2/3/4 controls."""
 
@@ -95,13 +187,20 @@ class CohortReview:
         widgets["source"].value = item.entry.source_dir
         widgets["source_mode"].value = "text"
         css = [theme.component_css()]
-        self.background = pn.Column(
-            pn.pane.Str(item.entry.source_dir),
-            self.statuses[0], self.cancels[0],
+        # The shared step-2 form covers the usual case; this cohort's own form
+        # stays reachable, folded, for a deliberate per-cohort change.
+        self.override = pn.Card(
             pn.Row(widgets["low"], widgets["high"], widgets["baseline"]),
             widgets["auto_range"], widgets["endpoint_leveling"],
             widgets["assessment_fit_attempts"], widgets["assessment_fit_maxfev"],
-            self.source.form.submit_button, self.source.load_discard_notice,
+            self.source.form.submit_button,
+            title=tr("Per-cohort override", "코호트별 개별 설정"), collapsed=True,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.background = pn.Column(
+            pn.pane.Str(item.entry.source_dir),
+            self.statuses[0], self.cancels[0],
+            self.override, self.source.load_discard_notice,
             self.source.intake_state, self.source.range_reason,
             self.source.range_proposal, self.source.range_confirm_button,
             self.source.range_discard_notice, self.source.cohort_notice,
@@ -125,7 +224,7 @@ class CohortReview:
     def render(self) -> None:
         error = self.state.notice or self.state.workflow.error
         text = (
-            '<p role="alert">' + escape(error) + "</p>" if error else
+            _error_html(error) if error else
             '<p role="status">' + escape(self.state.workflow.status) + "</p>"
         )
         for pane, button in zip(self.statuses, self.cancels):
@@ -182,11 +281,40 @@ class ComparisonIntake:
         )
         self.add_button = pn.widgets.Button(label=tr("Add folder", "폴더 추가"), stylesheets=css)
         self.add_button.on_click(self._add)
-        self.selection = pn.widgets.CheckBoxGroup(
-            label=tr("Selected cohorts and references", "비교할 코호트와 참조"),
-            options={}, stylesheets=css,
+        # Browsing lists the analysis server's own disk; nothing is uploaded.
+        # An empty file pattern lists no files, so only folders can be chosen.
+        self.browser = pn.widgets.FileSelector(
+            directory=browse_root(), only_files=False, show_hidden=False, file_pattern="",
+            label=tr("Server-local dataset folders (one or more · not an upload)",
+                     "서버 로컬 자료 폴더 (하나 이상 · 업로드 아님)"),
+            sizing_mode="stretch_width", stylesheets=css,
         )
-        self.selection.param.watch(lambda _event: self._notify(), "value")
+        roots = browse_roots()
+        self.browse_root_select = pn.widgets.Select(
+            label=tr("Browse root", "탐색 허용 루트"), options=roots,
+            value=self.browser.root_directory if self.browser.root_directory in roots else roots[0],
+            stylesheets=css,
+        )
+        self.browse_root_select.param.watch(self._on_browse_root, "value")
+        self.add_selected_button = pn.widgets.Button(
+            label=tr("Add selected folders", "선택한 폴더 추가"), stylesheets=css,
+        )
+        self.add_selected_button.on_click(self._add_selected)
+        self.load_status = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
+        #: Folders still waiting to be added; one loads at a time.
+        self._queue: list[str] = []
+        #: Why folders of the current add were refused, shown together.
+        self._errors: list[str] = []
+        self.selection = MembershipSelection()
+        self.selection.param.watch(self._on_selection, "value")
+        #: One checkbox per item, keyed by its stable id, in the order added.
+        self.item_checks: dict[str, AccessibleCheckbox] = {}
+        self._syncing = False
+        self.items_list = pn.Column(sizing_mode="stretch_width", stylesheets=css)
+        self._no_items = pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+            "Add a dataset folder to list its cohorts and references.",
+            "자료 폴더를 추가하면 코호트와 참조가 여기에 나옵니다.",
+        )) + "</p>", sizing_mode="stretch_width", stylesheets=css)
         self.confirm_button = pn.widgets.Button(
             label=tr("Confirm comparison membership", "비교 구성 확정"),
             color="primary", stylesheets=css,
@@ -194,12 +322,142 @@ class ComparisonIntake:
         self.confirm_button.on_click(self._confirm)
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.members = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
-        self.background = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
-        self.discovery = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
-        self.models = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
+        #: Confirmed applied cohorts in tab order: tab ``i`` shows ``_tab_keys[i]``.
+        self._tab_keys: tuple[str, ...] = ()
+        #: The last run of each batch action: cohort key -> (outcome code, text).
+        self.outcomes: dict[str, dict[str, tuple[str, str]]] = {
+            action: {} for action in ("settings", "discovery", "copy", "assess", "accept")
+        }
+        self._alerts: dict[str, str] = {action: "" for action in self.outcomes}
+        # The same widgets and starting values as each cohort's source form.
+        self.shared_form = SubmitForm(
+            {
+                "low": pn.widgets.FloatInput(
+                    label=tr("Search start (cm⁻¹)", "탐색 시작 (cm⁻¹)"),
+                    value=2200.0, stylesheets=css,
+                ),
+                "high": pn.widgets.FloatInput(
+                    label=tr("Search end (cm⁻¹)", "탐색 끝 (cm⁻¹)"),
+                    value=2280.0, stylesheets=css,
+                ),
+                "auto_range": AccessibleCheckbox(
+                    label=tr(
+                        "Automatic full range (each cohort's shared observed range · "
+                        "editing a bound turns this off)",
+                        "전체 파수 범위 자동 (각 코호트의 공통 관측 범위 · 직접 고치면 해제)",
+                    ),
+                    value=True, stylesheets=css,
+                ),
+                "baseline": pn.widgets.Select(
+                    label=tr("Baseline correction", "배경 보정"),
+                    options=baselines(), value="arpls", stylesheets=css,
+                ),
+                "endpoint_leveling": AccessibleCheckbox(
+                    label=tr(
+                        "Remove the linear endpoint slope (optional · not an "
+                        "intensity normalization)",
+                        "끝점 기반 선형 기울기 제거 (선택사항 · 강도 정규화 아님)",
+                    ),
+                    value=False, stylesheets=css,
+                ),
+                "assessment_fit_attempts": pn.widgets.IntInput(
+                    label=tr("Screening starts", "선별 시작점 수"),
+                    value=2, start=1, step=1, stylesheets=css,
+                ),
+                "assessment_fit_maxfev": pn.widgets.IntInput(
+                    label=tr("Screening evaluation limit", "선별 평가 한도"),
+                    value=1200, start=1, step=1, stylesheets=css,
+                ),
+            },
+            submit_label=tr("Apply to all cohorts", "모든 코호트에 적용"),
+            on_submit=self._apply_all, before_submit=self._before_apply_all,
+            stylesheets=css,
+        )
+        shared = self.shared_form.widgets
+        for name in ("low", "high"):
+            shared[name].param.watch(self._on_shared_range_edit, "value")
+        self.settings_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.background_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
+        self.background = pn.Column(
+            pn.pane.HTML('<h3 class="sers-heading">' + escape(tr(
+                "Shared settings for all cohorts", "모든 코호트 공통 설정",
+            )) + "</h3>", stylesheets=css),
+            pn.Row(shared["low"], shared["high"], shared["baseline"]),
+            shared["auto_range"], shared["endpoint_leveling"],
+            pn.Row(shared["assessment_fit_attempts"], shared["assessment_fit_maxfev"]),
+            self.shared_form.submit_button,
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "Submits these values through each cohort's own settings form and reloads "
+                "every cohort. Each cohort is still processed on its own; nothing is pooled. "
+                "Open Per-cohort override in a cohort tab to change one cohort.",
+                "이 값을 각 코호트의 설정 폼으로 제출하고 모든 코호트를 다시 불러옵니다. "
+                "코호트는 각각 따로 처리하며 합치지 않습니다. 한 코호트만 바꾸려면 탭의 "
+                "코호트별 개별 설정을 여세요.",
+            )) + "</p>", sizing_mode="stretch_width", stylesheets=css),
+            self.settings_status, self.background_tabs,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.discover_all_button = pn.widgets.Button(
+            label=tr("Find candidates in all cohorts", "모든 코호트에서 후보 탐색"),
+            color="primary", stylesheets=css,
+        )
+        self.discover_all_button.on_click(self._discover_all)
+        self.copy_regions_button = pn.widgets.Button(
+            label=tr("Copy regions to other cohorts of the same molecule",
+                     "같은 분자의 다른 코호트로 영역 복사"),
+            stylesheets=css,
+        )
+        self.copy_regions_button.on_click(self._copy_regions)
+        self.copy_source = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.discovery_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.discovery_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
+        self.discovery_tabs.param.watch(lambda _event: self.render(), "active")
+        self.discovery = pn.Column(
+            pn.Row(self.discover_all_button, self.copy_regions_button),
+            self.copy_source, self.discovery_status, self.discovery_tabs,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.assess_all_button = pn.widgets.Button(
+            label=tr("Assess models in all cohorts", "모든 코호트 모델 평가"),
+            color="primary", stylesheets=css,
+        )
+        self.assess_all_button.on_click(self._assess_all)
+        self.accept_all_button = pn.widgets.Button(
+            label=tr("Accept recommended models where unambiguous",
+                     "명확한 권장 모델만 수락"),
+            stylesheets=css,
+        )
+        self.accept_all_button.on_click(self._accept_all)
+        self.models_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.decision_list = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.model_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
+        #: Step 4 as app.py places it: batch controls, open decisions, cohort tabs.
+        self.models = pn.Column(
+            pn.Row(self.assess_all_button, self.accept_all_button),
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "A cohort is accepted only when every undecided region has a recommended "
+                "model without blocking warnings, the rule of the automatic comparison "
+                "policy. Everything else stays your decision in the cohort tab.",
+                "결정하지 않은 모든 영역에 차단 경고 없는 권장 모델이 있을 때만 그 코호트를 "
+                "수락합니다(자동 비교 정책과 같은 규칙). 나머지는 코호트 탭에서 직접 정하세요.",
+            )) + "</p>", sizing_mode="stretch_width", stylesheets=css),
+            self.models_status, self.decision_list, self.model_tabs,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
         self._layout = pn.Column(
-            self.folder, self.add_button, self.selection, self.confirm_button,
-            self.notice, self.members,
+            self.folder, self.add_button,
+            pn.Accordion(
+                (tr("Browse server folders", "서버 폴더 찾아보기"), pn.Column(
+                    self.browse_root_select, self.browser, self.add_selected_button,
+                    sizing_mode="stretch_width", stylesheets=css,
+                )),
+                sizing_mode="stretch_width", stylesheets=css,
+            ),
+            self.load_status, self.notice,
+            pn.pane.HTML('<h3 class="sers-heading">' + escape(tr(
+                "Cohorts and references to compare", "비교할 코호트와 참조",
+            )) + "</h3>", stylesheets=css),
+            self._no_items, self.items_list, self.confirm_button, self.members,
             pn.pane.Str(tr(
                 "Folder labels are unconfirmed metadata. References remain separate; "
                 "no applied potential is assigned to OCV or non-EC records.",
@@ -228,60 +486,124 @@ class ComparisonIntake:
             callback()
 
     def _add(self, _event: Any = None) -> None:
-        try:
-            if self.loader.busy or self.comparison.busy:
-                raise ValueError("Finish the running operation before adding a folder.")
-            if not self.folder.value.strip():
-                raise ValueError("Choose a dataset folder.")
-            folder = Path(self.folder.value.strip()).expanduser().resolve(strict=True)
-            if not folder.is_dir():
-                raise ValueError("Choose a folder containing ASC files.")
-            if any(folder == old or folder.is_relative_to(old) or old.is_relative_to(folder)
-                   for old in self.folders):
-                raise ValueError("This folder overlaps an already added dataset.")
+        self._start([self.folder.value])
+
+    def _add_selected(self, _event: Any = None) -> None:
+        chosen = [str(path) for path in self.browser.value]
+        if not chosen:
+            self._errors = [tr("Select one or more folders in the browser first.",
+                               "먼저 브라우저에서 폴더를 하나 이상 선택하세요.")]
+            self._show_errors()
+            return
+        self._start(chosen)
+
+    def _on_browse_root(self, event: Any) -> None:
+        self.browser.root_directory = event.new
+        self.browser.directory = event.new
+
+    def _start(self, paths: list[str]) -> None:
+        """Queue folders; each passes the same checks, and one loads at a time."""
+        if self.loader.busy or self.comparison.busy or self._queue or self._loading is not None:
+            self._errors = ["Finish the running operation before adding a folder."]
+            self._show_errors()
+            return
+        self._errors = []
+        self._queue = list(paths)
+        self._next()
+
+    def _validated_folder(self, text: str) -> Path:
+        if not text.strip():
+            raise ValueError("Choose a dataset folder.")
+        folder = Path(text.strip()).expanduser().resolve(strict=True)
+        if not folder.is_dir():
+            raise ValueError("Choose a folder containing ASC files.")
+        if any(folder == old or folder.is_relative_to(old) or old.is_relative_to(folder)
+               for old in self.folders):
+            raise ValueError("This folder overlaps an already added dataset.")
+        return folder
+
+    def _next(self) -> None:
+        """Start loading the next queued folder, or report once none is left."""
+        while self._queue:
+            text = self._queue.pop(0).strip()
+            try:
+                folder = self._validated_folder(text)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._errors.append(f"{text}: {exc}" if text else str(exc))
+                continue
             self._loading = folder
+            # A refused start publishes at once, and _loaded continues the queue.
             self.loader.execute(
-                lambda: self._load_folder(folder), tr("Load dataset folder", "자료 폴더 불러오기"),
+                lambda folder=folder: self._load_folder(folder),
+                tr("Load dataset folder", "자료 폴더 불러오기"),
             )
             self.loader.start_polling()
-        except (OSError, ValueError, RuntimeError) as exc:
-            self.notice.object = '<p role="alert">' + escape(str(exc)) + "</p>"
+            return
+        self._show_errors()
+        self._notify()
+
+    def _show_errors(self) -> None:
+        self.notice.object = "".join(_error_html(message) for message in self._errors)
 
     def _load_folder(self, folder: Path) -> None:
         self.loader.workflow.configure(str(folder), 2200.0, 2280.0)
         self.loader.workflow.load_native_records()
 
     def _loaded(self) -> None:
-        admission = self.loader.workflow.native_admission
         if self.loader.busy or self._loading is None:
             self.render()
             return
-        error = self.loader.notice or self.loader.workflow.error
-        if error:
-            self.notice.object = '<p role="alert">' + escape(error) + "</p>"
-            self._loading = None
-            return
-        if admission is None or admission is self._admission:
-            return
-        self._admission = admission
+        folder, self._loading = self._loading, None
         try:
+            error = self.loader.notice or self.loader.workflow.error
+            if error:
+                raise ValueError(error)
+            admission = self.loader.workflow.native_admission
+            if admission is None or admission is self._admission:
+                raise ValueError("The load finished without a new admission ledger.")
+            self._admission = admission
             items = comparison_items(admission)
             old_members = {path for item in self.items.values() for path in item.entry.member_paths}
             if any(old_members.intersection(item.entry.member_paths) for item in items):
                 raise ValueError("A discovered member is already in another dataset.")
             self.items.update((item.item_id, item) for item in items)
-            self.folders.add(self._loading)
-            self.selection.options = {
-                f"{item.entry.date} | {item.entry.metal_group} (unconfirmed) | "
-                f"{item.entry.molecule} | {len(item.entry.member_paths)} records | "
-                f"{'cohort' if isinstance(item.entry, CohortEntry) else 'reference'} | "
-                f"{item.folder_id}": item.item_id for item in self.items.values()
-            }
+            self.folders.add(folder)
+            self._add_rows(items)
             self.selection.value = [*self.selection.value, *(item.item_id for item in items)]
-            self.notice.object = ""
         except (ValueError, TypeError, KeyError, InputAdmissionError) as exc:
-            self.notice.object = '<p role="alert">' + escape(str(exc)) + "</p>"
-        self._loading = None
+            self._errors.append(f"{folder}: {exc}")
+        self._next()
+
+    def _add_rows(self, items: tuple[IntakeItem, ...]) -> None:
+        """One readable row per new item: its checkbox, then its folder and id on demand."""
+        css = [theme.component_css()]
+        for item in items:
+            box = AccessibleCheckbox(label=display_label(item.entry), value=True, stylesheets=css)
+            box.param.watch(self._on_check, "value")
+            self.item_checks[item.item_id] = box
+            details = (
+                f'<details class="sers-muted-note" data-item-id="{escape(item.item_id)}">'
+                "<summary>" + escape(tr("Folder and ID", "폴더와 ID")) + "</summary>"
+                "<div>" + escape(tr("Folder: ", "폴더: ")) + "<code>"
+                + escape(item.entry.source_dir) + "</code></div>"
+                "<div>ID: <code>" + escape(item.item_id) + "</code></div></details>"
+            )
+            self.items_list.append(pn.Column(
+                box, pn.pane.HTML(details, sizing_mode="stretch_width", stylesheets=css),
+                sizing_mode="stretch_width", stylesheets=css,
+            ))
+
+    def _on_check(self, _event: Any) -> None:
+        if not self._syncing:
+            self.selection.value = [key for key, box in self.item_checks.items() if box.value]
+
+    def _on_selection(self, _event: Any) -> None:
+        self._syncing = True
+        try:
+            for key, box in self.item_checks.items():
+                box.value = key in self.selection.value
+        finally:
+            self._syncing = False
         self._notify()
 
     def _confirm(self, _event: Any = None) -> None:
@@ -299,19 +621,20 @@ class ComparisonIntake:
             for key in selected:
                 if isinstance(self.items[key].entry, CohortEntry) and key not in self.reviews:
                     self.reviews[key] = CohortReview(self.items[key], self._notify)
-            for tabs, attribute in ((self.background, "background"), (self.discovery, "discovery")):
+            self._tab_keys = tuple(key for key in selected if key in self.reviews)
+            for tabs, attribute in ((self.background_tabs, "background"),
+                                    (self.discovery_tabs, "discovery"),
+                                    (self.model_tabs, "model_review")):
                 tabs[:] = [
                     (self._label(key), getattr(self.reviews[key], attribute))
-                    for key in selected if key in self.reviews
+                    for key in self._tab_keys
                 ]
-            self.models[:] = [
-                (self._label(key), self.reviews[key].model_review)
-                for key in selected if key in self.reviews
-            ]
-            self.notice.object = ""
+            self._errors = []
+            self._show_errors()
             self._notify()
         except (ValueError, TypeError, KeyError, OSError) as exc:
-            self.notice.object = '<p role="alert">' + escape(str(exc)) + "</p>"
+            self._errors = [str(exc)]
+            self._show_errors()
 
     def _label(self, key: str) -> str:
         entry = self.items[key].entry
@@ -369,16 +692,415 @@ class ComparisonIntake:
             auto_policy="cli_auto_unambiguous", reviewed_per_cohort_profiles=True,
         )
 
+    # -- batch actions over every confirmed cohort ------------------------
+
+    def _applied_reviews(self) -> tuple[tuple[str, CohortReview], ...]:
+        return tuple((key, self.reviews[key]) for key in self._tab_keys)
+
+    def _on_shared_range_edit(self, _event: Any) -> None:
+        self.shared_form.widgets["auto_range"].value = False
+
+    def _finish(self, action: str, outcomes: dict[str, tuple[str, str]], alert: str = "") -> None:
+        self.outcomes[action] = outcomes
+        self._alerts[action] = alert
+        self._notify()
+
+    @staticmethod
+    def _started(review: CohortReview, text: str) -> tuple[str, str]:
+        return ("failed", review.state.notice) if review.state.notice else ("started", text)
+
+    def _before_apply_all(self, _values: dict[str, Any]) -> bool:
+        """All or nothing: no cohort takes the settings while any cohort is busy."""
+        reviews = self._applied_reviews()
+        busy = [self._label(key) for key, review in reviews if review.state.busy]
+        if reviews and not busy:
+            return True
+        self._finish("settings", {}, tr(
+            "Confirm comparison membership first.", "먼저 비교 구성을 확정하세요.",
+        ) if not reviews else tr(
+            "Nothing was applied. Wait for the running operations: ",
+            "적용하지 않았습니다. 실행 중인 작업을 기다리세요: ",
+        ) + "; ".join(busy))
+        return False
+
+    def _apply_all(self, values: dict[str, Any]) -> None:
+        """Submit one reviewed snapshot through each cohort's own source form."""
+        # An automatic range shows each cohort's own resolved bounds after submit.
+        compared = [name for name in SHARED_SETTINGS
+                    if not (values["auto_range"] and name in {"low", "high"})]
+        outcomes: dict[str, tuple[str, str]] = {}
+        for key, review in self._applied_reviews():
+            form = review.source.form
+            for name in SHARED_SETTINGS:
+                form.widgets[name].value = values[name]
+            form.submit()
+            submitted = form.value
+            if review.state.notice:
+                outcomes[key] = ("failed", review.state.notice)
+            elif submitted is None or any(submitted[name] != values[name] for name in compared):
+                outcomes[key] = ("skipped", tr(
+                    "This cohort's form did not take the settings; see its tab.",
+                    "이 코호트의 폼이 설정을 받지 않았습니다. 탭을 확인하세요.",
+                ))
+            else:
+                outcomes[key] = ("applied", tr(
+                    "Settings submitted; loading started.", "설정 제출 · 불러오기 시작",
+                ))
+        self._finish("settings", outcomes)
+
+    @staticmethod
+    def _discover_skip_reason(review: CohortReview) -> str | None:
+        if review.state.busy:
+            return _busy_reason()
+        reason = review.source.discover_blocked_reason()
+        if reason:
+            return reason
+        draft = review.state.workflow.draft
+        if draft is not None and draft.candidates is not None:
+            # A batch search never retires regions or decisions already made.
+            return tr(
+                "Candidates were already found; search again in this cohort's tab.",
+                "이미 후보를 찾았습니다. 다시 탐색하려면 이 코호트 탭에서 하세요.",
+            )
+        return None
+
+    def _discover_all(self, _event: Any = None) -> None:
+        outcomes: dict[str, tuple[str, str]] = {}
+        for key, review in self._applied_reviews():
+            reason = self._discover_skip_reason(review)
+            if reason is None and not review.state.confirm_discard(
+                ("discover",), review.source.discover_discard_notice,
+            ):
+                reason = _unsaved_reason()
+            if reason is not None:
+                outcomes[key] = ("skipped", reason)
+                continue
+            review.state.execute(review.state.workflow.discover, tr("Candidate search", "후보 탐색"))
+            outcomes[key] = self._started(review, tr("Candidate search started.", "후보 탐색 시작"))
+        self._finish("discovery", outcomes)
+
+    def _copy_source_key(self) -> str | None:
+        index = self.discovery_tabs.active
+        return self._tab_keys[index] if 0 <= index < len(self._tab_keys) else None
+
+    def _copy_targets(self, source_key: str) -> tuple[str, ...]:
+        """Other confirmed applied cohorts with exactly the same literal molecule."""
+        molecule = self.items[source_key].entry.molecule
+        return tuple(key for key in self._tab_keys
+                     if key != source_key and self.items[key].entry.molecule == molecule)
+
+    def _copy_blocked_reason(self) -> str | None:
+        key = self._copy_source_key()
+        if key is None:
+            return tr("Confirm comparison membership first.", "먼저 비교 구성을 확정하세요.")
+        review = self.reviews[key]
+        if review.state.busy:
+            return tr("Wait for the running operation in the source cohort.",
+                      "원본 코호트의 작업이 끝나기를 기다리세요.")
+        draft = review.state.workflow.draft
+        if draft is None or not draft.selected_regions:
+            return tr("Create fitting regions in the open cohort tab first.",
+                      "열린 코호트 탭에서 먼저 피팅 영역을 만드세요.")
+        if not self._copy_targets(key):
+            return tr("No other confirmed cohort has the same molecule.",
+                      "같은 분자의 다른 확정 코호트가 없습니다.")
+        return None
+
+    def _copy_regions(self, _event: Any = None) -> None:
+        reason = self._copy_blocked_reason()
+        source_key = self._copy_source_key()
+        if reason is not None or source_key is None:
+            self._finish("copy", {}, reason or "")
+            return
+        draft = self.reviews[source_key].state.workflow.draft
+        if draft is None:
+            return
+        bounds = tuple(region.bounds_cm1 for region in draft.selected_regions)
+        self._finish("copy", {
+            key: self._copy_into(self.reviews[key], bounds)
+            for key in self._copy_targets(source_key)
+        })
+
+    @staticmethod
+    def _copy_into(
+        review: CohortReview, bounds: tuple[tuple[float, float], ...],
+    ) -> tuple[str, str]:
+        """Add the bounds as manual regions, or say why this cohort was left as it is."""
+        state = review.state
+        workflow = state.workflow
+        if state.busy:
+            return "skipped", _busy_reason()
+        draft = workflow.draft
+        if draft is not None and draft.lifecycle in {"assessed", "awaiting_decisions"}:
+            return "skipped", tr(
+                "Its regions are already assessed; copying would replace them.",
+                "영역이 이미 평가되었습니다. 복사하면 기존 영역이 바뀝니다.",
+            )
+        if (draft is None or draft.candidates is None
+                or draft.lifecycle not in {"discovered", "regions_selected"}):
+            return "skipped", tr(
+                "No ready draft; find candidates in this cohort first.",
+                "준비된 초안이 없습니다. 이 코호트에서 먼저 후보를 탐색하세요.",
+            )
+        # Seed each copied region with this cohort's own candidates inside the
+        # bounds; a bounds-only manual region has no starting peaks and fits
+        # fail. Only when no candidate lies inside are the bounds used as is.
+        assigned = {cid for region in draft.selected_regions for cid in region.candidate_ids}
+        proposals = []
+        for low, high in bounds:
+            inside = tuple(
+                item.candidate_id for item in draft.candidates.candidates
+                if low <= float(item.center_cm1) <= high and item.candidate_id not in assigned
+            )
+            proposals.append(
+                RegionProposal("candidates", inside, merge=len(inside) > 1) if inside
+                else RegionProposal("manual", bounds_cm1=(low, high))
+            )
+        # The workflow's own read-only check, so no copy is refused halfway.
+        for (low, high), proposal in zip(bounds, proposals):
+            preview = workflow.preview_region_proposal(proposal)
+            if preview is not None and preview.allowed:
+                continue
+            span = f"{low:g}–{high:g} cm⁻¹"
+            conflict = None if preview is None else preview.conflict
+            if conflict is not None and conflict.reason_code == "overlap":
+                return "skipped", tr(
+                    f"An existing region overlaps {span}; existing regions were kept.",
+                    f"기존 영역이 {span}와 겹칩니다. 기존 영역을 그대로 두었습니다.",
+                )
+            why = _busy_reason() if preview is None else str(conflict or preview.error)
+            return "skipped", tr(f"{span} cannot be added: {why}",
+                                 f"{span}를 추가할 수 없습니다: {why}")
+        if not state.confirm_discard(("copy_regions", bounds), review.candidates.manual_discard_notice):
+            return "skipped", _unsaved_reason()
+        for index, proposal in enumerate(proposals):
+            state.execute(
+                (lambda p=proposal: workflow.add_candidate_regions(p.candidate_ids, merge=p.merge))
+                if proposal.kind == "candidates" else
+                (lambda p=proposal: workflow.select_manual_region(*p.bounds_cm1)),
+                tr("Copied region", "복사한 영역"), background=False,
+            )
+            if state.notice:
+                return "failed", tr(
+                    f"Stopped after {index} of {len(bounds)} regions: {state.notice}",
+                    f"영역 {len(bounds)}개 중 {index}개 뒤 중단: {state.notice}",
+                )
+        seeded = sum(proposal.kind == "candidates" for proposal in proposals)
+        return "copied", tr(
+            f"Added {len(bounds)} regions: {seeded} from this cohort's candidates inside "
+            f"the copied bounds, {len(bounds) - seeded} as manual bounds.",
+            f"영역 {len(bounds)}개 추가: 복사한 경계 안의 이 코호트 후보로 {seeded}개, "
+            f"수동 경계로 {len(bounds) - seeded}개.",
+        )
+
+    @staticmethod
+    def _assess_skip_reason(review: CohortReview) -> str | None:
+        if review.state.busy:
+            return _busy_reason()
+        draft = review.state.workflow.draft
+        if draft is None or not draft.selected_regions:
+            return tr("No fitting regions yet (step 3).", "아직 피팅 영역이 없습니다 (3단계).")
+        if draft.lifecycle != "regions_selected":
+            return tr("Its regions are already assessed.", "영역이 이미 평가되었습니다.")
+        return None
+
+    def _assess_all(self, _event: Any = None) -> None:
+        outcomes: dict[str, tuple[str, str]] = {}
+        for key, review in self._applied_reviews():
+            reason = self._assess_skip_reason(review)
+            if reason is None and not review.state.confirm_discard(
+                ("assess",), review.models.assess_discard_notice,
+            ):
+                reason = _unsaved_reason()
+            if reason is not None:
+                outcomes[key] = ("skipped", reason)
+                continue
+            workflow = review.state.workflow
+            # The cohort tab's own fit options, exactly as its assess button uses them.
+            covariance = review.models.covariance_conditioning_select.value
+            width = review.models.width_parametrization_select.value
+
+            def assess(workflow: Any = workflow, covariance: str = covariance,
+                       width: str = width) -> None:
+                workflow.set_fit_options(
+                    covariance_conditioning=covariance, width_parametrization=width,
+                )
+                workflow.assess()
+
+            review.state.execute(assess, tr("Model assessment", "모델 평가"))
+            outcomes[key] = self._started(review, tr("Model assessment started.", "모델 평가 시작"))
+        self._finish("assess", outcomes)
+
+    @staticmethod
+    def _accept_skip_reason(review: CohortReview) -> str | None:
+        if review.state.busy:
+            return _busy_reason()
+        draft = review.state.workflow.draft
+        if draft is None or draft.lifecycle not in {"assessed", "awaiting_decisions"}:
+            return tr("Models are not assessed yet.", "아직 모델을 평가하지 않았습니다.")
+        blockers = auto_accept_blockers(draft)
+        if not blockers:
+            return tr("Every region is already decided.", "모든 영역이 이미 확정되었습니다.")
+        if any(blockers.values()) or not can_accept_recommended_decisions(draft):
+            return tr("At least one region needs your decision; see Needs your decision.",
+                      "결정이 필요한 영역이 있습니다. 결정이 필요한 항목을 보세요.")
+        return None
+
+    def _accept_all(self, _event: Any = None) -> None:
+        """Accept a cohort only when every undecided recommendation is unambiguous."""
+        outcomes: dict[str, tuple[str, str]] = {}
+        for key, review in self._applied_reviews():
+            reason = self._accept_skip_reason(review)
+            if reason is None and not review.state.confirm_discard(
+                ("accept",), review.models.accept_discard_notice,
+            ):
+                reason = _unsaved_reason()
+            if reason is not None:
+                outcomes[key] = ("skipped", reason)
+                continue
+            review.state.execute(
+                review.state.workflow.accept_recommendations,
+                tr("Accepting recommended models", "권장 모델 수락"), background=False,
+            )
+            outcomes[key] = ("failed", review.state.notice) if review.state.notice else (
+                "accepted", tr("Recommended models accepted.", "권장 모델을 수락했습니다."),
+            )
+        self._finish("accept", outcomes)
+
+    def _decision_rows(self) -> list[tuple[str, str, tuple[str, ...], str]]:
+        """Every undecided cohort or region, with why it is still open."""
+        rows: list[tuple[str, str, tuple[str, ...], str]] = []
+        for key in self._tab_keys:
+            review = self.reviews[key]
+            draft = review.state.workflow.draft
+            if review.state.busy:
+                rows.append((key, "", (), _busy_reason()))
+            elif draft is None or not draft.selected_regions:
+                rows.append((key, "", (), tr("No fitting regions yet (step 3).",
+                                             "아직 피팅 영역이 없습니다 (3단계).")))
+            elif draft.lifecycle == "regions_selected":
+                rows.append((key, "", (), tr("Models are not assessed yet.",
+                                             "아직 모델을 평가하지 않았습니다.")))
+            else:
+                blockers = auto_accept_blockers(draft)
+                held = any(blockers.values())
+                names = region_names(region.region_id for region in draft.selected_regions)
+                spans = {region.region_id: region.bounds_cm1 for region in draft.selected_regions}
+                for region_id, reasons in blockers.items():
+                    if reasons:
+                        why = tr("Not automatic: ", "자동 수락 불가: ") + ", ".join(reasons)
+                    elif held:
+                        why = tr(
+                            "Unambiguous; accepted in a batch once this cohort's other "
+                            "regions are decided.",
+                            "명확함 · 이 코호트의 다른 영역을 정한 뒤 일괄 수락됩니다.",
+                        )
+                    else:
+                        why = tr("Unambiguous; ready for ", "명확함 · 다음 버튼으로 수락: ") + (
+                            self.accept_all_button.label)
+                    low, high = spans[region_id]
+                    rows.append((key, region_id, reasons,
+                                 f"{names[region_id]} ({low:g}–{high:g} cm⁻¹): {why}"))
+        return rows
+
+    def _outcome_html(self, actions: tuple[str, ...]) -> str:
+        labels = {
+            "settings": self.shared_form.submit_button.label,
+            "discovery": self.discover_all_button.label,
+            "copy": self.copy_regions_button.label,
+            "assess": self.assess_all_button.label,
+            "accept": self.accept_all_button.label,
+        }
+        parts = []
+        for action in actions:
+            if self._alerts[action]:
+                parts.append(_error_html(f"{labels[action]}: {self._alerts[action]}"))
+            items = []
+            for key in self._tab_keys:
+                if key not in self.outcomes[action]:
+                    continue
+                code, text = self.outcomes[action][key]
+                state = self.reviews[key].state
+                now = state.notice or state.workflow.error or state.workflow.status
+                items.append(
+                    f'<li data-cohort="{escape(key)}" data-outcome="{code}">' + escape(
+                        f"{self._label(key)} · {_outcome_word(code)}: {text} · "
+                        f"{tr('now', '현재')}: {now}"
+                    ) + "</li>"
+                )
+            if items:
+                parts.append("<p>" + escape(labels[action]) + '</p><ul role="status">'
+                             + "".join(items) + "</ul>")
+        return "".join(parts)
+
+    def _render_batch(self) -> None:
+        reviews = self._applied_reviews()
+        self.shared_form.submit_button.disabled = not reviews or any(
+            review.state.busy for _key, review in reviews
+        )
+        self.discover_all_button.disabled = all(
+            self._discover_skip_reason(review) is not None for _key, review in reviews
+        )
+        self.assess_all_button.disabled = all(
+            self._assess_skip_reason(review) is not None for _key, review in reviews
+        )
+        self.accept_all_button.disabled = all(
+            self._accept_skip_reason(review) is not None for _key, review in reviews
+        )
+        copy_reason = self._copy_blocked_reason()
+        source_key = self._copy_source_key()
+        self.copy_regions_button.disabled = copy_reason is not None
+        self.copy_source.object = '<p class="sers-muted-note">' + escape(
+            (copy_reason or "") if copy_reason is not None or source_key is None else tr(
+                f"Copies the regions of the open tab ({self._label(source_key)}) to: ",
+                f"열린 탭({self._label(source_key)})의 영역을 복사할 대상: ",
+            ) + "; ".join(self._label(key) for key in self._copy_targets(source_key))
+        ) + "</p>"
+        self.settings_status.object = self._outcome_html(("settings",))
+        self.discovery_status.object = self._outcome_html(("discovery", "copy"))
+        self.models_status.object = self._outcome_html(("assess", "accept"))
+        rows = self._decision_rows()
+        heading = '<h3 class="sers-heading">' + escape(tr(
+            "Needs your decision", "결정이 필요한 항목",
+        )) + "</h3>"
+        if not self._tab_keys:
+            body = '<p class="sers-muted-note">' + escape(tr(
+                "Confirm comparison membership first.", "먼저 비교 구성을 확정하세요.",
+            )) + "</p>"
+        elif not rows:
+            body = '<p role="status">' + escape(tr(
+                "Every region of every cohort has a model decision.",
+                "모든 코호트의 모든 영역에 모델이 확정되었습니다.",
+            )) + "</p>"
+        else:
+            body = "<ul>" + "".join(
+                f'<li data-cohort="{escape(key)}" data-region="{escape(region_id)}" '
+                f'data-reasons="{escape(" ".join(reasons))}">'
+                + escape(f"{self._label(key)} · {text}") + "</li>"
+                for key, region_id, reasons, text in rows
+            ) + "</ul>"
+        self.decision_list.object = heading + body
+
     def render(self) -> None:
-        self.add_button.disabled = self.loader.busy or self.comparison.busy
-        self.confirm_button.disabled = self.loader.busy or self.comparison.busy
-        self.selection.disabled = self.comparison.busy
+        busy = self.loader.busy or self.comparison.busy
+        self.add_button.disabled = busy
+        self.add_selected_button.disabled = busy
+        self.confirm_button.disabled = busy
+        for box in self.item_checks.values():
+            box.disabled = self.comparison.busy
+        queued = len(self._queue)
+        self.load_status.object = "" if self._loading is None else (
+            '<p role="status">' + escape(
+                tr(f"Loading {self._loading}", f"불러오는 중: {self._loading}")
+                + (tr(f" · {queued} more queued", f" · 대기 {queued}개") if queued else "")
+            ) + "</p>"
+        )
+        self._no_items.visible = not self.items
         rows = []
         for key in self.selection.value:
             item = self.items[key]
             rows.append(
-                "<details><summary>" + escape(self._label(key))
-                + f" | {len(item.entry.member_paths)} records</summary><pre>"
+                "<details><summary>" + escape(display_label(item.entry)) + "</summary><pre>"
                 + escape("\n".join(item.entry.member_paths)) + "</pre></details>"
             )
         self.members.object = (
@@ -386,6 +1108,7 @@ class ComparisonIntake:
             + "</p>" if self.membership_current else
             "<p>" + tr("Membership not confirmed", "비교 구성 미확정") + "</p>"
         ) + "".join(rows)
+        self._render_batch()
 
     def layout(self) -> pn.Column:
         return self._layout

@@ -17,11 +17,9 @@
 
 ## 1 · 자료·코호트
 
-For a new multi-dataset comparison, choose the multiple-dataset mode here and
-add the server-local experiment folders. Review each cohort separately; Panel
-builds the request internally, so no request JSON needs to be authored.
-Background and candidate/region review remain in steps 2 and 3 for each cohort.
-The single-cohort path below remains available.
+여러 실험 폴더를 비교하려면 **Analysis mode**(분석 모드)에서 **Multiple
+datasets**(여러 자료)를 고른다. 그 흐름은 아래 [여러 자료 비교](#여러-자료-비교)에
+따로 정리했다. 아래 순서는 **Single dataset**(단일 자료) 모드다.
 
 1. ASC 파일 또는 폴더 경로를 입력하거나 서버 로컬 파일 브라우저에서 하나를
    고른다. 브라우저의 현재 폴더 자체를 쓰려면 그 폴더 안으로 들어간 뒤
@@ -95,25 +93,6 @@ cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 
    reference를 준비하고 **Approve current result and evidence review**(현재 결과·근거
    검토 승인)를 누른다.
 
-### Optional cohort comparison
-
-Step 4's result review includes **Current cohort** and **Compare cohorts** tabs.
-The comparison tab shows each experiment cohort independently and does not
-change the current cohort selection, fit, review approval, or save state. Load a
-saved comparison, or run the cohorts prepared from Step 1 into a new output folder.
-See [MULTICOHORT.md](MULTICOHORT.md) for request creation, execution, figure
-rendering, and definitions of the four quantities.
-
-The Run path fits each requested cohort once, independently, then recomputes
-region-window C/A and dependent quantities from the retained native corrected
-observations using the selected-region intersection for each literal molecule.
-This reprojection does not refit. Loading or rendering a saved comparison is
-source-free replay and does not open raw spectra. When a window cannot be
-formed, C/A is unavailable with a reason. Model-centre slopes and shape retain
-the existing fit results. OCV and non-electrochemical references remain
-separate reference rows, never applied potential 0 V. The comparison is
-descriptive and does not pool data or grant publication approval.
-
 ## 5 · 전위별 정리 (+ 선택 joint 피팅)
 
 **Summary by potential**(전위별 요약)은 원자료 기록·전위·영역·성분 행 수를 맨 위에
@@ -165,6 +144,95 @@ joint 결과가 있을 때만 **A result** / **Joint fit** 전환이 나타난�
 검토, 그림/CSV 준비, 새 목적지 승인, 저장을 독립적으로 거친다. A 승인은 C 저장
 승인이 아니다. 일반 결과 저장과 민감도 분석은 **Other save options**(다른 저장 방식)
 접기에 있으며 검토 승인 경로를 대신하지 않는다.
+
+## 여러 자료 비교
+
+**Multiple datasets**(여러 자료) 모드에서는 확정한 코호트마다 독립된 검토
+상태가 하나씩 생기고, 2·3·4단계에 코호트별 탭(`날짜 | 금속 | 분자 | 폴더`)이
+놓인다. 코호트를 합치지 않으며, 요청 JSON을 직접 쓸 필요도 없다.
+
+**1단계 · 자료 고르기**
+
+1. 경로를 알면 **Dataset folder (server-local)**(자료 폴더 (서버 로컬))에
+   입력하고 **Add folder**(폴더 추가)를 누른다. 찾아야 하면 **Browse server
+   folders**(서버 폴더 찾아보기) 카드에서 폴더를 하나 이상 체크하고 **Add
+   selected folders**(선택한 폴더 추가)를 누른다. 폴더는 하나씩 차례로
+   불러오며, 이미 추가한 폴더와 겹치는 폴더는 이유와 함께 거부된다.
+2. **Cohorts and references to compare**(비교할 코호트와 참조)에 항목마다
+   `날짜 · 금속 (unconfirmed) · 분자 · 기록 수 · cohort/reference` 한 줄이
+   생긴다. 전체 폴더 경로와 원래 ID는 **Folder and ID**(폴더와 ID)를 펼쳐
+   본다. 폴더 이름에서 읽은 금속은 확인된 메타데이터가 아니다.
+3. 비교할 항목을 체크하고 **Confirm comparison membership**(비교 구성 확정)을
+   누른다. 확정 뒤 체크를 바꾸면 다시 확정할 때까지 다음 단계와 실행이 막힌다.
+
+이미 저장한 비교는 같은 1단계의 **Saved comparison folder**(저장된 비교 폴더)에
+경로를 넣고 **Load saved comparison**(저장된 비교 불러오기)로 연다. 원자료를
+열거나 다시 피팅하지 않고, 불러오면 5단계로 넘어간다. 불러오기나 실행이
+거부되면 머리 띠에 **Comparison error**(비교 오류)가 뜬다.
+
+**2단계 · 공통 설정**
+
+**Shared settings for all cohorts**(모든 코호트 공통 설정)에서 탐색 범위, 배경
+보정, 스크리닝 값을 한 번 정하고 **Apply to all cohorts**(모든 코호트에 적용)를
+누른다. 값은 코호트마다 자기 설정 양식을 거쳐 제출되므로 단일 자료 모드와 같은
+검사를 받는다. 작업 중인 코호트가 하나라도 있으면 어느 코호트도 바꾸지 않는다.
+범위 경계를 직접 고치면 자동 전체 범위가 꺼진다. 한 코호트만 다르게 하려면 그
+탭의 접힌 **Per-cohort override**(코호트별 개별 설정) 카드를 연다. 배경 보정
+결과는 코호트 탭마다 확인한다.
+
+**3단계 · 후보와 영역**
+
+1. **Find candidates in all cohorts**(모든 코호트에서 후보 탐색)를 누른다.
+   이미 후보가 있는 코호트는 건너뛰며, 다시 탐색하려면 그 코호트 탭에서 한다.
+2. 한 코호트 탭에서 단일 모드와 같은 방법으로 영역을 만든다.
+3. 그 탭을 연 채로 **Copy regions to other cohorts of the same molecule**(같은
+   분자의 다른 코호트로 영역 복사)를 누른다. 분자 이름이 똑같은 다른 코호트에서
+   복사한 범위 안에 있는 그 코호트의 후보로 영역을 만든다. 범위 안에 후보가 없을
+   때만 같은 범위를 직접 범위 영역으로 추가한다. 겹치는 영역이 있거나, 이미 모델을
+   평가했거나, 후보가 없는 코호트는 이유를 적고 건너뛴다. 기존 영역은 바꾸지
+   않는다. 직접 범위로 추가된 영역은 직접 범위 영역용 모델 집합으로 평가된다.
+
+일괄 동작의 결과는 버튼 아래 목록에 코호트마다 `Applied`, `Started`, `Copied`,
+`Accepted`, `Skipped`, `Failed`와 이유로 남는다.
+
+**4단계 · 모델 확정과 실행** (3단계가 끝나야 열린다)
+
+1. **Assess models in all cohorts**(모든 코호트 모델 평가)를 누른다. 영역이
+   정해진 코호트만 각 탭의 설정으로 평가한다.
+2. **Accept recommended models where unambiguous**(명확한 권장 모델만 수락)를
+   누른다. 결정하지 않은 영역이 모두 명확한 코호트만 수락한다. 명확하다는 것은
+   권장 모델이 있고 자동 확정을 막는 경고가 없다는 뜻이다. 그렇지 않은 영역은
+   **Needs your decision**(결정이 필요한 항목)에 `Not automatic:` 뒤 코드(예:
+   `near_crossing`)와 함께 나오며, 그 코호트 탭에서 직접 확정해야 한다.
+3. **Per-cohort model decisions**(코호트별 모델 확정) 아래 **New comparison
+   output folder**(새 비교 저장 폴더)에는 작업 공간의
+   `output/comparisons/comparison-YYYYMMDD-HHMMSS` 새 경로가 미리 들어 있다.
+   바꿀 수 있지만 이미 있는 폴더는 쓸 수 없다. 모든 영역이 확정되면 **Fit
+   reviewed cohorts independently**(검토한 코호트 독립 피팅)를 누른다. 실행
+   중에는 **Cancel comparison**(비교 취소)이나 머리 띠의 **Cancel**로 멈춘다.
+
+**5단계 · Comparison results**(비교 결과)
+
+실행이 끝나거나 저장된 비교를 불러오면 자동으로 열린다. 코호트 표, C/A 창
+감사, 금속 폴더 그룹과 분자 선택, 그림 탭 다섯 개(**C slopes**, **Model-centre
+slopes**, **Relative A(V)**, **Mean shape**, **Side by side**)와 참조 줄을
+보여 준다. 다시 피팅하거나 코호트를 합치지 않는다.
+
+**6단계**는 여러 자료 모드에서 쓰지 않는다. 비교 결과는 4단계 실행이 새 폴더에
+저장한다. joint 피팅과 검토된 출판 저장은 단일 자료 모드에서 한다. 단일 자료
+모드 4단계의 **Compare cohorts**(코호트 비교) 탭은 그대로 남아 있다.
+
+수량 정의와 CLI는 [MULTICOHORT.md](MULTICOHORT.md)에 있다.
+
+The Run path fits each requested cohort once, independently, then recomputes
+region-window C/A and dependent quantities from the retained native corrected
+observations using the selected-region intersection for each literal molecule.
+This reprojection does not refit. Loading or rendering a saved comparison is
+source-free replay and does not open raw spectra. When a window cannot be
+formed, C/A is unavailable with a reason. Model-centre slopes and shape retain
+the existing fit results. OCV and non-electrochemical references remain
+separate reference rows, never applied potential 0 V. The comparison is
+descriptive and does not pool data or grant publication approval.
 
 ## 상태와 오류
 
