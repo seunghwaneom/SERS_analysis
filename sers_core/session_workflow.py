@@ -4149,6 +4149,15 @@ class SessionWorkflow:
     def select_manual_region(self, low: float, high: float):
         return self._add_proposal(RegionProposal("manual", bounds_cm1=(low, high)))
 
+    def remove_region(self, region_id: str):
+        controller = self._require_controller()
+        controller.remove_selected_region(region_id)
+        self._clear_extra_search()
+        self._invalidate_result()
+        self._invalidate_cpa_batch()
+        self._changed("Region removed; assess the remaining regions next.")
+        return self.draft
+
     def select_padded_candidates(self, ids: tuple[str, ...], padding_cm1: float = 200.0):
         """Prepare an additive broad native region and retain its review history."""
         return self._add_proposal(RegionProposal(

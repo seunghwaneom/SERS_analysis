@@ -641,6 +641,23 @@ class StagedExplorerController:
         )
         return self._publish(draft)
 
+    def remove_selected_region(self, region_id: str) -> "AnalysisPlanDraft":
+        """Publish the current selection without one region, before assessment."""
+        if self.draft.lifecycle != "regions_selected":
+            raise ValueError("Regions can be removed only before formal assessment.")
+        remaining = tuple(region for region in self.draft.selected_regions if region.region_id != region_id)
+        if len(remaining) == len(self.draft.selected_regions):
+            raise ValueError(f"Unknown selected region: {region_id!r}.")
+        draft = build_analysis_plan_draft(
+            lifecycle="regions_selected" if remaining else "discovered",
+            acquisition_profile=self.draft.acquisition_profile,
+            candidates=self.draft.candidates,
+            suggested_regions=self.draft.suggested_regions,
+            selected_regions=remaining,
+            preprocessing_provenance=self.draft.preprocessing_provenance,
+        )
+        return self._publish(draft)
+
     def assess(self, records: tuple[str, ...]) -> "AnalysisPlanDraft":
         if self.draft.lifecycle != "regions_selected":
             raise ValueError("Select staged regions before formal assessment.")

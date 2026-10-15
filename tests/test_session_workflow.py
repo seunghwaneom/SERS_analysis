@@ -1006,3 +1006,18 @@ def test_prepare_potential_figure_source_retirement_and_unrelated_a_preservation
     assert preserved.potential_result_review is receipt
     assert preserved.potential_result_ref is not None
     assert preserved.potential_evidence_ref is not None
+
+
+def test_remove_region_keeps_other_regions_and_returns_to_discovered_when_empty(tmp_path):
+    workflow = _selection_workflow(tmp_path)
+    first = workflow.select_manual_region(2200.0, 2210.0).selected_regions[0]
+    second = workflow.select_manual_region(2240.0, 2250.0).selected_regions[1]
+    removed = workflow.remove_region(first.region_id)
+    assert removed.lifecycle == "regions_selected"
+    assert removed.selected_regions == (second,)
+    with pytest.raises(ValueError, match="Unknown selected region"):
+        workflow.remove_region(first.region_id)
+    emptied = workflow.remove_region(second.region_id)
+    assert emptied.lifecycle == "discovered"
+    assert emptied.selected_regions == ()
+    assert workflow.select_manual_region(2200.0, 2210.0).selected_regions[0].bounds_cm1 == (2200.0, 2210.0)

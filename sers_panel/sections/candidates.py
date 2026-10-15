@@ -183,6 +183,13 @@ class CandidateSection:
         self.replace_notice = notice()
 
         self.regions = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.remove_region_select = pn.widgets.Select(
+            label=tr("Region to remove", "삭제할 영역"), options={}, stylesheets=css)
+        self.remove_region_button = pn.widgets.Button(
+            label=tr("Remove region", "영역 삭제"), color="danger", disabled=True,
+            stylesheets=css)
+        self.remove_region_button.on_click(self._on_remove_region)
+        self.remove_region_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.warning_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.region_feedback = notice()
         # Region edits retire the A result; SessionState asks before an unsaved one.
@@ -190,6 +197,7 @@ class CandidateSection:
         self.padded_discard_notice = state.register_discard_notice(notice())
         self.manual_discard_notice = state.register_discard_notice(notice())
         self.merge_discard_notice = state.register_discard_notice(notice())
+        self.remove_discard_notice = state.register_discard_notice(notice())
 
         for widget in (self.mode, self.merge_checkbox, self.padding_input,
                        *self.manual_form.widgets.values()):
@@ -402,6 +410,17 @@ class CandidateSection:
             self._on_select(None)
         self._sync_buttons()
 
+    def _on_remove_region(self, _event: Any) -> None:
+        region_id = self.remove_region_select.value
+        if not region_id or self.remove_region_button.disabled:
+            return
+        if not self.state.confirm_discard(("remove", region_id), self.remove_discard_notice):
+            return
+        self.state.execute(
+            lambda: self.state.workflow.remove_region(region_id),
+            tr("Region removal", "영역 삭제"), background=False,
+        )
+
     def _clear_replace(self) -> None:
         self._replace_armed = None
         self.replace_notice.object = ""
@@ -587,6 +606,22 @@ class CandidateSection:
     def _render_regions(self) -> None:
         draft = self.state.workflow.draft
         regions = draft.selected_regions if draft is not None else ()
+        options = {f"R{index} · {_range(region.bounds_cm1)}": region.region_id
+                   for index, region in enumerate(regions, 1)}
+        if options != self.remove_region_select.options:
+            self.remove_region_select.options = options
+        if self.remove_region_select.value not in options.values():
+            self.remove_region_select.value = next(iter(options.values()), None)
+        removable = (bool(regions) and getattr(draft, "lifecycle", None) == "regions_selected"
+                     and not self.state.workflow.busy)
+        self.remove_region_button.disabled = not removable
+        self.remove_region_reason.object = "" if removable or not regions else (
+            '<p class="sers-muted-note">' + escape(tr(
+                "Regions can be removed only before the step 4 assessment. After it, run "
+                "candidate discovery again to change the regions.",
+                "영역 삭제는 4단계 평가 전에만 할 수 있습니다. 평가 후에는 후보 탐색을 다시 "
+                "실행해야 영역을 바꿀 수 있습니다.",
+            )) + "</p>")
         if not regions:
             self.regions.object = (
                 '<p class="sers-muted-note">'
@@ -751,6 +786,10 @@ class CandidateSection:
         regions = pn.Column(
             heading(tr("Fitting regions", "피팅 영역"), 4),
             self.regions,
+            pn.Row(self.remove_region_select, self.remove_region_button,
+                   align="end", stylesheets=css),
+            self.remove_region_reason,
+            self.remove_discard_notice,
             pn.pane.HTML(
                 '<p class="sers-muted-note">' + escape(tr(
                     "Do not compare AICc across regions with different ranges; "

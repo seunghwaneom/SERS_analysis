@@ -1275,3 +1275,18 @@ def test_option_warning_types_match_the_table_categories(session, tmp_path):
         kinds = len(assessment_warning_categories(assessment))
         match = re.search(r"· (\d+) warning types?$", label)
         assert (int(match.group(1)) if match else 0) == kinds
+
+
+def test_remove_region_button_removes_the_chosen_region(session):
+    section = _discovered_two_peak_section(session)
+    _check_only(section, 0)
+    section._on_add(None)
+    session.workflow.select_manual_region(2268.0, 2278.0)
+    session.refresh()
+    regions = session.workflow.draft.selected_regions
+    assert len(regions) == 2
+    assert section.remove_region_button.disabled is False
+    section.remove_region_select.value = regions[0].region_id
+    section.remove_region_button.clicks += 1
+    assert tuple(region.region_id for region in session.workflow.draft.selected_regions) == (regions[1].region_id,)
+    assert regions[0].region_id not in section.remove_region_select.options.values()
