@@ -30,10 +30,13 @@ from .potential_response_types import (
     canonical_role,
 )
 from .spectral_projection import (
+    _AR1Whitening,
+    _native_gaps,
+    _prepare_background,
+    _PreparedBackground,
     ar1_logdet,
     project_sign_free_background_nnls,
     whiten_ar1,
-    whiten_matrix,
 )
 
 
@@ -352,6 +355,14 @@ class _ModelProblem:
         self._basis_cache: dict[
             tuple[float, ...], tuple[np.ndarray, np.ndarray, dict[str, Any]]
         ] = {}
+        self._native_gap_cache = [
+            _native_gaps(record.native_indices) for record in records
+        ]
+        # One exact noise state per record bounds storage during rho profiling.
+        # These are model-local invariants, never optimizer winners or starts.
+        self._noise_cache: dict[
+            int, tuple[tuple[str, str], _AR1Whitening, _PreparedBackground]
+        ] = {}
 
     def _add(self, name: str, low: float, high: float) -> int:
         if not np.isfinite(low) or not np.isfinite(high) or low > high:
@@ -592,16 +603,25 @@ class _ModelProblem:
                     for role_index, role in enumerate(self.roles)
                 ]
             )
-            y_white = whiten_ar1(
-                record.y, record.native_indices, rho=noise.rho, sigma=noise.sigma
-            )
-            profiles_white = whiten_matrix(
-                profiles, record.native_indices, rho=noise.rho, sigma=noise.sigma
-            )
             background, penalty_matrix, basis_info = self._basis(record)
-            background_white = whiten_matrix(
-                background, record.native_indices, rho=noise.rho, sigma=noise.sigma
-            )
+            noise_key = (float(noise.rho).hex(), float(noise.sigma).hex())
+            cached = self._noise_cache.get(record_index)
+            if cached is None or cached[0] != noise_key:
+                whitening = _AR1Whitening.from_gaps(
+                    self._native_gap_cache[record_index], noise.rho, noise.sigma
+                )
+                prepared = _prepare_background(
+                    whitening.vector(record.y),
+                    whitening.matrix(background),
+                    penalty_matrix if self.s.baseline_penalty else None,
+                    self.s.baseline_penalty,
+                )
+                self._noise_cache[record_index] = (noise_key, whitening, prepared)
+            else:
+                _, whitening, prepared = cached
+            y_white = prepared.response
+            profiles_white = whitening.matrix(profiles)
+            background_white = prepared.background
             constrained_cc = self.has_cc and self.model != "E3"
             if constrained_cc:
                 weights = self._cc_weights(vector, record_index)
@@ -629,6 +649,7 @@ class _ModelProblem:
                 penalty_matrix=penalty_matrix if self.s.baseline_penalty else None,
                 penalty=self.s.baseline_penalty,
                 maxiter=300,
+                _prepared=prepared,
             )
             full_residual = (
                 projection.projected_response

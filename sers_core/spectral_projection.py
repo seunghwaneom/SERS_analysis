@@ -78,6 +78,55 @@ def _as_matrix(value: Any, name: str, rows: int | None = None) -> np.ndarray:
     return matrix
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedBackground:
+    response: np.ndarray
+    background: np.ndarray
+    augmented_background: np.ndarray
+    augmented_response: np.ndarray
+    q: np.ndarray
+    projected_response: np.ndarray
+    penalty_matrix: np.ndarray | None
+
+
+def _background_q(background: np.ndarray) -> np.ndarray:
+    if not background.shape[1]:
+        return np.zeros((background.shape[0], 0), dtype=float)
+    q, upper, _ = pivoted_qr(
+        background, mode="economic", pivoting=True, check_finite=False
+    )
+    diagonal = np.abs(np.diag(upper))
+    tolerance = (
+        max(background.shape)
+        * np.finfo(upper.dtype).eps
+        * (diagonal[0] if diagonal.size else 0.0)
+    )
+    return q[:, : int(np.count_nonzero(diagonal > tolerance))]
+
+
+def _prepare_background(
+    response: np.ndarray,
+    background: np.ndarray,
+    penalty_matrix: np.ndarray | None,
+    penalty: float,
+) -> _PreparedBackground:
+    """Prepare one admitted record's fixed, whitened projection problem."""
+    if penalty_matrix is not None and penalty > 0.0:
+        augmented_background = np.vstack(
+            (background, np.sqrt(penalty) * penalty_matrix)
+        )
+        augmented_response = np.r_[response, np.zeros(penalty_matrix.shape[0])]
+    else:
+        augmented_background = background
+        augmented_response = response
+    q = _background_q(augmented_background)
+    projected_response = augmented_response - q @ (q.T @ augmented_response)
+    return _PreparedBackground(
+        response, background, augmented_background, augmented_response,
+        q, projected_response, penalty_matrix,
+    )
+
+
 def project_sign_free_background_nnls(
     columns: np.ndarray,
     response: np.ndarray,
@@ -87,6 +136,7 @@ def project_sign_free_background_nnls(
     penalty_matrix: np.ndarray | None = None,
     penalty: float = 0.0,
     maxiter: int = 300,
+    _prepared: _PreparedBackground | None = None,
 ) -> ProjectedNNLSResult:
     """Project an unrestricted background before a non-negative peak solve.
 
@@ -125,7 +175,17 @@ def project_sign_free_background_nnls(
         raise ValueError("a nonzero penalty requires penalty_matrix")
 
     original_background: np.ndarray | None = None
-    if q_background is not None:
+    if _prepared is not None:
+        original_background = _prepared.background
+        augmented_background = _prepared.augmented_background
+        augmented_y = _prepared.augmented_response
+        q = _prepared.q
+        extra_rows = len(augmented_y) - len(y)
+        augmented_peak = (
+            np.vstack((peak, np.zeros((extra_rows, peak.shape[1]), dtype=float)))
+            if extra_rows else peak
+        )
+    elif q_background is not None:
         # The CC caller precomputes this QR basis once during admission.  Do
         # only a shape conversion here; repeatedly checking Q.T@Q is costly in
         # the existing objective inner loop and does not alter the projection.
@@ -162,25 +222,13 @@ def project_sign_free_background_nnls(
             augmented_background = original_background
             augmented_peak = peak
             augmented_y = y
-        if augmented_background.shape[1]:
-            q, upper, _ = pivoted_qr(
-                augmented_background,
-                mode="economic",
-                pivoting=True,
-                check_finite=False,
-            )
-            diagonal = np.abs(np.diag(upper))
-            tolerance = (
-                max(augmented_background.shape)
-                * np.finfo(upper.dtype).eps
-                * (diagonal[0] if diagonal.size else 0.0)
-            )
-            q = q[:, : int(np.count_nonzero(diagonal > tolerance))]
-        else:
-            q = np.zeros((augmented_background.shape[0], 0), dtype=float)
+        q = _background_q(augmented_background)
 
     projected_columns = augmented_peak - q @ (q.T @ augmented_peak)
-    projected_response = augmented_y - q @ (q.T @ augmented_y)
+    projected_response = (
+        _prepared.projected_response if _prepared is not None
+        else augmented_y - q @ (q.T @ augmented_y)
+    )
     coefficients, _ = nnls(projected_columns, projected_response, maxiter=maxiter)
     background_coefficients: np.ndarray | None = None
     if (
@@ -250,6 +298,45 @@ def _native_gaps(index: np.ndarray) -> np.ndarray:
             "native_indices must be strictly monotone in acquisition order"
         )
     return np.abs(differences)
+
+
+@dataclass(frozen=True, slots=True)
+class _AR1Whitening:
+    stationary_scale: float
+    transition: np.ndarray
+    transition_scale: np.ndarray
+
+    @classmethod
+    def from_gaps(cls, gaps: np.ndarray, rho: float, sigma: float) -> _AR1Whitening:
+        rho, sigma = float(rho), float(sigma)
+        if not np.isfinite(rho) or not -1.0 < rho < 1.0:
+            raise ValueError("rho must lie strictly between -1 and 1")
+        if not np.isfinite(sigma) or sigma <= 0.0:
+            raise ValueError("sigma must be positive")
+        stationary_variance = sigma * sigma / (1.0 - rho * rho)
+        transition_variance = (
+            sigma * sigma * (1.0 - np.power(rho, 2.0 * gaps)) / (1.0 - rho * rho)
+        )
+        return cls(
+            np.sqrt(stationary_variance), np.power(rho, gaps),
+            np.sqrt(transition_variance),
+        )
+
+    def vector(self, values: np.ndarray) -> np.ndarray:
+        result = np.empty_like(values, dtype=float)
+        if values.size:
+            result[0] = values[0] / self.stationary_scale
+            result[1:] = (
+                values[1:] - self.transition * values[:-1]
+            ) / self.transition_scale
+        return result
+
+    def matrix(self, values: np.ndarray) -> np.ndarray:
+        if not values.shape[1]:
+            return np.zeros_like(values)
+        return np.column_stack(
+            [self.vector(values[:, i]) for i in range(values.shape[1])]
+        )
 
 
 def whiten_ar1(
