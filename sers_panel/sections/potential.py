@@ -86,10 +86,13 @@ MODEL_COLUMNS = ["group_id", "model_id", "status", "fit_records",
                  "optimizer_continuations", "optimizer_total_nfev",
                  "declared_max_nfev"]
 FIGURE_ORDER = (
-    "native_fit_residual", "voltage_trajectories", "envelope_shift",
+    "native_fit_residual", "voltage_trajectories",
     "area_widths", "component_slopes", "counterfactual_shapley",
     "injection_recovery",
 )
+# Built by the report but never shown in step 5: the Panel has no CC inputs.
+# The saved report and package still contain it.
+PANEL_HIDDEN_FIGURES = frozenset({"envelope_shift"})
 # Stable summary-table keys. Display titles follow the interface language
 # through ``summary_column_titles``; the keys never change with it.
 SUMMARY_COLUMNS = ["Region", "Component", "File", "SPOT", "Potential (V)",
@@ -136,9 +139,13 @@ def preparable_figures() -> dict[str, str]:
 def result_figure_titles() -> dict[str, str]:
     """Readable names for the joint result's figure families; ids stay visible."""
     return {
-        "native_fit_residual": tr("Native fit and residual", "원자료 피팅과 잔차"),
+        "spot_mean": tr("Mean over SPOTs by potential · observed and fit",
+                        "전위별 SPOT 평균 · 관측과 피팅"),
+        "residual_map": tr("Residual map · every record", "잔차 지도 · 모든 기록"),
+        # The report builder draws the first record of the first group only.
+        "native_fit_residual": tr("First record: native fit and residual",
+                                  "첫 기록: 원자료 피팅과 잔차"),
         "voltage_trajectories": tr("Center trajectories by potential", "전위별 중심 궤적"),
-        "envelope_shift": tr("CC envelope shift", "CC envelope 이동"),
         "area_widths": tr("Area ratios and widths", "면적 비와 폭"),
         "component_slopes": tr("Component slopes", "성분 기울기"),
         "counterfactual_shapley": tr("Shapley decomposition", "Shapley 분해"),
@@ -971,8 +978,8 @@ class PotentialResponseSection:
             label=tr("Add role", "역할 추가"), stylesheets=css)
         self.add_role_button.on_click(lambda _event: self._add_custom_role())
         self.settings_controls = self._build_settings_controls(css)
-        # A changed setting (the CC window above all) can lift or cause the
-        # apply refusal, so the role check follows the settings too.
+        # A changed setting can lift or cause the apply refusal, so the role
+        # check follows the settings too.
         for widget in self.settings_controls.values():
             widget.param.watch(lambda _event: self._render_role_check(), "value")
         self.settings_import_path = pn.widgets.TextInput(
@@ -1229,7 +1236,9 @@ class PotentialResponseSection:
         """Advanced controls start at the installed dataclass defaults."""
         defaults = ux.settings_field_defaults()
         values = ux.settings_form_values(None)
-        labels = ux.model_choice_labels(defaults["models"])
+        # Model IDs only: the core catalogue describes each model by its CC
+        # terms, which the Panel does not offer.
+        labels = {str(model): str(model) for model in defaults["models"]}
         number = lambda key, label, **kw: pn.widgets.FloatInput(  # noqa: E731
             label=label, value=float(values[key]), stylesheets=css, **kw)
         integer = lambda key, label, **kw: pn.widgets.IntInput(  # noqa: E731
@@ -1240,10 +1249,6 @@ class PotentialResponseSection:
                 options=labels,
                 value=[model for model in values["models"]],
                 sizing_mode="stretch_width", stylesheets=css),
-            "cc_window_low": number(
-                "cc_window_low", tr("CC window start (cm⁻¹)", "CC 창 시작 (cm⁻¹)")),
-            "cc_window_high": number(
-                "cc_window_high", tr("CC window end (cm⁻¹)", "CC 창 끝 (cm⁻¹)")),
             "background": pn.widgets.Select(
                 label=tr("Background model", "배경 모형"), options=list(ux.BACKGROUND_MODES),
                 value=values["background"], stylesheets=css),
@@ -1282,15 +1287,29 @@ class PotentialResponseSection:
                 value=values["reference_record_id"], stylesheets=css),
         }
 
-    def _settings_values(self) -> dict[str, Any]:
+    def _settings_values(self, window_cm1: Any) -> dict[str, Any]:
         controls = self.settings_controls
         values = {key: controls[key].value for key in ux.WIDGET_OWNED_SETTINGS}
         values["models"] = list(controls["models"].value)
-        values["cc_window_low"] = controls["cc_window_low"].value
-        values["cc_window_high"] = controls["cc_window_high"].value
+        values["cc_window_low"], values["cc_window_high"] = self._cc_window(window_cm1)
         values["u0"] = controls["u0"].value
         values["reference_record_id"] = controls["reference_record_id"].value
         return values
+
+    def _cc_window(self, window_cm1: Any) -> tuple[float, float]:
+        """The ``cc_window_cm1`` submitted with the form; the Panel has no control for it.
+
+        Settings already applied on this same observed window keep theirs, so an
+        imported file's value survives a re-apply. Otherwise it is the observed
+        window itself: every role band already lies inside that, so the core's
+        "CC window inside the observed window" rule always holds.
+        """
+        low, high = (float(value) for value in window_cm1)
+        applied = self.state.workflow.potential_settings
+        if applied is not None and tuple(map(float, applied.window_cm1)) == (low, high):
+            applied_low, applied_high = applied.cc_window_cm1
+            return float(applied_low), float(applied_high)
+        return low, high
 
     def _hydrate(self) -> None:
         """Rebuild the guided controls from the applied settings, explicitly."""
@@ -1304,7 +1323,7 @@ class PotentialResponseSection:
                 controls[key].value = list(values[key])
             else:
                 controls[key].value = values[key]
-        for key in ("cc_window_low", "cc_window_high", "u0", "reference_record_id"):
+        for key in ("u0", "reference_record_id"):
             controls[key].value = values[key]
         state = ux.role_form_values(settings, candidate_ids=self._candidate_bounds)
         if self.state.workflow.joint_role_proposals:
@@ -1334,6 +1353,14 @@ class PotentialResponseSection:
         for band in state["extras"]:
             row = self._add_custom_role()
             row.hydrate_band(band)
+
+    def shown_guided_roles(self) -> dict[str, RoleRow]:
+        """Catalogue rows the Panel shows: the CC triplet rows stay hidden.
+
+        They remain in ``roles`` so an imported file's CC bands still hydrate
+        and survive a re-apply instead of being dropped silently.
+        """
+        return {role: row for role, row in self.roles.items() if role not in ux.CC_ROLES}
 
     def _add_custom_role(self) -> CustomRoleRow:
         css = [theme.component_css()]
@@ -1429,9 +1456,10 @@ class PotentialResponseSection:
         """
         workflow = self.state.workflow
         review = workflow.potential_review
+        window = review.get("window_cm1")
         settings_payload = ux.settings_payload_from_values(
-            self._settings_values(), retained=workflow.potential_settings,
-            window_cm1=review.get("window_cm1"))
+            self._settings_values(window), retained=workflow.potential_settings,
+            window_cm1=window)
         payload = ux.band_rows_to_form(
             settings_payload, self._role_rows(), schema=POTENTIAL_RESPONSE_FORM_SCHEMA)
         return parse_potential_response_form(
@@ -2117,24 +2145,8 @@ class PotentialResponseSection:
         try:
             built = self._build_settings()
         except (TypeError, ValueError, KeyError) as error:
-            return issues, self._settings_issue(str(error)), None
+            return issues, str(error), None
         return issues, None, built
-
-    def _settings_issue(self, message: str) -> str:
-        """A core settings refusal in plain words where it is a known one."""
-        workflow = self.state.workflow
-        window = (workflow.potential_review or {}).get("window_cm1")
-        low = self.settings_controls["cc_window_low"].value
-        high = self.settings_controls["cc_window_high"].value
-        if "cc_window_cm1 must be contained within window_cm1" in message and window:
-            return tr(
-                f"The CC window ({low:g}–{high:g} cm⁻¹) must lie inside the observed "
-                f"window ({window[0]:g}–{window[1]:g} cm⁻¹). Set CC window start and end "
-                "under Advanced settings below.",
-                f"CC 창({low:g}–{high:g} cm⁻¹)은 관측 창({window[0]:g}–{window[1]:g} cm⁻¹) "
-                "안에 있어야 합니다. 아래 고급 설정에서 CC 창 시작·끝을 정하세요.",
-            )
-        return message
 
     def _render_role_check(self) -> None:
         if not self.state.workflow.joint_role_proposals:
@@ -2392,11 +2404,12 @@ class PotentialResponseSection:
         if factory:
             self.advanced_role_rows.objects = [] if proposals else [
                 row.basic_layout(css, getattr(self, "advanced_control_factory", None))
-                for row in self.roles.values()
+                for row in self.shown_guided_roles().values()
             ]
         self.advanced_role_modes.objects = [
             factory(row) if factory else row.advanced_layout(css)
-            for row in (self.joint_roles.values() if proposals else self.roles.values())
+            for row in (self.joint_roles.values() if proposals
+                        else self.shown_guided_roles().values())
         ]
         self._render_role_check()
 
@@ -2625,7 +2638,10 @@ class PotentialResponseSection:
     def _render_approval(self) -> None:
         workflow = self.state.workflow
         settings = workflow.potential_settings
-        rows = ux.applied_settings_rows(settings)
+        # cc_window_cm1 has no Panel control (it follows the observed window),
+        # so its row stays in the downloaded settings, not on screen.
+        rows = tuple(row for row in ux.applied_settings_rows(settings)
+                     if row["항목"] != "cc_window_cm1")
         self.applied_table.value = _frame(rows, APPLIED_COLUMNS)
         self.applied_table.visible = bool(rows)
         if getattr(self, "applied_fold", None) is not None:
@@ -2681,6 +2697,7 @@ class PotentialResponseSection:
                 self.result_figures.object = self._result_figures_html
             return
         self._result_key = key
+        from .. import potential_views as views
 
         payload = result.to_payload()
         validation = payload.get("validation", {})
@@ -2767,9 +2784,14 @@ class PotentialResponseSection:
             + "<details><summary>"
             + tr("Details · diagnostics · exclusions · interpretation scope",
                  "상세 진단·제외·해석 범위")
-            + "</summary>"
+            + "</summary><p class=\"sers-muted-note\">"
+            + tr("Entries for roles the Panel does not offer are left out here; "
+                 "the saved report keeps them.",
+                 "Panel이 제공하지 않는 역할의 항목은 여기서 빠집니다. "
+                 "저장 보고서에는 남습니다.")
+            + "</p>"
             '<pre class="sers-evidence">' + escape(json.dumps(
-                {key: payload.get(key) for key in
+                {key: views.without_cc(payload.get(key)) for key in
                  ("exclusions", "failures", "interpretation_scope", "diagnostics")},
                 ensure_ascii=False, indent=2, allow_nan=False, default=str))
             + "</pre></details>"
@@ -2786,27 +2808,61 @@ class PotentialResponseSection:
             build_potential_response_figures,
         )
 
-        parts = []
+        parts: list[str] = []
+        empty: list[str] = []
         titles = result_figure_titles()
+
+        def fold(title: str, tag: str, figure: Any, note: str = "") -> str:
+            buffer = io.BytesIO()
+            figure.savefig(buffer, format="png", dpi=120, bbox_inches="tight")
+            figure.clear()
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+            # One figure per fold, the first open: the rest stay one click
+            # away instead of one long scroll.
+            return (
+                f'<details class="sers-figure-fold"{" open" if not parts else ""}>'
+                f'<summary><b>{escape(title)}</b> · '
+                f'<span class="sers-role-card__id">{escape(tag)}</span></summary>'
+                f'<img src="data:image/png;base64,{encoded}" alt="{escape(tag)}" '
+                f'style="width:100%;height:auto;">{note}</details>'
+            )
+
+        display_only = tr("display only", "표시 전용")
+        model_id = views.display_model(payload)
         with MATPLOTLIB_LOCK:
+            # Display-only views of every record come first; the report's
+            # own families follow unchanged.
+            if model_id is not None:
+                view = views.spot_mean_view(payload, model_id)
+                notes = "".join(f"<li>{escape(line)}</li>"
+                                for line in views.spot_mean_notes(view))
+                parts.append(fold(titles["spot_mean"], display_only,
+                                  views.spot_mean_figure(view),
+                                  f'<ul class="sers-muted-note">{notes}</ul>'))
+                parts.append(fold(titles["residual_map"], display_only,
+                                  views.residual_map_figure(payload, model_id)))
             built = build_potential_response_figures(payload)
             for name in dict.fromkeys((*FIGURE_ORDER, *built)):
                 if name not in built:
                     continue
                 figure = built[name]
-                buffer = io.BytesIO()
-                figure.savefig(buffer, format="png", dpi=120, bbox_inches="tight")
-                figure.clear()
-                encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-                # One figure family per fold, the first open: the families
-                # stay one click away instead of one long scroll.
-                parts.append(
-                    f'<details class="sers-figure-fold"{" open" if not parts else ""}>'
-                    f'<summary><b>{escape(titles.get(name, name))}</b> · '
-                    f'<span class="sers-role-card__id">{escape(name)}</span></summary>'
-                    f'<img src="data:image/png;base64,{encoded}" alt="{escape(name)}" '
-                    'style="width:100%;height:auto;"></details>'
-                )
+                # A family whose every panel is the producer's own
+                # "Unavailable" note says nothing for these roles: list it
+                # once below instead of drawing it.
+                if name in PANEL_HIDDEN_FIGURES or not views.figure_has_data(figure):
+                    figure.clear()
+                    if name not in PANEL_HIDDEN_FIGURES:
+                        empty.append(f"{titles.get(name, name)} ({name})")
+                    continue
+                parts.append(fold(titles.get(name, name), name, figure))
+        if empty:
+            parts.append(
+                '<p class="sers-muted-note">'
+                + escape(tr("Nothing recorded for these roles, so not drawn here "
+                            "(the saved report keeps them): ",
+                            "이 역할에는 기록된 값이 없어 여기서는 그리지 않습니다 "
+                            "(저장 보고서에는 남습니다): "))
+                + escape(", ".join(empty)) + "</p>")
         self.result_figures.object = "".join(parts)
         self._result_figures_key = key
         self._result_figures_html = self.result_figures.object

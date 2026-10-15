@@ -195,11 +195,11 @@ def test_real_confirmed_a_source_opens_c_raw_review_with_editable_roles(tmp_path
             if row.origin.value == "manual":
                 row.rationale.value = "reviewed native band"
         low, high = workflow.potential_window_cm1
-        section.settings_controls["cc_window_low"].value = low
-        section.settings_controls["cc_window_high"].value = high
         section._on_apply_roles(None)
         assert state.notice == "", state.notice
         assert workflow.potential_settings is not None
+        # No CC input in the Panel: cc_window_cm1 follows the observed window.
+        assert workflow.potential_settings.cc_window_cm1 == (low, high)
         assert workflow.potential_settings.review_input_sha256 == (
             workflow.potential_review["input_sha256"])
         assert [band.role for band in workflow.potential_settings.bands] == list(section.joint_roles)
@@ -209,9 +209,10 @@ def test_real_confirmed_a_source_opens_c_raw_review_with_editable_roles(tmp_path
         assert "Applied: these" in section.role_check.object
         assert section.approve_button.color == "primary"
         assert section.apply_button.color == "default"
-        section.settings_controls["cc_window_low"].value = low + 1.0
+        seed = section.settings_controls["seed"].value
+        section.settings_controls["seed"].value = seed + 1
         assert "Changed since the last apply." in section.role_check.object
-        section.settings_controls["cc_window_low"].value = low
+        section.settings_controls["seed"].value = seed
         assert "Applied: these" in section.role_check.object
     finally:
         workflow.close()
@@ -356,6 +357,7 @@ def test_roles_are_applied_through_the_adapter_and_bound_to_the_review(
     assert settings.review_input_sha256 == session.workflow.potential_review["input_sha256"]
     roles = {band.role: band for band in settings.bands}
     assert set(roles) == {"CN", "CC_low", "CC_mid", "CC_high", "band_2176"}
+    assert settings.cc_window_cm1 == settings.window_cm1
     assert roles["CC_mid"].origin == "manual"
     assert roles["CC_mid"].candidate_id == "manual-mid"
     assert tuple(settings.models) == ("RS",)
@@ -477,6 +479,8 @@ def test_the_settings_json_import_uses_the_same_adapter(session, section, tmp_pa
     assert session.workflow.potential_settings is not None
     # The import hydrated the guided rows, so a re-apply cannot regress.
     assert section.roles["CC_mid"].origin.value == "manual"
+    # The imported cc_window_cm1 (same observed window) survives a re-apply.
+    assert section._cc_window(payload["window_cm1"]) == tuple(payload["cc_window_cm1"])
     wrapped = json.loads(section._form_json_bytes().getvalue().decode("utf-8"))
     imported.write_text(json.dumps(wrapped), encoding="utf-8")
     section._on_apply_json(None)
@@ -550,12 +554,22 @@ def test_joint_card_is_optional_and_says_why_it_cannot_start(session, section, m
 def test_joint_roles_sit_in_step_five_not_in_its_advanced_settings(session):
     app = build_app(session)
     section = app.sections["potential"]
+    card = app.advanced["potential"]
+    # Before any joint fit: no CC input and no CC-triplet row is offered.
+    before = tuple(_descendants(card))
+    assert not any(key.startswith("cc_") for key in section.settings_controls)
+    assert section.roles["CN"].use in before
+    for role in ("CC_low", "CC_mid", "CC_high"):
+        assert section.roles[role].use not in before
+        assert section.roles[role].center_mode not in before
+    models = section.settings_controls["models"].options
+    assert set(models) == set(models.values())  # model IDs, no CC descriptions
     session.workflow._state.potential_review = {"input_sha256": "a" * 64,
                                                 "window_cm1": (2180.0, 2260.0)}
     session.workflow._state.joint_role_proposals = _joint_proposals()
     session.refresh(force=True)
     lane = tuple(_descendants(app.steps["potential"]))
-    advanced = tuple(_descendants(app.advanced["potential"]))
+    advanced = tuple(_descendants(card))
     assert section.joint_roles
     for row in section.joint_roles.values():
         assert row.confirmed_by in lane
@@ -592,10 +606,7 @@ def test_role_check_names_what_stops_the_apply_before_the_click(session, monkeyp
 
     first.confirmed_by.value = second.confirmed_by.value = "analyst"
     second.rationale.value = "reviewed native band"
-    assert "The CC window (1900–2080 cm⁻¹) must lie inside the observed window " \
-           "(2180–2260 cm⁻¹)." in section.role_check.object
-    section.settings_controls["cc_window_low"].value = 2180.0
-    section.settings_controls["cc_window_high"].value = 2260.0
+    # The CN-only window (2180-2260) needs no CC input to pass.
     check = section.role_check.object
     assert 'data-ready="true"' in check, check
     assert "All 2 roles are complete." in check

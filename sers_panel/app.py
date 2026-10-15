@@ -986,10 +986,6 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     potential_descriptions = {
         "models": (tr("Joint-fit models to compare.", "비교할 joint-fit 모형을 선택합니다."),
                    tr("model list", "모형 목록"), tr("Models to compare", "비교할 모형")),
-        "cc_window_low": (tr("Start wavenumber of the shared CC window.", "CC 공통 창의 시작 파수입니다."),
-                          cm1, tr("CC window start", "CC 창 시작")),
-        "cc_window_high": (tr("End wavenumber of the shared CC window.", "CC 공통 창의 끝 파수입니다."),
-                           cm1, tr("CC window end", "CC 창 끝")),
         "background": (tr("Background model of the joint fit.", "joint 피팅의 배경 모형입니다."),
                        model_unit, tr("Background model", "배경 모형")),
         "knot_spacing_cm1": (tr("Knot spacing of the spline background.", "스플라인 배경의 knot 간격입니다."),
@@ -1080,10 +1076,11 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         potential._render_joint_roles()
     else:
         potential.advanced_role_rows.objects = [
-            row.basic_layout(css, advanced_row) for row in potential.roles.values()
+            row.basic_layout(css, advanced_row)
+            for row in potential.shown_guided_roles().values()
         ]
         potential.advanced_role_modes.objects = [
-            role_modes(row) for row in potential.roles.values()
+            role_modes(row) for row in potential.shown_guided_roles().values()
         ]
     stage_joint.extend((
         potential.advanced_role_rows, potential.advanced_role_modes,
