@@ -1290,3 +1290,14 @@ def test_remove_region_button_removes_the_chosen_region(session):
     section.remove_region_button.clicks += 1
     assert tuple(region.region_id for region in session.workflow.draft.selected_regions) == (regions[1].region_id,)
     assert regions[0].region_id not in section.remove_region_select.options.values()
+
+
+def test_candidate_plot_shows_candidates_and_follows_the_selection(session):
+    section = _discovered_two_peak_section(session)
+    assert section.candidate_plot.object.startswith("<img")
+    before = section._plot_key
+    _check_only(section, 0)
+    section._sync_buttons()
+    assert section._plot_key != before
+    assert section._plot_key[3] == (section._rows[0]["candidate_id"],)
+    assert section._plot_key[5]

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
+
+import numpy as np
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
@@ -84,6 +86,51 @@ def background_record_preview(
         for low, high in selected_regions:
             axis.axvspan(low, high, color=ACCENT_SOFT, alpha=.55)
         axis.grid(alpha=.16, color=BORDER)
+        return _png(figure)
+
+
+def candidate_decision_preview(
+    traces: Sequence[DiscoveryBackgroundTrace], *, search_range_cm1: tuple[float, float],
+    candidates: Sequence[PeakCandidate], names: Mapping[str, str],
+    selected_ids: Sequence[str] = (),
+    regions: Sequence[tuple[str, tuple[float, float]]] = (),
+    proposed: Sequence[tuple[float, float]] = (), proposed_refused: bool = False,
+    intensity_units: str = "units unknown",
+) -> bytes:
+    """Background-removed records and their display mean with candidates and regions."""
+    usable = [trace for trace in traces if trace.reason is None and np.any(trace.search_mask)]
+    selected = set(selected_ids)
+    with MATPLOTLIB_LOCK:
+        figure = Figure(figsize=(10, 4.2), layout="constrained")
+        axis = figure.subplots()
+        for trace in usable:
+            axis.plot(trace.x_context[trace.search_mask], trace.corrected_context[trace.search_mask],
+                      color=BORDER, lw=0.6, alpha=0.7)
+        if usable:
+            grid = usable[0].x_context[usable[0].search_mask]
+            mean = np.mean([np.interp(grid, trace.x_context[trace.search_mask],
+                                      trace.corrected_context[trace.search_mask]) for trace in usable], axis=0)
+            axis.plot(grid, mean, color=ACCENT, lw=1.6, label=f"display mean of {len(usable)} records")
+        for label, (low, high) in regions:
+            axis.axvspan(low, high, color=ACCENT_SOFT, alpha=0.55)
+            axis.text((low + high) / 2, 0.98, label, transform=axis.get_xaxis_transform(), ha="center",
+                      va="top", fontsize=8, color=ACCENT_DARK, weight="bold")
+        for index, (low, high) in enumerate(proposed):
+            axis.axvspan(low, high, fill=False, hatch="//", edgecolor=SIGNAL, lw=1.2,
+                         label=("proposed region (refused)" if proposed_refused else "proposed region")
+                         if index == 0 else None)
+        for candidate in candidates:
+            chosen = candidate.candidate_id in selected
+            axis.axvline(candidate.center_cm1, color=ACCENT_DARK if chosen else SIGNAL,
+                         lw=1.6 if chosen else 1.0, alpha=0.95 if chosen else 0.7, ls="-" if chosen else ":")
+            axis.text(candidate.center_cm1, 1.01, names.get(candidate.candidate_id, candidate.candidate_id),
+                      transform=axis.get_xaxis_transform(), rotation=90, ha="center", va="bottom", fontsize=7,
+                      color=ACCENT_DARK if chosen else INK, weight="bold" if chosen else "normal")
+        axis.set(xlabel="Raman shift (cm⁻¹)", ylabel=f"Corrected intensity ({intensity_units})")
+        axis.set_xlim(*search_range_cm1)
+        axis.grid(alpha=.16, color=BORDER)
+        if axis.get_legend_handles_labels()[0]:
+            axis.legend(fontsize=8, loc="upper right")
         return _png(figure)
 
 

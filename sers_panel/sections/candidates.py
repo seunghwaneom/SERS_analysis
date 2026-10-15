@@ -14,6 +14,7 @@ the selection would refuse; the selection itself stays the only authority.
 
 from __future__ import annotations
 
+import base64
 from html import escape
 import json
 from typing import Any
@@ -161,6 +162,8 @@ class CandidateSection:
         )
 
         self.preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.candidate_plot = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self._plot_key: Any = None
         self.create_button = pn.widgets.Button(
             label=tr("Create region", "영역 만들기"), color="primary", disabled=True,
             stylesheets=action_css, description=_select_one_reason())
@@ -654,6 +657,43 @@ class CandidateSection:
             + "".join(cards) + "</ul>"
         )
 
+    def _render_candidate_plot(self, preview: Any, ids: tuple[str, ...], names: dict[str, str]) -> None:
+        workflow = self.state.workflow
+        draft, background = workflow.draft, workflow.background
+        candidates = (draft.candidates.candidates
+                      if draft is not None and draft.candidates is not None else ())
+        if draft is None or background is None or not candidates:
+            self.candidate_plot.object = ""
+            self._plot_key = None
+            return
+        regions = tuple((f"R{index}", region.bounds_cm1)
+                        for index, region in enumerate(draft.selected_regions, 1))
+        proposed = tuple(region.bounds_cm1 for region in preview.proposed) if preview is not None else ()
+        refused = preview is not None and (preview.error is not None or preview.conflict is not None)
+        key = (id(background), tuple(candidates), tuple(sorted(names.items())), ids, regions,
+               proposed, refused)
+        if key == self._plot_key:
+            return
+        from sers_core.preview_views import candidate_decision_preview
+
+        filepaths = tuple(trace.filepath for trace in background.traces)
+        units = ux.result_intensity_unit(background.working_records, filepaths)
+        if background.config is not None and background.config.spectrum_normalization != "none":
+            units = "normalized units"
+        elif units == "단위 미상":
+            units = "units unknown"
+        png = candidate_decision_preview(
+            background.traces, search_range_cm1=background.display_window_cm1,
+            candidates=candidates, names=names, selected_ids=ids, regions=regions,
+            proposed=proposed, proposed_refused=refused, intensity_units=units,
+        )
+        self.candidate_plot.object = (
+            f'<img src="data:image/png;base64,{base64.b64encode(png).decode("ascii")}" '
+            f'alt="{escape(tr("Background-removed spectra with candidates and regions", "배경 제거 스펙트럼과 후보·영역"))}" '
+            'style="width:100%;height:auto;">'
+        )
+        self._plot_key = key
+
     def _sync_buttons(self) -> None:
         workflow = self.state.workflow
         busy = workflow.busy
@@ -685,6 +725,7 @@ class CandidateSection:
 
         preview = None if busy else self.region_preview()
         self.preview.object = self._preview_markup(preview)
+        self._render_candidate_plot(preview, ids, names)
         reason = self.create_blocked_reason(preview)
         self.create_button.label = self._create_label(preview)
         self.create_button.disabled = reason is not None
@@ -802,6 +843,7 @@ class CandidateSection:
         )
         return pn.Column(
             heading(tr("Candidates and fitting regions", "후보와 피팅 영역")),
+            self.candidate_plot,
             self.table,
             self.warning_details,
             pn.FlexBox(
