@@ -19,7 +19,14 @@ from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-from sers_core.potential_response_plotting import MODEL_ORDER
+from sers_core.potential_response_plotting import (
+    MODEL_ORDER,
+    _diagnostic_points,
+    _group_ratio_observations,
+    _label,
+    _preferred_width_role,
+    _values,
+)
 
 # Identity fields that name the SPOT itself. Every other identity field
 # (metal, compound, cohort, electrode, batch, sweep) is a stratum: SPOTs from
@@ -336,3 +343,192 @@ def figure_has_data(figure: Figure) -> bool:
     """Whether any panel draws recorded values, not only an "Unavailable" note."""
     return any(axis.lines or axis.collections or axis.images or axis.patches or axis.containers
                for axis in figure.axes)
+
+
+# The solver gives a role's width a potential term only for these modes, or
+# for a CC role under R_W/RS_W; every other width is one fitted value per
+# group, held across potential.
+_FIXED_WIDTH_MODES = frozenset({"constant", "split_constant"})
+_CC_WIDTH_RESPONSE_MODELS = frozenset({"R_W", "RS_W"})
+
+
+def _finite(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if np.isfinite(value) else None
+
+
+def fixed_width_view(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """One width per SPOT when the model holds the plotted role's width over potential.
+
+    Decided from the declared width mode in the settings and in every fitted
+    group's parameter map, never from how flat the fitted widths look. ``None``
+    means a width may follow potential somewhere, so the report's figure stays.
+    The role is the one the report's width panel plots.
+    """
+    role = _preferred_width_role(payload)
+    band = next((band for band in map(_mapping, _sequence(_mapping(payload.get("settings")).get("bands")))
+                 if role is not None and band.get("role") == role), None)
+    if band is None or band.get("width_mode") not in _FIXED_WIDTH_MODES:
+        return None
+    candidate = str(band.get("candidate_id"))
+    groups = _groups(payload)
+    names = [_spot(group)[1] for group in groups]
+    rows: list[dict[str, Any]] = []
+    for model_id in MODEL_ORDER:
+        for group, name in zip(groups, names):
+            if not _model_records(group, model_id):
+                continue
+            model = _mapping(_mapping(group.get("models")).get(model_id))
+            width = _mapping(_mapping(_mapping(model.get("parameter_map")).get("widths")).get(candidate))
+            if (width.get("width_mode") not in _FIXED_WIDTH_MODES
+                    or (_cc_named(str(role)) and model_id in _CC_WIDTH_RESPONSE_MODELS)):
+                return None
+            group_id = str(group.get("group_id", "group"))
+            rows.append({
+                "model_id": model_id, "group_id": group_id, "width_mode": width["width_mode"],
+                # Two fitted groups of one SPOT (sweeps) stay apart, never merged.
+                "spot": name if names.count(name) == 1 else f"{name} · {group_id[:8]}",
+                "fwhm_cm1": _finite(width.get("fwhm_ref_cm1")),
+            })
+    if not rows:
+        return None
+    # The band_2176/CC_total ratio is never drawn here: the Panel has no CC inputs.
+    ratios = [(model_id, group_id, x, y) for model_id in MODEL_ORDER
+              for group_id, x, y in _group_ratio_observations(payload, model_id, "band_2176/CN")]
+    return {"display_only": True, "role": role, "rows": rows, "ratios": ratios,
+            "width_modes": sorted({row["width_mode"] for row in rows}),
+            "source": "parameter_map.widths[*].fwhm_ref_cm1"}
+
+
+def fixed_width_notes(view: Mapping[str, Any]) -> list[str]:
+    notes = [
+        f"width mode {', '.join(view['width_modes'])} for {view['role']} in every fitted group:"
+        " the model fits one FWHM per SPOT and holds it at every potential, so no trend over"
+        " potential is drawn",
+        "value = the fitted fwhm_ref_cm1 in each group's parameter map · model-conditional,"
+        " not instrument calibration · display only",
+    ]
+    if not view["ratios"]:
+        notes.append("area ratios: none recorded for these roles (the saved report keeps the family)")
+    return notes
+
+
+def fixed_width_figure(view: Mapping[str, Any]) -> Figure:
+    """Recorded area ratios, if any, and one dot per SPOT for the model-fixed width."""
+    rows, ratios = view["rows"], view["ratios"]
+    spots = sorted({row["spot"] for row in rows})
+    models = list(dict.fromkeys(row["model_id"] for row in rows))
+    figure = Figure(figsize=(10.0 if ratios else 6.4, max(3.0, 0.34 * len(spots) + 1.9)),
+                    layout="constrained")
+    axes = figure.subplots(1, 2 if ratios else 1, squeeze=False)[0]
+    colors = colormaps["tab10"]
+    if ratios:
+        ratio_axis = axes[0]
+        for model_id, group_id, x, y in ratios:
+            ratio_axis.plot(x, y, marker=".", color=colors(MODEL_ORDER.index(model_id) % 10),
+                            label=f"{model_id} band_2176/CN {group_id[:8]}")
+        ratio_axis.set_title("Area ratios", fontsize=10)
+        ratio_axis.set_xlabel("Applied voltage (V)")
+        ratio_axis.set_ylabel("Area ratio (dimensionless)")
+        ratio_axis.grid(True, alpha=0.24)
+        ratio_axis.legend(fontsize=7, ncol=2)
+    width_axis = axes[-1]
+    step = 0.6 / len(models)
+    for model_index, model_id in enumerate(models):
+        shift = (model_index - (len(models) - 1) / 2) * step
+        for row in (row for row in rows if row["model_id"] == model_id):
+            y = spots.index(row["spot"]) + shift
+            if row["fwhm_cm1"] is None:
+                width_axis.text(0.5, y, "not recorded", transform=width_axis.get_yaxis_transform(),
+                                ha="center", va="center", fontsize=7, color="#b91c1c")
+                continue
+            width_axis.plot(row["fwhm_cm1"], y, marker="o", linestyle="none",
+                            color=colors(MODEL_ORDER.index(model_id) % 10), label=f"model {model_id}")
+            width_axis.annotate(f"{row['fwhm_cm1']:.2f}", (row["fwhm_cm1"], y), xytext=(6, 0),
+                                textcoords="offset points", va="center", fontsize=7)
+    width_axis.set_yticks(range(len(spots)), spots, fontsize=8)
+    width_axis.set_ylim(len(spots) - 0.5, -0.5)
+    width_axis.margins(x=0.18)
+    width_axis.set_xlabel("FWHM (cm⁻¹) · one fitted value, the same at every potential")
+    width_axis.set_title("Width fixed by the model · one value per SPOT", fontsize=10)
+    width_axis.grid(True, axis="x", alpha=0.24, linestyle=":")
+    if len(models) > 1:
+        handles, labels = width_axis.get_legend_handles_labels()
+        unique = dict(zip(labels, handles))
+        width_axis.legend(unique.values(), unique.keys(), fontsize=7)
+    figure.suptitle(f"Model-fixed width · {view['role']}", fontsize=11, weight="bold")
+    return figure
+
+
+def center_trajectory_figure(payload: Mapping[str, Any]) -> Figure | None:
+    """The report's center-trajectory panel alone, one axis per role, no registration axis.
+
+    The same recorded series and labels as the report: a center is "free"
+    only when the parameter map declares it free, otherwise "constrained
+    fitted center"; imposed linear and quadratic predictions keep their own
+    labels and line styles. Colour follows the fitted group. ``None`` when no
+    center trajectory or imposed prediction is recorded.
+    """
+    candidates = {
+        str(band.get("role")): str(band.get("candidate_id"))
+        for band in map(_mapping, _sequence(_mapping(payload.get("settings")).get("bands")))
+        if band.get("role") is not None and band.get("candidate_id") is not None
+    }
+    series: dict[str, list[tuple[int, str, list[tuple[float, float]], str, str | None]]] = {}
+    for group_index, group in enumerate(_groups(payload)):
+        for model_id, model in _mapping(group.get("models")).items():
+            if not isinstance(model, Mapping):
+                continue
+            trajectories = _mapping(_mapping(model.get("observables")).get("trajectories"))
+            if trajectories.get("status") != "available":
+                continue
+            voltages = _values(trajectories.get("voltage"))
+            free, linear, quadratic = (
+                _mapping(_mapping(trajectories.get(field)).get("centers_cm1"))
+                for field in ("free_trajectories", "imposed_linear_predictions",
+                              "imposed_quadratic_predictions"))
+            parameter_centers = _mapping(_mapping(model.get("parameter_map")).get("centers"))
+            name = _label(group, str(model_id))
+            for role in dict.fromkeys([*free, *linear, *quadratic]):
+                points = _diagnostic_points(free.get(role), voltages)
+                if points:
+                    center = _mapping(parameter_centers.get(candidates.get(str(role), "")))
+                    is_free = (center.get("free_centers_by_voltage") is not None
+                               or center.get("free_center_cm1") is not None)
+                    kind = "free center" if is_free else "constrained fitted center"
+                    series.setdefault(str(role), []).append(
+                        (group_index, f"{name} · {kind} {role}", points, "-", "o"))
+                for prediction, kind, linestyle in ((linear, "linear", "--"),
+                                                    (quadratic, "quadratic", ":")):
+                    points = _diagnostic_points(prediction.get(role), voltages)
+                    if points:
+                        series.setdefault(str(role), []).append(
+                            (group_index, f"{name} · imposed {kind} {role}", points, linestyle, None))
+    if not series:
+        return None
+    figure = Figure(figsize=(6.0 * len(series) + 3.6, 5.2), layout="constrained")
+    axes = figure.subplots(1, len(series), squeeze=False)[0]
+    colors = colormaps["tab10"]
+    for axis, (role, lines) in zip(axes, series.items()):
+        for group_index, label, points, linestyle, marker in lines:
+            axis.plot([voltage for voltage, _value in points], [value for _voltage, value in points],
+                      linestyle=linestyle, marker=marker, color=colors(group_index % 10),
+                      alpha=0.78 if marker else 0.7, label=label)
+        axis.set_title(role, fontsize=9)
+        axis.set_xlabel("Applied voltage (V)")
+        axis.set_ylabel("Center (cm⁻¹)")
+        axis.grid(True, alpha=0.24)
+        axis.legend(fontsize=6.5, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    figure.suptitle("Center trajectories by potential · recorded series, no refit",
+                    fontsize=11, weight="bold")
+    return figure
+
+
+def center_trajectory_notes() -> list[str]:
+    return [
+        "a center is labelled free only when the parameter map declares it free;"
+        " constrained centers stay labelled constrained",
+        "imposed linear (dashed) and quadratic (dotted) predictions are labelled separately"
+        " and are not evidence of linearity",
+    ]

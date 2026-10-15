@@ -129,8 +129,7 @@ def preparable_figures() -> dict[str, str]:
         "native_fit_residual": "Native fit residual",
         "counterfactual_shapley": "Counterfactual Shapley",
         "area_widths": tr("Area · width of the selected component", "선택 성분의 면적·폭"),
-        "voltage_trajectories": tr("Stored center trajectories · registration",
-                                   "저장된 중심 궤적·registration"),
+        "voltage_trajectories": tr("Stored center trajectories", "저장된 중심 궤적"),
         "component_metrics": tr("Position · height · area · FWHM by potential",
                                 "전위별 위치·높이·면적·FWHM"),
     }
@@ -147,6 +146,11 @@ def result_figure_titles() -> dict[str, str]:
                                   "첫 기록: 원자료 피팅과 잔차"),
         "voltage_trajectories": tr("Center trajectories by potential", "전위별 중심 궤적"),
         "area_widths": tr("Area ratios and widths", "면적 비와 폭"),
+        # The same family when the model holds every width over potential.
+        "area_widths_fixed": tr("Area ratios · width fixed by the model",
+                                "면적 비 · 모형이 고정한 폭"),
+        "width_fixed": tr("Width fixed by the model · one value per SPOT",
+                          "모형이 고정한 폭 · SPOT별 한 값"),
         "component_slopes": tr("Component slopes", "성분 기울기"),
         "counterfactual_shapley": tr("Shapley decomposition", "Shapley 분해"),
         "injection_recovery": tr("Injection recovery", "주입 회복"),
@@ -859,6 +863,8 @@ class PotentialResponseSection:
             }, value="potential_position_intensity", stylesheets=css)
         self.summary_plot = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self._summary_plot_key: tuple[Any, ...] | None = None
+        self.summary_spot_mean = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self._summary_spot_mean_key: tuple[Any, ...] | None = None
         for widget in (self.summary_region, self.summary_family):
             widget.param.watch(lambda _event: self.render_summary_plot(), "value")
         # Optional, so never the step's primary action: "Next" is.
@@ -2303,6 +2309,7 @@ class PotentialResponseSection:
 
     def render_summary_plot(self) -> None:
         """Plot confirmed A rows without invoking either fitter."""
+        self._render_summary_spot_mean()
         workflow = self.state.workflow
         region_id = self.summary_region.value
         family = self.summary_family.value
@@ -2351,6 +2358,61 @@ class PotentialResponseSection:
             # A 180 mm square page: capped so the table below stays in reach.
             'style="width:100%;max-width:720px;height:auto;" '
             f'src="data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode("ascii")}">'
+        )
+
+    def _render_summary_spot_mean(self) -> None:
+        """The confirmed A fits of the chosen region averaged over SPOTs at each potential.
+
+        Display only: the A result's own per-record curves, no refit.
+        """
+        workflow = self.state.workflow
+        region_id = self.summary_region.value
+        result = workflow.result
+        key = (id(result), region_id)
+        if key == self._summary_spot_mean_key or workflow.busy:
+            return
+        self._summary_spot_mean_key = key
+        self.summary_spot_mean.object = ""
+        if result is None or not self._resolved_a() or region_id is None:
+            return
+        from sers_core.plotting import (
+            MATPLOTLIB_LOCK, build_spot_mean_voltage_fit_figure, headless_figures,
+            spot_mean_voltage_view,
+        )
+
+        title = escape(tr("Mean over SPOTs by potential · observed and fit",
+                          "전위별 SPOT 평균 · 관측과 피팅"))
+        try:
+            with MATPLOTLIB_LOCK:
+                view = spot_mean_voltage_view(result, region_id)
+                if not any(row["reason"] is None for row in view["rows"]):
+                    reasons = sorted({str(row["reason"]) for row in view["rows"]})
+                    self.summary_spot_mean.object = (
+                        f'<p class="sers-muted-note">{title}: '
+                        + escape(tr("not drawn for this region · ", "이 영역에서는 그리지 않음 · "))
+                        + escape("; ".join(reasons) or tr(
+                            "no fit of a SPOT's whole potential set",
+                            "SPOT의 전위 묶음 피팅이 없습니다"))
+                        + "</p>")
+                    return
+                with headless_figures():
+                    figure = build_spot_mean_voltage_fit_figure(result, region_id)
+                buffer = io.BytesIO()
+                figure.savefig(buffer, format="png", dpi=120)
+                figure.clear()
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            self.summary_spot_mean.object = (
+                '<div class="sers-error" role="alert">'
+                + escape(tr("This figure could not be drawn: ", "이 그림을 그릴 수 없습니다: "))
+                + escape(str(error)) + "</div>"
+            )
+            return
+        self.summary_spot_mean.object = (
+            f'<details class="sers-figure-fold" open><summary><b>{title}</b> · '
+            f'<span class="sers-role-card__id">{escape(tr("display only", "표시 전용"))}</span>'
+            f'</summary><img alt="{title}" style="width:100%;max-width:720px;height:auto;" '
+            f'src="data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode("ascii")}">'
+            '</details>'
         )
 
     def _render_joint_roles(self) -> None:
@@ -2842,10 +2904,27 @@ class PotentialResponseSection:
                 parts.append(fold(titles["residual_map"], display_only,
                                   views.residual_map_figure(payload, model_id)))
             built = build_potential_response_figures(payload)
+            fixed_widths = views.fixed_width_view(payload)
+
+            def notes_html(lines: list[str]) -> str:
+                items = "".join(f"<li>{escape(line)}</li>" for line in lines)
+                return f'<ul class="sers-muted-note">{items}</ul>'
+
             for name in dict.fromkeys((*FIGURE_ORDER, *built)):
                 if name not in built:
                     continue
                 figure = built[name]
+                # The center axis alone: the registration axis is a CC
+                # quantity the Panel never fits. The saved report keeps it.
+                if name == "voltage_trajectories":
+                    figure.clear()
+                    figure = views.center_trajectory_figure(payload)
+                    if figure is None:
+                        empty.append(f"{titles.get(name, name)} ({name})")
+                    else:
+                        parts.append(fold(titles[name], f"{name} · {display_only}", figure,
+                                          notes_html(views.center_trajectory_notes())))
+                    continue
                 # A family whose every panel is the producer's own
                 # "Unavailable" note says nothing for these roles: list it
                 # once below instead of drawing it.
@@ -2853,6 +2932,15 @@ class PotentialResponseSection:
                     figure.clear()
                     if name not in PANEL_HIDDEN_FIGURES:
                         empty.append(f"{titles.get(name, name)} ({name})")
+                    continue
+                # Widths the model holds over potential are flat by
+                # construction: one value per SPOT instead of flat lines.
+                if name == "area_widths" and fixed_widths is not None:
+                    figure.clear()
+                    parts.append(fold(
+                        titles["area_widths_fixed" if fixed_widths["ratios"] else "width_fixed"],
+                        f"{name} · {display_only}", views.fixed_width_figure(fixed_widths),
+                        notes_html(views.fixed_width_notes(fixed_widths))))
                     continue
                 parts.append(fold(titles.get(name, name), name, figure))
         if empty:
@@ -3107,6 +3195,7 @@ class PotentialResponseSection:
             self.summary_note,
             pn.Row(self.summary_region, self.summary_family, stylesheets=css),
             self.summary_plot,
+            self.summary_spot_mean,
             pn.pane.HTML('<h4 class="sers-heading">'
                          + escape(tr("Component rows by record", "기록별 성분 행"))
                          + '</h4>', stylesheets=css),

@@ -136,3 +136,93 @@ def test_step_five_draws_display_views_first_and_never_the_cc_envelope(tmp_path)
         assert "(component_slopes)" in markup
     finally:
         workflow.close()
+
+
+def _width_payload(mode="constant", band_mode=None, fwhm=(20.0, 22.5)):
+    groups = []
+    for spot, value in zip(("A", "B"), fwhm):
+        group = _group(spot, [_record(f"{spot}{v}", v, [1, 1, 1], [1, 1, 1]) for v in (0.0, 0.1)])
+        # A loglinear width with a zero fitted slope looks as flat as a constant one.
+        group["models"]["R"]["parameter_map"] = {"widths": {"c1": {
+            "width_mode": mode, "fwhm_ref_cm1": value, "log_slope_per_v": 0.0}}}
+        groups.append(group)
+    return {"settings": {"bands": [{"role": "r1", "candidate_id": "c1",
+                                    "width_mode": band_mode or mode}]}, "groups": groups}
+
+
+def test_model_fixed_width_is_decided_from_declared_modes_not_flat_values():
+    view = views.fixed_width_view(_width_payload())
+    assert view is not None
+    assert [(row["spot"], row["fwhm_cm1"]) for row in view["rows"]] == [("A", 20.0), ("B", 22.5)]
+    assert view["role"] == "r1" and view["ratios"] == []
+    assert views.fixed_width_view(_width_payload("loglinear")) is None
+    assert views.fixed_width_view(_width_payload("constant", band_mode="loglinear")) is None
+
+
+def test_model_fixed_width_figure_draws_one_point_per_spot_not_a_line_over_potential():
+    view = views.fixed_width_view(_width_payload())
+    assert view is not None
+    (axis,) = views.fixed_width_figure(view).axes
+    assert [np.asarray(line.get_xdata()).tolist() for line in axis.lines] == [[20.0], [22.5]]
+    assert [label.get_text() for label in axis.get_yticklabels()] == ["A", "B"]
+
+
+def _trajectory_payload():
+    group = _group("A", [_record("a0", 0.0, [1, 1, 1], [1, 1, 1])])
+    group["models"]["R"].update({
+        "parameter_map": {"centers": {
+            "c1": {"free_center_cm1": [2200.0, 2201.0]}, "c2": {"free_center_cm1": None}}},
+        "observables": {
+            "trajectories": {
+                "status": "available", "voltage": [0.1, 0.0],
+                "free_trajectories": {"centers_cm1": {"r1": [2201.0, 2200.0], "r2": [2300.0, 2301.0]}},
+                "imposed_linear_predictions": {"centers_cm1": {"r1": [2201.2, 2200.1]}},
+                "imposed_quadratic_predictions": {"centers_cm1": {}},
+            },
+            "registration": {"status": "available", "reference_voltage": 0.0,
+                             "series": [{"voltage": 0.1, "shift_cm1": 0.4}]},
+        },
+    })
+    return {"settings": {"bands": [{"role": "r1", "candidate_id": "c1"},
+                                   {"role": "r2", "candidate_id": "c2"}]}, "groups": [group]}
+
+
+def test_center_trajectories_keep_the_report_labels_and_drop_the_registration_axis():
+    from sers_core.potential_response_plotting import _plot_voltage_trajectories
+
+    payload = _trajectory_payload()
+    figure = views.center_trajectory_figure(payload)
+    assert figure is not None
+    labels = [axis.get_legend_handles_labels()[1] for axis in figure.axes]
+    assert labels == [["A · R · free center r1", "A · R · imposed linear r1"],
+                      ["A · R · constrained fitted center r2"]]
+    assert [axis.get_ylabel() for axis in figure.axes] == ["Center (cm⁻¹)"] * 2
+    # Same series and labels as the report's own center axis.
+    report_center_axis = _plot_voltage_trajectories(payload).axes[0]
+    assert sorted(sum(labels, [])) == sorted(report_center_axis.get_legend_handles_labels()[1])
+    assert views.center_trajectory_figure({"groups": []}) is None
+
+
+def test_a_summary_adds_the_spot_mean_view_only_when_the_result_supports_it(tmp_path):
+    from sers_panel.sections.potential import PotentialResponseSection
+    from sers_panel.state import SessionState
+    from sers_core.session_workflow import SessionWorkflow
+    from tests.test_plot_quality_rendering import scientific_result
+    from tests.test_reporting import _staged_reporting_result
+
+    session = SessionState(SessionWorkflow())
+    try:
+        section = PotentialResponseSection(session)
+        session.workflow._state.result = scientific_result()
+        section._render_summary()
+        assert section.summary_region.value == "region-one"
+        assert "data:image/png;base64," in section.summary_plot.object
+        assert "data:image/png;base64," in section.summary_spot_mean.object
+        # Records fitted one by one have no SPOT potential set: a reason, no figure.
+        session.workflow._state.result = _staged_reporting_result(str(tmp_path / "source.asc"))
+        section._render_summary()
+        assert "data:image/png;base64," in section.summary_plot.object
+        assert "<img" not in section.summary_spot_mean.object
+        assert "sers-muted-note" in section.summary_spot_mean.object
+    finally:
+        session.workflow.close()
