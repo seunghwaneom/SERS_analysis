@@ -108,7 +108,27 @@ The renderer reads a saved store and writes Q1-Q4 figures plus molecule-specific
 side-by-side figures for each metal group. `figures.json` contains the series
 ledger. Rendering does not refit.
 
-## Load or run in Panel
+## Start in Panel
+
+Start a new comparison in **Step 1 · Data & cohort**, rather than in the
+result viewer. Choose multiple-dataset analysis, add server-local folders, and
+review the separate cohort memberships. Panel constructs the comparison request
+internally; writing a request JSON is not part of the normal browser workflow.
+Review background and candidate/region choices for each cohort through steps
+2 and 3 before proceeding to model review and independent execution.
+Each confirmed cohort keeps a separate review tab. In Step 4, assess and confirm
+its models, then choose a new output folder and **Fit reviewed cohorts
+independently**. Editing membership or unapplied settings blocks that run until
+the corresponding review is current. Optional joint fitting and reviewed
+publication remain in single-dataset mode.
+
+Panel requests explicitly set `reviewed_per_cohort_profiles=true`: every applied
+cohort must supply a hash-bound decided plan, and that plan supplies its own
+reviewed preprocessing profile. The request profile still controls automatic
+standalone references. Ordinary requests omit this option and retain strict
+profile matching; legacy request bytes and stored hashes are unchanged.
+
+## Load and compare results in Panel
 
 In Panel Step 4, open the **Compare cohorts** tab. Enter a saved comparison
 folder and choose **Load saved comparison** to replay it. Replay validates the
@@ -116,8 +136,8 @@ hash-bound stored JSON and arrays; it does not open raw data or fit. The five
 figure tabs are **C slopes**, **Model-centre slopes**, **Relative A(V)**,
 **Mean shape**, and **Side by side**. Select the metal group and literal
 molecule to inspect cohort status and reasons, references, and any comparison
-window audit. To run a request, provide its JSON path and a new output folder,
-then submit it; the active comparison can be cancelled while running.
+window audit. New runs use the cohorts prepared from Step 1 and a new output
+folder; the active comparison can be cancelled while running.
 
 ```powershell
 .\.venv-panel\Scripts\python.exe "SERS data analysis panel.py" --no-show --port 5010

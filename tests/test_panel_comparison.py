@@ -145,17 +145,13 @@ def test_load_retires_late_worker_events(state, saved, monkeypatch, tmp_path):
     assert state.stored.request.comparison_id == "demo-D"
 
 
-def test_run_uses_submitted_request_not_later_widget_values(state, monkeypatch, tmp_path):
+def test_run_builds_reviewed_request_and_uses_submitted_output(state, monkeypatch, tmp_path):
     received = []
     monkeypatch.setattr(state, "run", lambda request, output: received.append((request, output)))
-    section = ComparisonSection(state)
     request = _request_fixture()
-    path = tmp_path / "request.json"
-    path.write_bytes(request.canonical_json())
-    section.request_path.value = str(path)
+    section = ComparisonSection(state, request_builder=lambda: request)
     section.output.value = str(tmp_path / "first")
     section.form.submit()
-    section.request_path.value = str(tmp_path / "not-submitted.json")
     section.output.value = str(tmp_path / "edited")
     submitted = section.form.value
     assert submitted is not None

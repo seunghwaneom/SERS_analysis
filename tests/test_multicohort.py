@@ -119,6 +119,36 @@ def test_decided_and_automatic_routing(tmp_path, monkeypatch, decided):
     assert calls == ["decided" if decided else "automatic"]
 
 
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_different_reviewed_profile_requires_explicit_request(tmp_path, monkeypatch, opt_in):
+    import hashlib
+
+    path = tmp_path / "plan.json"
+    path.write_bytes(b"reviewed plan")
+    entry = _cohort(plan_path=str(path), plan_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    admission = _admission(entry.member_paths)
+    config = _config()
+    changed = replace(config, acquisition_profile=replace(config.acquisition_profile, profile_id="reviewed-other"))
+    monkeypatch.setattr(batch, "_admit", lambda *_: admission)
+    monkeypatch.setattr(batch, "load_analysis_plan", lambda *_: object())
+    monkeypatch.setattr(batch, "config_from_plan", lambda *_: changed)
+    monkeypatch.setattr(batch, "iter_asc_filepaths", lambda *_: entry.member_paths)
+    calls = []
+
+    def run(config, *_args, **_kwargs):
+        calls.append(config.acquisition_profile.profile_id)
+        return _final(admission)
+
+    monkeypatch.setattr(batch, "run_analysis", run)
+    monkeypatch.setattr(batch, "analysis_plan_to_dict", lambda *_: {})
+    monkeypatch.setattr(batch, "summarize_cohort", lambda *_args, **_kwargs: _projection())
+    outcome = batch.run_item(
+        entry, _request(entry, reviewed_per_cohort_profiles=opt_in), config,
+    )
+    assert outcome.status.state == ("resolved" if opt_in else "failed")
+    assert calls == (["reviewed-other"] if opt_in else [])
+
+
 def test_changed_plan_hash_fails_before_analysis(tmp_path, monkeypatch):
     path = tmp_path / "changed.json"
     path.write_bytes(b"changed")

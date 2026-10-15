@@ -228,6 +228,24 @@ def test_canonical_json_is_sorted_compact_and_finite() -> None:
     assert payload["rel_a_convention"] == "replicate_first"
 
 
+def test_reviewed_profile_opt_in_preserves_legacy_request_bytes() -> None:
+    request = _request_fixture()
+    legacy = request.canonical_json()
+    assert "reviewed_per_cohort_profiles" not in json.loads(legacy)
+    assert ComparisonRequest.from_json(legacy).canonical_json() == legacy
+    reviewed = replace(
+        request,
+        cohorts=tuple(replace(cohort, plan_source="decided_file", plan_path="plan.json",
+                              plan_sha256=SHA_A) for cohort in request.cohorts),
+        reviewed_per_cohort_profiles=True,
+    )
+    assert reviewed.to_dict()["reviewed_per_cohort_profiles"] is True
+    assert ComparisonRequest.from_json(reviewed.canonical_json()) == reviewed
+    automatic = replace(request.cohorts[0], plan_source="automatic", plan_path=None, plan_sha256=None)
+    with pytest.raises(ValueError):
+        replace(request, cohorts=(automatic,), references=(), reviewed_per_cohort_profiles=True)
+
+
 def test_contracts_are_frozen() -> None:
     row = _reference_row()
     with pytest.raises(FrozenInstanceError):

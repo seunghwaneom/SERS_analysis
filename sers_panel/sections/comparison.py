@@ -6,7 +6,7 @@ import hashlib
 import io
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import panel as pn
 
@@ -28,20 +28,23 @@ from ..state import SubmitForm
 class ComparisonSection:
     """No fitting, selection policy, or numerical validation lives in the view."""
 
-    def __init__(self, state: ComparisonState) -> None:
+    def __init__(
+        self, state: ComparisonState, *,
+        request_builder: Callable[[], ComparisonRequest] | None = None,
+        blocked_reason: Callable[[], str | None] | None = None,
+        model_reviews: Any = None,
+    ) -> None:
         self.state = state
+        self.request_builder = request_builder
+        self.blocked_reason = blocked_reason
         css = [theme.component_css()]
-        self.request_path = pn.widgets.TextInput(
-            label=tr("Comparison request JSON file", "코호트 비교 요청 JSON 파일"),
-            sizing_mode="stretch_width", stylesheets=css,
-        )
         self.output = pn.widgets.TextInput(
             label=tr("New comparison output folder", "새 비교 저장 폴더"),
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.form = SubmitForm(
-            {"request_path": self.request_path, "output": self.output},
-            submit_label=tr("Run submitted comparison", "제출한 비교 실행"),
+            {"output": self.output},
+            submit_label=tr("Fit reviewed cohorts independently", "검토한 코호트 독립 피팅"),
             on_submit=self._run, stylesheets=css,
         )
         self.cancel_button = pn.widgets.Button(label=tr("Cancel comparison", "비교 취소"))
@@ -53,6 +56,7 @@ class ComparisonSection:
         self.load_button = pn.widgets.Button(label=tr("Load saved comparison", "저장된 비교 불러오기"))
         self.load_button.on_click(self._load)
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
+        self.run_reason = pn.pane.Str(sizing_mode="stretch_width", stylesheets=css)
         self.cohort_table = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.references = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.window_note = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
@@ -83,11 +87,16 @@ class ComparisonSection:
                     "현재 코호트 검토·출판 승인은 별개입니다.",
                 )) + "</p>", stylesheets=css),
             self.load_path, self.load_button,
-            pn.Card(
-                self.request_path, self.output, self.form.submit_button, self.cancel_button,
-                title=tr("Run a comparison request", "비교 요청 실행"), collapsed=True,
-                sizing_mode="stretch_width", stylesheets=css,
-            ),
+            pn.pane.HTML("<h3>" + tr("Per-cohort model decisions", "코호트별 모델 확정") + "</h3>",
+                         stylesheets=css),
+            model_reviews if model_reviews is not None else pn.Column(),
+            pn.pane.Str(tr(
+                "Applied cohorts require confirmed model decisions. Standalone references use the "
+                "existing unambiguous automatic policy; unresolved references remain unavailable.",
+                "인가 전위 코호트는 모델 확정이 필요합니다. 독립 참조는 기존의 명확한 자동 정책을 "
+                "사용하며 미해결 참조는 비교값을 제공하지 않습니다.",
+            ), sizing_mode="stretch_width"),
+            self.output, self.form.submit_button, self.run_reason, self.cancel_button,
             self.notice, self.cohort_table, self.drafts, self.window_note,
             pn.FlexBox(self.metal, self.molecule, flex_wrap="wrap", sizing_mode="stretch_width"),
             self.figure_tabs, self.references,
@@ -98,9 +107,11 @@ class ComparisonSection:
 
     def _run(self, submitted: dict[str, Any]) -> None:
         try:
-            request = ComparisonRequest.from_json(Path(submitted["request_path"]).read_bytes())
             if not submitted["output"].strip():
                 raise ValueError("Choose a new output folder.")
+            if self.request_builder is None:
+                raise ValueError("Select and review comparison cohorts in steps 1-3.")
+            request = self.request_builder()
             self.state.run(request, submitted["output"])
         except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
             self.state.notice = str(exc)
@@ -120,7 +131,13 @@ class ComparisonSection:
     def render(self) -> None:
         self._rendering = True
         try:
-            self.form.submit_button.disabled = self.state.busy
+            reason = self.blocked_reason() if self.blocked_reason is not None else (
+                None if self.request_builder is not None else
+                tr("Select and review comparison cohorts in steps 1-3.",
+                   "1~3단계에서 비교 코호트를 선택하고 검토하세요.")
+            )
+            self.run_reason.object = reason or ""
+            self.form.submit_button.disabled = self.state.busy or reason is not None
             self.cancel_button.disabled = not self.state.busy
             self.load_button.disabled = self.state.busy
             self.notice.object = (
@@ -152,8 +169,8 @@ class ComparisonSection:
                 + "".join("<th>" + escape(label) + "</th>" for label in (
                     "Cohort ID", "Molecule", "Date", "Metal", "Members", "SPOTs", "Plan", "State", "Reason",
                 )) + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
-                if entries else "<p>" + tr("Load a saved comparison or submit a request.",
-                                         "저장된 비교를 불러오거나 요청을 제출하세요.") + "</p>"
+                if entries else "<p>" + tr("Select datasets in step 1 or load a saved comparison.",
+                                         "1단계에서 자료를 선택하거나 저장된 비교를 불러오세요.") + "</p>"
             )
             draft_widgets = []
             if self.state.root is not None:

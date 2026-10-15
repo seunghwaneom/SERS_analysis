@@ -86,11 +86,16 @@ sers-panel                   # 설치본 실행
 | 5 · 전위별 정리 (+ 선택 joint 피팅) | `Summary by potential`이 기록·전위·영역·성분 행 수와 첫 영역의 전위별 그림을 바로 보여 주고 그 아래에 기록별 성분 표를 둔다. 이 기본 화면은 다시 피팅하거나 C 작업을 시작하지 않는다. joint 피팅은 별도 선택 카드에서만 시작하며(버튼은 강조하지 않음), 시작하면 5.1–5.5 진행 표시와 다섯 부분(원자료와 후보, 성분 역할, 승인과 실행, joint 결과, 결과·근거 검토)이 열린다. 역할은 `R1 · Component 1` 같은 카드로 단계 안에 있고, 점검 상자가 적용 경로와 같은 검사(검토자·근거 누락, CC 창 등)로 적용 전에 남은 일을 알려 준다. 지금 할 일의 버튼만 primary로 강조된다. |
 | 6 · 그림·데이터 승인·저장 | 6.1–6.3 진행 표시 아래에 6.1 그림·CSV 준비, 6.2 새 폴더와 함께 최종 승인, 6.3 저장이 순서대로 있고 오른쪽에 준비된 그림, 준비된 파일(그림 ID, 파일, CSV 행 수), '바꾸면 어디부터 다시 하나요?' 안내가 있다. 준비가 끝나면 6.1은 한 줄 요약과 `Edit figure or size`로 접힌다. 6.2에는 이 승인에 묶이는 것(준비된 그림, 정확한 CSV, 새 폴더)이 적혀 있고, 꺼진 버튼 아래에는 이유가 글로 나온다. 지금 할 일의 버튼만 primary다. joint 결과가 있을 때만 `A result` / `Joint fit` 전환이 나타나 C lane을 따로 보여 준다. 일반 결과 저장과 민감도 분석은 '다른 저장 방식' 접기에 있다. |
 
-### Step-4 cohort comparison
+### Multi-dataset intake and Step-4 comparison
+
+New comparisons begin in Step 1: choose multiple-dataset mode, add server-local
+folders, and review the selected cohorts. The request is generated internally,
+not entered as JSON. Each cohort retains its own background and candidate/region
+review through steps 2 and 3.
 
 Result review has **Current cohort** and **Compare cohorts** tabs. In the
-comparison tab, load a saved comparison folder or submit a request JSON and a
-new output folder to run one. **Cancel comparison** is available while the
+comparison tab, load a saved comparison folder or run the cohorts prepared from
+Step 1 into a new output folder. **Cancel comparison** is available while the
 comparison is running. Load validates the stored JSON, arrays, and hash
 bindings; it does not read raw ASC files or fit.
 

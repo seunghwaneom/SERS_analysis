@@ -232,10 +232,10 @@ def step_titles() -> dict[str, str]:
 def step_purposes() -> dict[str, str]:
     return {
         "source": tr(
-            "Load the ASC data and choose one experiment folder (cohort) to "
-            "analyse. Different cohorts are never merged automatically.",
-            "분석할 ASC 자료를 불러오고 함께 분석할 실험 폴더(코호트) 하나를 "
-            "고릅니다. 서로 다른 코호트는 자동으로 합치지 않습니다.",
+            "Choose single-dataset analysis or add separate datasets for comparison. "
+            "Different cohorts are never merged automatically.",
+            "단일 자료 분석 또는 여러 자료 비교를 선택하고 실험 폴더를 추가합니다. "
+            "서로 다른 코호트는 자동으로 합치지 않습니다.",
         ),
         "background": tr(
             "Check the background-corrected records and the descriptive mean of "
@@ -551,10 +551,13 @@ class StepNavigator:
     it, the view moves on to the next step; the analyst can always go back.
     """
 
-    def __init__(self, state: SessionState, steps: dict[str, pn.Column]) -> None:
+    def __init__(
+        self, state: SessionState, steps: dict[str, pn.Column], comparison_intake: Any = None,
+    ) -> None:
         css = [theme.component_css()]
         self.state = state
         self.steps = steps
+        self.comparison_intake = comparison_intake
         self.keys = tuple(steps)
         self.current = self.keys[0]
         self.flags = unified_progress_flags(state.workflow)
@@ -587,6 +590,13 @@ class StepNavigator:
         return {key: step_label(key) for key in self.keys}
 
     def is_open(self, key: str) -> bool:
+        intake = self.comparison_intake
+        if intake is not None and intake.multiple:
+            if key in {"source", "review"}:
+                return True
+            if key in {"background", "discovery"}:
+                return intake.membership_current
+            return False
         index = _STEP_PREREQUISITE[key]
         return index is None or self.flags[index]
 
@@ -601,6 +611,14 @@ class StepNavigator:
         return self.labels["review" if index == 4 else self.keys[index]]
 
     def _unlock_hint(self, key: str) -> str:
+        if (self.comparison_intake is not None and self.comparison_intake.multiple
+                and key in {"potential", "save"}):
+            return tr(
+                "Comparison packages are saved in step 4. Switch to Single dataset for "
+                "optional joint fitting and reviewed publication.",
+                "비교 패키지는 4단계에서 저장합니다. 선택적 joint 피팅과 검토된 출판은 "
+                "단일 자료 모드에서 진행하세요.",
+            )
         needed = self._prerequisite_label(key)
         if _STEP_PREREQUISITE[key] == 4:
             return tr(
@@ -613,6 +631,12 @@ class StepNavigator:
         """A short, factual summary of a finished step from published state."""
         workflow = self.state.workflow
         done = tr("Done", "완료")
+        intake = self.comparison_intake
+        if intake is not None and intake.multiple:
+            return tr(
+                f"{done} · {len(intake.confirmed)} comparison items",
+                f"{done} · 비교 항목 {len(intake.confirmed)}개",
+            )
         try:
             if key == "source":
                 from sers_core.spot_combination import spot_record_id
@@ -713,7 +737,20 @@ class StepNavigator:
 
     def render(self) -> None:
         previous = self.flags
-        self.flags = unified_progress_flags(self.state.workflow)
+        intake = self.comparison_intake
+        if intake is not None and intake.multiple:
+            reviews = tuple(intake.reviews.values())
+            self.flags = (
+                intake.membership_current,
+                bool(reviews) and all(review.state.workflow.background is not None for review in reviews),
+                bool(reviews) and all(
+                    review.state.workflow.draft is not None
+                    and bool(review.state.workflow.draft.selected_regions) for review in reviews
+                ),
+                intake.comparison.stored is not None, False, False,
+            )
+        else:
+            self.flags = unified_progress_flags(self.state.workflow)
         position = self.keys.index(self.current)
         completed_now = self.flags[position] and not previous[position]
         if (completed_now and self.current in _AUTO_ADVANCE_FROM
@@ -832,6 +869,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     from .sections.candidates import CandidateSection
     from .comparison_state import ComparisonState
     from .sections.comparison import ComparisonSection
+    from .sections.comparison_intake import ComparisonIntake
     from .sections.models import ModelSection
     from .sections.potential import PotentialResponseSection
     from .sections.results import ResultSection
@@ -866,7 +904,11 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     review_progress = ReviewProgress(session)
     save_lanes = SaveLanes(session, sections["results"].save_layout(),
                            sections["potential"].save_layout())
-    comparison = ComparisonSection(ComparisonState())
+    comparison_intake = ComparisonIntake(ComparisonState())
+    comparison = ComparisonSection(
+        comparison_intake.comparison, request_builder=comparison_intake.build_request,
+        blocked_reason=comparison_intake.blocked_reason, model_reviews=comparison_intake.models,
+    )
     current_review = sections["results"].review_layout()
     review_tabs = pn.Tabs(
         (tr("Current cohort", "현재 코호트"), current_review),
@@ -879,14 +921,17 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     # The shell prints each step's title, so sections bring sub-headings only.
     steps = {
         "source": pn.Column(
-            sections["source"].layout(), sizing_mode="stretch_width", stylesheets=css,
+            comparison_intake.mode, sections["source"].layout(), comparison_intake.layout(),
+            sizing_mode="stretch_width", stylesheets=css,
         ),
         "background": pn.Column(
-            sections["summary"].layout(), sizing_mode="stretch_width", stylesheets=css,
+            sections["summary"].layout(), comparison_intake.background,
+            sizing_mode="stretch_width", stylesheets=css,
         ),
         "discovery": pn.Column(
             sections["source"].discovery_layout(),
             sections["candidates"].layout(),
+            comparison_intake.discovery,
             sizing_mode="stretch_width",
             stylesheets=css,
         ),
@@ -1161,7 +1206,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         advanced[key] = card
     refresh_advanced_titles()
     progress = UnifiedProgress(session)
-    navigator = StepNavigator(session, steps)
+    navigator = StepNavigator(session, steps, comparison_intake)
     comparison_host = pn.Column(sizing_mode="stretch_width", visible=False, stylesheets=css)
 
     def place_comparison(_event: Any = None) -> None:
@@ -1182,6 +1227,47 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     navigator.selector.param.watch(place_comparison, "value")
     session.subscribe(place_comparison)
     place_comparison()
+
+    def comparison_context() -> None:
+        multiple = comparison_intake.multiple
+        shell.cancel_button.visible = not multiple
+        shell.reset_button.visible = not multiple
+        if multiple:
+            busy = comparison_intake.comparison.busy or any(
+                review.state.busy for review in comparison_intake.reviews.values()
+            ) or comparison_intake.loader.busy
+            shell.session_info.object = (
+                '<div class="sers-session">'
+                + escape(tr(
+                    f"Comparison · {len(comparison_intake.confirmed)} confirmed items",
+                    f"비교 · 확정 항목 {len(comparison_intake.confirmed)}개",
+                )) + "</div>"
+            )
+            shell.status.object = (
+                '<div class="sers-status" role="status" aria-live="polite">'
+                + escape(tr("Busy", "계산 중") if busy else tr("Ready", "준비됨"))
+                + "</div>"
+            )
+        else:
+            shell.render()
+        steps["source"][1].visible = not multiple
+        comparison_intake.layout().visible = multiple
+        steps["background"][0].visible = not multiple
+        comparison_intake.background.visible = multiple
+        for item in steps["discovery"].objects[:2]:
+            item.visible = not multiple
+        comparison_intake.discovery.visible = multiple
+        advanced["source"].visible = not multiple
+        advanced["background"].visible = not multiple
+        if multiple:
+            review_tabs.active = 1
+        review_context()
+        comparison.render()
+        navigator.render()
+        place_comparison()
+
+    comparison_intake.subscribe(comparison_context)
+    comparison_context()
 
     layout = shell.layout()
     rail = navigator.layout()
@@ -1208,6 +1294,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.min_width = theme.MIN_VIEWPORT[0]
     session.start_polling()
     comparison.state.start_polling()
+    document = pn.state.curdoc
+    if document is not None and document.session_context is not None:
+        pn.state.on_session_destroyed(lambda _context: comparison_intake.close())
     # Kept so a caller and the tests can reach the parts without rebuilding.
     layout.shell = shell  # type: ignore[attr-defined]
     layout.session = session  # type: ignore[attr-defined]
@@ -1220,6 +1309,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout.advanced_rows = advanced_rows  # type: ignore[attr-defined]
     layout.advanced = advanced  # type: ignore[attr-defined]
     layout.comparison = comparison  # type: ignore[attr-defined]
+    setattr(layout, "comparison_intake", comparison_intake)
     layout.review_tabs = review_tabs  # type: ignore[attr-defined]
     layout.comparison_host = comparison_host  # type: ignore[attr-defined]
     return layout

@@ -240,7 +240,10 @@ def run_item(
                 raise ValueError("Decided plan file hash mismatch.")
             plan = load_analysis_plan(entry.plan_path)
             config = config_from_plan(plan, entry.source_dir)
-            if config.acquisition_profile.profile_id != request.profile_id:
+            if (
+                not request.reviewed_per_cohort_profiles
+                and config.acquisition_profile.profile_id != request.profile_id
+            ):
                 raise ValueError("Decided plan profile differs from the comparison request.")
             # Preserve the ordinary directory entry whenever its scope is exact.
             if set(iter_asc_filepaths(entry.source_dir)) == set(entry.member_paths):

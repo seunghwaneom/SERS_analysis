@@ -17,6 +17,12 @@
 
 ## 1 · 자료·코호트
 
+For a new multi-dataset comparison, choose the multiple-dataset mode here and
+add the server-local experiment folders. Review each cohort separately; Panel
+builds the request internally, so no request JSON needs to be authored.
+Background and candidate/region review remain in steps 2 and 3 for each cohort.
+The single-cohort path below remains available.
+
 1. ASC 파일 또는 폴더 경로를 입력하거나 서버 로컬 파일 브라우저에서 하나를
    고른다. 브라우저의 현재 폴더 자체를 쓰려면 그 폴더 안으로 들어간 뒤
    **Use this folder**(이 폴더 사용)를 누른다.
@@ -94,7 +100,7 @@ cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 
 Step 4's result review includes **Current cohort** and **Compare cohorts** tabs.
 The comparison tab shows each experiment cohort independently and does not
 change the current cohort selection, fit, review approval, or save state. Load a
-saved comparison, or submit a request JSON and a new output folder to run one.
+saved comparison, or run the cohorts prepared from Step 1 into a new output folder.
 See [MULTICOHORT.md](MULTICOHORT.md) for request creation, execution, figure
 rendering, and definitions of the four quantities.
 

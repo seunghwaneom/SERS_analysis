@@ -102,8 +102,13 @@ def _background_label() -> str:
 class SourceSection:
     """Source form, admission ledger, cohort choice and discovery action."""
 
-    def __init__(self, state: SessionState) -> None:
+    def __init__(
+        self, state: SessionState, *, cohort_id: str | None = None,
+        member_paths: tuple[str, ...] | None = None,
+    ) -> None:
         self.state = state
+        self.fixed_cohort_id = cohort_id
+        self.member_paths = member_paths
         css = [theme.component_css()]
 
         # The picker lists the analysis server's own disk. It is not an upload.
@@ -388,6 +393,12 @@ class SourceSection:
             workflow = self.state.workflow
             workflow.configure(**settings)
             workflow.load_native_records()
+            if self.fixed_cohort_id is not None:
+                workflow.select_native_cohort(
+                    self.fixed_cohort_id, member_paths=self.member_paths,
+                )
+                if workflow.native_range_status.code == "ready":
+                    workflow.prepare_background_view()
 
         self.state.execute(action, _load_label())
 
@@ -403,6 +414,7 @@ class SourceSection:
             lambda: self.state.workflow.select_native_cohort(
                 cohort,
                 acknowledge_exclusions=bool(self.exclusion_acknowledgement.value),
+                **({"member_paths": self.member_paths} if self.member_paths is not None else {}),
             ),
             tr("Cohort selection", "코호트 선택"),
             background=False,

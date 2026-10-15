@@ -133,6 +133,26 @@ def test_native_intake_retains_sibling_cohorts_without_discovery(tmp_path, monke
     assert workflow.native_admission is admission
 
 
+def test_explicit_members_preserve_admission_and_reject_foreign_records(tmp_path):
+    source = tmp_path / "Spot A"
+    _write_spectrum(source / "first.asc")
+    _write_spectrum(source / "second.asc")
+    workflow = SessionWorkflow()
+    workflow.configure(str(source), 1800.0, 2300.0)
+    admission = workflow.load_native_records()
+    member = admission.records[0].filepath
+
+    selected = workflow.select_native_cohort("", member_paths=(member,))
+
+    assert tuple(record.filepath for record in selected) == (member,)
+    assert workflow.native_admission is admission
+    for invalid in ((), (member, member), (str(tmp_path / "foreign.asc"),)):
+        with pytest.raises(ValueError):
+            workflow.select_native_cohort("", member_paths=invalid)
+        assert tuple(record.filepath for record in workflow.records) == (member,)
+    workflow.close()
+
+
 @pytest.mark.parametrize(
     ("requested", "expected"),
     [

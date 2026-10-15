@@ -3822,6 +3822,7 @@ class SessionWorkflow:
         cohort_id: str,
         *,
         acknowledge_exclusions: bool = False,
+        member_paths: tuple[str, ...] | None = None,
     ) -> tuple[SpectralRecord, ...]:
         """Select one cohort, optionally acknowledging its current exclusion ledger."""
         controller = self._require_controller()
@@ -3841,6 +3842,15 @@ class SessionWorkflow:
             record for record in admission.records
             if summary_cohort_id(record) == selected_id
         )
+        if member_paths is not None:
+            requested = set(member_paths)
+            if (
+                not requested
+                or len(requested) != len(member_paths)
+                or not requested <= {record.filepath for record in selected}
+            ):
+                raise ValueError("Select unique admitted members of the chosen native cohort.")
+            selected = tuple(record for record in selected if record.filepath in requested)
         range_status = (self._automatic_native_range_status(selected, controller)
                         if self._state.auto_range else self._native_range_status(selected, controller))
         controller.invalidate_for_source_change((self._state.source,))

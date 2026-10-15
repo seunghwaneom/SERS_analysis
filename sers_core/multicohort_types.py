@@ -322,6 +322,21 @@ class ComparisonRequest(_Contract):
     auto_policy: AutoPolicy = "none"
     workers: int = 1
     schema_version: int = COMPARISON_REQUEST_SCHEMA_VERSION
+    reviewed_per_cohort_profiles: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = _Contract.to_dict(self)
+        if not self.reviewed_per_cohort_profiles:
+            del payload["reviewed_per_cohort_profiles"]
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> Self:
+        if not isinstance(payload, Mapping):
+            raise ValueError("ComparisonRequest payload must be a JSON object.")
+        return super(ComparisonRequest, cls).from_dict({
+            "reviewed_per_cohort_profiles": False, **payload,
+        })
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version != COMPARISON_REQUEST_SCHEMA_VERSION:
@@ -334,6 +349,11 @@ class ComparisonRequest(_Contract):
         _set(self, "workers", _count("workers", self.workers, minimum=1))
         cohorts = _contracts("cohorts", self.cohorts, CohortEntry)
         references = _contracts("references", self.references, ReferenceEntry)
+        _flag("reviewed_per_cohort_profiles", self.reviewed_per_cohort_profiles)
+        if self.reviewed_per_cohort_profiles and any(
+            cohort.plan_source != "decided_file" for cohort in cohorts
+        ):
+            raise ValueError("Per-cohort profiles require decided plans for every cohort.")
         if not cohorts:
             raise ValueError("A comparison requires at least one cohort.")
         _set(self, "cohorts", cohorts)
