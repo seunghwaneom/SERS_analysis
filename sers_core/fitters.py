@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import combinations
@@ -11,7 +13,7 @@ import os
 from pathlib import Path
 from time import perf_counter
 import struct
-from typing import Callable, Final, Iterable, Literal, Mapping, Optional, assert_never
+from typing import Callable, Final, Iterable, Iterator, Literal, Mapping, Optional, assert_never
 import unicodedata
 
 import numpy as np
@@ -204,13 +206,42 @@ STAGED_FIT_POLICY = "best_finite_native_chi2_aicc/v2"
 LEGACY_FIT_POLICY = "legacy_eligibility_v1"
 
 
-def _canonical_voltage_path(value: str | Path) -> str:
+_VOLTAGE_PATH_SNAPSHOT: ContextVar[dict[str, str] | None] = ContextVar(
+    "voltage_path_snapshot", default=None
+)
+
+
+def _resolve_voltage_path(value: str | Path) -> str:
     resolved = str(Path(value).resolve(strict=False))
     normalized = os.path.normcase(os.path.normpath(unicodedata.normalize("NFC", resolved)))
     rendered = normalized.replace("\\", "/")
     if len(rendered) > 1 and rendered.endswith("/") and not Path(rendered).anchor == rendered:
         rendered = rendered.rstrip("/")
     return rendered
+
+
+def _canonical_voltage_path(value: str | Path) -> str:
+    snapshot = _VOLTAGE_PATH_SNAPSHOT.get()
+    cached = None if snapshot is None else snapshot.get(str(value))
+    return _resolve_voltage_path(value) if cached is None else cached
+
+
+@contextmanager
+def _voltage_path_snapshot(paths: Iterable[str]) -> Iterator[None]:
+    """Freeze admitted path identities for this run, not source freshness checks."""
+    snapshot: dict[str, str] = {}
+    for path in paths:
+        canonical = _resolve_voltage_path(path)
+        snapshot[path] = canonical
+        snapshot[canonical] = canonical
+        parent = str(Path(canonical).parent)
+        if parent not in snapshot:
+            snapshot[parent] = _resolve_voltage_path(parent)
+    token = _VOLTAGE_PATH_SNAPSHOT.set(snapshot)
+    try:
+        yield
+    finally:
+        _VOLTAGE_PATH_SNAPSHOT.reset(token)
 
 
 def _normalized_voltage(value: float) -> np.float64:

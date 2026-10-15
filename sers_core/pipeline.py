@@ -34,6 +34,7 @@ from .fitters import (
     VOLTAGE_SOLVERS,
     RegionModelInput,
     StagedRegionFitter,
+    _voltage_path_snapshot,
     assessment_policy_for_selected_peaks,
     assess_region_models,
     build_region_assessment_scope,
@@ -2081,20 +2082,21 @@ def run_analysis_on_records(
                 preprocessing_provenance=provenance,
             )
         inputs = list(combine_spot_records(records, combination.spot_ids, mode=combination.mode))
-    result = _run_analysis_on_records(
-        inputs,
-        config,
-        active_plan,
-        assessment_only=assessment_only,
-        progress_callback=progress_callback,
-        cancel_check=cancel_check,
-        stage_timings=stage_timings,
-        fit_policy=fit_policy,
-        voltage_solver=voltage_solver,
-        covariance_conditioning=covariance_conditioning,
-        width_parametrization=width_parametrization,
-        discovery_background=discovery_background if combination is None else None,
-    )
+    with _voltage_path_snapshot(record.filepath for record in inputs):
+        result = _run_analysis_on_records(
+            inputs,
+            config,
+            active_plan,
+            assessment_only=assessment_only,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+            stage_timings=stage_timings,
+            fit_policy=fit_policy,
+            voltage_solver=voltage_solver,
+            covariance_conditioning=covariance_conditioning,
+            width_parametrization=width_parametrization,
+            discovery_background=discovery_background if combination is None else None,
+        )
     stage_timings["total"] = perf_counter() - started
     if combination is not None:
         result = replace(result, source_records=sources)
