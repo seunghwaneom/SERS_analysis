@@ -31,6 +31,17 @@ def test_result_tabs_lead_with_overall_trend_and_carry_category_pairs():
         session.workflow.close()
 
 
+def test_fits_tab_offers_the_spot_mean_beside_fits_by_potential():
+    session, section = _section()
+    try:
+        section.category_select.value = "fits"
+        values = list(section.figure_select.options.values())
+        mean = values.index("voltage|spot-mean-voltage-fit")
+        assert values[mean + 1] == "voltage|global-fit-voltage-set"
+    finally:
+        session.workflow.close()
+
+
 def test_low_r2_checkbox_only_shows_for_all_spot_slopes():
     session, section = _section()
     try:

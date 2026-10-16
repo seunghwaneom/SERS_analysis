@@ -38,7 +38,8 @@ from sers_core.workspace_ux import (
 RESULT_TAB_FIGURES: dict[str, tuple[tuple[str, str], ...]] = {
     "overview": (("voltage", "spot-mean-voltage-fit"), ("voltage", "joint-center-voltage")),
     "fits": (("quality", "residual-atlas"), ("quality", "representative-fit-residual"),
-             ("voltage", "global-fit-voltage-set"), ("quality", "joint-component-overlay")),
+             ("voltage", "spot-mean-voltage-fit"), ("voltage", "global-fit-voltage-set"),
+             ("quality", "joint-component-overlay")),
     "dependence": (("voltage", "protocol-observables"), ("voltage", "spot-slope-small-multiples"),
                    ("voltage", "spot-mean-slope")),
     "evidence": (("evidence", "global-model-evidence"), ("evidence", "shape-summary"),
