@@ -27,6 +27,25 @@ from ..state import SubmitForm
 from .comparison_intake import display_label
 
 
+FIGURE_TABS_WRAP_CSS = f"""
+@media (max-width: {theme.NARROW_BREAKPOINT_PX - 1}px) {{
+  :host(.bk-above) .bk-headers-wrapper {{
+    flex-wrap: wrap;
+    overflow-x: hidden;
+    min-width: 0;
+    max-width: 100%;
+  }}
+  .bk-tab {{
+    white-space: normal;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }}
+}}
+"""
+
+
 def default_output_folder(now: datetime | None = None) -> str:
     """A comparison folder under the checkout that does not exist yet."""
     base = workspace_root() / "output" / "comparisons"
@@ -93,7 +112,7 @@ class ComparisonSection:
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.stale_banner = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.saved_banner = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
-        self.run_reason = theme.wrapping_str(sizing_mode="stretch_width", stylesheets=css)
+        self.run_reason = theme.wrapping_prose(sizing_mode="stretch_width", stylesheets=css)
         self._css = css
         #: Independence statement and shown / not-shown / reference counts.
         self.summary = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
@@ -152,6 +171,7 @@ class ComparisonSection:
                 tr("Relative A(V)", "상대 A(V)"), tr("Mean shape", "평균 스펙트럼 모양"),
                 tr("Side by side · one molecule", "실험별 나란히 · 분자 하나"),
             ), (*self.figure_columns[:4], side_by_side)), dynamic=True, sizing_mode="stretch_width",
+            stylesheets=[FIGURE_TABS_WRAP_CSS],
         )
         self._figure_key: tuple[Any, ...] | None = None
         self._rendering = False
@@ -159,15 +179,16 @@ class ComparisonSection:
         self.molecule.param.watch(self._selection_changed, "value")
         self.figure_tabs.param.watch(self._selection_changed, "active")
         self._run_layout = pn.Column(
-            pn.pane.HTML("<h3>" + tr("Per-cohort model decisions", "코호트별 모델 확정") + "</h3>",
+            pn.pane.HTML('<h3 class="sers-heading">'
+                         + escape(tr("Per-cohort model decisions", "코호트별 모델 확정")) + "</h3>",
                          stylesheets=css),
             model_reviews if model_reviews is not None else pn.Column(),
-            theme.wrapping_str(tr(
+            theme.wrapping_prose(tr(
                 "Applied cohorts require confirmed model decisions. Standalone references use the "
                 "existing unambiguous automatic policy; unresolved references remain unavailable.",
                 "인가 전위 코호트는 모델 확정이 필요합니다. 독립 참조는 기존의 명확한 자동 정책을 "
                 "사용하며 미해결 참조는 비교값을 제공하지 않습니다.",
-            ), sizing_mode="stretch_width"),
+            ), sizing_mode="stretch_width", stylesheets=css),
             self.output, self.form.submit_button, self.run_reason, self.cancel_button,
             sizing_mode="stretch_width", stylesheets=css,
         )
@@ -247,7 +268,7 @@ class ComparisonSection:
                 tr("Select and review comparison cohorts in steps 1-3.",
                    "1~3단계에서 비교 코호트를 선택하고 검토하세요.")
             )
-            self.run_reason.object = reason or ""
+            self.run_reason.object = theme.prose_html(reason or "")
             changed = ", ".join(self._changed_cohorts())
             self.stale_banner.object = (
                 '<div class="sers-error" role="alert">' + escape(tr(
@@ -301,7 +322,7 @@ class ComparisonSection:
                     ) + "</ul>"
                 )
             self.summary.object = (
-                "<h3>" + escape(tr("Comparison summary", "비교 요약")) + "</h3><p><b>"
+                '<h3 class="sers-heading">' + escape(tr("Comparison summary", "비교 요약")) + "</h3><p><b>"
                 + escape(tr("Independent analysis per cohort · no pooled estimate across cohorts",
                             "코호트별 독립 분석 · 코호트 간 통합 추정 없음"))
                 + "</b></p>" + counts + '<p class="sers-muted-note">' + escape(tr(
@@ -334,7 +355,7 @@ class ComparisonSection:
                     )) + "</tr>"
                 )
             self.cohort_table.object = (
-                "<h3>" + escape(tr("Cohort states and counts", "코호트 상태와 개수")) + "</h3>"
+                '<h3 class="sers-heading">' + escape(tr("Cohort states and counts", "코호트 상태와 개수")) + "</h3>"
                 + '<div style="overflow-x:auto"><table><thead><tr>'
                 + "".join("<th>" + escape(label) + "</th>" for label in (
                     tr("Cohort", "코호트"), tr("Molecule", "분자"), tr("Date", "날짜"),
@@ -378,7 +399,8 @@ class ComparisonSection:
                             + "</li>"
                         )
             self.references.object = (
-                '<h3>' + tr("Reference strip (no potential axis)", "참조 (전위 축 없음)") + "</h3>" + (
+                '<h3 class="sers-heading">'
+                + escape(tr("Reference strip (no potential axis)", "참조 (전위 축 없음)")) + "</h3>" + (
                     "<ul>" + "".join(ref_rows) + "</ul>" if ref_rows else
                     '<p data-reference-rows="0">' + escape(tr("No reference data.", "참조 자료 없음.")) + "</p>"
                 )
@@ -467,7 +489,8 @@ class ComparisonSection:
                     )
                 policy, conflicts = stored.window_policy, len(stored.window_conflicts)
                 self.window_summary.object = (
-                    "<h3>" + escape(tr("Common windows and exclusions", "공통 창과 제외 항목")) + "</h3><p>"
+                    '<h3 class="sers-heading">'
+                    + escape(tr("Common windows and exclusions", "공통 창과 제외 항목")) + "</h3><p>"
                     + escape(tr(
                         f"C/A window policy: {policy}. Relative A: replicate-first. "
                         "Components: rank of median fitted centre; all components retained.",
@@ -519,8 +542,9 @@ class ComparisonSection:
             column.clear()
         column = self.figure_columns[self.figure_tabs.active]
         if stored is None or self.metal.value is None:
-            column.append(theme.wrapping_str(tr("Figures appear after a completed run or load.",
-                                         "실행 완료 또는 불러오기 뒤에 그림을 표시합니다.")))
+            column.append(theme.wrapping_prose(tr("Figures appear after a completed run or load.",
+                                         "실행 완료 또는 불러오기 뒤에 그림을 표시합니다."),
+                                               stylesheets=self._css))
         else:
             metal = self.metal.value
             index = self.figure_tabs.active
@@ -533,8 +557,9 @@ class ComparisonSection:
             elif self.molecule.value is not None:
                 figure, _rows = build_side_by_side_figure(stored, self.molecule.value, metal)
             else:
-                column.append(theme.wrapping_str(tr("No applied cohorts for a side-by-side view.",
-                                                    "나란히 볼 인가 전위 코호트가 없습니다.")))
+                column.append(theme.wrapping_prose(tr("No applied cohorts for a side-by-side view.",
+                                                    "나란히 볼 인가 전위 코호트가 없습니다."),
+                                                   stylesheets=self._css))
                 self._figure_key = key
                 return
             image = io.BytesIO()

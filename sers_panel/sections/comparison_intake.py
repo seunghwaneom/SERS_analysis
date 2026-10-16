@@ -468,7 +468,8 @@ class CohortBar:
         self.next_button = pn.widgets.Button(label=tr("Next cohort", "다음 코호트"), stylesheets=css)
         self.select = pn.widgets.Select(
             label=tr("Cohort and its status in this step", "코호트와 이 단계 상태"),
-            options={}, stylesheets=css,
+            options={}, sizing_mode="stretch_width", min_width=280,
+            stylesheets=[*css, theme.GROW_FIELD_CSS],
         )
         self.attention_button = pn.widgets.Button(
             label=tr("Next cohort needing a decision", "결정이 필요한 다음 코호트"),
@@ -525,7 +526,9 @@ class CohortBar:
             return
         index, statuses = self.index, self.statuses()
         options = {
-            f"{number}. {short_label(self.intake.items[key].entry)} · {text}": key
+            # Status first: a narrow native select clips the end of its label, and the
+            # full cohort name is repeated in the "Current cohort" fact above it.
+            f"{number}. {text} · {short_label(self.intake.items[key].entry)}": key
             for number, (key, (_code, text)) in enumerate(zip(keys, statuses), start=1)
         }
         self._syncing = True
@@ -829,11 +832,12 @@ class ComparisonIntake:
                 "Cohorts and references to compare", "비교할 코호트와 참조",
             )) + "</h3>", stylesheets=css),
             self._no_items, self.items_list, self.confirm_button, self.members,
-            theme.wrapping_str(tr(
+            theme.wrapping_prose(tr(
                 "Folder labels are unconfirmed metadata. References remain separate; "
                 "no applied potential is assigned to OCV or non-EC records.",
                 "폴더 표기는 미확인 메타데이터입니다. OCV·비전기화학 참조는 인가 전위 없이 별도로 유지합니다.",
-            )), sizing_mode="stretch_width", stylesheets=css,
+            ), sizing_mode="stretch_width", stylesheets=css),
+            sizing_mode="stretch_width", stylesheets=css,
         )
         self.loader.subscribe(self._loaded)
         self.mode.param.watch(lambda _event: self._notify(), "value")
@@ -1589,10 +1593,10 @@ class ComparisonIntake:
                 "미적용)")),
         )
         self.accept_scope.object = (
-            '<p class="sers-muted-note"><strong>' + escape(tr(
+            '<h4 class="sers-heading">' + escape(tr(
                 f"Scope of '{self.accept_all_button.label}' before you press it",
                 f"'{self.accept_all_button.label}' 범위 (누르기 전)",
-            )) + "</strong></p>"
+            )) + "</h4>"
             '<ul class="sers-facts sers-facts--stack" role="status" ' + " ".join(
                 f'data-{name.replace("_", "-")}="{value}"' for name, value in counts.items()
             ) + ">" + "".join(
@@ -1724,8 +1728,8 @@ class ComparisonIntake:
                     ) + "</li>"
                 )
             if items:
-                parts.append("<p>" + escape(labels[action]) + '</p><ul role="status">'
-                             + "".join(items) + "</ul>")
+                parts.append('<h4 class="sers-heading">' + escape(labels[action])
+                             + '</h4><ul role="status">' + "".join(items) + "</ul>")
         return "".join(parts)
 
     def _render_batch(self) -> None:

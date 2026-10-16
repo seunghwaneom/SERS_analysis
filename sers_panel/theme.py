@@ -8,6 +8,7 @@ the DESIGN.md table before using it here.
 
 from __future__ import annotations
 
+from html import escape
 from typing import Any
 
 #: DESIGN.md section 2. Keys match ``sers_local_gui.frames.COLORS`` exactly.
@@ -81,6 +82,11 @@ AREA_CSS = (
     "padding: var(--sers-space-2) var(--sers-space-3); margin: var(--sers-space-2) 0; }"
 )
 
+#: A field in a wrapping row that grows into spare width, so a long option label
+#: shows in full. Narrow screens zero ``min-width``, so the flex basis is what
+#: wraps it onto its own line instead of letting it shrink to a sliver.
+GROW_FIELD_CSS = ":host { flex: 1 1 280px !important; max-width: 100%; }"
+
 #: Panel sums fixed child widths into each layout's min-width without knowing
 #: that rows wrap; on a narrow screen that sum would widen the whole page.
 NARROW_SHRINK_CSS = """
@@ -108,6 +114,31 @@ def wrapping_str(*objects: Any, **params: Any) -> Any:
 
     params["stylesheets"] = [*params.get("stylesheets", ()), PRE_WRAP_CSS]
     return pn.pane.Str(*objects, **params)
+
+
+#: Prose keeps the UI face (``.sers-muted-note``) but, like a ``Str`` pane, wraps at
+#: the container edge and keeps explicit line breaks.
+PROSE_WRAP_CSS = ".sers-prose { white-space: pre-wrap; overflow-wrap: anywhere; }"
+
+
+def prose_html(text: str) -> str:
+    """The escaped, wrapping paragraph a ``wrapping_prose`` pane shows.
+
+    Assign it to ``pane.object`` to update a prose pane; empty text shows nothing.
+    """
+    return f'<p class="sers-muted-note sers-prose">{escape(text)}</p>' if text else ""
+
+
+def wrapping_prose(text: str = "", **params: Any) -> Any:
+    """A ``pn.pane.HTML`` of plain prose in the UI face that wraps at the container edge.
+
+    The prose counterpart of ``wrapping_str``, which is monospace and stays for paths,
+    IDs and evidence. Pass ``stylesheets=[component_css()]`` as for any other pane.
+    """
+    import panel as pn
+
+    params["stylesheets"] = [*params.get("stylesheets", ()), PROSE_WRAP_CSS]
+    return pn.pane.HTML(prose_html(text), **params)
 
 
 #: Below this width the step list collapses into a menu above the step.

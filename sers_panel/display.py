@@ -178,11 +178,21 @@ _REFUSAL_KO = {
         "확정하려면 피팅 영역마다 최종 모델 결정이 하나씩 있어야 합니다.",
 }
 
+_REFUSAL_EN = {
+    "Draft lifecycle is not eligible for promotion.":
+        "Models are not assessed and decided yet. Assess models and decide one per region first.",
+    "Promotion requires selected regions.":
+        "Choose at least one fitting region first.",
+    "Promotion requires exactly one final decision per selected region.":
+        "Decide one model for every fitting region first.",
+}
+
 
 def format_refusal_text(message: str) -> str:
     """A core refusal in the page's language; unknown text passes through."""
     text = str(message or "")
-    return _REFUSAL_KO.get(text, text) if is_korean() else text
+    translations = _REFUSAL_KO if is_korean() else _REFUSAL_EN
+    return translations.get(text, text)
 
 
 # -- model and region names -------------------------------------------------

@@ -12,6 +12,7 @@ import pytest
 from sers_core.io import AdmissionEntry, AdmissionResult, InputAdmissionError
 from sers_core.multicohort_types import CohortEntry, ReferenceEntry
 from sers_core.scenarios import load_analysis_plan
+from sers_panel import theme
 from sers_panel.app import build_app
 from sers_panel.comparison_state import ComparisonState
 from sers_panel.display import format_refusal_text, format_status_text
@@ -903,3 +904,40 @@ def test_step_four_shows_accept_scope_run_readiness_and_folds_decided_regions(in
     readiness = intake.run_readiness.object
     assert (_data(readiness, "ready"), _data(readiness, "decision")) == ("2", "0")
     assert intake.blocked_reason() is None
+
+
+def test_cohort_bar_select_grows_into_its_row_instead_of_keeping_a_fixed_width(intake):
+    for bar in intake.bars.values():
+        select = bar.select
+        assert select.sizing_mode == "stretch_width"
+        assert theme.GROW_FIELD_CSS in select.stylesheets
+        # The flex basis is the narrowest the select gets before it wraps to its own line.
+        assert f"flex: 1 1 {select.min_width}px" in theme.GROW_FIELD_CSS
+
+
+def test_wrapping_prose_is_a_ui_face_pane_that_escapes_text_and_wrapping_str_stays_monospace():
+    text = "a <b> & c\nd"
+    pane = theme.wrapping_prose(text, stylesheets=["base"])
+    assert isinstance(pane, pn.pane.HTML) and not isinstance(pane, pn.pane.Str)
+    assert escape(text) in pane.object and "<b>" not in pane.object
+    assert pane.stylesheets == ["base", theme.PROSE_WRAP_CSS]
+    assert theme.prose_html(text) == pane.object and theme.prose_html("") == ""
+    assert isinstance(theme.wrapping_str("/some/folder"), pn.pane.Str)
+
+
+def test_step_one_note_is_prose_while_cohort_paths_stay_monospace(intake, tmp_path):
+    reviews = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805"))
+    assert not intake.layout().select(pn.pane.Str)
+    assert any("sers-prose" in str(pane.object) for pane in intake.layout().select(pn.pane.HTML))
+    for review in reviews:
+        paths = [pane.object for pane in review.settings_area.select(pn.pane.Str)]
+        assert review.item.entry.source_dir in paths
+
+
+def test_step_four_scope_and_batch_outcome_titles_use_the_heading_class(intake, tmp_path):
+    reviews = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805"))
+    assert intake.accept_scope.object.startswith('<h4 class="sers-heading">')
+    assert "<strong>" not in intake.accept_scope.object
+    _discover_all(intake, reviews)
+    title = '<h4 class="sers-heading">' + escape(intake.discover_all_button.label) + "</h4>"
+    assert title in intake.discovery_status.object

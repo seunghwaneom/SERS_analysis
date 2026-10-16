@@ -16,6 +16,7 @@ from sers_core import multicohort_workflow as lifecycle
 from sers_core.multicohort import ComparisonRun
 from sers_core.multicohort_store import ComparisonStore, StoredComparison
 from sers_core.multicohort_types import ComparisonRequest, ItemStatus
+from sers_panel import theme
 from sers_panel.app import build_app
 from sers_panel.comparison_state import ComparisonState
 from sers_panel.sections import comparison as comparison_module
@@ -201,6 +202,46 @@ def test_all_quantity_tabs_render_lazily_and_keep_metal_groups(state, saved):
         assert all(len(column) == 0 for i, column in enumerate(section.figure_columns) if i != index)
     section.metal.value = "Ag"
     assert len(section.figure_columns[4].select(pn.pane.PNG)) == 1
+
+
+def test_comparison_headings_use_the_shared_heading_class(state, saved):
+    section = ComparisonSection(state)
+    state.load(str(saved))
+    for pane in (
+        section.run_layout()[0], section.summary, section.cohort_table,
+        section.references, section.window_summary,
+    ):
+        assert pane.object.startswith('<h3 class="sers-heading">')
+        assert theme.component_css() in pane.stylesheets
+
+
+def test_comparison_prose_uses_ui_face_and_keeps_draft_paths_monospace(state, saved):
+    reason = ["<blocked>"]
+    section = ComparisonSection(state, blocked_reason=lambda: reason[0])
+    for pane in (section.run_reason, section.run_layout()[2], section.figure_columns[0][0]):
+        assert isinstance(pane, pn.pane.HTML)
+        assert not isinstance(pane, pn.pane.Str)
+        assert theme.PROSE_WRAP_CSS in pane.stylesheets
+        assert theme.component_css() in pane.stylesheets
+    assert section.run_reason.object == theme.prose_html(reason[0])
+    reason[0] = ""
+    section.render()
+    assert section.run_reason.object == ""
+    state.load(str(saved))
+    assert isinstance(section.drafts[0], pn.pane.Str)
+
+
+def test_comparison_figure_tabs_wrap_only_below_the_shared_breakpoint(state):
+    section = ComparisonSection(state)
+    css = comparison_module.FIGURE_TABS_WRAP_CSS
+    assert css in section.figure_tabs.stylesheets
+    assert f"@media (max-width: {theme.NARROW_BREAKPOINT_PX - 1}px)" in css
+    assert ":host(.bk-above) .bk-headers-wrapper" in css
+    assert "flex-wrap: wrap" in css
+    assert "white-space: normal" in css
+    assert section.figure_tabs.active == 0
+    assert len(section.figure_tabs) == 5
+    assert section.molecule in section.figure_tabs[4].select(pn.widgets.Select)
 
 
 def test_failed_load_preserves_published_store(state, saved, tmp_path):
