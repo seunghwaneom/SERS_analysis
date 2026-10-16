@@ -50,8 +50,67 @@ SPACE = {name: f"{4 * step}px" for name, step in (
     ("space-4", 4), ("space-5", 5), ("space-6", 6),
 )}
 
-#: DESIGN.md section 4 gives the desktop minimum; the browser keeps the intent.
-MIN_VIEWPORT = (1160, 900)
+#: The browser console reflows down to a 390 px phone width (DESIGN.md
+#: section 4 keeps the desktop minimum for the Tk app only).
+MIN_VIEWPORT = (360, 640)
+
+#: Lets a row of controls wrap onto the next line instead of overflowing.
+ROW_WRAP_CSS = ":host { flex-wrap: wrap; row-gap: var(--sers-space-2); }"
+
+
+def responsive_row(*objects: Any, **params: Any) -> Any:
+    """A ``pn.Row`` whose controls wrap on a narrow screen."""
+    import panel as pn
+
+    params["stylesheets"] = [*params.get("stylesheets", ()), ROW_WRAP_CSS]
+    return pn.Row(*objects, **params)
+
+
+#: Lets a wide composite (the server folder browser) shrink to a phone width
+#: and scroll inside itself instead of widening the whole page.
+SHRINK_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: auto; }"
+
+#: Panel sums fixed child widths into each layout's min-width without knowing
+#: that rows wrap; on a narrow screen that sum would widen the whole page.
+NARROW_SHRINK_CSS = """
+@media (max-width: 899px) {
+  :host {
+    min-width: 0 !important;
+  }
+  label {
+    white-space: normal !important;
+  }
+  pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+"""
+
+#: Plain-text panes wrap instead of widening the page with one long line.
+PRE_WRAP_CSS = "pre { white-space: pre-wrap; overflow-wrap: anywhere; }"
+
+
+def wrapping_str(*objects: Any, **params: Any) -> Any:
+    """A ``pn.pane.Str`` whose text wraps at the container edge."""
+    import panel as pn
+
+    params["stylesheets"] = [*params.get("stylesheets", ()), PRE_WRAP_CSS]
+    return pn.pane.Str(*objects, **params)
+
+
+#: Below this width the step list collapses into a menu above the step.
+NARROW_BREAKPOINT_PX = 900
+
+#: Lets the step list take the full row once the body wraps.
+RESPONSIVE_CSS = f"""
+@media (max-width: {NARROW_BREAKPOINT_PX - 1}px) {{
+  .sers-rail-host {{
+    max-width: none !important;
+    flex: 1 1 100% !important;
+  }}
+}}
+"""
 
 
 
@@ -563,6 +622,34 @@ RAIL_CSS = """
 .sers-rail__step[aria-current="step"] .sers-rail__note {
   color: var(--sers-ink);
 }
+.sers-rail__toggle {
+  display: none;
+}
+@media (max-width: 899px) {
+  .sers-rail__heading {
+    display: none;
+  }
+  .sers-rail__toggle {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--sers-space-2);
+    width: 100%;
+    min-height: 44px;
+    padding: var(--sers-space-2) var(--sers-space-3);
+    border: 2px solid var(--sers-signal);
+    border-radius: 8px;
+    background: var(--sers-white);
+    color: var(--sers-ink);
+    font: inherit;
+    font-weight: bold;
+    text-align: left;
+    cursor: pointer;
+  }
+  .sers-rail:not([data-open="true"]) .sers-rail__list {
+    display: none;
+  }
+}
 """
 
 #: Step actions and previous/next: an unavailable action must not look
@@ -665,7 +752,7 @@ def component_css() -> str:
     """The subset that must be repeated inside a component's shadow root."""
     return (
         f":host {{\n{_token_block()}\n}}\n"
-        f"{MOTION_CSS}{FOCUS_CSS}{_COMPONENT_CLASSES}"
+        f"{MOTION_CSS}{FOCUS_CSS}{_COMPONENT_CLASSES}{NARROW_SHRINK_CSS}"
     )
 
 

@@ -152,7 +152,7 @@ class SourceSection:
                 "서버 로컬 ASC 파일/폴더 선택 (하나만 · 업로드 아님)",
             ),
             sizing_mode="stretch_width",
-            stylesheets=css,
+            stylesheets=[*css, theme.SHRINK_CSS],
         )
         localize_file_selector(self.browser)
         roots = browse_roots()
@@ -1110,22 +1110,23 @@ class SourceSection:
         return pn.Column(
             widgets["source_mode"],
             widgets["source"],
-            pn.Accordion(
-                (
-                    tr("Server-local file browser", "서버 로컬 파일 브라우저"),
-                    pn.Column(
-                        self.browse_root_select,
-                        self.browse_notice,
-                        widgets["browse"],
-                        self.use_folder_button,
-                        sizing_mode="stretch_width",
-                        stylesheets=css,
-                    ),
+            # A collapsed Card rather than an Accordion: the Accordion's own
+            # cards take no stylesheet, so they could not shrink on a phone.
+            pn.Card(
+                pn.Column(
+                    self.browse_root_select,
+                    self.browse_notice,
+                    widgets["browse"],
+                    self.use_folder_button,
+                    sizing_mode="stretch_width",
+                    stylesheets=css,
                 ),
-                stylesheets=css,
+                title=tr("Server-local file browser", "서버 로컬 파일 브라우저"),
+                collapsed=True,
+                stylesheets=[*css, theme.SHRINK_CSS],
                 sizing_mode="stretch_width",
             ),
-            pn.Row(
+            theme.responsive_row(
                 widgets["low"], widgets["high"], widgets["baseline"], stylesheets=css
             ),
             self.range_reason,

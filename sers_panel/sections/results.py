@@ -1184,12 +1184,12 @@ class ResultSection:
             self.final_reason,
             self.summary,
             self.status_strip,
-            pn.Row(self.region_select, self.category_select, stylesheets=css),
-            pn.Row(self.figure_select, self.spot_select, self.voltage_select,
+            theme.responsive_row(self.region_select, self.category_select, stylesheets=css),
+            theme.responsive_row(self.figure_select, self.spot_select, self.voltage_select,
                    stylesheets=css),
             self.exclude_low_r2,
             self.preview,
-            pn.Row(self.download_pdf, self.download_svg, stylesheets=css),
+            theme.responsive_row(self.download_pdf, self.download_svg, stylesheets=css),
             pn.pane.HTML('<h3 class="sers-heading">'
                          + tr("Component results by record", "기록별 성분 결과")
                          + '</h3>', stylesheets=css),
@@ -1202,7 +1202,7 @@ class ResultSection:
                          + tr("Result and evidence review", "결과·근거 검토")
                          + '</h3>', stylesheets=css),
             self.review_reason,
-            pn.Row(self.prepare_result_review_button, self.approve_result_review_button,
+            theme.responsive_row(self.prepare_result_review_button, self.approve_result_review_button,
                    self.reference_download, stylesheets=css),
             self.result_review_evidence,
             sizing_mode="stretch_width",
@@ -1222,10 +1222,10 @@ class ResultSection:
                                 stylesheets=css)
 
         self.figure_inputs.objects = [
-            pn.Row(self.figure_type_select, self.figure_region_select, stylesheets=css),
+            theme.responsive_row(self.figure_type_select, self.figure_region_select, stylesheets=css),
             self.figure_record_select, self.figure_records_select,
             self.figure_components_select,
-            pn.Row(self.figure_width_input, self.figure_height_input, stylesheets=css),
+            theme.responsive_row(self.figure_width_input, self.figure_height_input, stylesheets=css),
             self.figure_svg_checkbox, self.prepare_figure_button,
         ]
         left = pn.Column(
@@ -1254,7 +1254,7 @@ class ResultSection:
                         "지정하세요. 아래 기존 출판 패키지는 별도 민감도 재피팅을 포함합니다. "
                         "위의 승인된 그림·CSV 저장과 다른 작업입니다.",
                     ) + '</p>', stylesheets=css),
-                pn.Row(self.export_button, self.publication_button, stylesheets=css),
+                theme.responsive_row(self.export_button, self.publication_button, stylesheets=css),
             )), sizing_mode="stretch_width", stylesheets=css),
             styles={"flex": "1.3 1 460px", "min-width": "0"},
             sizing_mode="stretch_width", stylesheets=css,

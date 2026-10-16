@@ -202,7 +202,7 @@ class CohortReview:
         # The shared step-2 form covers the usual case; this cohort's own form
         # stays reachable, folded, for a deliberate per-cohort change.
         self.override = pn.Card(
-            pn.Row(widgets["low"], widgets["high"], widgets["baseline"]),
+            theme.responsive_row(widgets["low"], widgets["high"], widgets["baseline"]),
             widgets["auto_range"], widgets["endpoint_leveling"],
             widgets["assessment_fit_attempts"], widgets["assessment_fit_maxfev"],
             self.source.form.submit_button,
@@ -210,7 +210,7 @@ class CohortReview:
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.background = pn.Column(
-            pn.pane.Str(item.entry.source_dir),
+            theme.wrapping_str(item.entry.source_dir),
             self.statuses[0], self.cancels[0],
             self.override, self.source.load_discard_notice,
             self.source.intake_state, self.source.range_reason,
@@ -312,7 +312,7 @@ class ComparisonIntake:
             directory=browse_root(), only_files=False, show_hidden=False, file_pattern="",
             label=tr("Server-local dataset folders (one or more · not an upload)",
                      "서버 로컬 자료 폴더 (하나 이상 · 업로드 아님)"),
-            sizing_mode="stretch_width", stylesheets=css,
+            sizing_mode="stretch_width", stylesheets=[*css, theme.SHRINK_CSS],
         )
         # Panel names the browser's path field after its ``directory`` parameter;
         # its list headings and hints are internal, so the notice explains them.
@@ -423,9 +423,9 @@ class ComparisonIntake:
             pn.pane.HTML('<h3 class="sers-heading">' + escape(tr(
                 "Shared settings for all cohorts", "모든 코호트 공통 설정",
             )) + "</h3>", stylesheets=css),
-            pn.Row(shared["low"], shared["high"], shared["baseline"]),
+            theme.responsive_row(shared["low"], shared["high"], shared["baseline"]),
             shared["auto_range"], shared["endpoint_leveling"],
-            pn.Row(shared["assessment_fit_attempts"], shared["assessment_fit_maxfev"]),
+            theme.responsive_row(shared["assessment_fit_attempts"], shared["assessment_fit_maxfev"]),
             self.shared_form.submit_button,
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "Submits these values through each cohort's own settings form and reloads "
@@ -455,7 +455,7 @@ class ComparisonIntake:
         self.discovery_tabs.param.watch(lambda _event: self.render(), "active")
         self.discovery = pn.Column(
             self.pending_notices[1],
-            pn.Row(self.discover_all_button, self.copy_regions_button),
+            theme.responsive_row(self.discover_all_button, self.copy_regions_button),
             self.copy_source, self.discovery_status, self.discovery_tabs,
             sizing_mode="stretch_width", stylesheets=css,
         )
@@ -476,7 +476,7 @@ class ComparisonIntake:
         #: Step 4 as app.py places it: batch controls, open decisions, cohort tabs.
         self.models = pn.Column(
             self.pending_notices[2],
-            pn.Row(self.assess_all_button, self.accept_all_button),
+            theme.responsive_row(self.assess_all_button, self.accept_all_button),
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "A cohort is accepted only when every undecided region has a recommended "
                 "model without blocking warnings, the rule of the automatic comparison "
@@ -489,20 +489,21 @@ class ComparisonIntake:
         )
         self._layout = pn.Column(
             self.folder, self.add_button,
-            pn.Accordion(
-                (tr("Browse server folders", "서버 폴더 찾아보기"), pn.Column(
+            pn.Card(
+                pn.Column(
                     self.browse_root_select, self.browser, self.browse_notice,
                     self.add_selected_button,
                     sizing_mode="stretch_width", stylesheets=css,
-                )),
-                sizing_mode="stretch_width", stylesheets=css,
+                ),
+                title=tr("Browse server folders", "서버 폴더 찾아보기"), collapsed=True,
+                sizing_mode="stretch_width", stylesheets=[*css, theme.SHRINK_CSS],
             ),
             self.load_status, self.notice,
             pn.pane.HTML('<h3 class="sers-heading">' + escape(tr(
                 "Cohorts and references to compare", "비교할 코호트와 참조",
             )) + "</h3>", stylesheets=css),
             self._no_items, self.items_list, self.confirm_button, self.members,
-            pn.pane.Str(tr(
+            theme.wrapping_str(tr(
                 "Folder labels are unconfirmed metadata. References remain separate; "
                 "no applied potential is assigned to OCV or non-EC records.",
                 "폴더 표기는 미확인 메타데이터입니다. OCV·비전기화학 참조는 인가 전위 없이 별도로 유지합니다.",

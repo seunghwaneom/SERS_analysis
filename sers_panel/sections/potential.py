@@ -669,7 +669,7 @@ class RoleRow:
         return pn.Column(
             pn.pane.HTML(f'<p class="sers-muted-note"><b>{escape(self.role)}</b> · '
                          f'{escape(self.meaning)}</p>', stylesheets=css),
-            pn.Row(
+            theme.responsive_row(
                 control(self.use,
                         tr("Whether to include this role.", "해당 역할을 포함할지 결정합니다."),
                         False, tr("none", "없음"), tr("Use role", "역할 사용")),
@@ -685,7 +685,7 @@ class RoleRow:
                         tr("Use reviewed candidate bounds", "검토 후보 경계 사용")),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
-            pn.Row(
+            theme.responsive_row(
                 control(self.low,
                         tr("Lower observed bound of the role.", "역할 관측 하한입니다."),
                         None, "cm⁻¹", tr("Role lower bound", "역할 하한")),
@@ -696,7 +696,7 @@ class RoleRow:
                         "", tr("name", "이름"), tr("Reviewer", "검토자")),
                 sizing_mode="stretch_width", stylesheets=css,
             ),
-            pn.Row(
+            theme.responsive_row(
                 control(self.origin, tr("Choose the candidate origin.", "후보 출처를 고릅니다."),
                         "automatic", tr("origin", "출처"), tr("Candidate origin", "후보 출처")),
                 control(self.manual_candidate,
@@ -712,7 +712,7 @@ class RoleRow:
         )
 
     def advanced_layout(self, css: list[str]) -> pn.Row:
-        return pn.Row(
+        return theme.responsive_row(
             pn.pane.HTML(f'<p class="sers-muted-note"><b>{escape(self.role)}</b></p>',
                          stylesheets=css),
             self.center_mode, self.width_mode, stylesheets=css,
@@ -759,11 +759,11 @@ class RoleRow:
         sync()
         return pn.Column(
             header,
-            pn.Row(self.use, self.origin, self.confirmed_by,
+            theme.responsive_row(self.use, self.origin, self.confirmed_by,
                    sizing_mode="stretch_width", stylesheets=css),
-            pn.Row(self.candidate, self.manual_candidate,
+            theme.responsive_row(self.candidate, self.manual_candidate,
                    sizing_mode="stretch_width", stylesheets=css),
-            pn.Row(self.low, self.high, self.use_candidate_bounds,
+            theme.responsive_row(self.low, self.high, self.use_candidate_bounds,
                    sizing_mode="stretch_width", stylesheets=css),
             self.rationale,
             styles={
@@ -3123,8 +3123,8 @@ class PotentialResponseSection:
                 "선택: 폼 대신 저장한 설정 파일을 적용하거나, 적용한 설정으로 폼을 다시 "
                 "채우거나, 설정을 내려받습니다.")) + '</p>', stylesheets=css),
             self.settings_import_path,
-            pn.Row(self.import_button, self.hydrate_button, stylesheets=css),
-            pn.Row(self.form_download, self.settings_download, self.template_download,
+            theme.responsive_row(self.import_button, self.hydrate_button, stylesheets=css),
+            theme.responsive_row(self.form_download, self.settings_download, self.template_download,
                    stylesheets=css),
             title=tr("Settings files", "설정 파일"),
             collapsed=True, sizing_mode="stretch_width", stylesheets=css)
@@ -3158,7 +3158,7 @@ class PotentialResponseSection:
             self.result_folds,
             part(tr("5 · Result and evidence review", "5 · 결과·근거 검토")),
             self.result_review_reason,
-            pn.Row(self.prepare_result_review_button,
+            theme.responsive_row(self.prepare_result_review_button,
                    self.approve_result_review_button, stylesheets=css),
             self.result_review_evidence,
             part(tr("Optional · bootstrap validation", "선택 · bootstrap 검증")),
@@ -3193,7 +3193,7 @@ class PotentialResponseSection:
         return pn.Column(
             heading(tr("Summary by potential", "전위별 요약")),
             self.summary_note,
-            pn.Row(self.summary_region, self.summary_family, stylesheets=css),
+            theme.responsive_row(self.summary_region, self.summary_family, stylesheets=css),
             self.summary_plot,
             self.summary_spot_mean,
             pn.pane.HTML('<h4 class="sers-heading">'
@@ -3217,10 +3217,10 @@ class PotentialResponseSection:
                                 stylesheets=css)
 
         self.figure_inputs.objects = [
-            pn.Row(self.figure_type_select, self.figure_group_select, stylesheets=css),
-            pn.Row(self.figure_model_select, self.figure_record_select, stylesheets=css),
+            theme.responsive_row(self.figure_type_select, self.figure_group_select, stylesheets=css),
+            theme.responsive_row(self.figure_model_select, self.figure_record_select, stylesheets=css),
             self.figure_records_select, self.figure_component_select,
-            pn.Row(self.figure_width_preset, self.figure_width_input,
+            theme.responsive_row(self.figure_width_preset, self.figure_width_input,
                    self.figure_height_input, self.figure_dpi_input, stylesheets=css),
             self.figure_svg_checkbox, self.prepare_figure_button,
             self.figure_prepare_reason,

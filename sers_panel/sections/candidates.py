@@ -157,7 +157,7 @@ class CandidateSection:
             stylesheets=css,
         )
         self.manual_form.subscribe(self.render)
-        self.manual_bounds = pn.Row(
+        self.manual_bounds = theme.responsive_row(
             *self.manual_form.widgets.values(), stylesheets=css,
         )
 
@@ -827,7 +827,7 @@ class CandidateSection:
         regions = pn.Column(
             heading(tr("Fitting regions", "피팅 영역"), 4),
             self.regions,
-            pn.Row(self.remove_region_select, self.remove_region_button,
+            theme.responsive_row(self.remove_region_select, self.remove_region_button,
                    align="end", stylesheets=css),
             self.remove_region_reason,
             self.remove_discard_notice,

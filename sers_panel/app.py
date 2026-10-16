@@ -542,6 +542,13 @@ _AUTO_ADVANCE_FROM = frozenset({"source", "review"})
 
 _RAIL_ESM = """
 export function render({ model, el }) {
+  // The served page has no viewport tag; without it phones lay out at 980 px.
+  if (!document.querySelector('meta[name="viewport"]')) {
+    const meta = document.createElement("meta");
+    meta.name = "viewport";
+    meta.content = "width=device-width, initial-scale=1";
+    document.head.append(meta);
+  }
   const nav = document.createElement("nav");
   nav.className = "sers-rail";
   const heading = document.createElement("div");
@@ -550,9 +557,19 @@ export function render({ model, el }) {
   const count = document.createElement("span");
   count.className = "sers-rail__count";
   heading.append(title, count);
+  // Narrow screens show only the current step; the full list opens on demand.
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "sers-rail__toggle";
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.addEventListener("click", () => {
+    const open = nav.dataset.open !== "true";
+    nav.dataset.open = String(open);
+    toggle.setAttribute("aria-expanded", String(open));
+  });
   const list = document.createElement("ol");
   list.className = "sers-rail__list";
-  nav.append(heading, list);
+  nav.append(heading, toggle, list);
 
   function draw() {
     const root = el.getRootNode();
@@ -561,6 +578,10 @@ export function render({ model, el }) {
     nav.setAttribute("aria-label", model.label);
     title.textContent = model.label;
     count.textContent = model.progress_text;
+    const viewed = model.steps.find((step) => step.key === model.value);
+    toggle.textContent =
+      (viewed ? viewed.number + " \u00b7 " + viewed.title : model.label) +
+      " \u00b7 " + model.progress_text + " \u25be";
     list.replaceChildren();
     for (const step of model.steps) {
       const item = document.createElement("li");
@@ -590,6 +611,8 @@ export function render({ model, el }) {
       button.append(marker, text);
       button.addEventListener("click", () => {
         model.value = step.key;
+        nav.dataset.open = "false";
+        toggle.setAttribute("aria-expanded", "false");
       });
       item.append(button);
       list.append(item);
@@ -1430,6 +1453,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     layout = shell.layout()
     rail = navigator.layout()
     rail.styles = {"flex": "1 1 240px", "max-width": "320px"}
+    rail.css_classes = ["sers-rail-host"]
     main = pn.Column(
         navigator.header,
         navigator.locked_notice,
@@ -1446,7 +1470,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         gap=theme.SPACE["space-6"],
         styles={"padding": theme.SPACE["space-6"], "box-sizing": "border-box"},
         sizing_mode="stretch_width",
-        stylesheets=css,
+        stylesheets=[*css, theme.RESPONSIVE_CSS],
     )
     layout.append(body)
     layout.min_width = theme.MIN_VIEWPORT[0]

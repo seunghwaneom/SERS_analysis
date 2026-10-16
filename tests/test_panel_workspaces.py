@@ -229,7 +229,10 @@ def test_each_step_owns_its_advanced_settings(session):
         row["pane"].object for row in app.advanced_rows if row["widget"] is widget
     ) for widget in inherited)
     assert potential.form.widgets["settings_path"].disabled is False
-    assert not app.select(pn.widgets.TextAreaInput)
+    # FileSelector's own disabled transfer hint is the only text area.
+    pickers = app.select(pn.widgets.FileSelector)
+    hints = {id(picker._selector._placeholder) for picker in pickers}
+    assert all(id(area) in hints for area in app.select(pn.widgets.TextAreaInput))
     assert candidate.create_button in tuple(descendants(app.steps["discovery"]))
     assert potential.validate_button in tuple(descendants(app.steps["potential"]))
 

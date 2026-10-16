@@ -204,7 +204,7 @@ def test_multiple_mode_places_controls_in_steps_and_preserves_single_session():
         single_workflow = state.workflow
         intake.mode.value = "multiple"
         assert intake.layout().visible
-        accordion = next(item for item in intake.layout() if isinstance(item, pn.Accordion))
+        accordion = next(item for item in intake.layout() if isinstance(item, pn.Card))
         assert intake.browser in accordion.objects[0].objects
         assert not app.shell.reset_button.visible
         # The header Cancel now stops comparison and cohort-review work.
@@ -572,7 +572,7 @@ def test_browse_root_lists_the_new_root_and_a_typed_outside_folder_becomes_the_r
         intake.browser._directory.value = str(missing)
         assert 'role="alert"' in intake.browse_notice.object
         assert escape(str(missing)) in intake.browse_notice.object
-        browser = next(item for item in intake.layout() if isinstance(item, pn.Accordion))
+        browser = next(item for item in intake.layout() if isinstance(item, pn.Card))
         column = browser.objects[0].objects
         assert column.index(intake.browse_notice) == column.index(intake.browser) + 1
     finally:

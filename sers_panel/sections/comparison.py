@@ -92,7 +92,7 @@ class ComparisonSection:
         self.load_button.on_click(self._load)
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.stale_banner = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
-        self.run_reason = pn.pane.Str(sizing_mode="stretch_width", stylesheets=css)
+        self.run_reason = theme.wrapping_str(sizing_mode="stretch_width", stylesheets=css)
         self.cohort_table = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.references = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.window_note = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
@@ -116,7 +116,7 @@ class ComparisonSection:
             pn.pane.HTML("<h3>" + tr("Per-cohort model decisions", "코호트별 모델 확정") + "</h3>",
                          stylesheets=css),
             model_reviews if model_reviews is not None else pn.Column(),
-            pn.pane.Str(tr(
+            theme.wrapping_str(tr(
                 "Applied cohorts require confirmed model decisions. Standalone references use the "
                 "existing unambiguous automatic policy; unresolved references remain unavailable.",
                 "인가 전위 코호트는 모델 확정이 필요합니다. 독립 참조는 기존의 명확한 자동 정책을 "
@@ -265,7 +265,7 @@ class ComparisonSection:
                         status.item_id.encode("utf-8")).hexdigest() / "draft.json"
                     if draft.is_file():
                         draft_widgets.extend((
-                            pn.pane.Str(str(draft), sizing_mode="stretch_width"),
+                            theme.wrapping_str(str(draft), sizing_mode="stretch_width"),
                             pn.widgets.FileDownload(
                                 callback=lambda path=draft: io.BytesIO(Path(path).read_bytes()),
                                 filename="draft.json",
@@ -364,7 +364,7 @@ class ComparisonSection:
             column.clear()
         column = self.figure_columns[self.figure_tabs.active]
         if stored is None or self.metal.value is None:
-            column.append(pn.pane.Str(tr("Figures appear after a completed run or load.",
+            column.append(theme.wrapping_str(tr("Figures appear after a completed run or load.",
                                          "실행 완료 또는 불러오기 뒤에 그림을 표시합니다.")))
         else:
             metal = self.metal.value
@@ -378,7 +378,7 @@ class ComparisonSection:
             elif self.molecule.value is not None:
                 figure, _rows = build_side_by_side_figure(stored, self.molecule.value, metal)
             else:
-                column.append(pn.pane.Str("No applied cohorts for a side-by-side view."))
+                column.append(theme.wrapping_str("No applied cohorts for a side-by-side view."))
                 self._figure_key = key
                 return
             image = io.BytesIO()

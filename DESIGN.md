@@ -483,4 +483,4 @@ All spacing derives from 4 px.
 |---|---|---|---|
 | Platform font metrics vary | Tk and Matplotlib text | Bahnschrift and Cascadia Mono may fall back on non-Windows hosts | Recheck captures when another desktop platform becomes supported |
 | Native Tk accessibility tree is shallow on Windows | Whole desktop surface | Current provider exposes panes more reliably than control names | Keep visible labels complete; revisit if Tk/UIA support improves |
-| No small-screen/mobile layout | Desktop app | Scientific review requires a desktop canvas and keyboard workflow | Reassess only if a compact desktop mode is requested |
+| No small-screen/mobile layout | Tk desktop app | Scientific review requires a desktop canvas and keyboard workflow | The Panel console reflows down to 390 px since 2026-10-16 (step list collapses below 900 px); Tk keeps the desktop minimum |

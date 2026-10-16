@@ -375,9 +375,9 @@ def test_focus_is_visible_on_interactive_controls():
 # -- assembly ----------------------------------------------------------
 
 
-def test_build_app_keeps_the_supported_minimum_width(session):
+def test_build_app_reflows_down_to_a_phone_width(session):
     app = build_app(session)
-    assert app.min_width == theme.MIN_VIEWPORT[0] == 1160
+    assert app.min_width == theme.MIN_VIEWPORT[0] == 360
 
 
 def test_build_app_keeps_one_session_and_exposes_the_passive_flow_state(session):

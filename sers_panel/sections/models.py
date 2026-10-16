@@ -507,7 +507,7 @@ class ModelSection:
                 )) + "</p>",
                 stylesheets=css,
             ))
-        return pn.Row(*objects, sizing_mode="stretch_width", align="end",
+        return theme.responsive_row(*objects, sizing_mode="stretch_width", align="end",
                       stylesheets=css)
 
     def layout(self) -> pn.Column:
