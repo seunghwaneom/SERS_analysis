@@ -12,6 +12,15 @@ from typing import Any, Iterable, Sequence
 
 from sers_core.ui_text import is_korean, tr
 
+#: On-screen names of the background methods; the stored code stays as it is.
+_BASELINE_LABELS = {"arpls": "arPLS", "endpoint": "Endpoint"}
+
+
+def baseline_label(method: object) -> str:
+    """The analyst-facing name of a background method code such as ``arpls``."""
+    return _BASELINE_LABELS.get(str(method), str(method))
+
+
 #: A shared prefix shorter than this is not worth hiding.
 _MIN_HIDDEN_PREFIX = 8
 

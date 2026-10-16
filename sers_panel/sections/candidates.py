@@ -189,8 +189,9 @@ class CandidateSection:
         self.remove_region_select = pn.widgets.Select(
             label=tr("Region to remove", "삭제할 영역"), options={}, stylesheets=css)
         self.remove_region_button = pn.widgets.Button(
-            label=tr("Remove region", "영역 삭제"), color="danger", disabled=True,
-            stylesheets=css)
+            # Outlined: a secondary, destructive action must not be the loudest control.
+            label=tr("Remove region", "영역 삭제"), color="danger", button_style="outline",
+            disabled=True, stylesheets=css)
         self.remove_region_button.on_click(self._on_remove_region)
         self.remove_region_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.warning_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)

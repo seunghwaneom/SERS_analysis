@@ -35,7 +35,7 @@ from sers_core import workspace_ux as ux
 from sers_core.ui_text import count_noun, tr
 
 from . import theme
-from .display import format_status_text, progress_items, substeps_html
+from .display import baseline_label, format_status_text, progress_items, substeps_html
 from .state import SessionState
 
 #: DESIGN.md section 6: no decorative animation, deterministic redraws.
@@ -88,7 +88,9 @@ class ConsoleShell:
         self.session_info = pn.pane.HTML(stylesheets=css)
 
         # One polite live region for the whole surface.
-        self.status = pn.pane.HTML(stylesheets=css, styles={"margin-left": "auto"})
+        # The status takes the spare width and wraps its message there, so a long
+        # message never pushes Cancel and Reset onto a second header row.
+        self.status = pn.pane.HTML(stylesheets=css, styles=dict(theme.HEADER_STATUS_STYLES))
 
         # Assertive, and only present when there is something to report.
         self.error = pn.pane.HTML(
@@ -164,7 +166,7 @@ class ConsoleShell:
             '<span class="sers-status-dot" aria-hidden="true" '
             f'style="background:{_dot_color(workflow, bool(pending))};"></span>'
             f'<span class="sers-state-word">{word}</span>'
-            f"<span>{escape(status_text)}</span></div>"
+            f'<span class="sers-status__message">{escape(status_text)}</span></div>'
         )
         self.session_info.object = (
             f'<div class="sers-session">{escape(_session_text(workflow))}</div>'
@@ -792,6 +794,21 @@ class StepNavigator:
             )
         return tr(f"Finish {needed} first.", f"먼저 {needed}을(를) 마치세요.")
 
+    def _waiting_note(self, key: str) -> str:
+        """An open step held by the step-4 review approval says so, not "Ready".
+
+        After the final analysis step 4 is not done until its result review is
+        approved, and step 6 opens but cannot prepare anything before that.
+        """
+        if self.multiple or not self.flags[4] or self.flags[3]:
+            return ""
+        if key == "review":
+            return tr("Final analysis done · approve the review (4.4)",
+                      "최종 분석 완료 · 검토 승인(4.4) 필요")
+        if key == "save":
+            return tr("After the step-4 review approval", "4단계 검토 승인 후")
+        return ""
+
     def _done_note(self, key: str) -> str:
         """A short, factual summary of a finished step from published state."""
         workflow = self.state.workflow
@@ -830,7 +847,7 @@ class StepNavigator:
                 )
             if key == "background":
                 background = workflow.background
-                method = str(background.method)
+                method = baseline_label(background.method)
                 unconverged = sum(
                     1 for trace in background.traces if trace.converged is False
                 )
@@ -939,7 +956,7 @@ class StepNavigator:
             elif cohorts:
                 note = cohorts
             elif open_:
-                note = step_ready_note(key, self.multiple)
+                note = self._waiting_note(key) or step_ready_note(key, self.multiple)
             elif (saved and key in {"background", "discovery", "review"}
                   and not self.comparison_intake.membership_current):
                 note = tr("Not used by a saved result", "저장된 결과 보기에는 필요 없음")

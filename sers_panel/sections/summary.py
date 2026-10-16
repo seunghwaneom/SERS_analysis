@@ -16,7 +16,7 @@ from sers_core.spot_combination import spot_record_id
 from sers_core.ui_text import tr
 
 from .. import theme
-from ..display import spot_column_titles
+from ..display import baseline_label, spot_column_titles
 from ..state import SelectionTracker, SessionState
 
 def display_modes() -> dict[str, str]:
@@ -280,7 +280,7 @@ class SummarySection:
             )
             return
         trace = background.traces[index]
-        method = escape(background.method)
+        method = escape(baseline_label(background.method))
         name = escape(Path(trace.filepath).name)
         if trace.reason is not None:
             self._record_preview_key = None
@@ -389,7 +389,9 @@ class SummarySection:
             "raw": tr("raw intensity", "원 강도"),
             "endpoint": tr("endpoint display scaling", "끝점 표시 보정"),
         }.get(status["display_mode"], status["display_mode"])
-        method = str(summary.provenance.get("baseline_method", tr("not applicable", "해당 없음")))
+        method = baseline_label(
+            summary.provenance.get("baseline_method", tr("not applicable", "해당 없음"))
+        )
         units = ux.display_intensity_unit(str(status["units"]))
         line = tr(
             f"included SPOTs {status['included_spots']} · excluded SPOTs "
