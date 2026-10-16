@@ -15,7 +15,7 @@ from sers_core.spot_combination import spot_record_id
 from sers_core.ui_text import count_noun, is_korean, tr
 
 from .. import theme, workspace_root
-from ..display import baseline_label, spot_column_titles
+from ..display import baseline_label, potential_sort_value, spot_column_titles
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -494,6 +494,10 @@ class SourceSection:
             return
         if not self.state.confirm_discard(("discover",), self.discover_discard_notice):
             return
+        # Once asked for, a search is no longer the next action: making regions is.
+        # The colour changes here, while no tooltip is shown; changing it as the run
+        # finishes redraws the button under its open tooltip and orphans it.
+        self.discover_button.color = "default"
         self.state.execute(
             self.state.workflow.discover, tr("Candidate search", "후보 탐색")
         )
@@ -686,7 +690,14 @@ class SourceSection:
         # Acknowledging exclusions only means something when there are any.
         self.exclusion_acknowledgement.visible = bool(counts["excluded"])
 
-        rows = ux.admission_ledger_rows(admission)
+        # Shown by cohort, SPOT and applied potential rather than by path, where
+        # "+0_40V" sorts before "-0_20V"; excluded files stay last.
+        rows = tuple(sorted(
+            ux.admission_ledger_rows(admission),
+            key=lambda row: (row["status"] != "admitted", str(row["cohort"]),
+                             str(row["spot"]), potential_sort_value(row["voltage"]),
+                             str(row["path"])),
+        ))
         if rows != self._ledger_rows:
             self._ledger_rows = rows
             self.ledger.value = _frame(
@@ -981,6 +992,12 @@ class SourceSection:
         )
         reason = self.discover_blocked_reason()
         self.discover_button.disabled = reason is not None
+        # Back to the filled next action when no candidates exist (first load, reset,
+        # failed search), but never while a run is going: see ``_on_discover``.
+        draft = self.state.workflow.draft
+        if (not self.state.busy
+                and (draft is None or getattr(draft, "candidates", None) is None)):
+            self.discover_button.color = "primary"
         self.discover_reason.object = (
             f'<p class="sers-muted-note">{escape(reason)}</p>' if reason else ""
         )

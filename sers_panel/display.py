@@ -7,7 +7,9 @@ that uses them keeps its full source path in its own details cell.
 from __future__ import annotations
 
 from html import escape
+import math
 from pathlib import Path
+import re
 from typing import Any, Iterable, Sequence
 
 from sers_core.ui_text import is_korean, tr
@@ -19,6 +21,22 @@ _BASELINE_LABELS = {"arpls": "arPLS", "endpoint": "Endpoint"}
 def baseline_label(method: object) -> str:
     """The analyst-facing name of a background method code such as ``arpls``."""
     return _BASELINE_LABELS.get(str(method), str(method))
+
+
+_POTENTIAL_NUMBER = re.compile(r"[+-]?\d+(?:[._]\d+)?")
+
+
+def potential_sort_value(value: object) -> float:
+    """A number to order rows by applied potential; missing or OCV values go last.
+
+    Accepts a number or a label such as ``"-0.20V"`` or ``"+0_40V"``. Ordering only:
+    the value shown and the value stored stay as they are.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        return number if math.isfinite(number) else math.inf
+    match = _POTENTIAL_NUMBER.search(str(value or ""))
+    return float(match.group(0).replace("_", ".")) if match else math.inf
 
 
 #: A shared prefix shorter than this is not worth hiding.
