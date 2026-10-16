@@ -396,7 +396,7 @@ class SummarySection:
         line = tr(
             f"included SPOTs {status['included_spots']} · excluded SPOTs "
             f"{status['excluded_spots']} · included records {included}/{cohort_records} · "
-            f"display {mode} · baseline method {method} · intensity units {units}",
+            f"display {mode} · baseline method {method} · intensity: {units}",
             f"포함 SPOT {status['included_spots']} · 제외 SPOT {status['excluded_spots']} · "
             f"포함 기록 {included}/{cohort_records} · 표시 {mode} · 보정 방식 {method} · "
             f"강도 단위 {units}",

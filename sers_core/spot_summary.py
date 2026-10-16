@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import zipfile
 
+from matplotlib import colormaps
 from matplotlib.figure import Figure
 import numpy as np
 
@@ -472,8 +473,15 @@ def build_spot_mean_figure(summary: SpotSummary) -> Figure:
         figure = Figure(figsize=style.figsize, layout="constrained")
         axis = figure.add_subplot(111)
         line_styles = ("-", "--", "-.", ":")
+        # Three or more applied potentials are an ordered series: colour them along
+        # a sequential map (capped before viridis' pale yellow) so no two potentials
+        # share a colour once the categorical palette would wrap.
+        applied = sorted({curve.condition[2] for curve in summary.curves if curve.condition[1]})
+        ramp = colormaps["viridis"]
         for index, curve in enumerate(summary.curves):
             color = style.palette[index % len(style.palette)]
+            if len(applied) >= 3 and curve.condition[1]:
+                color = ramp(0.85 * applied.index(curve.condition[2]) / (len(applied) - 1))
             axis.plot(
                 curve.x,
                 curve.mean,

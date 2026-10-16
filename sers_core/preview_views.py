@@ -24,11 +24,15 @@ ACCENT_SOFT = "#D6EAE6"
 SIGNAL = "#E4A13A"
 BORDER = "#C8D0C8"
 INK = "#173034"
+#: Previews are shown stretched to the console column (about 1100 CSS px), so
+#: render them above that width to stay sharp instead of being upscaled.
+PREVIEW_DPI = 200
 
 
 def _png(figure: Figure) -> bytes:
     stream = BytesIO()
-    FigureCanvasAgg(figure).print_png(stream)
+    FigureCanvasAgg(figure)
+    figure.savefig(stream, format="png", dpi=PREVIEW_DPI)
     figure.clear()
     return stream.getvalue()
 
@@ -89,6 +93,29 @@ def background_record_preview(
         return _png(figure)
 
 
+def _label_groups(candidates: Sequence[PeakCandidate],
+                  search_range_cm1: tuple[float, float]) -> list[list[PeakCandidate]]:
+    """Group candidates whose rotated labels would overlap (closer than 1.2 % of the axis)."""
+    gap = 0.012 * abs(float(search_range_cm1[1]) - float(search_range_cm1[0]))
+    groups: list[list[PeakCandidate]] = []
+    for candidate in sorted(candidates, key=lambda item: item.center_cm1):
+        if groups and candidate.center_cm1 - groups[-1][-1].center_cm1 < gap:
+            groups[-1].append(candidate)
+        else:
+            groups.append([candidate])
+    return groups
+
+
+def _group_label(labels: Sequence[str]) -> str:
+    """Join labels sharing a word prefix: ``Candidate 1``, ``Candidate 2`` -> ``Candidate 1, 2``."""
+    if len(labels) == 1:
+        return labels[0]
+    prefix = labels[0].rsplit(" ", 1)[0] + " " if " " in labels[0] else ""
+    if prefix and all(label.startswith(prefix) for label in labels):
+        return prefix + ", ".join(label[len(prefix):] for label in labels)
+    return ", ".join(labels)
+
+
 def candidate_decision_preview(
     traces: Sequence[DiscoveryBackgroundTrace], *, search_range_cm1: tuple[float, float],
     candidates: Sequence[PeakCandidate], names: Mapping[str, str],
@@ -123,7 +150,12 @@ def candidate_decision_preview(
             chosen = candidate.candidate_id in selected
             axis.axvline(candidate.center_cm1, color=ACCENT_DARK if chosen else SIGNAL,
                          lw=1.6 if chosen else 1.0, alpha=0.95 if chosen else 0.7, ls="-" if chosen else ":")
-            axis.text(candidate.center_cm1, 1.01, names.get(candidate.candidate_id, candidate.candidate_id),
+        axis.set_xlim(*search_range_cm1)
+        for group in _label_groups(candidates, search_range_cm1):
+            chosen = any(candidate.candidate_id in selected for candidate in group)
+            axis.text(float(np.mean([candidate.center_cm1 for candidate in group])), 1.01,
+                      _group_label([names.get(candidate.candidate_id, candidate.candidate_id)
+                                    for candidate in group]),
                       transform=axis.get_xaxis_transform(), rotation=90, ha="center", va="bottom", fontsize=7,
                       color=ACCENT_DARK if chosen else INK, weight="bold" if chosen else "normal")
         axis.set(xlabel="Raman shift (cm⁻¹)", ylabel=f"Corrected intensity ({intensity_units})")
@@ -183,7 +215,8 @@ def gallery_preview(registry: AnalysisGalleryRegistry, selection: GallerySelecti
         figure = registry.build(selection)
         try:
             stream = BytesIO()
-            FigureCanvasAgg(figure).print_png(stream)
+            FigureCanvasAgg(figure)
+            figure.savefig(stream, format="png", dpi=PREVIEW_DPI)
             return stream.getvalue(), registry.caption(selection)
         finally:
             plt.close(figure)

@@ -257,9 +257,12 @@ class ResultSection:
             options={tr("Select · record", "선택 · 기록"): None},
             sizing_mode="stretch_width", stylesheets=css)
         self.figure_records_select = pn.widgets.MultiChoice(
-            label=tr("Records by potential (select individually)", "전위별 기록 (개별 선택)"),
+            label=tr("Records by potential", "전위별 기록"),
             options={}, value=[],
-            sizing_mode="stretch_width", stylesheets=css)
+            sizing_mode="stretch_width",
+            # Up to ~45 long record chips: keep the list scrollable instead of a page-long column.
+            stylesheets=[*css, ".choices__list--multiple { display: block; max-height: 12rem; "
+                         "overflow-y: auto; }"])
         self.figure_components_select = pn.widgets.MultiChoice(
             label=tr("Components", "성분"), options={}, value=[], stylesheets=css)
         self.figure_width_input = pn.widgets.FloatInput(
@@ -305,6 +308,9 @@ class ResultSection:
         self.edit_figure_button = pn.widgets.Button(
             label=tr("Edit figure or size", "그림·크기 수정"), stylesheets=css)
         self.edit_figure_button.on_click(self._on_edit_figure)
+        self.select_all_records_button = pn.widgets.Button(
+            label=tr("Select all listed records", "목록의 모든 기록 선택"), stylesheets=css)
+        self.select_all_records_button.on_click(self._on_select_all_records)
         self.binding_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.prepared_files = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.figure_inputs = pn.Column(sizing_mode="stretch_width", stylesheets=css)
@@ -398,6 +404,7 @@ class ResultSection:
             native = self.figure_type_select.value == "native_fit_residual"
             self.figure_record_select.visible = native
             self.figure_records_select.visible = not native
+            self.select_all_records_button.visible = not native and bool(records)
         finally:
             self._review_syncing = False
 
@@ -475,6 +482,10 @@ class ResultSection:
         if not workflow.busy and workflow.a_figure_review is not None:
             workflow.clear_a_figure_review()
         self._render_reviewed()
+
+    def _on_select_all_records(self, _event: Any) -> None:
+        """Fill the records choice with every listed record; preparing still needs the analyst."""
+        self.figure_records_select.value = list(self.figure_records_select.options.values())
 
     def _on_edit_figure(self, _event: Any) -> None:
         """Reopen the prepared figure's inputs. Presentation only."""
@@ -1249,7 +1260,7 @@ class ResultSection:
         self.figure_inputs.objects = [
             theme.responsive_row(self.figure_type_select, self.figure_region_select, stylesheets=css),
             self.figure_record_select, self.figure_records_select,
-            self.figure_components_select,
+            self.select_all_records_button, self.figure_components_select,
             theme.responsive_row(self.figure_width_input, self.figure_height_input, stylesheets=css),
             self.figure_svg_checkbox, self.prepare_figure_button,
         ]
