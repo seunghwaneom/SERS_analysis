@@ -21,7 +21,7 @@ from typing import Any, Callable, cast
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from matplotlib.axes import Axes
-from matplotlib.colors import Normalize
+from matplotlib.colors import ListedColormap, Normalize
 from matplotlib.layout_engine import ConstrainedLayoutEngine
 from matplotlib.patches import Patch
 from matplotlib.cm import ScalarMappable
@@ -2309,7 +2309,8 @@ def build_spot_mean_voltage_fit_figure(
                 f"{row['voltage']:g} V: {row['reason']}" for row in view["rows"]) or "no fitted voltage sets",
                 ha="center", va="center", transform=stack_axis.transAxes)
             return figure
-        colors = plt.get_cmap("viridis")
+        # Stop before viridis' pale yellow so the top potential and its label stay legible.
+        colors = ListedColormap(plt.get_cmap("viridis")(np.linspace(0.0, 0.85, 256)))
         norm = Normalize(min(row["voltage"] for row in rows), max(row["voltage"] for row in rows))
         span = max(float(np.ptp(row["mean_observed"])) for row in rows) or 1.0
         residual_span = max(float(np.ptp(row["mean_residual"])) for row in rows) or 1.0
