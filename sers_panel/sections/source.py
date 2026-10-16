@@ -15,7 +15,7 @@ from sers_core.spot_combination import spot_record_id
 from sers_core.ui_text import count_noun, is_korean, tr
 
 from .. import theme, workspace_root
-from ..display import spot_column_titles
+from ..display import baseline_label, spot_column_titles
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -640,8 +640,8 @@ class SourceSection:
             settings_state = "empty"
         else:
             state = tr(
-                f"Applied: {loaded} · baseline correction: {applied_baseline}",
-                f"적용됨: {loaded} · 배경 보정: {applied_baseline}",
+                f"Applied: {loaded} · baseline correction: {baseline_label(applied_baseline)}",
+                f"적용됨: {loaded} · 배경 보정: {baseline_label(applied_baseline)}",
             )
             if edited:
                 state += tr(" · current input changes are pending.",
@@ -814,8 +814,10 @@ class SourceSection:
                 self.cohort_select.value = None
 
         mixed = len(labels) > 1 and workflow.native_cohort_id is None
+        # Two folders in one load is an expected state that blocks until a choice:
+        # announced as an alert, but styled as attention rather than as an error.
         self.cohort_notice.object = (
-            '<div class="sers-error" role="alert">'
+            '<div class="sers-attention" role="alert">'
             + escape(tr(
                 "Several experiment folders are mixed. Choose one explicitly; "
                 "they are never merged automatically.",
@@ -924,7 +926,7 @@ class SourceSection:
             and (self.form.value or {}).get("auto_range")
         ):
             self.range_proposal.object = (
-                '<p class="sers-evidence" data-range-status="awaiting_selection">'
+                '<p class="sers-note" data-range-status="awaiting_selection">'
                 + escape(tr(
                     "The automatic search range is not set yet. The numbers above "
                     "are not an applied range; applying a cohort sets it to the "

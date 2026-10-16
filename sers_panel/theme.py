@@ -109,6 +109,41 @@ NARROW_SHRINK_CSS = """
 #: sit over the visible one and take its clicks. The table follows its ancestors instead.
 TABLE_VISIBILITY_CSS = ".tabulator { visibility: inherit !important; }"
 
+#: Tabulator marks a selected row in its own saturated blue, outside the palette and
+#: below ink contrast; a selected row uses the accent tint, its checkbox carries the state.
+TABLE_SELECTION_CSS = """
+.tabulator-row.tabulator-selected,
+.tabulator-row.tabulator-selected:hover,
+.tabulator-row.tabulator-selected .tabulator-cell {
+  background-color: var(--sers-accent-soft) !important;
+  color: var(--sers-ink) !important;
+}
+"""
+
+#: Every button, not only those given ``ACTION_BUTTON_CSS``: an unavailable button
+#: drops its colour (a faded primary or danger fill still looks clickable), and an
+#: available secondary button keeps an outline so it does not read as plain text.
+#: The header band's own rules are more specific and win there.
+BUTTON_STATE_CSS = """
+:host .bk-btn:disabled {
+  background: var(--sers-surface-alt) !important;
+  color: var(--sers-muted) !important;
+  border: 1px solid var(--sers-border) !important;
+  box-shadow: none !important;
+  opacity: 1 !important;
+  cursor: not-allowed;
+}
+:host .bk-btn-default:not(:disabled) {
+  background: var(--sers-white);
+  color: var(--sers-accent-dark);
+  border: 1px solid var(--sers-accent);
+}
+"""
+
+#: Header status pane: it takes the spare width of the band with a small basis, so
+#: it narrows (its message wraps inside the pill) before Cancel and Reset wrap.
+HEADER_STATUS_STYLES = {"flex": "1 1 240px", "min-width": "0", "max-width": "100%"}
+
 #: Plain-text panes wrap instead of widening the page with one long line.
 PRE_WRAP_CSS = "pre { white-space: pre-wrap; overflow-wrap: anywhere; }"
 
@@ -192,6 +227,14 @@ _COMPONENT_CLASSES = """
   font-size: 14px;
   min-height: 32px;
   box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  margin-left: auto;
+}
+/* A long message wraps inside the pill rather than being clipped. */
+.sers-status__message {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .sers-session {
   font-family: var(--sers-font-ui);
@@ -523,6 +566,7 @@ _COMPONENT_CLASSES = """
      DESIGN.md section 8 sets for normal text, and 11px is not large text.
      This word is the non-colour carrier of the state, so it must be legible. */
   color: var(--sers-ink);
+  white-space: nowrap;
 }
 .sers-heading {
   font-family: var(--sers-font-display);
@@ -549,6 +593,32 @@ _COMPONENT_CLASSES = """
   border: 1px solid var(--sers-border);
   padding: var(--sers-space-2);
   overflow-x: auto;
+}
+/* Prose that explains a state: the UI face, not the monospace evidence box. */
+.sers-note {
+  margin: var(--sers-space-2) 0;
+  padding: var(--sers-space-2) var(--sers-space-3);
+  border: 1px solid var(--sers-border);
+  border-radius: 6px;
+  background: var(--sers-surface);
+  font-family: var(--sers-font-ui);
+  font-size: 14px;
+  color: var(--sers-ink);
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+/* An expected state that needs a choice: not an error, so no danger fill. */
+.sers-attention {
+  margin: var(--sers-space-2) 0;
+  padding: var(--sers-space-2) var(--sers-space-3);
+  border: 2px solid var(--sers-signal);
+  border-radius: 6px;
+  background: var(--sers-white);
+  font-family: var(--sers-font-ui);
+  font-size: 14px;
+  color: var(--sers-ink);
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 .sers-error {
   background: var(--sers-danger-soft);
@@ -800,6 +870,7 @@ def component_css() -> str:
     return (
         f":host {{\n{_token_block()}\n}}\n"
         f"{MOTION_CSS}{FOCUS_CSS}{_COMPONENT_CLASSES}{NARROW_SHRINK_CSS}{TABLE_VISIBILITY_CSS}"
+        f"{TABLE_SELECTION_CSS}{BUTTON_STATE_CSS}"
     )
 
 

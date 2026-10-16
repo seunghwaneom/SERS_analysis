@@ -560,9 +560,11 @@ class ResultSection:
         self.review_reason.object = (
             f'<p class="sers-gate-note" role="status">{escape(self.review_gate_text())}</p>'
         )
+        # Before the evidence is prepared there is no binding to check; the gate note
+        # above already says what comes first.
         self.result_review_evidence.object = (
-            f'<p class="sers-evidence">{escape(conclusion)}</p>'
-            '<details><summary>'
+            (f'<p class="sers-note">{escape(conclusion)}</p>' if references is not None else "")
+            + '<details><summary>'
             + escape(tr("Details · result–evidence binding", "상세 · 결과·근거 연결"))
             + '</summary><pre class="sers-evidence">'
             + escape(json.dumps(binding, ensure_ascii=False, indent=2)) + '</pre></details>'

@@ -231,7 +231,10 @@ class CohortReview:
         self.state.subscribe(changed)
         self.statuses = [pn.pane.HTML(sizing_mode="stretch_width") for _ in range(3)]
         self.cancels = [
-            pn.widgets.Button(label=tr("Cancel cohort operation", "코호트 작업 취소"))
+            pn.widgets.Button(
+                label=tr("Cancel cohort operation", "코호트 작업 취소"),
+                stylesheets=[theme.component_css()],
+            )
             for _ in range(3)
         ]
         for button in self.cancels:

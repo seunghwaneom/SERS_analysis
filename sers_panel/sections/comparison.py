@@ -101,13 +101,17 @@ class ComparisonSection:
             submit_label=tr("Fit reviewed cohorts independently", "검토한 코호트 독립 피팅"),
             on_submit=self._run, stylesheets=css,
         )
-        self.cancel_button = pn.widgets.Button(label=tr("Cancel comparison", "비교 취소"))
+        self.cancel_button = pn.widgets.Button(
+            label=tr("Cancel comparison", "비교 취소"), stylesheets=css,
+        )
         self.cancel_button.on_click(lambda _event: state.cancel())
         self.load_path = pn.widgets.TextInput(
             label=tr("Saved comparison folder", "저장된 비교 폴더"),
             sizing_mode="stretch_width", stylesheets=css,
         )
-        self.load_button = pn.widgets.Button(label=tr("Load saved comparison", "저장된 비교 불러오기"))
+        self.load_button = pn.widgets.Button(
+            label=tr("Load saved comparison", "저장된 비교 불러오기"), stylesheets=css,
+        )
         self.load_button.on_click(self._load)
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.stale_banner = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
