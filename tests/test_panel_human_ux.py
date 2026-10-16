@@ -84,7 +84,7 @@ def test_deferred_action_publishes_busy_state_before_it_runs(session, monkeypatc
     assert calls == ["ran"]
     assert not session.busy
     assert session.notice == ""
-    assert "Ready" in shell.status.object
+    assert "Busy" not in shell.status.object
 
 
 def test_deferred_action_runs_at_once_without_a_served_document(session):

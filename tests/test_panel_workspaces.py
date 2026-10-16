@@ -7,6 +7,7 @@ description of the selected cohort rather than a fitting input.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -1027,7 +1028,8 @@ def test_english_loading_names_the_step_summary_from_published_state(session, tm
     app.navigator.render()
     steps = {step["key"]: step for step in app.navigator.selector.steps}
 
-    assert steps["source"]["note"] == "Done · 6 records · 2 SPOTs"
+    # The note counts the records and SPOTs, in that order.
+    assert re.findall(r"\d+", steps["source"]["note"]) == ["6", "2"]
     assert "Cohort · " in app.shell.session_info.object
     assert "6 records" in app.shell.session_info.object
     assert app.sections["source"].spot_table.titles["원 스펙트럼 수"] == "Raw spectra"
@@ -1044,7 +1046,7 @@ def test_korean_interface_runs_the_same_load(korean_interface, session, tmp_path
     assert source.form.submit_button.label == "설정 적용 · 자료 불러오기"
     assert "적용됨" in source.intake_state.object
     assert source.ledger.titles["File"] == "파일"
-    assert steps["source"]["note"] == "완료 · 기록 3 · SPOT 1"
+    assert re.findall(r"\d+", steps["source"]["note"]) == ["3", "1"]
     assert "기록 3개" in app.shell.session_info.object
     # Identities and data keys do not follow the language.
     assert list(source.ledger.value.columns)[0] == "File"

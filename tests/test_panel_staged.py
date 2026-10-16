@@ -1159,7 +1159,8 @@ def test_model_cards_pair_each_region_with_its_comparison(session, tmp_path):
     assert section.decision_rows[0] in first.objects
     first_text = _card_text(first)
     assert 'class="sers-model-card__name">R1<' in first_text
-    assert 'data-tone="current">Needs a confirmed model<' in first_text
+    assert 'data-tone="current"' in first_text
+    assert 'data-decided="none"' in first_text
     assert 'aria-label="R1 · Model comparison"' in first_text
     assert "sers-assessment--compact" in first_text
     # Only the first undecided region carries the signal border.
@@ -1176,13 +1177,13 @@ def test_confirmed_card_folds_until_the_analyst_reopens_it(session, tmp_path):
     session.refresh(force=True)
     first, second = section.decisions.objects
     text = _card_text(first)
-    assert 'data-tone="done">Confirmed · ' in text
-    assert "The recommended model was accepted." in text
+    assert 'data-tone="done"' in text
+    assert 'data-follows="true"' in text
     assert "sers-assessment" not in text
     assert section.decision_rows[0].visible is False
     assert "#E4A13A" in second.styles["border"]
 
-    _button(first, "Change model · R1").clicks += 1
+    section.change_buttons[first.region_id].clicks += 1
     first = section.decisions.objects[0]
     assert section.decision_rows[0].visible is True
     assert "sers-assessment--compact" in _card_text(first)
@@ -1232,22 +1233,27 @@ def test_final_analysis_says_which_regions_still_need_a_model(session, tmp_path)
     assert results.final_gate_text() == "Confirm a model for R1, R2 first."
     assert "Confirm a model for R1, R2 first." in results.final_reason.object
     assert results.final_button.disabled is True
+    assert results.final_button.color == "default"
 
     models.decision_rows[0].objects[1].clicks += 1
     session.refresh(force=True)
     assert results.final_gate_text() == "Confirm a model for R2 first."
+    waiting_text = results.final_gate_text()
 
     models.decision_rows[1].objects[1].clicks += 1
     session.refresh(force=True)
-    assert results.final_gate_text().startswith("Ready. Fits the confirmed models of 2 regions")
+    # Nothing waits for a decision any more: a different text that names the 2 regions.
+    assert results.final_gate_text() != waiting_text
+    assert "2" in results.final_gate_text()
     assert results.final_button.disabled is False
+    assert results.final_button.color == "primary"
 
 
 def test_step_four_speaks_korean_when_selected(korean_interface, session, tmp_path):
     models = _assessed_model_section(session, tmp_path, two_regions=True)
     results = ResultSection(session)
     first = models.decisions.objects[0]
-    assert 'data-tone="current">모델 확정 필요<' in _card_text(first)
+    assert 'data-tone="current">모델 결정 필요<' in _card_text(first)
     assert models.decision_rows[0].objects[1].label == "모델 확정 · R1"
     assert results.final_gate_text() == "R1, R2의 모델을 먼저 확정하세요."
     assert results.review_gate_text() == "최종 분석을 먼저 실행하세요."

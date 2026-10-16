@@ -16,7 +16,7 @@ from sers_panel.app import build_app
 from sers_panel.comparison_state import ComparisonState
 from sers_panel.display import format_refusal_text, format_status_text
 from sers_panel.sections.comparison_intake import (
-    SHARED_SETTINGS, ComparisonIntake, comparison_items, display_label,
+    SHARED_SETTINGS, ComparisonIntake, comparison_items, display_label, search_bound_labels,
 )
 from sers_panel.state import SessionState
 from test_explorer_staged import _recommendation
@@ -664,3 +664,242 @@ def test_cancel_intake_stops_the_load_and_retires_the_queue(intake, tmp_path, mo
     assert intake.notice.object.count('role="alert"') == 1
     _add(intake, second)
     assert intake.folders == {second.resolve()}
+
+
+def _bar_state(bar):
+    """The selector bar's machine-readable cohort, position, count and statuses."""
+    html = bar.current.object
+    return {name: html.split(f'data-{name}="', 1)[1].split('"', 1)[0]
+            for name in ("cohort", "position", "count", "status", "attention")}
+
+
+def test_cohort_bar_follows_and_drives_each_step_tabs(intake, tmp_path):
+    assert not any(bar.layout().visible for bar in intake.bars.values())
+    reviews = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805", "20260806"))
+    keys = tuple(review.item.item_id for review in reviews)
+    for review in reviews:
+        _publish(review.state)
+    columns = {"background": intake.background, "discovery": intake.discovery,
+               "review": intake.models}
+    for step, bar in intake.bars.items():
+        # Top of steps 2, 3 and 4, right under the shared pending-settings notice.
+        assert columns[step].objects[1] is bar.layout()
+        assert bar.layout().visible
+        assert tuple(bar.select.options.values()) == keys
+        assert bar.select.value == keys[0]
+        assert (_bar_state(bar)["position"], _bar_state(bar)["count"]) == ("1", "3")
+        assert bar.previous_button.disabled and not bar.next_button.disabled
+    background = intake.bars["background"]
+    assert [code for code, _text in background.statuses()] == ["done"] * 3
+    assert background.attention_button.disabled
+    # The bar moves the tab, a tab click moves the bar, and steps stay independent.
+    background.select.value = keys[2]
+    assert intake.background_tabs.active == 2
+    assert background.next_button.disabled and not background.previous_button.disabled
+    intake.background_tabs.active = 1
+    assert background.select.value == keys[1]
+    assert _bar_state(background)["cohort"] == escape(keys[1])
+    assert intake.discovery_tabs.active == 0
+    assert intake.bars["discovery"].select.value == keys[0]
+    background.previous_button.clicks += 1
+    assert intake.background_tabs.active == 0
+    background.next_button.clicks += 1
+    assert intake.background_tabs.active == 1
+    # Step 3: the decision button skips a cohort that is done and wraps around.
+    _discover_all(intake, reviews)
+    workflow = reviews[0].state.workflow
+    ids = (workflow.draft.candidates.candidates[0].candidate_id,)
+    reviews[0].state.execute(lambda: workflow.add_candidate_regions(ids), "test", background=False)
+    assert reviews[0].state.notice == ""
+    discovery = intake.bars["discovery"]
+    assert [code for code, _text in discovery.statuses()] == ["done", "open", "open"]
+    assert _bar_state(discovery)["attention"] == "2"
+    for expected in (1, 2, 1):
+        discovery.attention_button.clicks += 1
+        assert intake.discovery_tabs.active == expected
+        assert discovery.select.value == keys[expected]
+    # Unapplied settings show as pending for that cohort in every step.
+    attempts = reviews[1].source.form.widgets["assessment_fit_attempts"]
+    attempts.value += 1
+    assert {bar.statuses()[1][0] for bar in intake.bars.values()} == {"pending"}
+    attempts.value -= 1
+    assert [code for code, _text in intake.bars["review"].statuses()] == ["open"] * 3
+    # A shorter confirmed list keeps the open tab and its bar inside it.
+    intake.model_tabs.active = 2
+    intake.selection.value = [keys[0]]
+    intake.confirm_button.clicks += 1
+    review_bar = intake.bars["review"]
+    assert intake.model_tabs.active == 0
+    assert review_bar.select.value == keys[0]
+    assert _bar_state(review_bar)["count"] == "1"
+    assert review_bar.previous_button.disabled and review_bar.next_button.disabled
+
+
+def test_step_two_separates_preprocessing_settings_from_the_spectrum_preview(intake, tmp_path):
+    (review,) = _confirmed_reviews(intake, tmp_path, ("20260804",))
+    _publish(review.state)
+    shared = intake.shared_form.widgets
+    assert intake.background.objects == [
+        intake.pending_notices[0], intake.bars["background"].layout(),
+        intake.settings_area, intake.background_tabs,
+    ]
+    in_settings = intake.settings_area.select()
+    for widget in (*shared.values(), intake.shared_form.submit_button, intake.applied_ranges):
+        assert any(item is widget for item in in_settings)
+    assert review.background.objects == [review.settings_area, review.preview_area]
+    cohort_settings = review.settings_area.select()
+    for widget in (review.override, review.source.form.submit_button,
+                   review.source.range_confirm_button, review.source.range_proposal):
+        assert any(item is widget for item in cohort_settings)
+    preview = review.preview_area.select()
+    for widget in (review.summary.table, review.summary.build_button, review.summary.figure):
+        assert any(item is widget for item in preview)
+    settings = (*review.source.form.widgets.values(), review.source.form.submit_button,
+                *shared.values(), intake.shared_form.submit_button)
+    assert not any(item is widget for item in preview for widget in settings)
+
+
+def test_range_mode_is_explicit_and_sends_the_same_auto_range_as_before(
+    intake, tmp_path, monkeypatch,
+):
+    reviews = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805"))
+    shared = intake.shared_form.widgets
+    mode = shared["auto_range"]
+    assert isinstance(mode, pn.widgets.RadioButtonGroup)
+    assert list(mode.options.values()) == [True, False]
+    assert mode.value is True
+    for review in reviews:
+        _publish(review.state)
+    # Auto: no editable shared bounds; every cohort's applied range is listed.
+    assert not intake.bounds_row.visible
+    listed = intake.applied_ranges.object
+    for review in reviews:
+        assert f'data-cohort="{escape(review.item.item_id)}" data-mode="auto"' in listed
+        low, high = review.state.workflow.draft.acquisition_profile.region_search.search_range_cm1
+        assert f"{low:g}–{high:g} cm⁻¹" in listed
+    # A bound edit no longer switches the mode; only the mode widget does.
+    shared["low"].value = 2190.0
+    assert mode.value is True
+    mode.value = False
+    assert intake.bounds_row.visible
+    mode.value = True
+    assert not intake.bounds_row.visible
+    # Each cohort's override uses the same explicit mode over its own checkbox.
+    widgets = reviews[0].source.form.widgets
+    assert not any(item is widgets["auto_range"] for item in reviews[0].override.select())
+    assert ((widgets["low"].label, widgets["high"].label) == search_bound_labels()
+            == (shared["low"].label, shared["high"].label))
+    assert widgets["low"].disabled and widgets["high"].disabled
+    reviews[0].range_mode.value = False
+    assert widgets["auto_range"].value is False and not widgets["low"].disabled
+    widgets["auto_range"].value = True
+    assert reviews[0].range_mode.value is True and widgets["low"].disabled
+    assert not reviews[0].settings_pending()
+    # The engine receives auto_range=True for Auto and False for Manual, as before.
+    sent = []
+    for review in reviews:
+        workflow = review.state.workflow
+
+        def spy(*args, configure=workflow.configure, **kwargs):
+            sent.append(kwargs["auto_range"])
+            return configure(*args, **kwargs)
+
+        monkeypatch.setattr(workflow, "configure", spy)
+    for value in (True, False):
+        mode.value = value
+        intake.shared_form.submit_button.clicks += 1
+        for review in reviews:
+            _publish(review.state)
+            assert review.state.workflow.error is None
+            assert review.source.form.value["auto_range"] is value
+            assert review.range_mode.value is value
+            assert review.source.form.widgets["low"].disabled is value
+    assert sent == [True, True, False, False]
+    for review in reviews:
+        assert f'data-cohort="{escape(review.item.item_id)}" data-mode="manual"' in (
+            intake.applied_ranges.object)
+        search = review.state.workflow.draft.acquisition_profile.region_search.search_range_cm1
+        assert search == (2190.0, shared["high"].value)
+
+
+def _data(html, name):
+    """One machine-readable ``data-*`` value of a rendered pane."""
+    return html.split(f'data-{name}="', 1)[1].split('"', 1)[0]
+
+
+def test_step_four_shows_accept_scope_run_readiness_and_folds_decided_regions(intake, tmp_path):
+    clean, blocked = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805"))
+    _discover_all(intake, (clean, blocked))
+    for review in (clean, blocked):
+        workflow = review.state.workflow
+        ids = (workflow.draft.candidates.candidates[0].candidate_id,)
+        review.state.execute(lambda: workflow.add_candidate_regions(ids), "test", background=False)
+        assert review.state.notice == ""
+    clean.state.workflow.controller._assess_regions = lambda _paths, draft: tuple(
+        _recommendation(region.region_id) for region in draft.selected_regions
+    )
+    blocked.state.workflow.controller._assess_regions = lambda _paths, draft: tuple(
+        replace(_recommendation(region.region_id), warning_codes=("near_crossing",))
+        for region in draft.selected_regions
+    )
+    names = ("cohorts", "regions", "decision-cohorts", "decision-regions", "waiting-cohorts")
+    scope = intake.accept_scope.object
+    assert {name: _data(scope, name) for name in names} == {
+        "cohorts": "0", "regions": "0", "decision-cohorts": "0", "decision-regions": "0",
+        "waiting-cohorts": "2",
+    }
+    # One primary action: the batch assess, not each cohort's own assess button.
+    assert intake.assess_all_button.color == "primary"
+    assert [review.models.assess_button.color for review in (clean, blocked)] == [
+        "default", "default"]
+    intake.assess_all_button.clicks += 1
+    for review in (clean, blocked):
+        _publish(review.state)
+    # Each cohort tab opens with its summary line, then its status and cancel.
+    for review in (clean, blocked):
+        body = review.model_review.objects[0]
+        assert body.objects[:3] == [review.models.overview, review.statuses[2], review.cancels[2]]
+        overview = review.models.overview.object
+        assert (_data(overview, "stage"), _data(overview, "regions"),
+                _data(overview, "decided")) == ("deciding", "1", "0")
+        assert not review.models.readiness.visible
+    # The scope comes from the batch button's own rule, before it is pressed.
+    scope = intake.accept_scope.object
+    assert {name: _data(scope, name) for name in names} == {
+        "cohorts": "1", "regions": "1", "decision-cohorts": "1", "decision-regions": "1",
+        "waiting-cohorts": "0",
+    }
+    assert intake.models.objects[-1] is intake.run_readiness
+    readiness = intake.run_readiness.object
+    assert (_data(readiness, "total"), _data(readiness, "ready"),
+            _data(readiness, "decision")) == ("2", "0", "2")
+    assert _data(readiness, "references") == str(sum(
+        isinstance(intake.items[key].entry, ReferenceEntry) for key in intake.confirmed))
+    intake.accept_all_button.clicks += 1
+    accepted = [key for key, (code, _text) in intake.outcomes["accept"].items()
+                if code == "accepted"]
+    assert accepted == [clean.item.item_id]
+    scope = intake.accept_scope.object
+    assert (_data(scope, "cohorts"), _data(scope, "decision-cohorts")) == ("0", "1")
+    readiness = intake.run_readiness.object
+    assert (_data(readiness, "ready"), _data(readiness, "decision")) == ("1", "1")
+    # A decided region folds to its two lines and a Change decision control.
+    (card,) = clean.models.decisions.objects
+    lines = card.objects[1].object
+    assert 'data-line="recommended"' in lines and 'data-line="decided"' in lines
+    assert _data(lines, "follows") == "true"
+    assert clean.models.decision_rows[0].visible is False
+    assert not clean.models.covariance_conditioning_select.visible
+    assert clean.models.fit_options_summary.visible
+    clean.models.change_buttons[card.region_id].clicks += 1
+    assert clean.models.decision_rows[0].visible is True
+    assert len(clean.state.workflow.draft.partial_decisions) == 1
+    # The analyst decides the blocked region; then every cohort is ready to fit.
+    _selector, confirm = blocked.models.decision_rows[0].objects[:2]
+    confirm.clicks += 1
+    _publish(blocked.state)
+    assert len(blocked.state.workflow.draft.partial_decisions) == 1
+    assert _data(blocked.models.overview.object, "stage") == "decided"
+    readiness = intake.run_readiness.object
+    assert (_data(readiness, "ready"), _data(readiness, "decision")) == ("2", "0")
+    assert intake.blocked_reason() is None

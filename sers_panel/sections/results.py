@@ -126,7 +126,7 @@ class ResultSection:
 
         self.final_button = pn.widgets.Button(
             label=tr("Run final analysis", "최종 분석 실행"),
-            color="success", disabled=True,
+            color="primary", disabled=True,
             stylesheets=css,
             description=tr("Every selected region needs a confirmed fitting model.",
                            "선택한 모든 영역의 피팅 모델을 확정해야 합니다."))
@@ -227,7 +227,7 @@ class ResultSection:
             tr("Prepare result and evidence", "결과·근거 준비")))
         self.approve_result_review_button = pn.widgets.Button(
             label=tr("Approve current result and evidence review",
-                     "현재 결과·근거 검토 승인"), color="success", stylesheets=css)
+                     "현재 결과·근거 검토 승인"), stylesheets=css)
         self.approve_result_review_button.on_click(lambda _event: self.state.execute(
             workflow.approve_a_result_review, tr("Approve result review", "결과 검토 승인"),
             background=False, defer=True))
@@ -289,7 +289,7 @@ class ResultSection:
         self.approve_figure_button = self.figure_approval_form.submit_button
         self.reviewed_export_button = pn.widgets.Button(
             label=tr("Save approved PDF · PNG · CSV package",
-                     "승인한 PDF·PNG·CSV 패키지 저장"), color="success",
+                     "승인한 PDF·PNG·CSV 패키지 저장"),
             disabled=True, stylesheets=css)
         self.reviewed_export_button.on_click(self._on_save_reviewed)
         self.reviewed_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -544,6 +544,11 @@ class ResultSection:
         result_review = workflow.a_result_review
         self.prepare_result_review_button.disabled = self._export_blocked()
         self.approve_result_review_button.disabled = workflow.busy or references is None
+        # Only the next action of the review is filled: prepare, then approve.
+        self.prepare_result_review_button.color = (
+            "primary" if not self._export_blocked() and references is None else "default")
+        self.approve_result_review_button.color = (
+            "primary" if references is not None and result_review is None else "default")
         self.reference_download.disabled = workflow.busy or references is None
         binding = {
             "result_sha256": references.result_ref.sha256 if references else None,
@@ -681,17 +686,23 @@ class ResultSection:
         rows = _csv_rows(getattr(data, "csv_bytes", None))
         row_text = (tr(count_noun(rows, "row"), f"{rows}행") if rows is not None
                     else tr("its rows after 6.1", "행 수는 6.1 뒤에"))
+        saved_files = (f"{files} + manifest" if prepared is not None
+                       else tr("listed after 6.1", "6.1 뒤에 표시"))
         self.binding_note.object = (
             '<div class="sers-checklist sers-binding"><p><b>'
             + escape(tr("This approval binds", "이 승인에 묶이는 것")) + "</b></p><ul>"
             + f'<li>{escape(tr("The prepared figure (preview on the right)", "준비된 그림 (오른쪽 미리보기)"))}</li>'
             + f'<li>{escape(tr("The exact CSV used by the figure", "그림에 쓰인 정확한 CSV"))} · {escape(row_text)}</li>'
-            + f'<li>{escape(tr("The new output folder above", "위의 새 저장 폴더"))}</li></ul>'
+            + f'<li>{escape(tr("Files saved in the new folder", "새 폴더에 저장되는 파일"))}: {escape(saved_files)}</li>'
+            + f'<li>{escape(tr("The new output folder entered below", "아래에 적는 새 저장 폴더"))}</li></ul>'
             + '<p>' + escape(tr(
                 "The result and evidence review (4.4) is approved separately. This "
-                "approval does not certify convergence or scientific validity.",
+                "approval does not certify convergence or scientific validity. The "
+                "separate report and publication package under Other save options "
+                "are different outputs, not this approved package.",
                 "결과·근거 검토(4.4)는 따로 승인합니다. 이 승인은 수렴이나 과학적 타당성을 "
-                "보증하지 않습니다.")) + "</p></div>"
+                "보증하지 않습니다. '다른 저장 방식'의 별도 보고서·출판 패키지는 "
+                "승인한 이 패키지와 다른 출력입니다.")) + "</p></div>"
         )
         self.approve_gate.object = (
             "" if not self.approve_figure_button.disabled else
@@ -740,15 +751,16 @@ class ResultSection:
                       f"{listed}의 모델을 먼저 확정하세요.")
         result = workflow.result
         if result is not None and result.plan is not None and result.draft is None:
-            return tr("Done; the result is below. Running it again replaces this result "
-                      "and its review approval.",
-                      "완료했습니다. 결과는 아래에 있습니다. 다시 실행하면 이 결과와 검토 "
-                      "승인이 교체됩니다.")
+            return tr("Final analysis done; the result is below. Running it again replaces "
+                      "this result and its review approval.",
+                      "최종 분석 완료. 결과는 아래에 있습니다. 다시 실행하면 이 결과와 "
+                      "검토 승인이 교체됩니다.")
         count = len(regions)
         return tr(
-            f"Ready. Fits the confirmed models of {count_noun(count, 'region')} across "
-            "the records included in step 2.",
-            f"준비됨. 확정한 영역 {count}개의 모델을 2단계에 포함한 기록 전체에 피팅합니다.",
+            f"Ready to fit: the confirmed models of {count_noun(count, 'region')} will be "
+            "fitted across the records included in step 2.",
+            f"피팅 실행 준비 완료: 확정한 영역 {count}개의 모델을 2단계에 포함한 기록 전체에 "
+            "피팅합니다.",
         )
 
     def review_gate_text(self) -> str:
@@ -793,6 +805,8 @@ class ResultSection:
 
         self._refresh_registry()
         blocked = self._export_blocked()
+        # Filled while it is the next action; a finished run is not offered again.
+        self.final_button.color = "primary" if ready and blocked else "default"
         self.export_button.disabled = blocked
         self.publication_button.disabled = blocked
 
@@ -1232,13 +1246,13 @@ class ResultSection:
             part(tr("6.1 · Prepare figure and CSV", "6.1 · 그림·CSV 준비")),
             self.prepared_summary, self.edit_figure_button, self.figure_inputs,
             part(tr("6.2 · Final approval", "6.2 · 최종 승인")),
+            self.binding_note,
             self.export_path,
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "A new folder that does not exist yet, outside the input data folder. "
                 "Existing folders are never overwritten.",
                 "아직 없는 새 폴더여야 하며 입력 자료 폴더 밖에 있어야 합니다. 기존 폴더는 "
                 "덮어쓰지 않습니다.")) + "</p>", stylesheets=css),
-            self.binding_note,
             self.approve_figure_button, self.approve_gate,
             part(tr("6.3 · Save", "6.3 · 저장")),
             self.reviewed_export_button, self.save_gate,

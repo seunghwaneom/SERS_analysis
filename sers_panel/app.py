@@ -46,7 +46,8 @@ DESIGN = pn.theme.Native
 def _state_word(workflow: Any, pending: bool = False) -> str:
     if workflow.error:
         return tr("Error", "오류")
-    return tr("Busy", "계산 중") if workflow.busy or pending else tr("Ready", "준비됨")
+    return (tr("Busy", "계산 중") if workflow.busy or pending
+            else tr("Nothing running", "실행 중인 작업 없음"))
 
 
 def _dot_color(workflow: Any, pending: bool = False) -> str:
@@ -274,7 +275,7 @@ class ComparisonHeader:
         shell.session_info.object = '<div class="sers-session">' + escape(session) + "</div>"
         shell.status.object = (
             '<div class="sers-status" role="status" aria-live="polite">'
-            + escape(tr("Busy", "계산 중") if busy else tr("Ready", "준비됨"))
+            + escape(tr("Busy", "계산 중") if busy else tr("Nothing running", "실행 중인 작업 없음"))
             + "</div>"
         )
         # Run and load refusals happen in steps 1 and 4, before step 5 opens.
@@ -371,6 +372,21 @@ def step_purposes(multiple: bool = False) -> dict[str, str]:
 def step_label(key: str, multiple: bool = False) -> str:
     """``"3 · Candidates & regions"``: the number and title of one step."""
     return f"{STEP_KEYS.index(key) + 1} · {step_titles(multiple)[key]}"
+
+
+def step_ready_note(key: str, multiple: bool = False) -> str:
+    """What an open, unfinished step is ready for: the step rail's note."""
+    notes = {
+        "source": (tr("Ready to add cohorts", "코호트 추가 가능") if multiple
+                   else tr("Ready to load data", "자료 불러오기 가능")),
+        "background": tr("Ready to check background", "배경 확인 가능"),
+        "discovery": tr("Ready to find candidates", "후보 탐색 가능"),
+        "review": tr("Ready to review models", "모델 검토 가능"),
+        "potential": (tr("Ready to review results", "결과 검토 가능") if multiple
+                      else tr("Ready to review the summary", "정리 검토 가능")),
+        "save": tr("Ready to approve and save", "승인·저장 가능"),
+    }
+    return notes[key]
 
 
 def unified_progress_flags(workflow: Any) -> tuple[bool, bool, bool, bool, bool, bool]:
@@ -702,9 +718,9 @@ class StepNavigator:
         footer_css = [*css, theme.ACTION_BUTTON_CSS]
         self.previous_button = pn.widgets.Button(
             label=tr("← Previous step", "← 이전 단계"), stylesheets=footer_css)
+        # Secondary on purpose: each step's own main action is its one primary.
         self.next_button = pn.widgets.Button(
-            label=tr("Next step →", "다음 단계 →"), color="primary",
-            stylesheets=footer_css)
+            label=tr("Next step →", "다음 단계 →"), stylesheets=footer_css)
         self.previous_button.on_click(lambda _e: self.show(self._neighbour(-1)))
         self.next_button.on_click(lambda _e: self.show(self._neighbour(+1)))
         self.state.subscribe(self.render)
@@ -779,17 +795,28 @@ class StepNavigator:
     def _done_note(self, key: str) -> str:
         """A short, factual summary of a finished step from published state."""
         workflow = self.state.workflow
-        done = tr("Done", "완료")
+        # Each finished step names what finished; the bare word says nothing.
+        done = {
+            "source": tr("Data loaded", "자료 불러옴"),
+            "background": tr("Background done", "배경 완료"),
+            "discovery": tr("Regions chosen", "영역 선택됨"),
+            "review": tr("Final analysis done", "최종 분석 완료"),
+            "potential": tr("Summary available", "정리 확인 가능"),
+        }.get(key) or tr("Step done", "단계 완료")
         intake = self.comparison_intake
         if intake is not None and intake.multiple:
             stored = intake.comparison.stored
+            items, cohorts = len(intake.confirmed), len(intake.reviews)
             if key == "potential" and stored is not None:
-                return tr(f"{done} · {len(stored.statuses)} items in the result",
-                          f"{done} · 결과 항목 {len(stored.statuses)}개")
-            return tr(
-                f"{done} · {len(intake.confirmed)} comparison items",
-                f"{done} · 비교 항목 {len(intake.confirmed)}개",
-            )
+                return tr(f"Result ready to review · {len(stored.statuses)} items",
+                          f"결과 검토 가능 · 항목 {len(stored.statuses)}개")
+            if key == "source":
+                return tr(f"Members confirmed · {items} comparison items",
+                          f"구성 확정 · 비교 항목 {items}개")
+            if key == "review":
+                return tr(f"Comparison fitted · {items} comparison items",
+                          f"비교 피팅 완료 · 비교 항목 {items}개")
+            return tr(f"All {cohorts} cohorts done", f"코호트 {cohorts}개 모두 완료")
         try:
             if key == "source":
                 from sers_core.spot_combination import spot_record_id
@@ -842,9 +869,9 @@ class StepNavigator:
                 # The workflow publishes the manifest path; name its folder.
                 folder = Path(str(saved)).parent.name if saved is not None else ""
                 return (
-                    tr(f"{done} · saved to {folder}", f"{done} · 저장됨: {folder}")
+                    tr(f"Saved to {folder}", f"저장됨: {folder}")
                     if saved is not None else
-                    tr(f"{done} · approved · not saved yet", f"{done} · 승인됨 · 저장 전")
+                    tr("Approved · not saved yet", "승인됨 · 저장 전")
                 )
         except (AttributeError, TypeError, ValueError):
             # Partially published or placeholder state: the plain word is true.
@@ -898,7 +925,7 @@ class StepNavigator:
                 note = tr("Current step", "현재 단계") + (
                     " · " + tr("saved result · read-only", "저장된 결과 · 읽기 전용")
                     if saved and key == "potential"
-                    else " · " + tr("done", "완료") if done
+                    else " · " + tr("step done", "단계 완료") if done
                     else " · " + tr("stale · fit again", "최신 아님 · 다시 피팅") if stale
                     else " · " + cohorts if cohorts
                     else ""
@@ -912,7 +939,7 @@ class StepNavigator:
             elif cohorts:
                 note = cohorts
             elif open_:
-                note = tr("Open", "열림")
+                note = step_ready_note(key, self.multiple)
             elif (saved and key in {"background", "discovery", "review"}
                   and not self.comparison_intake.membership_current):
                 note = tr("Not used by a saved result", "저장된 결과 보기에는 필요 없음")
@@ -994,8 +1021,8 @@ class StepNavigator:
             progress_text=(
                 tr("Saved result", "저장된 결과")
                 if self.showing_saved and intake is not None and not intake.membership_current
-                else tr(f"{done_count} of {len(self.keys)} done",
-                        f"{done_count} / {len(self.keys)} 완료")
+                else tr(f"{done_count} of {len(self.keys)} steps done",
+                        f"{len(self.keys)}단계 중 {done_count}단계 완료")
             ),
         )
         if self.selector.value != self.current:

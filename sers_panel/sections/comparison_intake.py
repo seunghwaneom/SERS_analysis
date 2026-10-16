@@ -23,7 +23,7 @@ from sers_core.pipeline import auto_confirm_blocking_codes
 from sers_core.scenarios import analysis_plan_to_dict
 from sers_core.spot_summary import summary_cohort_id
 from sers_core.types import canonical_json_bytes
-from sers_core.ui_text import tr
+from sers_core.ui_text import count_noun, tr
 
 from .. import theme
 from ..comparison_state import ComparisonState
@@ -39,7 +39,8 @@ from .summary import SummarySection
 
 
 #: Settings the shared step-2 form submits through every cohort's own form.
-#: ``auto_range`` comes last because editing a bound turns it off.
+#: ``auto_range`` comes last because a cohort's own form turns it off when a
+#: bound is edited, and the submitted range mode must have the final say.
 SHARED_SETTINGS = (
     "low", "high", "baseline", "endpoint_leveling",
     "assessment_fit_attempts", "assessment_fit_maxfev", "auto_range",
@@ -174,6 +175,47 @@ def _outcome_word(code: str) -> str:
     }[code]
 
 
+def search_bound_labels() -> tuple[str, str]:
+    """The bounds' labels: they are the candidate search range, nothing wider."""
+    return (tr("Candidate search start (cm⁻¹)", "후보 탐색 시작 (cm⁻¹)"),
+            tr("Candidate search end (cm⁻¹)", "후보 탐색 끝 (cm⁻¹)"))
+
+
+def range_mode(value: bool, css: list[str]) -> pn.widgets.RadioButtonGroup:
+    """The explicit two-option range mode; its value is the ``auto_range`` sent on.
+
+    Auto is ``True`` and Manual is ``False``, the same booleans the former
+    checkbox submitted, so each mode reaches the engine unchanged.
+    """
+    return pn.widgets.RadioButtonGroup(
+        label=tr("Range", "범위 설정"),
+        options={tr("Auto", "자동"): True, tr("Manual", "직접 지정"): False},
+        value=value, stylesheets=css,
+    )
+
+
+def range_mode_field(mode: pn.widgets.RadioButtonGroup, css: list[str]) -> pn.Column:
+    """The range mode under a visible label; a button group shows no name."""
+    return pn.Column(
+        pn.pane.HTML('<p class="sers-muted-note"><strong>' + escape(tr(
+            "Range (candidate search)", "범위 설정 (후보 탐색)",
+        )) + "</strong></p>", sizing_mode="stretch_width", stylesheets=css),
+        mode, sizing_mode="stretch_width", stylesheets=css,
+    )
+
+
+def area_heading(text: str, css: list[str], level: int = 4) -> pn.pane.HTML:
+    return pn.pane.HTML(
+        f'<h{level} class="sers-heading">' + escape(text) + f"</h{level}>",
+        sizing_mode="stretch_width", stylesheets=css,
+    )
+
+
+def short_label(entry: CohortEntry | ReferenceEntry) -> str:
+    """``<molecule> · <metal> · <date>``: the cohort selector's name, display only."""
+    return " · ".join((entry.molecule, entry.metal_group, entry.date))
+
+
 class CohortReview:
     """One independently published cohort, with the existing step-2/3/4 controls."""
 
@@ -185,7 +227,7 @@ class CohortReview:
         )
         self.summary = SummarySection(self.state)
         self.candidates = CandidateSection(self.state)
-        self.models = ModelSection(self.state)
+        self.models = ModelSection(self.state, cohort=short_label(item.entry))
         self.state.subscribe(changed)
         self.statuses = [pn.pane.HTML(sizing_mode="stretch_width") for _ in range(3)]
         self.cancels = [
@@ -194,37 +236,76 @@ class CohortReview:
         ]
         for button in self.cancels:
             button.on_click(lambda _event: self.state.workflow.cancel())
+        # Step 4's cancel names its scope: this cohort's operation, nothing else.
+        self.cancels[2].label = tr("Cancel this cohort's operation only", "이 코호트 작업만 취소")
+        self.cancels[2].description = tr(
+            f"Stops only the operation running in {short_label(item.entry)}. Other cohorts "
+            "and the comparison run keep going; the header Cancel stops everything running.",
+            f"{short_label(item.entry)}에서 실행 중인 작업만 멈춥니다. 다른 코호트와 비교 "
+            "실행은 계속되며, 상단 취소는 실행 중인 모든 작업을 멈춥니다.",
+        )
         self.state.subscribe(self.render)
+        # The all-cohort buttons carry the emphasis; this cohort's own copies are the
+        # deliberate single-cohort alternative, so they stay unfilled.
+        self.source.form.submit_button.color = "default"
+        self.source.discover_button.color = "default"
         widgets = self.source.form.widgets
         widgets["source"].value = item.entry.source_dir
         widgets["source_mode"].value = "text"
         css = [theme.component_css()]
+        # The bounds are named as the candidate search range, and the explicit
+        # range mode stands in for the form's checkbox, whose value it sets.
+        widgets["low"].label, widgets["high"].label = search_bound_labels()
+        self.range_mode = range_mode(bool(widgets["auto_range"].value), css)
+        self.range_mode.param.watch(self._on_range_mode, "value")
+        widgets["auto_range"].param.watch(self._on_auto_range, "value")
+        self._sync_range_mode()
         # The shared step-2 form covers the usual case; this cohort's own form
         # stays reachable, folded, for a deliberate per-cohort change.
         self.override = pn.Card(
+            range_mode_field(self.range_mode, css),
             theme.responsive_row(widgets["low"], widgets["high"], widgets["baseline"]),
-            widgets["auto_range"], widgets["endpoint_leveling"],
+            widgets["endpoint_leveling"],
             widgets["assessment_fit_attempts"], widgets["assessment_fit_maxfev"],
             self.source.form.submit_button,
             title=tr("Per-cohort override", "코호트별 개별 설정"), collapsed=True,
             sizing_mode="stretch_width", stylesheets=css,
         )
-        self.background = pn.Column(
+        #: Step 2 of this cohort: its preprocessing first, then its spectrum preview.
+        self.settings_area = pn.Column(
+            area_heading(tr("Preprocessing settings · this cohort",
+                            "전처리 설정 · 이 코호트"), css),
             theme.wrapping_str(item.entry.source_dir),
             self.statuses[0], self.cancels[0],
             self.override, self.source.load_discard_notice,
             self.source.intake_state, self.source.range_reason,
             self.source.range_proposal, self.source.range_confirm_button,
             self.source.range_discard_notice, self.source.cohort_notice,
-            self.summary.layout(), sizing_mode="stretch_width", stylesheets=css,
+            sizing_mode="stretch_width", stylesheets=[*css, theme.AREA_CSS],
+        )
+        self.preview_area = pn.Column(
+            area_heading(tr("Spectrum preview · this cohort", "스펙트럼 미리보기 · 이 코호트"), css),
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "Changing the SPOT selection below only changes the displayed technical "
+                "mean; no fitting input changes.",
+                "아래에서 SPOT 선택을 바꾸면 표시되는 기술적 평균만 바뀌며 피팅 입력은 "
+                "바뀌지 않습니다.",
+            )) + "</p>", sizing_mode="stretch_width", stylesheets=css),
+            self.summary.layout(),
+            sizing_mode="stretch_width", stylesheets=[*css, theme.AREA_CSS],
+        )
+        self.background = pn.Column(
+            self.settings_area, self.preview_area,
+            sizing_mode="stretch_width", stylesheets=css,
         )
         self.discovery = pn.Column(
             self.statuses[1], self.cancels[1],
             self.source.discovery_layout(), self.candidates.layout(),
             sizing_mode="stretch_width", stylesheets=css,
         )
+        # The cohort's step-4 summary line first, then its status and cancel.
         self.model_review = pn.Column(
-            self.statuses[2], self.cancels[2], self.models.layout(),
+            self.models.layout(self.statuses[2], self.cancels[2]),
             sizing_mode="stretch_width", stylesheets=css,
         )
         for key in ("baseline", "endpoint_leveling", "assessment_fit_attempts",
@@ -232,6 +313,19 @@ class CohortReview:
             widgets[key].param.watch(lambda _event: changed(), "value")
         self.source.form.submit()
         self.state.start_polling()
+
+    def _on_range_mode(self, event: Any) -> None:
+        self.source.form.widgets["auto_range"].value = bool(event.new)
+        self._sync_range_mode()
+
+    def _on_auto_range(self, event: Any) -> None:
+        self.range_mode.value = bool(event.new)
+        self._sync_range_mode()
+
+    def _sync_range_mode(self) -> None:
+        """Auto shows the applied bounds read-only; only Manual edits them."""
+        widgets = self.source.form.widgets
+        widgets["low"].disabled = widgets["high"].disabled = bool(widgets["auto_range"].value)
 
     def render(self) -> None:
         error = self.state.notice or self.state.workflow.error
@@ -277,6 +371,196 @@ class CohortReview:
 
     def close(self) -> None:
         self.state.close()
+
+
+#: Selector-bar status codes the "needs a decision" button moves to; ``done``
+#: and ``running`` ask nothing of the analyst now.
+ATTENTION_CODES = frozenset({"open", "pending", "error"})
+
+
+def cohort_step_status(review: CohortReview, step: str) -> tuple[str, str]:
+    """``(code, text)`` of one cohort in step 2, 3 or 4, read from published state.
+
+    ``done`` follows the step rail's per-cohort rule: a background view (step
+    2), at least one fitting region (step 3), a model decision for every
+    region (step 4). Running work, an error or unapplied settings come first.
+    """
+    state, workflow = review.state, review.state.workflow
+    if state.busy:
+        return "running", tr("Running", "실행 중")
+    if state.notice or workflow.error:
+        return "error", tr("Error · see its tab", "오류 · 탭 확인")
+    if review.settings_pending():
+        return "pending", tr("Settings not applied", "설정 미적용")
+    draft = workflow.draft
+    if step == "background":
+        if workflow.background is not None:
+            return "done", tr("Background ready", "배경 준비됨")
+        if workflow.native_range_status.code == "confirmation_required":
+            return "open", tr("Range needs confirmation", "범위 확인 필요")
+        return "open", tr("Background not ready", "배경 준비 전")
+    regions = () if draft is None else draft.selected_regions
+    if step == "discovery":
+        if regions:
+            count = len(regions)
+            return "done", tr(f"{count} region" + ("" if count == 1 else "s"), f"영역 {count}개")
+        if draft is not None and draft.candidates is not None:
+            return "open", tr("No region chosen", "영역 선택 전")
+        return "open", tr("Candidates not searched", "후보 탐색 전")
+    if draft is None or not regions:
+        return "open", tr("No regions yet (step 3)", "아직 영역 없음 (3단계)")
+    decided = {item.region_id for item in draft.partial_decisions}
+    count = sum(1 for region in regions if region.region_id in decided)
+    text = tr(f"Models decided {count}/{len(regions)}", f"모델 결정 {count}/{len(regions)}")
+    if count == len(regions):
+        return "done", text
+    if draft.lifecycle == "regions_selected":
+        return "open", tr("Models not assessed", "모델 평가 전")
+    return "open", text
+
+
+def applied_range(review: CohortReview) -> tuple[str, str]:
+    """``(mode, text)``: the candidate search range this cohort last applied.
+
+    Read-only, from the submitted settings and the published draft. An
+    automatic range shows bounds only once the cohort's range status is
+    ready, the condition under which its own form shows them too.
+    """
+    workflow = review.state.workflow
+    submitted, draft = review.source.form.value, workflow.draft
+    if review.state.busy:
+        return "running", tr("Loading", "불러오는 중")
+    if submitted is None or draft is None:
+        return "none", tr("Not applied yet", "아직 적용하지 않음")
+    status = workflow.native_range_status
+    observed = "" if status.shared_low is None or status.shared_high is None else tr(
+        " · observed range ", " · 관측 범위 ",
+    ) + f"{_bounds_text((status.shared_low, status.shared_high))} cm⁻¹"
+    search = f"{_bounds_text(draft.acquisition_profile.region_search.search_range_cm1)} cm⁻¹"
+    if not submitted["auto_range"]:
+        return "manual", search + tr(" · Manual", " · 직접 지정") + observed
+    if workflow.native_cohort_id and status.code == "ready" and status.interval is not None:
+        return "auto", search + tr(" · Auto", " · 자동") + observed
+    if status.code == "confirmation_required":
+        return "auto", tr("Auto · confirm the narrowed range in this cohort's tab",
+                          "자동 · 이 코호트 탭에서 좁아진 범위를 확인하세요") + observed
+    if status.code == "no_common_coverage":
+        return "auto", tr("Auto · the records share no observed range",
+                          "자동 · 기록의 공통 관측 범위가 없습니다") + observed
+    return "auto", tr("Auto · not resolved yet", "자동 · 아직 정해지지 않음")
+
+
+class CohortBar:
+    """The cohort selector at the top of step 2, 3 or 4, in step with its tabs.
+
+    The step's ``pn.Tabs`` still holds each cohort's content; the bar reads
+    and sets only its ``active`` index, so a tab click moves the bar and the
+    bar moves the tab. Statuses come from published state, never a new rule.
+    """
+
+    def __init__(self, intake: ComparisonIntake, step: str, tabs: pn.Tabs) -> None:
+        self.intake, self.step, self.tabs = intake, step, tabs
+        css = [theme.component_css()]
+        self.current = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.previous_button = pn.widgets.Button(
+            label=tr("Previous cohort", "이전 코호트"), stylesheets=css,
+        )
+        self.next_button = pn.widgets.Button(label=tr("Next cohort", "다음 코호트"), stylesheets=css)
+        self.select = pn.widgets.Select(
+            label=tr("Cohort and its status in this step", "코호트와 이 단계 상태"),
+            options={}, stylesheets=css,
+        )
+        self.attention_button = pn.widgets.Button(
+            label=tr("Next cohort needing a decision", "결정이 필요한 다음 코호트"),
+            stylesheets=css,
+        )
+        self._syncing = False
+        self.previous_button.on_click(lambda _event: self.show(self.index - 1))
+        self.next_button.on_click(lambda _event: self.show(self.index + 1))
+        self.attention_button.on_click(lambda _event: self.show(self.attention_index()))
+        self.select.param.watch(self._on_select, "value")
+        tabs.param.watch(lambda _event: self.render(), "active")
+        self._layout = pn.Column(
+            self.current,
+            theme.responsive_row(
+                self.previous_button, self.select, self.next_button, self.attention_button,
+            ),
+            visible=False, sizing_mode="stretch_width", stylesheets=[*css, theme.AREA_CSS],
+        )
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return self.intake._tab_keys
+
+    @property
+    def index(self) -> int:
+        """The open tab's position, or the first cohort if it is out of range."""
+        active = self.tabs.active
+        return active if 0 <= active < len(self.keys) else 0
+
+    def statuses(self) -> list[tuple[str, str]]:
+        return [cohort_step_status(self.intake.reviews[key], self.step) for key in self.keys]
+
+    def attention_index(self) -> int | None:
+        """The next cohort after the open one, wrapping, that needs a decision."""
+        statuses, start = self.statuses(), self.index
+        for offset in range(1, len(statuses)):
+            position = (start + offset) % len(statuses)
+            if statuses[position][0] in ATTENTION_CODES:
+                return position
+        return None
+
+    def show(self, position: int | None) -> None:
+        if position is not None and 0 <= position < len(self.keys):
+            self.tabs.active = position
+
+    def _on_select(self, event: Any) -> None:
+        if not self._syncing and event.new in self.keys:
+            self.show(self.keys.index(event.new))
+
+    def render(self) -> None:
+        keys = self.keys
+        self._layout.visible = bool(keys)
+        if not keys:
+            return
+        index, statuses = self.index, self.statuses()
+        options = {
+            f"{number}. {short_label(self.intake.items[key].entry)} · {text}": key
+            for number, (key, (_code, text)) in enumerate(zip(keys, statuses), start=1)
+        }
+        self._syncing = True
+        try:
+            if self.select.options != options:
+                self.select.options = options
+            if self.select.value != keys[index]:
+                self.select.value = keys[index]
+        finally:
+            self._syncing = False
+        self.previous_button.disabled = index == 0
+        self.next_button.disabled = index == len(keys) - 1
+        self.attention_button.disabled = self.attention_index() is None
+        waiting = sum(1 for code, _text in statuses if code in ATTENTION_CODES)
+        code, text = statuses[index]
+        facts = (
+            (tr("Current cohort", "현재 코호트"), short_label(self.intake.items[keys[index]].entry)),
+            (tr("Position", "위치"),
+             tr(f"{index + 1} of {len(keys)}", f"{len(keys)}개 중 {index + 1}번째")),
+            (tr("This step", "이 단계"), text),
+            (tr("Needing a decision", "결정 필요"),
+             tr(f"{waiting} of {len(keys)} cohorts", f"코호트 {len(keys)}개 중 {waiting}개")),
+        )
+        self.current.object = (
+            f'<ul class="sers-facts" role="status" data-cohort="{escape(keys[index])}" '
+            f'data-position="{index + 1}" data-count="{len(keys)}" data-status="{code}" '
+            f'data-attention="{waiting}">' + "".join(
+                f'<li class="sers-fact">{escape(name)}: '
+                f'<span class="sers-fact__value">{escape(value)}</span></li>'
+                for name, value in facts
+            ) + "</ul>"
+        )
+
+    def layout(self) -> pn.Column:
+        return self._layout
 
 
 class ComparisonIntake:
@@ -380,21 +664,12 @@ class ComparisonIntake:
         self.shared_form = SubmitForm(
             {
                 "low": pn.widgets.FloatInput(
-                    label=tr("Search start (cm⁻¹)", "탐색 시작 (cm⁻¹)"),
-                    value=2200.0, stylesheets=css,
+                    label=search_bound_labels()[0], value=2200.0, stylesheets=css,
                 ),
                 "high": pn.widgets.FloatInput(
-                    label=tr("Search end (cm⁻¹)", "탐색 끝 (cm⁻¹)"),
-                    value=2280.0, stylesheets=css,
+                    label=search_bound_labels()[1], value=2280.0, stylesheets=css,
                 ),
-                "auto_range": AccessibleCheckbox(
-                    label=tr(
-                        "Automatic full range (each cohort's shared observed range · "
-                        "editing a bound turns this off)",
-                        "전체 파수 범위 자동 (각 코호트의 공통 관측 범위 · 직접 고치면 해제)",
-                    ),
-                    value=True, stylesheets=css,
-                ),
+                "auto_range": range_mode(True, css),
                 "baseline": pn.widgets.Select(
                     label=tr("Baseline correction", "배경 보정"),
                     options=baselines(), value="arpls", stylesheets=css,
@@ -421,32 +696,64 @@ class ComparisonIntake:
             stylesheets=css,
         )
         shared = self.shared_form.widgets
-        for name in ("low", "high"):
-            shared[name].param.watch(self._on_shared_range_edit, "value")
+        # Manual edits the bounds; Auto lists each cohort's applied ones instead.
+        shared["auto_range"].param.watch(lambda _event: self._render_range(), "value")
         #: The same pending-settings notice at the top of steps 2, 3 and 4.
         self.pending_notices = tuple(
             pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css) for _ in range(3)
         )
         self.settings_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.background_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
-        self.background = pn.Column(
-            self.pending_notices[0],
-            pn.pane.HTML('<h3 class="sers-heading">' + escape(tr(
-                "Shared settings for all cohorts", "모든 코호트 공통 설정",
-            )) + "</h3>", stylesheets=css),
-            theme.responsive_row(shared["low"], shared["high"], shared["baseline"]),
-            shared["auto_range"], shared["endpoint_leveling"],
-            theme.responsive_row(shared["assessment_fit_attempts"], shared["assessment_fit_maxfev"]),
-            self.shared_form.submit_button,
+        #: One cohort selector bar per per-cohort step, each driving that step's tabs.
+        self.bars: dict[str, CohortBar] = {
+            "background": CohortBar(self, "background", self.background_tabs),
+        }
+        self.bounds_row = theme.responsive_row(shared["low"], shared["high"])
+        self.applied_ranges = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: Step 2's settings for every cohort, above each cohort's tab and preview.
+        self.settings_area = pn.Column(
+            area_heading(tr("Preprocessing settings · all cohorts",
+                            "전처리 설정 · 모든 코호트"), css, level=3),
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
-                "Submits these values through each cohort's own settings form and reloads "
-                "every cohort. Each cohort is still processed on its own; nothing is pooled. "
-                "Open Per-cohort override in a cohort tab to change one cohort.",
-                "이 값을 각 코호트의 설정 폼으로 제출하고 모든 코호트를 다시 불러옵니다. "
-                "코호트는 각각 따로 처리하며 합치지 않습니다. 한 코호트만 바꾸려면 탭의 "
-                "코호트별 개별 설정을 여세요.",
+                "Apply to all cohorts submits these values through each cohort's own "
+                "settings form and reloads every cohort; they become part of each "
+                "cohort's analysis plan. The candidate search range limits the step-3 "
+                "candidate search. Baseline correction and endpoint slope removal set the "
+                "corrected spectra behind this step's preview, the step-3 candidate search "
+                "and the step-4 region fits. Screening starts and the evaluation limit apply "
+                "only to step-4 model screening. Each cohort is still processed on its own; "
+                "nothing is pooled. Open Per-cohort override in a cohort tab to change one "
+                "cohort.",
+                "'모든 코호트에 적용'은 이 값을 각 코호트의 설정 폼으로 제출하고 모든 코호트를 "
+                "다시 불러오며, 값은 각 코호트의 분석 계획에 들어갑니다. 후보 탐색 범위는 3단계 "
+                "후보 탐색을 제한합니다. 배경 보정과 끝점 기울기 제거는 이 단계의 미리보기, "
+                "3단계 후보 탐색, 4단계 영역 피팅에 쓰는 보정 스펙트럼을 정합니다. 선별 시작점 "
+                "수와 선별 평가 한도는 4단계 모델 선별에만 쓰입니다. 코호트는 각각 따로 "
+                "처리하며 합치지 않습니다. 한 코호트만 바꾸려면 탭의 코호트별 개별 설정을 여세요.",
             )) + "</p>", sizing_mode="stretch_width", stylesheets=css),
-            self.settings_status, self.background_tabs,
+            range_mode_field(shared["auto_range"], css),
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "Candidate search range: step 3 keeps only candidates whose centre lies "
+                "inside it. Auto uses each cohort's shared observed range (the wavenumbers "
+                "every record of that cohort covers) and lists the applied bounds below, "
+                "read-only; Manual searches between the start and end you enter. It is "
+                "neither the observed range of the spectra nor the common window step 5 "
+                "uses to compare cohorts.",
+                "후보 탐색 범위: 3단계는 중심이 이 범위 안에 있는 후보만 남깁니다. 자동은 각 "
+                "코호트의 공통 관측 범위(그 코호트의 모든 기록이 덮는 파수)를 쓰며 적용된 "
+                "경계를 아래에 읽기 전용으로 보여 줍니다. 직접 지정은 입력한 시작과 끝 "
+                "사이에서 탐색합니다. 스펙트럼의 관측 범위도, 5단계 비교에 쓰는 공통 창도 "
+                "아닙니다.",
+            )) + "</p>", sizing_mode="stretch_width", stylesheets=css),
+            self.bounds_row, self.applied_ranges,
+            shared["baseline"], shared["endpoint_leveling"],
+            theme.responsive_row(shared["assessment_fit_attempts"], shared["assessment_fit_maxfev"]),
+            self.shared_form.submit_button, self.settings_status,
+            sizing_mode="stretch_width", stylesheets=[*css, theme.AREA_CSS],
+        )
+        self.background = pn.Column(
+            self.pending_notices[0], self.bars["background"].layout(),
+            self.settings_area, self.background_tabs,
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.discover_all_button = pn.widgets.Button(
@@ -464,8 +771,9 @@ class ComparisonIntake:
         self.discovery_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.discovery_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
         self.discovery_tabs.param.watch(lambda _event: self.render(), "active")
+        self.bars["discovery"] = CohortBar(self, "discovery", self.discovery_tabs)
         self.discovery = pn.Column(
-            self.pending_notices[1],
+            self.pending_notices[1], self.bars["discovery"].layout(),
             theme.responsive_row(self.discover_all_button, self.copy_regions_button),
             self.copy_source, self.discovery_status, self.discovery_tabs,
             sizing_mode="stretch_width", stylesheets=css,
@@ -481,13 +789,20 @@ class ComparisonIntake:
             stylesheets=css,
         )
         self.accept_all_button.on_click(self._accept_all)
+        #: What the accept button covers now, from the rule it applies.
+        self.accept_scope = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: Below the review: which cohorts the comparison run can fit.
+        self.run_readiness = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=[*css, theme.AREA_CSS])
         self.models_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.decision_list = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.model_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
+        self.bars["review"] = CohortBar(self, "review", self.model_tabs)
         #: Step 4 as app.py places it: batch controls, open decisions, cohort tabs.
         self.models = pn.Column(
-            self.pending_notices[2],
+            self.pending_notices[2], self.bars["review"].layout(),
             theme.responsive_row(self.assess_all_button, self.accept_all_button),
+            self.accept_scope,
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "A cohort is accepted only when every undecided region has a recommended "
                 "model without blocking warnings, the rule of the automatic comparison "
@@ -495,7 +810,7 @@ class ComparisonIntake:
                 "결정하지 않은 모든 영역에 차단 경고 없는 권장 모델이 있을 때만 그 코호트를 "
                 "수락합니다(자동 비교 정책과 같은 규칙). 나머지는 코호트 탭에서 직접 정하세요.",
             )) + "</p>", sizing_mode="stretch_width", stylesheets=css),
-            self.models_status, self.decision_list, self.model_tabs,
+            self.models_status, self.decision_list, self.model_tabs, self.run_readiness,
             sizing_mode="stretch_width", stylesheets=css,
         )
         self._layout = pn.Column(
@@ -783,6 +1098,8 @@ class ComparisonIntake:
                     (self._label(key), getattr(self.reviews[key], attribute))
                     for key in self._tab_keys
                 ]
+                # A shorter list keeps the open tab inside it, where the bar points.
+                tabs.active = min(tabs.active, max(len(self._tab_keys) - 1, 0))
             self._errors = []
             self._show_errors()
             self._notify()
@@ -870,9 +1187,6 @@ class ComparisonIntake:
 
     def _applied_reviews(self) -> tuple[tuple[str, CohortReview], ...]:
         return tuple((key, self.reviews[key]) for key in self._tab_keys)
-
-    def _on_shared_range_edit(self, _event: Any) -> None:
-        self.shared_form.widgets["auto_range"].value = False
 
     def _finish(self, action: str, outcomes: dict[str, tuple[str, str]], alert: str = "") -> None:
         self.outcomes[action] = outcomes
@@ -1206,6 +1520,146 @@ class ComparisonIntake:
             )
         self._finish("accept", outcomes)
 
+    def accept_scope_counts(self) -> dict[str, int]:
+        """What the accept button would take now, before it is pressed.
+
+        A cohort is in scope exactly when ``_accept_skip_reason``, the rule
+        ``_accept_all`` applies, gives no reason; its undecided regions are the
+        keys of ``auto_accept_blockers``. Of the cohorts left out, a running,
+        settings-pending or unassessed one is not ready; an assessed one with
+        undecided regions waits for the analyst's decision on its blocked ones.
+        """
+        counts: dict[str, int] = dict.fromkeys(("cohorts", "regions", "decision_cohorts",
+                                "decision_regions", "waiting_cohorts"), 0)
+        for _key, review in self._applied_reviews():
+            draft = review.state.workflow.draft
+            if self._accept_skip_reason(review) is None:
+                counts["cohorts"] += 1
+                counts["regions"] += len(auto_accept_blockers(draft))
+            elif (review.state.busy or review.settings_pending() or draft is None
+                  or draft.lifecycle not in {"assessed", "awaiting_decisions"}):
+                counts["waiting_cohorts"] += 1
+            elif blockers := auto_accept_blockers(draft):
+                counts["decision_cohorts"] += 1
+                counts["decision_regions"] += (
+                    sum(1 for reasons in blockers.values() if reasons) or len(blockers))
+        return counts
+
+    def run_readiness_counts(self) -> dict[str, int]:
+        """Confirmed cohorts by whether the comparison run can fit them now.
+
+        Ready means ``resolved_plan`` succeeds, the check the run itself makes:
+        every region has a decided model and the plan resolves. That is neither
+        "models decided" alone nor "fitted"; nothing is fitted before the run.
+        """
+        counts: dict[str, int] = dict.fromkeys(("ready", "decision", "running", "blocked"), 0)
+        for _key, review in self._applied_reviews():
+            try:
+                review.resolved_plan()
+            except (ValueError, RuntimeError):
+                code, _text = cohort_step_status(review, "review")
+                counts["running" if code == "running" else
+                       "blocked" if code in {"error", "pending"} else "decision"] += 1
+            else:
+                counts["ready"] += 1
+        counts["references"] = sum(
+            1 for key in self.confirmed if isinstance(self.items[key].entry, ReferenceEntry))
+        return counts
+
+    def _render_accept_scope(self) -> None:
+        if not self._tab_keys:
+            self.accept_scope.object = ""
+            return
+        counts = self.accept_scope_counts()
+        facts = (
+            (tr("Accepts", "수락 대상"), tr(
+                f"{count_noun(counts['regions'], 'undecided region')} in "
+                f"{count_noun(counts['cohorts'], 'cohort')}",
+                f"코호트 {counts['cohorts']}개의 미결정 영역 {counts['regions']}개")),
+            (tr("Not included · needs your decision", "제외 · 분석자 결정 필요"), tr(
+                f"{count_noun(counts['decision_regions'], 'region')} in "
+                f"{count_noun(counts['decision_cohorts'], 'cohort')}; such a cohort is "
+                "skipped as a whole",
+                f"코호트 {counts['decision_cohorts']}개의 영역 {counts['decision_regions']}개 · "
+                "해당 코호트는 통째로 건너뜀")),
+            (tr("Not included · not ready", "제외 · 준비 전"), tr(
+                f"{count_noun(counts['waiting_cohorts'], 'cohort')} (models not assessed, "
+                "running or settings not applied)",
+                f"코호트 {counts['waiting_cohorts']}개 (모델 평가 전, 실행 중 또는 설정 "
+                "미적용)")),
+        )
+        self.accept_scope.object = (
+            '<p class="sers-muted-note"><strong>' + escape(tr(
+                f"Scope of '{self.accept_all_button.label}' before you press it",
+                f"'{self.accept_all_button.label}' 범위 (누르기 전)",
+            )) + "</strong></p>"
+            '<ul class="sers-facts sers-facts--stack" role="status" ' + " ".join(
+                f'data-{name.replace("_", "-")}="{value}"' for name, value in counts.items()
+            ) + ">" + "".join(
+                f'<li class="sers-fact">{escape(name)}: '
+                f'<span class="sers-fact__value">{escape(value)}</span></li>'
+                for name, value in facts
+            ) + '</ul><p class="sers-muted-note">' + escape(tr(
+                "Pressing it records each accepted model as your decision.",
+                "누르면 수락한 각 모델이 분석자 결정으로 기록됩니다.",
+            )) + "</p>"
+        )
+
+    def _render_run_readiness(self) -> None:
+        if not self._tab_keys:
+            self.run_readiness.object = ""
+            return
+        counts = self.run_readiness_counts()
+        total = len(self._tab_keys)
+        facts = [
+            (tr("Cohorts ready to fit", "피팅 준비된 코호트"),
+             tr(f"{counts['ready']} of {total}", f"{total}개 중 {counts['ready']}개")),
+            (tr("Need a model decision or an earlier step", "모델 결정 또는 이전 단계 필요"),
+             tr(count_noun(counts["decision"], "cohort"), f"코호트 {counts['decision']}개")),
+        ]
+        if counts["running"]:
+            facts.append((tr("Running", "실행 중"), tr(
+                count_noun(counts["running"], "cohort"), f"코호트 {counts['running']}개")))
+        if counts["blocked"]:
+            facts.append((tr("Error or settings not applied", "오류 또는 설정 미적용"), tr(
+                count_noun(counts["blocked"], "cohort"), f"코호트 {counts['blocked']}개")))
+        facts.append((tr("References · handled separately", "참조 · 별도 처리"), tr(
+            count_noun(counts["references"], "reference"), f"참조 {counts['references']}개")))
+        if self.comparison.busy:
+            facts.append((tr("Comparison run", "비교 실행"), tr("running", "실행 중")))
+        notes = [tr(
+            "Ready to fit: every region has a decided model and the cohort's run plan "
+            "resolves. Nothing is fitted until the comparison runs, and it runs only when "
+            "every confirmed cohort is ready. References carry no applied potential and "
+            "are handled separately by the run; this step asks no decision for them.",
+            "피팅 준비됨: 모든 영역의 모델이 결정되고 코호트 실행 계획이 완성된 상태입니다. "
+            "비교를 실행하기 전에는 아무것도 피팅하지 않으며, 확정한 모든 코호트가 준비되어야 "
+            "실행됩니다. 참조는 인가 전위가 없으며 실행에서 별도로 처리하므로 이 단계에서 결정할 "
+            "것이 없습니다.",
+        ), tr(
+            "Cancel: a cohort tab's cancel stops only that cohort's operation; the "
+            "comparison run below has its own cancel; the header Cancel stops everything "
+            "running.",
+            "취소: 코호트 탭의 취소는 그 코호트 작업만 멈추고, 아래 비교 실행에는 별도 취소 버튼이 "
+            "있으며, 상단 취소는 실행 중인 모든 작업을 멈춥니다.",
+        )]
+        if not self.membership_current:
+            notes.insert(0, tr("The selection changed after confirmation; confirm the "
+                               "comparison membership again in step 1.",
+                               "확정 뒤 선택이 바뀌었습니다. 1단계에서 비교 구성을 다시 확정하세요."))
+        self.run_readiness.object = (
+            '<h4 class="sers-heading">' + escape(tr("Run readiness", "실행 준비 요약")) + "</h4>"
+            f'<ul class="sers-facts" role="status" data-total="{total}" ' + " ".join(
+                f'data-{name}="{value}"' for name, value in counts.items()
+            ) + ">" + "".join(
+                f'<li class="sers-fact">{escape(name)}: '
+                f'<span class="sers-fact__value">{escape(value)}</span></li>'
+                for name, value in facts
+            ) + "</ul>" + "".join(
+                '<p class="sers-muted-note">' + escape(note) + "</p>" for note in notes
+            )
+        )
+
     def _decision_rows(self) -> list[tuple[str, str, tuple[str, ...], str]]:
         """Every undecided cohort or region, with why it is still open."""
         rows: list[tuple[str, str, tuple[str, ...], str]] = []
@@ -1336,6 +1790,28 @@ class ComparisonIntake:
                 for key, region_id, reasons, text in rows
             ) + "</ul>"
         self.decision_list.object = heading + body
+        self._render_accept_scope()
+        self._render_run_readiness()
+        self._render_range()
+        for bar in self.bars.values():
+            bar.render()
+
+    def _render_range(self) -> None:
+        """Manual edits the shared bounds; Auto lists each cohort's applied ones."""
+        self.bounds_row.visible = not self.shared_form.widgets["auto_range"].value
+        items = []
+        for key, review in self._applied_reviews():
+            mode, text = applied_range(review)
+            items.append(
+                f'<li data-cohort="{escape(key)}" data-mode="{mode}">'
+                + escape(f"{short_label(self.items[key].entry)}: {text}") + "</li>"
+            )
+        self.applied_ranges.object = "" if not items else (
+            '<p class="sers-muted-note">' + escape(tr(
+                "Applied candidate search range of each cohort (read-only)",
+                "코호트별 적용된 후보 탐색 범위 (읽기 전용)",
+            )) + '</p><ul class="sers-muted-note">' + "".join(items) + "</ul>"
+        )
 
     def render(self) -> None:
         busy = self.loader.busy or self.comparison.busy

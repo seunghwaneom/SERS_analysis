@@ -73,6 +73,14 @@ SHRINK_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: hidd
 #: The folder picker itself scrolls sideways when its two lists do not fit.
 SCROLL_X_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: auto; }"
 
+#: A titled area of a step (the cohort selector bar, step 2's settings and
+#: preview): a bordered box whose padding stays inside the column width.
+AREA_CSS = (
+    ":host { box-sizing: border-box; min-width: 0 !important; max-width: 100%; "
+    "border: 1px solid var(--sers-border); border-radius: 8px; "
+    "padding: var(--sers-space-2) var(--sers-space-3); margin: var(--sers-space-2) 0; }"
+)
+
 #: Panel sums fixed child widths into each layout's min-width without knowing
 #: that rows wrap; on a narrow screen that sum would widen the whole page.
 NARROW_SHRINK_CSS = """
@@ -130,8 +138,8 @@ _COMPONENT_CLASSES = """
   color: var(--sers-white);
 }
 .sers-overline {
-  font-family: var(--sers-font-data);
-  font-size: 11px;
+  font-family: var(--sers-font-ui);
+  font-size: 12px;
   letter-spacing: .14em;
   color: var(--sers-header-muted);
 }
@@ -145,13 +153,13 @@ _COMPONENT_CLASSES = """
   background: var(--sers-surface);
   border-radius: 999px;
   padding: 6px 14px;
-  font-size: 13px;
+  font-size: 14px;
   min-height: 32px;
   box-sizing: border-box;
 }
 .sers-session {
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-header-muted);
 }
 .sers-step-head {
@@ -165,8 +173,8 @@ _COMPONENT_CLASSES = """
 }
 .sers-step-overline {
   margin: 0;
-  font-family: var(--sers-font-data);
-  font-size: 12px;
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
   letter-spacing: .08em;
   color: var(--sers-ink);
 }
@@ -181,20 +189,20 @@ _COMPONENT_CLASSES = """
   margin: 0;
   max-width: 72ch;
   font-family: var(--sers-font-ui);
-  font-size: 14px;
+  font-size: 15px;
   color: var(--sers-ink);
 }
 .sers-gate-note {
   margin: 0;
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-ink);
   word-break: keep-all;
   overflow-wrap: break-word;
 }
 .sers-preview {
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-ink);
   padding: var(--sers-space-2) var(--sers-space-3);
   border-radius: 6px;
@@ -245,7 +253,7 @@ _COMPONENT_CLASSES = """
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  font-size: 13px;
+  font-size: 14px;
 }
 .sers-region-card__range {
   font-family: var(--sers-font-data);
@@ -263,7 +271,7 @@ _COMPONENT_CLASSES = """
   align-items: center;
   gap: var(--sers-space-2) var(--sers-space-3);
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-ink);
   word-break: keep-all;
 }
@@ -324,7 +332,7 @@ _COMPONENT_CLASSES = """
   border: 1px solid var(--sers-border);
   border-top: 4px solid var(--sers-border);
   border-radius: 6px;
-  font-size: 13px;
+  font-size: 14px;
 }
 .sers-substep[data-status="done"] {
   border-top-color: var(--sers-accent);
@@ -346,8 +354,8 @@ _COMPONENT_CLASSES = """
   font-weight: bold;
 }
 .sers-substep__state {
-  font-family: var(--sers-font-data);
-  font-size: 12px;
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
 }
 .sers-facts {
   list-style: none;
@@ -357,7 +365,7 @@ _COMPONENT_CLASSES = """
   flex-wrap: wrap;
   gap: var(--sers-space-2);
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-ink);
 }
 .sers-fact {
@@ -391,7 +399,7 @@ _COMPONENT_CLASSES = """
   align-items: center;
   gap: var(--sers-space-2) var(--sers-space-3);
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-ink);
 }
 .sers-role-card__name {
@@ -426,7 +434,7 @@ _COMPONENT_CLASSES = """
   border: 1px solid var(--sers-border);
   background: var(--sers-white);
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-ink);
   word-break: keep-all;
   overflow-wrap: break-word;
@@ -438,7 +446,7 @@ _COMPONENT_CLASSES = """
   border: 1px solid var(--sers-border);
   border-radius: 6px;
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   color: var(--sers-ink);
 }
 .sers-figure-fold > summary { cursor: pointer; }
@@ -472,8 +480,8 @@ _COMPONENT_CLASSES = """
   box-sizing: border-box;
 }
 .sers-state-word {
-  font-family: var(--sers-font-data);
-  font-size: 11px;
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
   font-weight: bold;
   /* Not --sers-muted: muted on canvas measures 4.28:1, below the 4.5:1 that
      DESIGN.md section 8 sets for normal text, and 11px is not large text.
@@ -482,14 +490,14 @@ _COMPONENT_CLASSES = """
 }
 .sers-heading {
   font-family: var(--sers-font-display);
-  font-size: 14px;
+  font-size: 16px;
   font-weight: bold;
   color: var(--sers-ink);
   margin: var(--sers-space-4) 0 var(--sers-space-2) 0;
 }
 .sers-muted-note {
   font-family: var(--sers-font-ui);
-  font-size: 13px;
+  font-size: 14px;
   /* muted on canvas is 4.28:1, under the 4.5:1 for normal text, so supporting
      copy stays on ink and relies on size rather than colour to recede. */
   color: var(--sers-ink);
@@ -499,7 +507,7 @@ _COMPONENT_CLASSES = """
 }
 .sers-evidence {
   font-family: var(--sers-font-data);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--sers-ink);
   background: var(--sers-surface-alt);
   border: 1px solid var(--sers-border);
@@ -535,12 +543,12 @@ RAIL_CSS = """
   justify-content: space-between;
   align-items: baseline;
   gap: var(--sers-space-2);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: bold;
   letter-spacing: .08em;
 }
 .sers-rail__count {
-  font-family: var(--sers-font-data);
+  font-family: var(--sers-font-ui);
   font-weight: normal;
   letter-spacing: 0;
 }
@@ -619,7 +627,7 @@ RAIL_CSS = """
   font-weight: bold;
 }
 .sers-rail__note {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--sers-muted);
 }
 .sers-rail__step[aria-current="step"] .sers-rail__note {

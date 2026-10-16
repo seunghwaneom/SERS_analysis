@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import panel as pn
@@ -301,3 +302,90 @@ def test_comparison_renders_escaped_tables_classifications_and_start_evidence(
     section.render()
     assert not section.extra_search_evidence.visible
     assert section.extra_search_evidence.object == ""
+
+
+def _data(html, name):
+    """One machine-readable ``data-*`` value of a rendered pane."""
+    return html.split(f'data-{name}="', 1)[1].split('"', 1)[0]
+
+
+def test_step_four_summary_scope_and_folded_decision_follow_published_state(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path, two_regions=True)
+    layout = section.layout()
+    assert layout.objects[0] is section.overview
+    assert section.accept_scope in layout.objects and section.readiness in layout.objects
+    overview = section.overview.object
+    assert (_data(overview, "stage"), _data(overview, "regions"),
+            _data(overview, "decided")) == ("deciding", "2", "0")
+    assert _data(section.readiness.object, "readiness") == "needs_decision"
+    # The button's own eligibility sets the scope shown before the click.
+    assert not section.accept_button.disabled
+    scope = section.accept_scope.object
+    assert (_data(scope, "accept"), _data(scope, "excluded"),
+            _data(scope, "undecided")) == ("2", "0", "2")
+    # After assessment the disabled fit options fold into one read-only line.
+    assert not section.covariance_conditioning_select.visible
+    assert not section.width_parametrization_select.visible
+    assert section.fit_options_summary.visible
+    summary = section.fit_options_summary.object
+    assert (_data(summary, "covariance"), _data(summary, "width")) == ("raw", "sigma")
+    first, second = section.decisions.objects
+    for card in (first, second):
+        lines = card.objects[1].object
+        assert 'data-line="recommended"' in lines and 'data-line="decided"' in lines
+        assert _data(lines, "decided") == "none"
+        assert _data(lines, "recommended") != "none"
+    # A decision other than the recommendation folds the card to its two lines.
+    selector, confirm = section.decision_rows[0].objects[:2]
+    recommended = _data(first.objects[1].object, "recommended")
+    other = next(choice for choice in selector.options.values()
+                 if f"{choice.family}:{choice.component_count}" != recommended)
+    selector.value = other
+    confirm.clicks += 1
+    first = section.decisions.objects[0]
+    lines = first.objects[1].object
+    assert (_data(lines, "decided"), _data(lines, "follows")) == (
+        f"{other.family}:{other.component_count}", "false")
+    assert section.decision_rows[0].visible is False
+    assert set(section.change_buttons) == {first.region_id}
+    assert _data(section.overview.object, "decided") == "1"
+    assert _data(section.accept_scope.object, "accept") == "1"
+    # Change decision only reopens the editor; the recorded decision stays.
+    decisions = session.workflow.draft.partial_decisions
+    section.change_buttons[first.region_id].clicks += 1
+    assert section.decision_rows[0].visible is True
+    assert first.region_id not in section.change_buttons
+    assert session.workflow.draft.partial_decisions == decisions
+    section.accept_button.clicks += 1
+    overview = section.overview.object
+    assert (_data(overview, "stage"), _data(overview, "decided")) == ("decided", "2")
+    assert _data(section.readiness.object, "readiness") == "ready"
+    scope = section.accept_scope.object
+    assert (_data(scope, "accept"), _data(scope, "undecided")) == ("0", "0")
+    # Decided, ready to run and fitted stay three different states.
+    session.workflow._state.result = SimpleNamespace(plan=object(), draft=None)
+    session.refresh(force=True)
+    assert _data(section.readiness.object, "readiness") == "fitted"
+
+
+def test_accept_scope_counts_regions_without_a_recommendation(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path, status="review_required_no_finite_aicc")
+    assert section.accept_button.disabled
+    scope = section.accept_scope.object
+    assert (_data(scope, "accept"), _data(scope, "excluded")) == ("0", "1")
+    (card,) = section.decisions.objects
+    assert _data(card.objects[1].object, "recommended") == "none"
+    assert _data(section.readiness.object, "readiness") == "needs_decision"
+
+
+def test_a_comparison_cohort_section_leads_with_its_summary_without_single_readiness(session):
+    section = ModelSection(session, cohort="BN EG · Au · 20260804")
+    lead = pn.pane.HTML("")
+    layout = section.layout(lead)
+    assert layout.objects[:2] == [section.overview, lead]
+    assert _data(section.overview.object, "stage") == "no_regions"
+    assert not section.readiness.visible
+    assert not section.accept_scope.visible
+    # Before any assessment the fit options stay as their (disabled) inputs.
+    assert section.covariance_conditioning_select.visible
+    assert not section.fit_options_summary.visible

@@ -80,7 +80,7 @@ class SummarySection:
 
         self.build_button = pn.widgets.Button(
             label=tr("Build the selected SPOT mean figure", "선택한 SPOT 평균 그림 만들기"),
-            color="success", disabled=True, stylesheets=css,
+            disabled=True, stylesheets=css,
             description=tr("Apply a cohort and check at least one SPOT.",
                            "코호트를 적용하고 SPOT을 하나 이상 체크해야 합니다."))
         self.build_button.on_click(self._on_build)

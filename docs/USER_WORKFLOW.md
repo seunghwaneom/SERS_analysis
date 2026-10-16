@@ -15,6 +15,11 @@
 단계를 바꿔 보는 일은 분석을 실행하거나 승인하지 않으며 입력한 값도 지우지
 않는다. 다음 단계가 잠겨 있으면 버튼 옆에 무엇을 먼저 마쳐야 하는지 표시된다.
 
+한 단계에서 채워진(primary) 버튼은 지금 할 일 하나뿐이고, 나머지는 기본 모양이다.
+단계 목록의 상태 문구는 `Open`·`Done` 같은 막연한 단어 대신 `Ready to review
+models`, `Final analysis done`처럼 무엇이 어떤 상태인지 적는다. 상태는 색만으로
+구분하지 않고 글을 함께 둔다.
+
 ## 1 · 자료·코호트
 
 여러 실험 폴더를 비교하려면 **Analysis mode**(분석 모드)에서 **Multiple
@@ -75,7 +80,8 @@ cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 
 
 ## 4 · 모델 피팅·결과 검토
 
-단계 맨 위의 4.1–4.4 진행 표시가 지금 할 일(Now)과 남은 일(Waiting)을 보여 준다.
+단계 맨 위의 4.1–4.4 진행 표시가 지금 할 일(Now)과 남은 일(Waiting)을 보여 주고,
+그 아래 요약이 영역 수와 `model decisions k/n done`을 알려 준다.
 4단계 경고의 의미와 선택 재분석 방법은 [FIT_WARNINGS.md](FIT_WARNINGS.md)에 정리되어 있다.
 
 1. **Assess models**(모델 피팅 평가)로 각 영역의 모델 평가를 실행한다. 결과는 각 모델의 최소 chi-square 해와
@@ -83,10 +89,12 @@ cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 
 2. 영역마다 카드 하나에 그 영역의 모델 비교표와 확정 버튼이 함께 있다. 표를 보고
    **Confirm model · R1**(모델 확정 · R1)처럼 분석자가 모델을 확정하거나
    **Accept all recommended models**(권장 모델 모두 수락)로 남은 영역의 권장 모델을
-   수락한다. 확정한 카드는 한 줄로 접히고, **Change model · R1**(모델 바꾸기 · R1)로
-   다시 열 수 있다. 다시 열어도 기존 확정은 그대로다.
+   수락한다. 확정한 카드는 **Recommended model**(권장 모델)과 **Analyst decision**(분석자
+   결정) 두 줄로 접히고, **Change decision · R1**(결정 변경 · R1)로 다시 열 수 있다.
+   다시 열어도 기존 확정은 그대로다.
 3. 모든 영역이 확정되면 **Run final analysis**(최종 분석 실행)를 누른다. 아직 실행할
-   수 없으면 버튼 아래에 이유가 나온다(예: **Confirm a model for R2 first.**).
+   수 없으면 버튼 아래에 이유가 나온다(예: **Confirm a model for R2 first.**). 실행할
+   수 있으면 `Ready to fit: …`처럼 몇 개 영역의 확정 모델을 피팅하는지 나온다.
 4. 갤러리와 기록별 성분 결과에서 영역, 기록, SPOT, 인가 전위, 중심, 높이,
    면적, FWHM, chi-square 및 경고를 확인한다. 실패한 기록은 별도 ledger에 남는다.
 5. **Prepare result review evidence (no refit)**(결과 검토 근거 준비)로 A 결과와 근거
@@ -131,10 +139,11 @@ joint 피팅은 아래 **Optional · joint fit across potentials**(선택 · 전
    물리 크기를 선택해 **Prepare selected figure · CSV (no refit)**(선택 그림·CSV 준비)를
    누른다. 준비가 끝나면 이 부분은 한 줄 요약으로 접히고, **Edit figure or size**(그림·
    크기 수정)로 다시 연다. 오른쪽에 준비된 그림과 그림 ID, 파일, CSV 행 수가 나온다.
-2. **6.2 · Final approval**(최종 승인): 아직 없는 새 저장 폴더(입력 자료 폴더 밖)를
-   적고, "This approval binds"(이 승인에 묶이는 것)에 적힌 그림·정확한 CSV·폴더를
-   확인한 뒤 **Approve figure · CSV · new folder (final approval)**(그림·CSV·새 폴더 최종
-   승인)를 누른다.
+2. **6.2 · Final approval**(최종 승인): 먼저 "This approval binds"(이 승인에 묶이는
+   것) 상자에서 승인·저장되는 그림, 정확한 CSV, 새 폴더에 저장될 파일 목록을 읽고,
+   별도 보고서·출판 패키지(다른 저장 방식)가 이 패키지가 아니라는 설명을 확인한다.
+   그 아래 칸에 아직 없는 새 저장 폴더(입력 자료 폴더 밖)를 적고 **Approve figure ·
+   CSV · new folder (final approval)**(그림·CSV·새 폴더 최종 승인)를 누른다.
 3. **6.3 · Save**(저장): **Save approved PDF · PNG · CSV package**(승인한 PDF·PNG·CSV
    패키지 저장)로 저장한다. 저장 위치는 상태줄에 나온다.
 
@@ -172,13 +181,25 @@ joint 결과가 있을 때만 **A result** / **Joint fit** 전환이 나타난�
 
 **2단계 · 공통 설정**
 
-**Shared settings for all cohorts**(모든 코호트 공통 설정)에서 탐색 범위, 배경
-보정, 스크리닝 값을 한 번 정하고 **Apply to all cohorts**(모든 코호트에 적용)를
-누른다. 값은 코호트마다 자기 설정 양식을 거쳐 제출되므로 단일 자료 모드와 같은
-검사를 받는다. 작업 중인 코호트가 하나라도 있으면 어느 코호트도 바꾸지 않는다.
-범위 경계를 직접 고치면 자동 전체 범위가 꺼진다. 한 코호트만 다르게 하려면 그
-탭의 접힌 **Per-cohort override**(코호트별 개별 설정) 카드를 연다. 배경 보정
-결과는 코호트 탭마다 확인한다.
+2·3·4단계 맨 위에는 **코호트 선택 바**가 있다. 현재 코호트(분자 · 금속 · 날짜),
+`k of n`, 이 단계에서의 상태와 결정이 필요한 코호트 수를 보여 주고, **Previous
+cohort**(이전 코호트)·**Next cohort**(다음 코호트), 모든 코호트와 상태를 나열한 선택
+상자, 끝났거나 실행 중인 코호트를 건너뛰며 한 바퀴 도는 **Next cohort needing a
+decision**(결정이 필요한 다음 코호트)이 있다. 바와 코호트 탭은 함께 움직이며 바
+자체는 어떤 계산도 시작하지 않는다.
+
+**Preprocessing settings · all cohorts**(전처리 설정 · 모든 코호트) 상자에서 탐색
+범위, 배경 보정, 스크리닝 값을 한 번 정하고 **Apply to all cohorts**(모든 코호트에
+적용)를 누른다. 값은 코호트마다 자기 설정 양식을 거쳐 제출되므로 단일 자료 모드와
+같은 검사를 받는다. 작업 중인 코호트가 하나라도 있으면 어느 코호트도 바꾸지 않는다.
+**Range**(범위 설정)는 **Auto**(자동)와 **Manual**(직접 지정) 중에서 직접 고른다.
+Auto에서는 경계 칸이 숨고 코호트별로 적용된 탐색 범위와 관측 범위가 읽기 전용으로
+나온다. Manual에서는 **Candidate search start/end**(후보 탐색 시작·끝)를 직접
+쓰며, 이 경계는 관측 범위나 5단계 공통 창과 다르다. 코호트 탭은 **Preprocessing
+settings · this cohort**(이 코호트 전처리 설정)와 **Spectrum preview · this
+cohort**(이 코호트 스펙트럼 미리보기)로 나뉜다. 한 코호트만 다르게 하려면 앞쪽의
+접힌 **Per-cohort override**(코호트별 개별 설정) 카드를 연다. 미리보기에서 SPOT
+선택을 바꿔도 표시되는 평균만 바뀌고 피팅 입력은 바뀌지 않는다.
 
 **3단계 · 후보와 영역**
 
@@ -203,20 +224,30 @@ joint 결과가 있을 때만 **A result** / **Joint fit** 전환이 나타난�
    누른다. 결정하지 않은 영역이 모두 명확한 코호트만 수락한다. 명확하다는 것은
    권장 모델이 있고 자동 확정을 막는 경고가 없다는 뜻이다. 그렇지 않은 영역은
    **Needs your decision**(결정이 필요한 항목)에 `Not automatic:` 뒤 코드(예:
-   `near_crossing`)와 함께 나오며, 그 코호트 탭에서 직접 확정해야 한다.
+   `near_crossing`)와 함께 나오며, 그 코호트 탭에서 직접 확정해야 한다. 이
+   버튼은 누르기 전에 수락될 코호트 수, 결정이 필요한 코호트 수, 아직 준비되지
+   않은 코호트 수를 보여 준다.
 3. **Per-cohort model decisions**(코호트별 모델 확정) 아래 **New comparison
    output folder**(새 비교 저장 폴더)에는 작업 공간의
    `output/comparisons/comparison-YYYYMMDD-HHMMSS` 새 경로가 미리 들어 있다.
    바꿀 수 있지만 이미 있는 폴더는 쓸 수 없다. 모든 영역이 확정되면 **Fit
-   reviewed cohorts independently**(검토한 코호트 독립 피팅)를 누른다. 실행
-   중에는 **Cancel comparison**(비교 취소)이나 머리 띠의 **Cancel**로 멈춘다.
+   reviewed cohorts independently**(검토한 코호트 독립 피팅)를 누른다. 그 위의
+   준비 요약이 피팅 준비가 된 코호트, 결정이나 앞 단계가 필요한 코호트, 실행 중이거나
+   오류·미적용 설정이 있는 코호트, 따로 다루는 참조의 수를 세며, 실행 전에는 아무것도
+   피팅하지 않는다. 실행 중에는 **Cancel comparison**(비교 취소)이나 머리 띠의
+   **Cancel**로 멈춘다. 코호트 탭의 **Cancel this cohort's operation only**(이
+   코호트 작업만 취소)는 그 코호트의 작업만 멈춘다.
 
 **5단계 · Comparison results**(비교 결과)
 
-실행이 끝나거나 저장된 비교를 불러오면 자동으로 열린다. 코호트 표, C/A 창
-감사, 금속 폴더 그룹과 분자 선택, 그림 탭 다섯 개(**C slopes**, **Model-centre
-slopes**, **Relative A(V)**, **Mean shape**, **Side by side**)와 참조 줄을
-보여 준다. 다시 피팅하거나 코호트를 합치지 않는다.
+실행이 끝나거나 저장된 비교를 불러오면 자동으로 열린다. 위에서 아래로 요약
+(코호트별 독립 분석, 합산 추정 없음, 결과가 있는 코호트·없는 코호트·참조 줄 수), 보기
+선택, 그림 탭 다섯 개, 코호트 표, 참조 줄(없으면 `No reference data`), 분자별
+공통 창 요약, 접힌 창 상세와 전체 기록이 차례로 나온다. **Metal folder group**(금속
+폴더 그룹)은 모든 그림에 적용되며 코호트나 공통 창을 바꾸지 않는다. 분자 선택은
+**Side by side · one molecule** 탭 안에만 있고, 나머지 네 탭(**C slopes (region-window
+C)**, **Model-centre slopes (fitted centres)**, **Relative A(V)**, **Mean shape**)은
+그룹의 모든 분자를 그린다. 다시 피팅하거나 코호트를 합치지 않는다.
 
 **6단계**는 여러 자료 모드에서 쓰지 않는다. 비교 결과는 4단계 실행이 새 폴더에
 저장한다. joint 피팅과 검토된 출판 저장은 단일 자료 모드에서 한다. 단일 자료

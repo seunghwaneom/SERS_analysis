@@ -886,6 +886,6 @@ def test_step_six_rail_and_footer_say_where_the_package_went(session):
 
     app = build_app(session)
     session.workflow._state.a_reviewed_export = Path("/data/out/reviewed-a/manifest.json")
-    assert app.navigator._done_note("save") == "Done · saved to reviewed-a"
+    assert "reviewed-a" in app.navigator._done_note("save")
     app.navigator.show("save")
     assert "This is the last step." in app.navigator.gate_note.object

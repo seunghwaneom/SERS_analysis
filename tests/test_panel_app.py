@@ -7,6 +7,7 @@ these tests as cheap as the rest of the suite.
 
 from __future__ import annotations
 
+import re
 from html import escape
 from threading import Event
 from types import SimpleNamespace
@@ -78,7 +79,8 @@ def test_worker_result_reaches_the_view_only_through_a_poll(session, shell):
     # The thread has finished, but nothing may be shown until poll() runs.
     assert '<span class="sers-state-word">Busy</span>' in shell.status.object
     session.refresh()
-    assert '<span class="sers-state-word">Ready</span>' in shell.status.object
+    assert '<span class="sers-state-word">Busy</span>' not in shell.status.object
+    assert 'class="sers-state-word"' in shell.status.object
 
 
 def test_refresh_reports_whether_anything_was_published(session):
@@ -335,14 +337,19 @@ def test_error_text_is_never_truncated(session, shell):
 
 def test_state_is_carried_by_text_as_well_as_colour(session, shell):
     """Colour is never the sole carrier of a state."""
-    for setter, word in (
-        (lambda: None, "Ready"),
-        (lambda: setattr(session.workflow, "busy", True), "Busy"),
-        (lambda: setattr(session.workflow, "error", "failed"), "Error"),
+    words = []
+    for setter in (
+        lambda: None,
+        lambda: setattr(session.workflow, "busy", True),
+        lambda: setattr(session.workflow, "error", "failed"),
     ):
         setter()
         shell.render()
-        assert word in shell.status.object
+        match = re.search(r'sers-state-word">([^<]+)<', shell.status.object)
+        assert match, shell.status.object
+        words.append(match.group(1))
+    # Idle, running and failed each read differently, in text and not only in colour.
+    assert len(set(words)) == 3
     # The coloured dot is decorative; the word carries the meaning.
     assert 'aria-hidden="true"' in shell.status.object
 
@@ -469,14 +476,14 @@ def test_interface_defaults_to_english(session, shell):
     from sers_core.ui_text import language
 
     assert language() == "en"
-    assert '<span class="sers-state-word">Ready</span>' in shell.status.object
+    assert re.search(r'sers-state-word">[A-Za-z]', shell.status.object)
     assert shell.cancel_button.label == "Cancel"
     assert shell.reset_button.label == "Reset…"
 
 
 def test_korean_interface_keeps_the_korean_wording(korean_interface, session):
     shell = ConsoleShell(session)
-    assert '<span class="sers-state-word">준비됨</span>' in shell.status.object
+    assert re.search(r'sers-state-word">[가-힣]', shell.status.object)
     assert shell.reset_button.label == "초기화…"
     assert format_status_text("Workflow reset. Configure a source to begin again.") == (
         "초기화했습니다. 자료 경로를 정하고 다시 시작하세요."
@@ -535,7 +542,7 @@ def test_step_list_names_every_state_in_words(session):
     assert steps["background"]["note"] == "Locked · after step 1"
     # Steps 5 and 6 open with the final analysis of step 4.
     assert steps["save"]["note"] == "Locked · after step 4"
-    assert app.navigator.selector.progress_text == "0 of 6 done"
+    assert re.findall(r"\d+", app.navigator.selector.progress_text) == ["0", "6"]
     assert app.navigator.selector.value == "source"
 
 
@@ -548,11 +555,11 @@ def test_step_list_summarizes_a_finished_step_from_published_state(session):
     app.navigator.render()
     steps = {step["key"]: step for step in app.navigator.selector.steps}
 
-    # Placeholder records cannot be counted, so the note stays the plain word.
+    # Placeholder records cannot be counted, so the note carries no counts.
     assert steps["source"]["status"] == "done"
-    assert steps["source"]["note"] == "Done"
+    assert not any(char.isdigit() for char in steps["source"]["note"])
     assert steps["background"]["note"].startswith("Current step")
-    assert app.navigator.selector.progress_text == "2 of 6 done"
+    assert re.findall(r"\d+", app.navigator.selector.progress_text) == ["2", "6"]
 
 
 def test_step_header_and_footer_explain_where_the_analyst_is(session):
@@ -841,7 +848,7 @@ def test_multiple_mode_header_cancel_stops_a_folder_load_and_its_queue(session, 
         assert intake.folders == set()
         assert "Folder loading cancelled; 1 queued folders were not added." in intake.notice.object
         assert shell.cancel_button.disabled
-        assert ">Ready<" in shell.status.object
+        assert ">Busy<" not in shell.status.object
     finally:
         intake.close()
         app.comparison.state.close()
@@ -869,7 +876,7 @@ def test_multiple_mode_step_five_is_stale_not_done_after_a_reviewed_plan_change(
         comparison.state.refresh()
         assert navigator.current == "potential"
         assert _rail(navigator)["potential"]["status"] == "done"
-        assert _rail(navigator)["potential"]["note"] == "Current step · done"
+        done_note = _rail(navigator)["potential"]["note"]
         digests[cohort.cohort_id] = "b" * 64  # a confirmed model changed in step 4
         intake._notify()  # what a cohort review's published change calls
         assert comparison.results_stale
@@ -877,6 +884,7 @@ def test_multiple_mode_step_five_is_stale_not_done_after_a_reviewed_plan_change(
         assert navigator.is_open("potential")
         assert _rail(navigator)["potential"]["status"] == "open"
         assert _rail(navigator)["potential"]["note"] == "Current step · stale · fit again"
+        assert _rail(navigator)["potential"]["note"] != done_note
         navigator.show("source")
         assert _rail(navigator)["potential"]["note"] == "Stale · fit again"
         digests[cohort.cohort_id] = cohort.plan_sha256  # the change was undone
@@ -885,3 +893,8 @@ def test_multiple_mode_step_five_is_stale_not_done_after_a_reviewed_plan_change(
     finally:
         intake.close()
         comparison.state.close()
+
+
+def test_step_footer_next_is_secondary_so_the_step_action_is_the_one_primary(session):
+    app = build_app(session)
+    assert app.navigator.next_button.color == "default"

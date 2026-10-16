@@ -1,14 +1,16 @@
 """Step 4: fitted-model comparison and per-region confirmation.
 
 The core owns the fit policy; this section presents its published choices.
-Each region is one card: its name, range and status, its model comparison and
-the control that confirms a model, so the evidence and the decision sit
-together. A confirmed region folds to one line until the analyst reopens it.
+Each region is one card: its name, range and status, its recommended and
+decided model, its model comparison and the control that decides a model, so
+the evidence and the decision sit together. A decided region folds to those
+two lines until the analyst reopens it with "Change decision".
 """
 
 from __future__ import annotations
 
 from html import escape
+from pathlib import Path
 from typing import Any
 
 import panel as pn
@@ -41,8 +43,11 @@ def _range(bounds: tuple[float, float]) -> str:
 class ModelSection:
     """Assessment evidence and per-region fitted-model confirmation."""
 
-    def __init__(self, state: SessionState) -> None:
+    def __init__(self, state: SessionState, *, cohort: str | None = None) -> None:
         self.state = state
+        #: The comparison cohort under review; ``None`` in single mode, where
+        #: the summary names the workflow's own cohort.
+        self.cohort = cohort
         css = [theme.component_css()]
         action_css = [*css, theme.ACTION_BUTTON_CSS]
         #: Confirmed regions the analyst reopened with "Change model".
@@ -70,6 +75,9 @@ class ModelSection:
                 "두 대안 모두 선택 적용하며 감사 기록에 남습니다.",
             )) + "</p>", sizing_mode="stretch_width", stylesheets=css,
         )
+        #: The applied fit options, read-only, once an assessment has used them.
+        self.fit_options_summary = pn.pane.HTML(
+            visible=False, sizing_mode="stretch_width", stylesheets=css)
         self.assess_button = pn.widgets.Button(
             label=tr("Assess models", "모델 피팅 평가"), disabled=True,
             color="primary", stylesheets=action_css,
@@ -120,6 +128,15 @@ class ModelSection:
             description=tr("Needs at least one region with a recommended model.",
                            "권장 모델이 있는 영역이 있어야 합니다."))
         self.accept_button.on_click(self._on_accept)
+        #: What the accept button covers, from the eligibility it uses itself.
+        self.accept_scope = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: Top of the step: the cohort, its regions and the decisions made.
+        self.overview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        #: Single mode only: whether the final analysis below can run.
+        self.readiness = pn.pane.HTML(
+            visible=cohort is None, sizing_mode="stretch_width", stylesheets=css)
+        #: The "Change decision" button of each folded, decided region.
+        self.change_buttons: dict[str, pn.widgets.Button] = {}
 
         self.state.subscribe(self.render)
         self.render()
@@ -198,7 +215,8 @@ class ModelSection:
             self.width_parametrization_select.value = options["width_parametrization"]
         self.covariance_conditioning_select.disabled = self.assess_button.disabled
         self.width_parametrization_select.disabled = self.assess_button.disabled
-        self.assess_button.color = "primary" if awaiting else "default"
+        # In a cohort tab the batch "Assess models in all cohorts" is the primary.
+        self.assess_button.color = "primary" if awaiting and self.cohort is None else "default"
         self.assess_button.description = (
             tr("Select fitting regions first.", "피팅 영역을 먼저 지정해야 합니다.")
             if not ready else
@@ -228,6 +246,14 @@ class ModelSection:
                "같은 조건에서 시작점 수와 시작점당 피팅 예산을 각각 두 배로 늘려 "
                "다시 평가합니다. 총 계산량은 약 네 배입니다.")
         )
+        # Once assessed, the fit options cannot change until the regions are
+        # selected again, so the disabled selects fold into a read-only line.
+        folded = self.assess_button.disabled and bool(assessments)
+        for widget in (self.covariance_conditioning_select,
+                       self.width_parametrization_select, self.fit_options_note):
+            widget.visible = not folded
+        self.fit_options_summary.visible = folded
+        self.fit_options_summary.object = self._fit_options_html() if folded else ""
         self._render_extra_search(workflow.extra_search_comparison)
         self.evidence.object = (
             "" if assessments else
@@ -255,6 +281,7 @@ class ModelSection:
             (card.region_id for card in decision_cards if card.decision is None), None,
         )
         cards, rows = [], []
+        self.change_buttons = {}
         for card in decision_cards:
             row = self._decision_row(card, names[card.region_id], warning_kinds)
             rows.append(row)
@@ -277,7 +304,152 @@ class ModelSection:
             if draft is not None and draft.partial_decisions
             else tr("Accept all recommended models", "권장 모델 모두 수락")
         )
+        self._render_accept_scope(draft, decision_cards, names, bool(assessments))
+        self._render_overview(draft)
+        self._render_readiness(draft)
         self._render_audit(draft)
+
+    def _fit_options_html(self) -> str:
+        """The applied covariance and width options as one read-only line."""
+        facts, values = [], []
+        for select in (self.covariance_conditioning_select, self.width_parametrization_select):
+            names = {value: name for name, value in select.options.items()}
+            values.append(str(select.value))
+            facts.append(
+                f'<li class="sers-fact">{escape(select.label)}: <span class="sers-fact__value">'
+                f'{escape(names.get(select.value, str(select.value)))}</span></li>'
+            )
+        return (
+            f'<ul class="sers-facts" data-covariance="{escape(values[0])}" '
+            f'data-width="{escape(values[1])}">' + "".join(facts) + "</ul>"
+            '<p class="sers-muted-note">' + escape(tr(
+                "Fit options of this assessment, read-only. They can change only after "
+                "the regions are selected again in step 3.",
+                "이번 평가에 쓴 피팅 옵션입니다 (읽기 전용). 3단계에서 영역을 다시 지정한 "
+                "뒤에만 바꿀 수 있습니다.",
+            )) + "</p>"
+        )
+
+    def _render_accept_scope(self, draft: Any, cards: Any, names: dict[str, str],
+                             assessed: bool) -> None:
+        """Before the click: how many undecided regions the accept button takes.
+
+        Eligibility is ``can_accept_recommended_decisions``, the rule the
+        button and the core apply. It takes every undecided region or none, so
+        an undecided region without a recommendation holds back the button.
+        """
+        from sers_core.config import can_accept_recommended_decisions
+
+        self.accept_scope.visible = assessed and draft is not None
+        if not self.accept_scope.visible:
+            self.accept_scope.object = ""
+            return
+        undecided = [card for card in cards if card.decision is None]
+        if undecided and draft is not None and can_accept_recommended_decisions(draft):
+            accept, excluded = len(undecided), []
+        else:
+            accept = 0
+            excluded = [card for card in undecided if card.recommendation is None]
+        listed = ", ".join(names.get(card.region_id) or card.region_id for card in excluded)
+        if not undecided:
+            text = tr("Accept scope: every region already has a decided model; nothing "
+                      "is left to accept.",
+                      "수락 범위: 모든 영역의 모델이 이미 결정되어 수락할 영역이 없습니다.")
+        elif accept:
+            text = tr(
+                f"Accept scope: the recommended model of "
+                f"{count_noun(accept, 'undecided region')}; no region is left out. Each "
+                "accepted model is recorded as your decision.",
+                f"수락 범위: 미결정 영역 {accept}개의 권장 모델 · 제외되는 영역 없음. 수락한 "
+                "모델은 분석자 결정으로 기록됩니다.",
+            )
+        elif excluded:
+            text = tr(
+                f"Accept scope: none. {count_noun(len(excluded), 'undecided region')} "
+                f"without a recommended model need your decision ({listed}); this button "
+                "accepts only when every remaining region has a recommendation.",
+                f"수락 범위: 없음. 권장 모델이 없는 미결정 영역 {len(excluded)}개({listed})는 "
+                "직접 결정해야 하며, 남은 모든 영역에 권장 모델이 있을 때만 이 버튼으로 "
+                "수락합니다.",
+            )
+        else:
+            text = tr("Accept scope: none for the current draft.",
+                      "수락 범위: 현재 초안에서는 없음.")
+        self.accept_scope.object = (
+            f'<p class="sers-muted-note" role="status" data-accept="{accept}" '
+            f'data-excluded="{len(excluded)}" data-undecided="{len(undecided)}">'
+            + escape(text) + "</p>"
+        )
+
+    def _render_overview(self, draft: Any) -> None:
+        """``<cohort> · n regions · model decisions k/n done``, from published state."""
+        cohort = self.cohort
+        if cohort is None:
+            native = getattr(self.state.workflow, "native_cohort_id", None)
+            cohort = (Path(str(native)).name or str(native)) if native else tr(
+                "No cohort chosen", "코호트 미선택")
+        regions = () if draft is None else draft.selected_regions
+        decided = set() if draft is None else {
+            item.region_id for item in draft.partial_decisions}
+        count = len(regions)
+        done = sum(1 for region in regions if region.region_id in decided)
+        if not regions:
+            stage, text = "no_regions", tr("no fitting regions yet (step 3)",
+                                           "아직 피팅 영역 없음 (3단계)")
+        elif draft is not None and draft.lifecycle == "regions_selected":
+            stage, text = "not_assessed", tr(
+                f"{count_noun(count, 'region')} · models not assessed yet",
+                f"영역 {count}개 · 모델 평가 전")
+        else:
+            stage = "decided" if done == count else "deciding"
+            text = tr(f"{count_noun(count, 'region')} · model decisions {done}/{count} done",
+                      f"영역 {count}개 · 모델 결정 {done}/{count} 완료")
+        self.overview.object = (
+            f'<p role="status" data-stage="{stage}" data-regions="{count}" '
+            f'data-decided="{done}"><strong>' + escape(f"{cohort} · {text}")
+            + "</strong></p>"
+        )
+
+    def _render_readiness(self, draft: Any) -> None:
+        """Single mode: can the final analysis below run, or has it run?
+
+        Model-decided, ready-to-run and fitted are three different states; the
+        final run needs a decided model for every region, as its gate does.
+        """
+        if self.cohort is not None:
+            return
+        regions = () if draft is None else draft.selected_regions
+        decided = set() if draft is None else {
+            item.region_id for item in draft.partial_decisions}
+        left = sum(1 for region in regions if region.region_id not in decided)
+        result = self.state.workflow.result
+        if not regions:
+            code, text = "no_regions", tr(
+                "Final analysis: needs fitting regions from step 3.",
+                "최종 분석: 3단계의 피팅 영역이 필요합니다.")
+        elif draft is not None and draft.lifecycle == "regions_selected":
+            code, text = "not_assessed", tr(
+                "Final analysis: assess the models first.",
+                "최종 분석: 먼저 모델을 평가하세요.")
+        elif left:
+            code, text = "needs_decision", tr(
+                f"Final analysis: not ready · {count_noun(left, 'region')} still need a "
+                "model decision.",
+                f"최종 분석: 준비 전 · 영역 {left}개에 모델 결정이 필요합니다.")
+        elif result is not None and result.plan is not None and result.draft is None:
+            code, text = "fitted", tr(
+                "Final analysis: fitted · review its result below.",
+                "최종 분석: 피팅 완료 · 아래에서 결과를 검토하세요.")
+        else:
+            code, text = "ready", tr(
+                "Final analysis: ready to run below · every region has a decided model. "
+                "Nothing is fitted until you run it.",
+                "최종 분석: 아래에서 실행 준비됨 · 모든 영역의 모델이 결정되었습니다. "
+                "실행하기 전에는 피팅하지 않습니다.")
+        self.readiness.object = (
+            f'<p class="sers-gate-note" role="status" data-readiness="{code}">'
+            + escape(text) + "</p>"
+        )
 
     def _render_extra_search(self, comparison: dict[str, Any] | None) -> None:
         self.extra_search_evidence.visible = comparison is not None
@@ -382,12 +554,49 @@ class ModelSection:
         if card.decision is not None:
             choice = card.decision.choice
             model = model_label(choice.family, choice.component_count)
-            return tr(f"Confirmed · {model}", f"확정됨 · {model}"), "done"
+            return tr(f"Model decided · {model}", f"모델 결정됨 · {model}"), "done"
         if card.status == "fit_failed" or not card.choices:
             return tr("No finite fit", "유한한 피팅 해 없음"), "blocked"
         if card.status == "review_required_no_finite_aicc":
             return tr("No recommendation · review", "권장 없음 · 직접 검토"), "current"
-        return tr("Needs a confirmed model", "모델 확정 필요"), "current"
+        return tr("Needs a model decision", "모델 결정 필요"), "current"
+
+    @staticmethod
+    def _decision_lines(card: Any) -> str:
+        """The recommended model and the analyst's decision, as two labelled lines."""
+        def key(choice: Any) -> str:
+            return "none" if choice is None else f"{choice.family}:{choice.component_count}"
+
+        recommendation = card.recommendation
+        if recommendation is not None:
+            recommended = model_label(recommendation.family, recommendation.component_count)
+        elif card.status == "fit_failed" or not card.choices:
+            recommended = tr("none · no finite fit", "없음 · 유한한 피팅 해 없음")
+        else:
+            recommended = tr("none · review the fitted models", "없음 · 피팅된 모델 직접 검토")
+        choice = None if card.decision is None else card.decision.choice
+        if choice is None:
+            follows, decided = "none", tr("not decided yet", "아직 결정하지 않음")
+        else:
+            follows = "true" if choice == recommendation else "false"
+            decided = model_label(choice.family, choice.component_count) + " · " + (
+                tr("recommendation accepted", "권장 모델 채택") if choice == recommendation
+                else tr("chosen instead of the recommendation", "권장 대신 선택")
+                if recommendation is not None
+                else tr("chosen by the analyst", "분석자가 선택")
+            )
+        lines = (
+            ("recommended", tr("Recommended model", "권장 모델"), recommended),
+            ("decided", tr("Analyst decision", "분석자 결정"), decided),
+        )
+        return (
+            f'<ul class="sers-facts sers-facts--stack" data-recommended="{escape(key(recommendation))}" '
+            f'data-decided="{escape(key(choice))}" data-follows="{follows}">' + "".join(
+                f'<li class="sers-fact" data-line="{line}">{escape(label)}: '
+                f'<span class="sers-fact__value">{escape(value)}</span></li>'
+                for line, label, value in lines
+            ) + "</ul>"
+        )
 
     def _region_card(self, card: Any, name: str, region: Any, table: str,
                      row: pn.Row, *, current: bool) -> pn.Column:
@@ -408,28 +617,26 @@ class ModelSection:
             "</div>",
             sizing_mode="stretch_width", stylesheets=css,
         )
-        objects: list[Any] = [header]
+        objects: list[Any] = [header, pn.pane.HTML(
+            self._decision_lines(card), sizing_mode="stretch_width", stylesheets=css,
+        )]
         if card.decision is not None and card.region_id not in self._expanded:
-            chosen = card.decision.choice
-            how = (
-                tr("The recommended model was accepted.", "권장 모델을 수락했습니다.")
-                if chosen == card.recommendation
-                else tr("Chosen by the analyst instead of the recommendation.",
-                        "권장 대신 분석자가 골랐습니다.")
-                if card.recommendation is not None
-                else tr("Chosen by the analyst.", "분석자가 골랐습니다.")
-            )
+            # Decided: the two lines above stand in for the model inputs until
+            # the analyst reopens them; the recorded decision is not touched.
             change = pn.widgets.Button(
-                label=tr(f"Change model · {name}", f"모델 바꾸기 · {name}"),
+                label=tr(f"Change decision · {name}", f"결정 변경 · {name}"),
+                description=tr(
+                    "Reopens this region's model choice; the recorded decision stays "
+                    "until you confirm another model.",
+                    "이 영역의 모델 선택을 다시 엽니다. 다른 모델을 확정하기 전까지 기록된 "
+                    "결정은 그대로입니다.",
+                ),
                 stylesheets=css,
             )
             change.on_click(lambda _event, region_id=card.region_id: self._on_change(region_id))
+            self.change_buttons[card.region_id] = change
             row.visible = False
-            objects += [
-                pn.pane.HTML(f'<p class="sers-muted-note">{escape(how)}</p>',
-                             sizing_mode="stretch_width", stylesheets=css),
-                change, row,
-            ]
+            objects += [change, row]
         else:
             objects += [pn.pane.HTML(table, sizing_mode="stretch_width", stylesheets=css), row]
         style = {
@@ -510,9 +717,14 @@ class ModelSection:
         return theme.responsive_row(*objects, sizing_mode="stretch_width", align="end",
                       stylesheets=css)
 
-    def layout(self) -> pn.Column:
+    def layout(self, *lead: Any) -> pn.Column:
+        """Step 4's model review; ``lead`` goes right under the summary line.
+
+        A comparison cohort tab puts its status and cancel there.
+        """
         css = [theme.component_css()]
         return pn.Column(
+            self.overview, *lead,
             pn.pane.HTML(
                 f'<h3 class="sers-heading">{escape(tr("Compare and confirm models", "모델 비교와 확정"))}</h3>',
                 stylesheets=css),
@@ -529,17 +741,20 @@ class ModelSection:
             self.covariance_conditioning_select,
             self.width_parametrization_select,
             self.fit_options_note,
+            self.fit_options_summary,
             pn.FlexBox(
                 self.assess_button, self.extra_search_button, self.accept_button,
                 flex_wrap="wrap", gap=theme.SPACE["space-2"],
                 align_items="center", stylesheets=css,
             ),
+            self.accept_scope,
             self.assess_discard_notice,
             self.accept_discard_notice,
             self.evidence,
             self.extra_search_evidence,
             self.decisions,
             self.decision_discard_notice,
+            self.readiness,
             self.audit_summary,
             self.audit_download,
             sizing_mode="stretch_width",

@@ -363,9 +363,11 @@ def test_run_and_results_layouts_split_while_layout_keeps_both(state):
     for item in (reviews, section.output, section.form.submit_button, section.run_reason,
                  section.cancel_button):
         assert item in run.objects
-    for item in (section.notice, section.cohort_table, section.drafts, section.window_note,
-                 section.figure_tabs, section.references):
+    for item in (section.notice, section.summary, section.cohort_table, section.window_summary,
+                 section.window_details, section.record_card, section.figure_tabs, section.references):
         assert item in results.objects
+    assert section.window_note in section.window_details.objects
+    assert section.drafts in section.record_card.objects
     assert section.metal in results.select(pn.widgets.Select)
     assert section.molecule in results.select(pn.widgets.Select)
     assert section.output not in results.select(pn.widgets.TextInput)
@@ -628,3 +630,128 @@ def test_run_results_are_marked_stale_after_a_reviewed_plan_change(state, saved,
     assert state.stored.request.cohorts[0].cohort_id == cohort.cohort_id
     assert not section.results_stale
     assert section.stale_banner.object == ""
+
+
+class _Attributes(HTMLParser):
+    """Start-tag attributes of every element carrying ``key``, in document order."""
+
+    def __init__(self, html, key):
+        super().__init__()
+        self.key, self.found = key, []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if self.key in values:
+            self.found.append(values)
+
+
+def _caption(column):
+    """The scope caption shown with a rendered figure."""
+    panes = [pane for pane in column.select(pn.pane.HTML) if "data-figure-scope" in str(pane.object)]
+    assert len(panes) == 1
+    return _Attributes(panes[0].object, "data-figure-scope").found[0]
+
+
+def test_results_come_before_folded_audit_and_counts_match_the_store(state, saved):
+    section = ComparisonSection(state)
+    state.load(str(saved))
+    results = section.results_layout()
+    assert [id(item) for item in results.objects] == [id(item) for item in (
+        section.saved_banner, section.stale_banner, section.notice, section.summary,
+        section.view_controls, section.figure_tabs, section.cohort_table, section.references,
+        section.window_summary, section.window_details, section.record_card,
+    )]
+    # Long audit content stays present, folded, and the banner stays on top.
+    assert section.window_details.collapsed and section.record_card.collapsed
+    assert [id(item) for item in section.window_details.objects] == [id(section.window_note)]
+    assert [id(item) for item in section.record_card.objects] == [id(section.full_record), id(section.drafts)]
+    assert len(section.drafts) == 2
+    assert 'role="status"' in section.saved_banner.object
+    stored = state.stored
+    counts, = _Attributes(section.summary.object, "data-shown").found
+    shown = sum(entry.cohort_id in stored.cohorts for entry in stored.request.cohorts)
+    assert (int(counts["data-shown"]), int(counts["data-not-shown"]), int(counts["data-reference-rows"])) == (
+        shown, len(stored.request.cohorts) - shown, sum(len(rows) for rows in stored.references.values()),
+    ) == (1, 1, 1)
+
+
+def test_common_window_summary_is_per_molecule_with_exact_bounds_and_ids_folded(state):
+    from types import MappingProxyType
+
+    first = _cohort(cohort_id="20260804|Au|BN EG|0123456789abcdef")
+    second = _cohort(cohort_id="20260806|Au|BN EG|fedcba9876543210", date="20260806",
+                     member_paths=("SPOTC1/bn -0.1V.asc",))
+    blocked = _cohort(cohort_id="20260805|Au|BN EG|00112233aabbccdd", date="20260805",
+                      member_paths=("SPOTB1/bn -0.1V.asc",))
+    lower, upper = 2220.123456789, 2270.5
+    audit = MappingProxyType({
+        "molecule": "BN EG", "common_bounds_cm1": (lower, upper), "unavailable_reason": None,
+        "contributors": (first.cohort_id, second.cohort_id), "excluded_items": (
+            MappingProxyType({"item_id": blocked.cohort_id, "state": "needs_analyst_decision",
+                              "reason": "needs_analyst_decision"}),
+        ),
+    })
+    request = ComparisonRequest("panel-test", "profile", (first, second, blocked))
+    state.request = request
+    state.stored = StoredComparison(request, (), {}, {}, MappingProxyType({
+        first.cohort_id: audit, second.cohort_id: audit,
+    }))
+    section = ComparisonSection(state)
+    row, = _Attributes(section.window_summary.object, "data-molecule").found
+    assert (row["data-molecule"], row["data-participant-count"], row["data-excluded-count"]) == ("BN EG", "2", "1")
+    # The summary shows the stored bounds at full precision and carries no item ids.
+    assert str(lower) in _TableText(section.window_summary.object).visible
+    detail = _TableText(section.window_note.object)
+    for item in (first, second, blocked):
+        assert item.cohort_id not in section.window_summary.object
+        assert any(item.cohort_id in title for title in detail.titles)
+    assert {float(item["data-common-lower"]) for item in
+            _WindowAttributes(section.window_note.object).items.values()} == {lower}
+    assert str(lower) in section.full_record.object
+
+
+def test_molecule_choice_is_scoped_to_side_by_side_and_never_changes_membership(state, saved):
+    section = ComparisonSection(state)
+    state.load(str(saved))
+    stored = state.stored
+    assert section.metal in section.view_controls.select(pn.widgets.Select)
+    assert section.molecule not in section.view_controls.select(pn.widgets.Select)
+    assert section.molecule in section.figure_tabs[4].select(pn.widgets.Select)
+    assert all(section.molecule not in section.figure_tabs[index].select(pn.widgets.Select)
+               for index in range(4))
+    quantities = []
+    for index in range(4):
+        section.figure_tabs.active = index
+        caption = _caption(section.figure_columns[index])
+        assert (caption["data-figure-scope"], caption["data-metal"]) == ("all-molecules", section.metal.value)
+        quantities.append(caption["data-quantity"])
+    # C and the model centre stay separately labelled quantities.
+    assert len(set(quantities)) == 4
+    records = (section.summary.object, section.cohort_table.object, section.window_summary.object,
+               section.window_note.object, section.full_record.object)
+    section.figure_tabs.active = 4
+    assert len(section.molecule.options) == 2
+    for molecule in section.molecule.options:
+        section.molecule.value = molecule
+        caption = _caption(section.figure_columns[4])
+        assert (caption["data-figure-scope"], caption["data-molecule"]) == ("selected-molecule", molecule)
+        assert state.stored is stored
+        assert (section.summary.object, section.cohort_table.object, section.window_summary.object,
+                section.window_note.object, section.full_record.object) == records
+    section.figure_tabs.active = 0
+    assert _caption(section.figure_columns[0])["data-figure-scope"] == "all-molecules"
+
+
+def test_missing_references_are_stated_instead_of_left_blank(state):
+    request = ComparisonRequest("test", "profile", (_cohort(),))
+    state.request = request
+    state.stored = StoredComparison(request, (), {}, {})
+    section = ComparisonSection(state)
+    assert section.figure_tabs.active == 0
+    assert _caption(section.figure_columns[0])["data-reference-rows"] == "0"
+    marker, = _Attributes(section.references.object, "data-reference-rows").found
+    assert marker["data-reference-rows"] == "0"
+    assert "<li" not in section.references.object
+    counts, = _Attributes(section.summary.object, "data-shown").found
+    assert (counts["data-shown"], counts["data-not-shown"], counts["data-reference-rows"]) == ("0", "1", "0")

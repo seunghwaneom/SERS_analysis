@@ -171,7 +171,6 @@ class SourceSection:
         # FileSelector can only select list entries, never the folder it shows.
         self.use_folder_button = pn.widgets.Button(
             label=tr("Use this folder", "이 폴더 사용"),
-            color="primary",
             stylesheets=css,
             description=tr(
                 "Uses the folder shown in the browser's Directory field as the data path.",
@@ -295,7 +294,7 @@ class SourceSection:
         self.cohort_select.param.watch(lambda _e: self._sync_buttons(), "value")
         self.cohort_button = pn.widgets.Button(
             label=tr("Apply selected cohort", "선택한 코호트 적용"),
-            color="success",
+            color="primary",
             disabled=True,
             stylesheets=css,
             description=tr(
@@ -349,7 +348,7 @@ class SourceSection:
         self.discover_button = pn.widgets.Button(
             label=tr("Find candidates in the selected cohort",
                      "선택 코호트에서 후보 탐색"),
-            color="success",
+            color="primary",
             disabled=True,
             stylesheets=css,
             description=tr(

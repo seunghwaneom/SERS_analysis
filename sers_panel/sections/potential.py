@@ -945,7 +945,7 @@ class PotentialResponseSection:
         self.intake_evidence = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.review_button = pn.widgets.Button(
             label=tr("Review raw data · candidates (no automatic fit)",
-                     "원자료·후보 검토 (자동 피팅 없음)"), color="success",
+                     "원자료·후보 검토 (자동 피팅 없음)"),
             disabled=True, stylesheets=css,
             description=tr("Enabled once settings are applied and an experiment is chosen.",
                            "설정을 적용하고 실험을 선택해야 활성화됩니다."))
@@ -995,7 +995,7 @@ class PotentialResponseSection:
 
         self.apply_button = pn.widgets.Button(
             label=tr("Apply roles · settings (no re-review)", "역할·설정 적용 (재검토 없이)"),
-            color="success", disabled=True, stylesheets=css,
+            disabled=True, stylesheets=css,
             description=tr("Run the raw data · candidate review before applying roles.",
                            "역할 적용 전에 원자료·후보 검토를 먼저 실행하세요."))
         self.apply_button.on_click(self._on_apply_roles)
@@ -1037,7 +1037,7 @@ class PotentialResponseSection:
                      "빈 설정 양식 내려받기 (dataclass 기본값)"), stylesheets=css)
         self.approve_button = pn.widgets.Button(
             label=tr("Approve current source · review · roles/settings",
-                     "현재 source·review·역할/설정 승인"), color="success", disabled=True,
+                     "현재 source·review·역할/설정 승인"), disabled=True,
             stylesheets=css,
             description=tr("Apply roles · settings before approving.",
                            "승인 전에 역할·설정을 적용하세요."))
@@ -1047,7 +1047,7 @@ class PotentialResponseSection:
         self.approval_evidence = pn.pane.HTML(sizing_mode="stretch_width",
                                               stylesheets=css)
         self.run_button = pn.widgets.Button(
-            label=tr("Run with approved settings", "승인된 설정으로 실행"), color="success",
+            label=tr("Run with approved settings", "승인된 설정으로 실행"),
             disabled=True, stylesheets=css,
             description=tr("Explicitly approve the current source · review · roles/settings "
                            "before running.",
@@ -1066,14 +1066,14 @@ class PotentialResponseSection:
         self.result_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.prepare_result_review_button = pn.widgets.Button(
             label=tr("Prepare result review reference (no refit)",
-                     "결과 검토 reference 준비 (no refit)"), color="primary",
+                     "결과 검토 reference 준비 (no refit)"),
             disabled=True, stylesheets=css,
             description=tr("A current approved result is needed to prepare the reference.",
                            "현재 승인된 결과가 있어야 reference를 준비할 수 있습니다."))
         self.prepare_result_review_button.on_click(self._on_prepare_result_review)
         self.approve_result_review_button = pn.widgets.Button(
             label=tr("Approve current result and evidence review", "현재 결과·근거 검토 승인"),
-            color="success", disabled=True, stylesheets=css,
+            disabled=True, stylesheets=css,
             description=tr("Prepare the current result and evidence references first.",
                            "먼저 현재 결과와 근거 reference를 준비하세요."))
         self.approve_result_review_button.on_click(self._on_approve_result_review)
@@ -1220,7 +1220,6 @@ class PotentialResponseSection:
         self.approve_figure_button = self.figure_approval_form.submit_button
         self.reviewed_export_button = pn.widgets.Button(
             label=tr("Save approved PDF · PNG · CSV package", "승인한 PDF·PNG·CSV 패키지 저장"),
-            color="success",
             disabled=True, stylesheets=css)
         self.reviewed_export_button.on_click(self._on_reviewed_export)
         self.reviewed_export_reason = pn.pane.HTML(
@@ -3229,6 +3228,11 @@ class PotentialResponseSection:
             part(tr("6.1 · Prepare figure and CSV", "6.1 · 그림·CSV 준비")),
             self.prepared_summary, self.edit_figure_button, self.figure_inputs,
             part(tr("6.2 · Final approval", "6.2 · 최종 승인")),
+            pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
+                "This approval covers the prepared joint figure and its exact CSV "
+                "(summary in 6.1, preview on the right) and the new folder below.",
+                "이 승인에는 준비된 joint 그림과 정확한 CSV(6.1 요약, 오른쪽 미리보기), "
+                "그리고 아래의 새 저장 폴더가 포함됩니다.")) + "</p>", stylesheets=css),
             self.export_path,
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "A new folder that does not exist yet, outside the input data folder. "

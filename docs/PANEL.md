@@ -56,15 +56,30 @@ sers-panel                   # 설치본 실행
 ## 화면 구성과 단계 전환
 
 - **머리 띠**: 제목, 적용된 코호트와 기록 수를 알려 주는 한 줄, 상태 표시
-  (`Ready`/`Busy`/`Error` 단어와 점), `Cancel`, `Reset…`이 항상 보인다. 계산
+  (`Nothing running`/`Busy`/`Error` 단어와 점), `Cancel`, `Reset…`이 항상 보인다. 계산
   오류와 거부된 동작은 머리 띠 바로 아래에 상세와 함께 표시된다.
 - **왼쪽 단계 목록**: 여섯 단계를 완료(✓), 현재(주황 테두리), 열림, 잠김
-  ("Locked · after step N")으로 표시한다. 완료된 단계에는 공개된 상태의 요약
-  (기록·SPOT 수, 배경 보정 방식과 미수렴 수, 후보·영역 수)이 붙는다.
+  ("Locked · after step N")으로 표시하고, 위의 `N of 6 steps done`이 마친 단계
+  수를 센다. 상태 단어는 범위가 모호한 `Open`/`Done`/`Ready` 대신 무엇이 어떤
+  상태인지 적는다. 열려 있지만 아직 끝나지 않은 단계는 할 수 있는 일을
+  (`Ready to load data`, `Ready to check background`, `Ready to find candidates`,
+  `Ready to review models`, `Ready to review the summary`,
+  `Ready to approve and save`), 끝난 단계는 끝난 일과 공개된 상태의 요약을
+  (`Data loaded · 기록·SPOT 수`, `Background done · 보정 방식과 미수렴 수`,
+  `Regions chosen · 후보·영역 수`, `Final analysis done`,
+  `Summary available · 전위 수`, `Saved to <폴더>`) 적는다. 현재 단계에는
+  `Current step`이 붙는다. 여러 자료 모드의 2–4단계는 `N of M cohorts done`을,
+  끝나면 `All M cohorts done`(1단계는 `Members confirmed`, 4단계는
+  `Comparison fitted`, 5단계는 `Result ready to review`)을 적는다.
 - **현재 단계**: `Step N of 6`, 단계 제목과 목적 한 문장, 그 단계의 제어,
   접혀 있는 `Advanced settings` 카드(기본값에서 바뀐 항목 수를 제목에 표시),
   아래쪽 이전/다음 버튼이 차례로 놓인다. 다음 단계가 잠겨 있으면 버튼 옆에
   무엇을 마쳐야 열리는지 적는다.
+- **버튼 강조와 글꼴**: 한 단계에서 채워진(primary) 버튼은 지금 할 일 하나뿐이다.
+  보조 동작(예: `Use this folder`, 코호트 한 개에만 적용하는 버튼, 실행 뒤의
+  다시 실행)은 기본 모양이고, 꺼진 버튼은 색을 잃고 이유가 글로 붙는다. 상태는
+  색만으로 구분하지 않고 항상 글을 함께 둔다. 본문은 산세리프 14–16 px이고,
+  고정폭 글꼴은 경로·ID(R1, 4.1)·정확한 수치와 근거 상자에만 쓴다.
 
 단계 목록이나 이전/다음 버튼으로 화면을 바꾸는 일은 보기 전환일 뿐이며 설정,
 탐색, 피팅, 승인 또는 저장을 실행하지 않는다. 전환해도 입력한 값은 그대로 남는다.
@@ -82,9 +97,9 @@ sers-panel                   # 설치본 실행
 | 1 · 자료·코호트 | 서버 로컬 ASC 파일/폴더 경로 또는 파일 브라우저를 사용한다. 브라우저에서 현재 열린 폴더는 `이 폴더 사용`으로 경로 칸에 넣는다. 설정을 적용해 admission ledger를 확인하고, 필요하면 제외 ledger를 인정한 뒤 하나의 cohort를 적용한다. |
 | 2 · 배경 제거·SPOT 평균 | cohort가 적용되면 후보 탐색 전에도 같은 배경 보정 결과의 개별 기록과 선택 SPOT 평균을 본다. 원 강도와 끝점 표시 방식은 표시 전용이다. SPOT 선택, 평균 그림, PNG/PDF/SVG/CSV/처리기록 아카이브 다운로드를 제공한다. 후보가 탐색된 뒤에는 같은 보정 그림에 후보 표지가 추가된다. |
 | 3 · 후보·영역 | 후보 탐색을 실행하고 후보 표에서 후보를 체크한 뒤, 영역 만들기 상자에서 방법(새 영역으로 추가, 넓은 영역 하나로 추가, 직접 범위로 추가, 처음부터 다시)을 고른다. 미리보기가 만들어질 영역(R1 …)과 범위, 기존 영역과의 겹침을 만들기 전에 보여 주며, 이는 워크플로의 읽기 전용 검사(`preview_region_proposal`)라 실제 선택과 같은 규칙을 쓴다. 겹치면 만들기 버튼이 꺼지고 `선택 후보를 한 영역으로 묶어 만들기` 또는 `한 영역으로 묶기`가 그 자리에 나타난다. 처음부터 다시는 기존 영역을 지우기 전에 한 번 더 누르게 한다. 이미 영역에 포함된 후보는 다시 선택할 수 없다. |
-| 4 · 모델 피팅·결과 검토 | 단계 위의 4.1–4.4 진행 표시(모델 평가, 영역별 모델 확정, 최종 분석, 결과·근거 검토 승인)가 지금 할 일을 말로 보여 준다. 모델 평가 후 영역마다 카드 하나에 이름(R1 …)·범위·상태, 그 영역의 모델 비교표, 모델 선택과 `Confirm model · R1` 버튼이 함께 놓인다. 선택지는 모델 이름에 `· recommended`와 `· n warning types`만 붙이고 경고 전체는 표에 남긴다. 확정한 카드는 한 줄로 접히며 `Change model · R1`로 다시 연다(표시만 바뀜). 최종 분석 버튼 아래에는 실행할 수 없는 이유(예: `Confirm a model for R2 first.`) 또는 실행 범위가, 결과·근거 검토에는 다음 행동이 글로 표시된다. 갤러리, 기록별 성분 결과, 실패 ledger 및 A 결과·근거 검토를 확인한다. |
+| 4 · 모델 피팅·결과 검토 | 단계 위의 4.1–4.4 진행 표시(모델 평가, 영역별 모델 확정, 최종 분석, 결과·근거 검토 승인)가 지금 할 일을 말로 보여 준다. 모델 평가 후 영역마다 카드 하나에 이름(R1 …)·범위·상태, 그 영역의 모델 비교표, 모델 선택과 `Confirm model · R1` 버튼이 함께 놓인다. 선택지는 모델 이름에 `· recommended`와 `· n warning types`만 붙이고 경고 전체는 표에 남긴다. 확정한 카드는 `Recommended model`·`Analyst decision` 두 줄로 접히며 `Change decision · R1`로 다시 연다(표시만 바뀜). 단계 맨 위에는 영역 수와 `model decisions k/n done` 요약이 있다. 최종 분석 버튼 아래에는 실행할 수 없는 이유(예: `Confirm a model for R2 first.`) 또는 실행 범위(`Ready to fit: …`)가, 결과·근거 검토에는 다음 행동이 글로 표시된다. 갤러리, 기록별 성분 결과, 실패 ledger 및 A 결과·근거 검토를 확인한다. |
 | 5 · 전위별 정리 (+ 선택 joint 피팅) | `Summary by potential`이 기록·전위·영역·성분 행 수와 첫 영역의 전위별 그림을 바로 보여 주고 그 아래에 기록별 성분 표를 둔다. 이 기본 화면은 다시 피팅하거나 C 작업을 시작하지 않는다. joint 피팅은 별도 선택 카드에서만 시작하며(버튼은 강조하지 않음), 시작하면 5.1–5.5 진행 표시와 다섯 부분(원자료와 후보, 성분 역할, 승인과 실행, joint 결과, 결과·근거 검토)이 열린다. 역할은 `R1 · Component 1` 같은 카드로 단계 안에 있고, 점검 상자가 적용 경로와 같은 검사(검토자·근거 누락, CC 창 등)로 적용 전에 남은 일을 알려 준다. 지금 할 일의 버튼만 primary로 강조된다. |
-| 6 · 그림·데이터 승인·저장 | 6.1–6.3 진행 표시 아래에 6.1 그림·CSV 준비, 6.2 새 폴더와 함께 최종 승인, 6.3 저장이 순서대로 있고 오른쪽에 준비된 그림, 준비된 파일(그림 ID, 파일, CSV 행 수), '바꾸면 어디부터 다시 하나요?' 안내가 있다. 준비가 끝나면 6.1은 한 줄 요약과 `Edit figure or size`로 접힌다. 6.2에는 이 승인에 묶이는 것(준비된 그림, 정확한 CSV, 새 폴더)이 적혀 있고, 꺼진 버튼 아래에는 이유가 글로 나온다. 지금 할 일의 버튼만 primary다. joint 결과가 있을 때만 `A result` / `Joint fit` 전환이 나타나 C lane을 따로 보여 준다. 일반 결과 저장과 민감도 분석은 '다른 저장 방식' 접기에 있다. |
+| 6 · 그림·데이터 승인·저장 | 6.1–6.3 진행 표시 아래에 6.1 그림·CSV 준비, 6.2 새 폴더와 함께 최종 승인, 6.3 저장이 순서대로 있고 오른쪽에 준비된 그림, 준비된 파일(그림 ID, 파일, CSV 행 수), '바꾸면 어디부터 다시 하나요?' 안내가 있다. 준비가 끝나면 6.1은 한 줄 요약과 `Edit figure or size`로 접힌다. 6.2에서는 새 저장 폴더 칸보다 먼저 이 승인에 묶이는 것(준비된 그림, 정확한 CSV, 저장될 파일 목록, 새 폴더)과 '다른 저장 방식'의 출력이 이 패키지가 아니라는 설명이 적혀 있고, 꺼진 버튼 아래에는 이유가 글로 나온다. 지금 할 일의 버튼만 primary다. joint 결과가 있을 때만 `A result` / `Joint fit` 전환이 나타나 C lane을 따로 보여 준다. 일반 결과 저장과 민감도 분석은 '다른 저장 방식' 접기에 있다. |
 
 ### Multiple datasets
 
@@ -96,11 +111,18 @@ comparison request is built internally, not typed as JSON.
 | Step | Multiple-dataset controls |
 | --- | --- |
 | 1 | Type a path in **Dataset folder (server-local)** and press **Add folder**, or tick folders in the **Browse server folders** card and press **Add selected folders**. Folders load one at a time; one that overlaps an added folder is refused with its reason. **Cohorts and references to compare** lists one row per item (`date · metal (unconfirmed) · molecule · N records · cohort/reference`) with the full folder and raw ID under **Folder and ID**. Tick the items and press **Confirm comparison membership**. A saved comparison opens here too: **Saved comparison folder** plus **Load saved comparison**. |
-| 2 | **Shared settings for all cohorts** and **Apply to all cohorts** submit the same values through each cohort's own settings form, so the usual busy and unsaved-result gates apply. Nothing changes while any cohort is busy. Each cohort tab keeps a collapsed **Per-cohort override** card. |
+| 2 | A **Preprocessing settings · all cohorts** box holds the shared settings, and **Apply to all cohorts** submits the same values through each cohort's own settings form, so the usual busy and unsaved-result gates apply. Nothing changes while any cohort is busy. **Range** is an explicit **Auto** / **Manual** choice: Auto hides the bounds and lists each cohort's applied search range and observed range read-only; Manual shows the editable **Candidate search start/end**, which are not the observed range or the step-5 common window. Each cohort tab splits into **Preprocessing settings · this cohort** (with a collapsed **Per-cohort override** card) and **Spectrum preview · this cohort**; the SPOT selection there only changes the displayed mean. |
 | 3 | **Find candidates in all cohorts** skips cohorts that already have candidates. After building regions in one tab, **Copy regions to other cohorts of the same molecule** adds matching regions to cohorts with the same literal molecule: each copied range is built from that cohort's own candidates inside the range, and only a range with no candidate inside is added as exact manual bounds (bounds-only regions have no starting peaks). A target with an overlapping region, assessed regions or no candidates is skipped with its reason; existing regions are never replaced. |
-| 4 | Opens after step 3. **Assess models in all cohorts**, then **Accept recommended models where unambiguous**: a cohort is accepted only when every undecided region has a recommended model and no auto-confirm blocking code. Anything else stays in **Needs your decision** with `Not automatic:` and its codes, for the analyst to confirm in that cohort's tab. Under **Per-cohort model decisions**, **New comparison output folder** is prefilled with a new `output/comparisons/comparison-YYYYMMDD-HHMMSS` path; then press **Fit reviewed cohorts independently**. |
+| 4 | Opens after step 3. **Assess models in all cohorts**, then **Accept recommended models where unambiguous**: a cohort is accepted only when every undecided region has a recommended model and no auto-confirm blocking code. Anything else stays in **Needs your decision** with `Not automatic:` and its codes, for the analyst to confirm in that cohort's tab. Under **Per-cohort model decisions**, **New comparison output folder** is prefilled with a new `output/comparisons/comparison-YYYYMMDD-HHMMSS` path; then press **Fit reviewed cohorts independently**. Before either click the page states its scope: the accept button says how many cohorts it would accept, how many need your decision and how many are not ready; a readiness summary above the run counts the cohorts ready to fit, those needing a decision or an earlier step, running ones, ones with an error or unapplied settings, and the references handled separately. Nothing is fitted before the run. A cohort's cancel reads **Cancel this cohort's operation only**. |
 | 5 | **Comparison results**. Opens once a run finishes or a saved comparison loads. |
 | 6 | Not used. Joint fitting and reviewed publication stay in single-dataset mode. |
+
+Steps 2-4 each start with a **cohort selector bar**: the current cohort
+(molecule · metal · date), `k of n`, its status in that step and how many cohorts
+need a decision; **Previous cohort** / **Next cohort**; a selector listing every
+confirmed cohort with its status; and **Next cohort needing a decision**, which
+wraps and skips done or running cohorts. The bar and the cohort tabs move
+together, and the bar itself starts no work.
 
 Batch buttons report one line per cohort: `Applied`, `Started`, `Copied`,
 `Accepted`, `Skipped` or `Failed`, with the reason. In this mode the header hides
@@ -110,12 +132,21 @@ run. Run and load refusals show in the header as **Comparison error**. Load
 validates the stored JSON, arrays and hash bindings; it doesn't read raw ASC
 files or fit.
 
-Step 5 shows each cohort's label (raw ID on hover), literal molecule, date,
-unconfirmed metal-folder label, member/SPOT counts, plan source, state and
-reason. Select a metal group and molecule to view **C slopes**, **Model-centre
-slopes**, **Relative A(V)**, **Mean shape** and **Side by side**. Reference rows
-stay separate from applied potential. A new comparison store's window audit shows the actual common bounds
-and participating or excluded items. A legacy store without an audit retains
+Step 5 reads top to bottom: a summary (independent analysis per cohort, no pooled
+estimate; counts of cohorts with results shown, without results, and reference
+rows), the view controls, the five figure tabs, the cohort table (label with raw
+ID on hover, literal molecule, date, unconfirmed metal-folder label, member/SPOT
+counts, plan source, state and reason), the reference rows (`No reference data`
+when there are none), a per-molecule common-window summary (applied window,
+participating items, exclusions with reasons, C/A-unavailable reasons), and two
+folded cards: the per-item window detail and the full record. **Metal folder
+group**, above the tabs, picks the group for every figure and never changes
+cohorts or common windows. The tabs are **C slopes (region-window C)**,
+**Model-centre slopes (fitted centres)**, **Relative A(V)**, **Mean shape** and
+**Side by side · one molecule**; only the last one has the literal-molecule select
+(inside its tab), and the other four draw every molecule of the group. Reference
+rows stay separate from applied potential. A new comparison store's window audit
+shows the actual common bounds and participating or excluded items. A legacy store without an audit retains
 its cohort-selected-region policy; it is not represented as a new intersection
 result.
 
