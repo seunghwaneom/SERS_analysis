@@ -72,6 +72,21 @@ def _named_cell(text: str, ids: str) -> str:
     return '<td title="' + escape(ids, quote=True) + '">' + escape(text) + "</td>"
 
 
+def _window_reason(code: str) -> str:
+    """A readable phrase for a stored C/A window reason code; unknown codes stay as is."""
+    texts = {
+        "unmatched_multiple_regions": tr(
+            "a cohort of this molecule has more than one fitting region; C/A needs exactly "
+            "one per cohort",
+            "이 분자의 코호트 중 피팅 영역이 2개 이상인 것이 있습니다. C/A는 코호트마다 영역이 "
+            "정확히 1개여야 합니다"),
+        "empty_intersection": tr("the cohorts' fitting regions do not overlap",
+                                 "코호트들의 피팅 영역이 겹치지 않습니다"),
+        "no_selected_region": tr("no fitting region selected", "선택한 피팅 영역이 없습니다"),
+    }
+    return texts.get(code, code)
+
+
 class ComparisonSection:
     """No fitting, selection policy, or numerical validation lives in the view."""
 
@@ -474,11 +489,11 @@ class ComparisonSection:
                     ))
                     limits = []
                     if left_out:
-                        why = ", ".join(dict.fromkeys(left_out.values()))
+                        why = ", ".join(dict.fromkeys(_window_reason(code) for code in left_out.values()))
                         limits.append(tr(f"{len(left_out)} excluded ({why})", f"{len(left_out)}개 제외 ({why})"))
                     if unavailable:
-                        limits.append(tr("C/A unavailable: " + ", ".join(unavailable),
-                                         "C/A 없음: " + ", ".join(unavailable)))
+                        limits.append(tr("C/A unavailable: " + ", ".join(map(_window_reason, unavailable)),
+                                         "C/A 없음: " + ", ".join(map(_window_reason, unavailable))))
                     molecule_rows.append(
                         '<tr data-molecule="' + escape(molecule, quote=True)
                         + f'" data-participant-count="{len(participants)}"'

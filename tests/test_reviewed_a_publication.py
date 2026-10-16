@@ -502,6 +502,16 @@ def test_single_column_trend_page_keeps_axis_labels_apart(figure_id):
         assert sum(axis.get_legend() is not None for axis in figure.axes) == 1
 
 
+def test_trend_page_too_short_for_its_labels_is_refused():
+    from sers_core.visuals import PublicationStyle, publication_rc_context
+
+    selection, rows = _five_spot_reviewed_rows("potential_position_intensity")
+    with publication_rc_context(PublicationStyle(font_size=8.0)):
+        with pytest.raises(ValueError, match="too small"):
+            _api()._render_figure(selection, rows, FixedPageSpec(85, 60))
+        figure = _api()._render_figure(selection, rows, FixedPageSpec(85, 70))
+    assert len(figure.axes) == 2
+
 @pytest.mark.parametrize("width_mm", [60, 85])
 def test_native_page_wraps_a_long_unbroken_file_name(width_mm):
     from sers_core.reviewed_a_publication import (

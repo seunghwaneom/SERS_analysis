@@ -49,7 +49,7 @@ def _reason(comparison: StoredComparison, entry: CohortEntry) -> str:
 
 def _display_reason(reason: str, width: int = 38) -> str:
     parts = [p.strip().removeprefix("lifecycle=") for p in reason.split(";") if not p.strip().startswith("region-")]
-    parts = ["selected windows differ" if p == "incompatible_region_windows" else p.replace("_", " ") for p in parts]
+    parts = ["no common C/A window (see table)" if p == "incompatible_region_windows" else p.replace("_", " ") for p in parts]
     return textwrap.fill("; ".join(parts), width=width, break_long_words=False, break_on_hyphens=False)
 
 

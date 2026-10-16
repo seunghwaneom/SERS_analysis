@@ -701,6 +701,15 @@ def _render_figure(
             figure.clear()
             figure.set_canvas(None)
             raise ValueError("Reviewed A figure exceeds its fixed-page layout.")
+    if selection.figure_id != "native_fit_residual":
+        # Two stacked panels too short for their rotated labels run them together.
+        upper, lower = (axis.yaxis.label.get_window_extent(renderer) for axis in figure.axes)
+        if upper.overlaps(lower):
+            figure.clear()
+            raise ValueError(
+                f"Figure height {spec.height_mm:g} mm is too small: the two axis labels "
+                "overlap. Increase the figure height (mm) and prepare again."
+            )
     return figure
 
 

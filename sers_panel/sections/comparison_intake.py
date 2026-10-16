@@ -1612,6 +1612,34 @@ class ComparisonIntake:
             )) + "</p>"
         )
 
+    def _ca_window_html(self) -> str:
+        """Warn before step 5 when a molecule's C/A window cannot be formed.
+
+        Step 5 forms one region-window C/A per literal molecule only when every
+        cohort of that molecule has exactly one fitting region; otherwise it
+        withholds C and relative A(V) for that molecule. Read-only display.
+        """
+        several: dict[str, list[str]] = {}
+        for key in self._tab_keys:
+            draft = self.reviews[key].state.workflow.draft
+            count = 0 if draft is None else len(draft.selected_regions)
+            if count > 1:
+                several.setdefault(self.items[key].entry.molecule, []).append(
+                    tr(f"{self._label(key)} has {count_noun(count, 'region')}",
+                       f"{self._label(key)} 영역 {count}개"))
+        if not several:
+            return ""
+        listed = " · ".join(f"{molecule}: " + "; ".join(rows) for molecule, rows in several.items())
+        return '<div class="sers-attention" role="status">' + escape(tr(
+            "Step 5 compares region-window C and relative A(V) only when every cohort of a "
+            "molecule has exactly one fitting region. " + listed + ". Step 5 will withhold C "
+            "and relative A(V) for this molecule; model-centre slopes and mean shape are "
+            "not affected.",
+            "5단계는 한 분자의 모든 코호트에 피팅 영역이 정확히 1개일 때만 영역 창 C와 상대 "
+            "A(V)를 비교합니다. " + listed + ". 5단계에서 이 분자의 C와 상대 A(V)는 표시하지 "
+            "않습니다. 모델 중심 기울기와 평균 모양은 영향을 받지 않습니다.",
+        )) + "</div>"
+
     def _render_run_readiness(self) -> None:
         if not self._tab_keys:
             self.run_readiness.object = ""
@@ -1662,7 +1690,7 @@ class ComparisonIntake:
                 f'<li class="sers-fact">{escape(name)}: '
                 f'<span class="sers-fact__value">{escape(value)}</span></li>'
                 for name, value in facts
-            ) + "</ul>" + "".join(
+            ) + "</ul>" + self._ca_window_html() + "".join(
                 '<p class="sers-muted-note">' + escape(note) + "</p>" for note in notes
             )
         )
@@ -1757,7 +1785,7 @@ class ComparisonIntake:
                 f"Copies the regions of the open tab ({self._label(source_key)}) to: ",
                 f"열린 탭({self._label(source_key)})의 영역을 복사할 대상: ",
             ) + "; ".join(self._label(key) for key in self._copy_targets(source_key))
-        ) + "</p>"
+        ) + "</p>" + self._ca_window_html()
         pending = [(key, review) for key, review in reviews if review.settings_pending()]
         notice = "" if not pending else _error_html(tr(
             "Pending settings: " + "; ".join(self._label(key) for key, _r in pending)
