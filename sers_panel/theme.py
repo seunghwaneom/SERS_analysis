@@ -104,6 +104,11 @@ NARROW_SHRINK_CSS = """
 }
 """
 
+#: Panel's Tabulator sets an inline ``visibility: visible`` on its table, which overrides
+#: the hidden inactive tab around it, so an unseen table in another cohort's tab can
+#: sit over the visible one and take its clicks. The table follows its ancestors instead.
+TABLE_VISIBILITY_CSS = ".tabulator { visibility: inherit !important; }"
+
 #: Plain-text panes wrap instead of widening the page with one long line.
 PRE_WRAP_CSS = "pre { white-space: pre-wrap; overflow-wrap: anywhere; }"
 
@@ -794,7 +799,7 @@ def component_css() -> str:
     """The subset that must be repeated inside a component's shadow root."""
     return (
         f":host {{\n{_token_block()}\n}}\n"
-        f"{MOTION_CSS}{FOCUS_CSS}{_COMPONENT_CLASSES}{NARROW_SHRINK_CSS}"
+        f"{MOTION_CSS}{FOCUS_CSS}{_COMPONENT_CLASSES}{NARROW_SHRINK_CSS}{TABLE_VISIBILITY_CSS}"
     )
 
 

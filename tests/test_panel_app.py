@@ -374,6 +374,10 @@ def test_reduced_motion_preference_is_honoured():
     assert "prefers-reduced-motion" in theme.component_css()
 
 
+def test_tables_in_hidden_tabs_stay_hidden():
+    assert theme.TABLE_VISIBILITY_CSS in theme.component_css()
+
+
 def test_focus_is_visible_on_interactive_controls():
     assert ":focus-visible" in theme.root_css()
     assert "outline" in theme.root_css()
