@@ -60,7 +60,9 @@ from sers_core.publication_export import FixedPageSpec
 from sers_core.ui_text import count_noun, tr
 
 from .. import theme, workspace_root
-from ..display import progress_items, region_names, short_record_names, substeps_html
+from ..display import (
+    model_label, progress_items, region_names, short_record_names, substeps_html,
+)
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -2352,7 +2354,19 @@ class PotentialResponseSection:
                 + escape(str(error)) + "</div>"
             )
             return
+        # The figure is the publication renderer step 6 saves, so its title keeps the
+        # stored IDs; this line names the same region and model as the rest of the page.
+        region_label = {
+            value: label for label, value in self.summary_region.options.items()
+        }.get(region_id, region_id)
+        caption = tr(
+            f"{region_label} · {model_label(rows[0].model_family, rows[0].component_count)}"
+            " · the figure title shows the stored IDs",
+            f"{region_label} · {model_label(rows[0].model_family, rows[0].component_count)}"
+            " · 그림 제목은 저장된 ID를 표시합니다",
+        )
         self.summary_plot.object = (
+            f'<p class="sers-muted-note">{escape(caption)}</p>'
             f'<img alt="{escape(tr("Confirmed A result by potential", "A 확정 결과 전위별 그림"))}" '
             # A 180 mm square page: capped so the table below stays in reach.
             'style="width:100%;max-width:720px;height:auto;" '

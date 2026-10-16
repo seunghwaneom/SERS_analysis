@@ -21,7 +21,8 @@ import panel as pn
 from .. import theme, workspace_root
 from ..state import SessionState, SubmitForm
 from ..display import (
-    model_label, progress_items, region_names, short_record_names, substeps_html,
+    model_label, potential_sort_value, progress_items, region_names, short_record_names,
+    substeps_html,
 )
 from ..widgets import AccessibleCheckbox
 from sers_core import workspace_ux as ux
@@ -874,7 +875,14 @@ class ResultSection:
         workflow = self.state.workflow
         result = workflow.result
         resolved = result is not None and result.plan is not None and result.draft is None
-        rows = workflow.staged_result_rows if resolved else ()
+        # Rows read by region, SPOT and applied potential (the order of step 5), not
+        # by file name, where "+0.40 V" sorts before "-0.20 V". A file's components
+        # keep their order, since the sort is stable.
+        rows = sorted(
+            workflow.staged_result_rows if resolved else (),
+            key=lambda row: (str(row.region_id), str(row.spot),
+                             potential_sort_value(row.potential_v), str(row.filepath)),
+        )
         failures = workflow.staged_result_failures if resolved else ()
         records = result.raw_records if resolved else ()
         # The stored unit is a data value; only its display follows the language.

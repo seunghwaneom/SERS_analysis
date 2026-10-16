@@ -1176,10 +1176,13 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         current_plan_digests=comparison_intake.plan_digests,
     )
     current_review = sections["results"].review_layout()
+    # Dynamic: only the shown tab is rendered. Bokeh keeps every tab in one grid
+    # cell, so the tall hidden comparison otherwise left an empty band under the
+    # short current-cohort review.
     review_tabs = pn.Tabs(
         (tr("Current cohort", "현재 코호트"), current_review),
         (tr("Compare cohorts", "코호트 비교"), comparison.layout()),
-        sizing_mode="stretch_width", stylesheets=css,
+        dynamic=True, sizing_mode="stretch_width", stylesheets=css,
     )
 
     # The section entry points are composed once in analyst order. Every step
