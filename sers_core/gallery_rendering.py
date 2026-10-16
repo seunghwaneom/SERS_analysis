@@ -18,11 +18,13 @@ GALLERY_CATEGORIES = (("quality", "Fit quality"), ("voltage", "Voltage changes")
                       ("publication", "Publication figures"))
 INTERACTIVE_ONLY_FIGURE_NAMES = (
     "spot-mean-slope", "residual-atlas", "spot-mean-voltage-fit", "protocol-observables", "shape-summary",
+    "spot-mean-selection",
 )
 _CATEGORY_CHOICES = {
     "quality": (("representative-fit-residual", "Observed, fit & residual"),
                 ("residual-atlas", "Residual map")),
     "voltage": (("spot-mean-voltage-fit", "Fits by potential · SPOT mean"),
+                ("spot-mean-selection", "Checked SPOTs vs all SPOTs · mean"),
                 ("global-fit-voltage-set", "Voltage overview"),
                 ("spot-slope-small-multiples", "Spot center trends"),
                 ("aggregate-slope-forest", "Combined slopes"),
@@ -43,6 +45,8 @@ class GallerySelection:
     voltage: float | None = None
     representative: str = "default"
     highlight_low_r2_spots: bool = False
+    # Checked SPOTs for "spot-mean-selection" (sorted tuple); None means every SPOT.
+    spot_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +210,8 @@ class AnalysisGalleryRegistry:
             return plotting.build_residual_atlas_figure(self.result, selection.region_id)
         if name == "spot-mean-voltage-fit":
             return plotting.build_spot_mean_voltage_fit_figure(self.result, selection.region_id)
+        if name == "spot-mean-selection":
+            return plotting.build_spot_mean_selection_figure(self.result, selection.region_id, selection.spot_ids)
         if name == "global-fit-voltage-set" and selection.spot_id is None and sum(
                 key[0] == selection.region_id for key in self._voltage_groups) > 1:
             figure, axis = plotting._subplots(figsize=(8.0, 3.0))

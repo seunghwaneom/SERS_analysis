@@ -37,7 +37,25 @@ def test_fits_tab_offers_the_spot_mean_beside_fits_by_potential():
         section.category_select.value = "fits"
         values = list(section.figure_select.options.values())
         mean = values.index("voltage|spot-mean-voltage-fit")
-        assert values[mean + 1] == "voltage|global-fit-voltage-set"
+        assert values[mean + 1] == "voltage|spot-mean-selection"
+        assert values[mean + 2] == "voltage|global-fit-voltage-set"
+    finally:
+        session.workflow.close()
+
+
+def test_spot_checks_only_show_for_checked_vs_all_mean_and_redraw_on_change():
+    session, section = _section()
+    try:
+        assert section.spot_checks.visible is False
+        section.figure_select.value = "voltage|spot-mean-selection"
+        assert section.spot_checks.visible is True
+        assert section.spot_checks.value == section.spot_checks.options
+        before = section.preview.object
+        section.spot_checks.value = section.spot_checks.options[:1]
+        assert section.preview.object.startswith("<img") and section.preview.object != before
+        assert section._checked_spots("spot-mean-selection") == tuple(section.spot_checks.options[:1])
+        section.figure_select.value = "voltage|spot-mean-voltage-fit"
+        assert section.spot_checks.visible is False
     finally:
         session.workflow.close()
 

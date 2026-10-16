@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -2236,8 +2236,14 @@ def within_spot_scales(
     return scales
 
 
-def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, Any]:
-    """Equal-weight SPOT means of observed spectra and per-record fitted curves at each potential."""
+def spot_mean_voltage_view(
+    result: AnalysisResult, region_id: str, spot_ids: Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Equal-weight SPOT means of observed spectra and per-record fitted curves at each potential.
+
+    ``spot_ids`` narrows the mean to those eligible SPOTs (display only). Each SPOT
+    keeps its own within-SPOT scale, so a subset mean uses the same per-SPOT curves.
+    """
     fits = [fit for (key_region, _label), group in group_voltage_fits(result, global_only=True).items()
             if key_region == region_id for fit in group]
     curves: dict[tuple[float, str], list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
@@ -2253,6 +2259,10 @@ def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, 
     scales = within_spot_scales(curves, common, voltages)
     excluded |= {spot: "no positive fitted peak to scale within SPOT" for spot in common if spot not in scales}
     common = [spot for spot in common if spot in scales]
+    eligible = list(common)
+    if spot_ids is not None:
+        chosen = set(spot_ids)
+        common = [spot for spot in common if spot in chosen]
     rows: list[dict[str, Any]] = []
     for voltage in voltages:
         spot_means: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
@@ -2282,6 +2292,7 @@ def spot_mean_voltage_view(result: AnalysisResult, region_id: str) -> dict[str, 
             "record_count": sum(len(curves[(voltage, spot)]) for spot in common),
         })
     return {"display_only": True, "region_id": region_id, "rows": rows, "common_spots": common,
+            "eligible_spots": eligible,
             "observed_spots": observed_spots, "excluded_spots": excluded,
             "records_total": len(fits), "averaging_unit": "replicates within SPOT, then SPOTs equally",
             "spot_scales": scales,
@@ -2365,6 +2376,91 @@ def build_spot_mean_voltage_fit_figure(
         figure.text(0.01, 0.005, "\n".join(notes), ha="left", va="bottom", fontsize=7.4, color=visual.muted_text)
         figure.suptitle("Fits by potential · mean over SPOTs", fontsize=visual.title_size, color=visual.text,
                         weight="semibold")
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
+@_serialized_matplotlib
+def build_spot_mean_selection_figure(
+    result: AnalysisResult, region_id: str, spot_ids: Collection[str] | None,
+    *, style: VisualStyle | None = None,
+) -> Figure:
+    """Mean over the checked SPOTs against the mean over every eligible SPOT (display only)."""
+    visual = _scientific_style(style)
+    every = spot_mean_voltage_view(result, region_id)
+    chosen = spot_mean_voltage_view(result, region_id, every["eligible_spots"] if spot_ids is None else spot_ids)
+    all_rows = {row["voltage"]: row for row in every["rows"] if row["reason"] is None}
+    pairs = [(row, all_rows[row["voltage"]]) for row in chosen["rows"]
+             if row["reason"] is None and row["voltage"] in all_rows
+             and np.array_equal(row["x"], all_rows[row["voltage"]]["x"])]
+    figure, (stack_axis, diff_axis) = _subplots(
+        2, 1, figsize=(8.6, 9.0), sharex=True, gridspec_kw={"height_ratios": [3.0, 1.6]},
+        constrained_layout=True,
+    )
+    try:
+        if not pairs:
+            stack_axis.set_axis_off()
+            diff_axis.set_axis_off()
+            why = ("no SPOT checked" if not chosen["common_spots"]
+                   else "no potential with both means on one native grid")
+            stack_axis.text(0.5, 0.5, f"Selected-SPOT mean unavailable: {why}",
+                            ha="center", va="center", transform=stack_axis.transAxes)
+            return figure
+        colors = ListedColormap(plt.get_cmap("viridis")(np.linspace(0.0, 0.85, 256)))
+        voltages = [row["voltage"] for row, _all in pairs]
+        norm = Normalize(min(voltages), max(voltages))
+        span = max(float(np.ptp(base["mean_observed"])) for _row, base in pairs) or 1.0
+        diffs = [row["mean_observed"] - base["mean_observed"] for row, base in pairs]
+        diff_span = max(float(np.ptp(diff)) for diff in diffs) or 1.0
+        for index, ((row, base), diff) in enumerate(zip(pairs, diffs)):
+            color = colors(norm(row["voltage"]))
+            offset = index * span * 0.35
+            x = row["x"]
+            if row["spot_sd"] is not None:
+                stack_axis.fill_between(x, row["mean_observed"] - row["spot_sd"] + offset,
+                                        row["mean_observed"] + row["spot_sd"] + offset,
+                                        color=color, alpha=0.16, lw=0)
+            stack_axis.plot(x, base["mean_observed"] + offset, color=visual.text, lw=1.0, ls="--")
+            stack_axis.plot(x, row["mean_observed"] + offset, color=color, lw=1.3)
+            stack_axis.text(x[-1], row["mean_observed"][-1] + offset,
+                            f" {row['voltage']:+.2f} V · n={row['spot_count']}/{base['spot_count']}",
+                            fontsize=7, va="center", color=color)
+            diff_offset = index * diff_span * 1.2
+            diff_axis.axhline(diff_offset, color=visual.muted_text, lw=0.6, ls=":")
+            diff_axis.plot(x, diff + diff_offset, color=color, lw=1.0)
+        stack_axis.legend(handles=(
+            Line2D([], [], color="#334155", lw=1.3, label="mean of checked SPOTs"),
+            Line2D([], [], color=visual.text, lw=1.0, ls="--", label="mean of all eligible SPOTs"),
+            Patch(color="#334155", alpha=0.16, label="checked SPOTs ±1 SD (between SPOTs)"),
+        ), fontsize=7.5, loc="upper left")
+        figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
+                        label="Potential (V)")
+        stack_axis.set_ylabel("Relative intensity (÷ SPOT mean fitted peak) + offset")
+        stack_axis.set_title(f"Observed SPOT means · offset {span * 0.35:.3g} per potential",
+                             fontsize=visual.subtitle_size)
+        diff_axis.set_ylabel("Checked − all + offset")
+        diff_axis.set_xlabel(f"Raman shift ({CM_INV})")
+        diff_axis.set_title("Checked-SPOT mean − all-SPOT mean (0 = identical)", fontsize=visual.subtitle_size)
+        for axis in (stack_axis, diff_axis):
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+        notes = [
+            f"checked {len(chosen['common_spots'])}/{len(every['eligible_spots'])} eligible SPOTs: "
+            + ", ".join(chosen["common_spots"]),
+            "replicates averaged within SPOT, then SPOTs equally · each SPOT ÷ its own mean fitted peak"
+            " · native grid, no interpolation",
+            "display only: fits, registered aggregates and exports are unchanged",
+        ]
+        if every["excluded_spots"]:
+            notes.append("not eligible: " + "; ".join(f"{spot} ({why})" for spot, why in every["excluded_spots"].items()))
+        engine = figure.get_layout_engine()
+        if isinstance(engine, ConstrainedLayoutEngine):
+            engine.set(rect=(0.0, 0.025 * (len(notes) + 1), 1.0, 1.0 - 0.025 * (len(notes) + 1)))
+        figure.text(0.01, 0.005, "\n".join(notes), ha="left", va="bottom", fontsize=7.4, color=visual.muted_text)
+        figure.suptitle("Checked SPOTs vs all SPOTs · mean by potential", fontsize=visual.title_size,
+                        color=visual.text, weight="semibold")
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:

@@ -195,7 +195,8 @@ def _forest(
     if compact:
         ax.set_title(title)
     elif handles := _spot_handles(comparison, entries):
-        ax.set_title(title, loc="left")
+        # Title lifted above the legend row so a narrow forest never overlaps them.
+        ax.set_title(title, loc="left", pad=16)
         ax.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=min(len(handles), 6),
                   fontsize=7, frameon=False, handletextpad=0.2, columnspacing=0.8)
     else:

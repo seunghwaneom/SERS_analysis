@@ -549,6 +549,40 @@ def test_spot_mean_voltage_view_is_an_equal_weight_mean_of_records():
                                        np.std([c[1] / s for c, s in zip(curves, scales)], axis=0, ddof=1))
 
 
+def test_checked_spot_mean_averages_only_the_checked_spots_with_their_own_scales():
+    result = scientific_result()
+    region_id = result.region_results[0].region.region_id
+    every = plotting.spot_mean_voltage_view(result, region_id)
+    assert len(every["eligible_spots"]) > 1
+    assert every["common_spots"] == every["eligible_spots"]
+    same = plotting.spot_mean_voltage_view(result, region_id, every["eligible_spots"])
+    for left, right in zip(every["rows"], same["rows"]):
+        if left["reason"] is None:
+            np.testing.assert_array_equal(left["mean_observed"], right["mean_observed"])
+    checked = every["eligible_spots"][:1]
+    view = plotting.spot_mean_voltage_view(result, region_id, checked)
+    assert view["common_spots"] == checked and view["spot_scales"] == every["spot_scales"]
+    for row in (row for row in view["rows"] if row["reason"] is None):
+        assert row["spot_count"] == 1 and row["spot_sd"] is None
+        fits = [fit for fit in result.region_results[0].fits
+                if fit.voltage == row["voltage"] and plotting._fit_spot_identity(fit) == checked[0]]
+        expected = np.mean([plotting._fit_curve_xy(fit)[1] for fit in fits], axis=0)
+        np.testing.assert_allclose(row["mean_observed"], expected / every["spot_scales"][checked[0]])
+
+
+def test_checked_vs_all_spot_mean_figure_builds_and_explains_an_empty_check():
+    registry = AnalysisGalleryRegistry(scientific_result())
+    spots = registry.spots("region-one")
+    for spot_ids, text in ((spots[:1], "Checked SPOTs vs all SPOTs"), ((), "no SPOT checked")):
+        figure = registry.build(GallerySelection("region-one", "voltage", "spot-mean-selection",
+                                                 spot_ids=tuple(spot_ids)))
+        try:
+            shown = figure._suptitle.get_text() if figure._suptitle else figure.axes[0].texts[0].get_text()
+            assert text in shown
+        finally:
+            close_figure(figure)
+
+
 def test_all_spots_fits_by_potential_shows_the_spot_mean_and_residual_map_builds():
     registry = AnalysisGalleryRegistry(scientific_result())
     assert dict(registry.choices("quality", "region-one"))["residual-atlas"]

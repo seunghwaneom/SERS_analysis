@@ -38,9 +38,11 @@ from sers_core.workspace_ux import (
 #: Result tabs: summary first, then anomalies, interpretation, evidence and the
 #: registered report. Each entry is a (registry category, figure name) pair.
 RESULT_TAB_FIGURES: dict[str, tuple[tuple[str, str], ...]] = {
-    "overview": (("voltage", "spot-mean-voltage-fit"), ("voltage", "joint-center-voltage")),
+    "overview": (("voltage", "spot-mean-voltage-fit"), ("voltage", "spot-mean-selection"),
+                 ("voltage", "joint-center-voltage")),
     "fits": (("quality", "residual-atlas"), ("quality", "representative-fit-residual"),
-             ("voltage", "spot-mean-voltage-fit"), ("voltage", "global-fit-voltage-set"),
+             ("voltage", "spot-mean-voltage-fit"), ("voltage", "spot-mean-selection"),
+             ("voltage", "global-fit-voltage-set"),
              ("quality", "joint-component-overlay")),
     "dependence": (("voltage", "protocol-observables"), ("voltage", "spot-slope-small-multiples"),
                    ("voltage", "spot-mean-slope")),
@@ -174,6 +176,15 @@ class ResultSection:
             label=tr("Highlight low-R² SPOTs (median − 3×MAD · mean unchanged)",
                      "R²가 낮은 SPOT 강조 (중앙값 − 3×MAD · 평균은 그대로)"),
             value=False, visible=False, stylesheets=css)
+        # SPOTs averaged in the "checked vs all" view; display only.
+        self.spot_checks = pn.widgets.CheckBoxGroup(
+            name=tr("SPOTs in the checked mean", "평균에 넣을 SPOT"), options=[], value=[],
+            inline=True, visible=False, stylesheets=css)
+        self.spot_checks_label = pn.pane.HTML(
+            '<p class="sers-muted-note">' + tr(
+                "SPOTs in the checked mean (uncheck to leave a SPOT out; the all-SPOT mean stays as reference)",
+                "평균에 넣을 SPOT (체크를 풀면 그 SPOT을 뺍니다. 전체 SPOT 평균은 기준선으로 남습니다)",
+            ) + '</p>', visible=False, sizing_mode="stretch_width", stylesheets=css)
         # The figure on screen as a vector file; built on demand, display only.
         self.download_pdf = pn.widgets.FileDownload(
             callback=lambda: self._figure_file("pdf"), filename="figure.pdf",
@@ -186,7 +197,7 @@ class ResultSection:
         for widget in (self.region_select, self.category_select):
             widget.param.watch(lambda _e: self._sync_gallery_options(), "value")
         for widget in (self.figure_select, self.spot_select, self.voltage_select,
-                       self.exclude_low_r2):
+                       self.exclude_low_r2, self.spot_checks):
             widget.param.watch(lambda _e: self.render_preview(), "value")
 
         self.preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -1089,6 +1100,8 @@ class ResultSection:
             figure_names = {
                 "residual-atlas": tr("Residual map · all records", "전체 기록 잔차 지도"),
                 "spot-mean-voltage-fit": tr("Fits by potential · SPOT mean", "전위별 피팅 · SPOT 평균"),
+                "spot-mean-selection": tr("Checked SPOTs vs all SPOTs · mean",
+                                          "선택 SPOT 평균 vs 전체 SPOT 평균"),
                 "representative-fit-residual": tr("Selected record: observed · fit · residual",
                                                   "선택 기록: 관측·피팅·잔차"),
                 "global-fit-voltage-set": tr("Fits by potential", "전위별 피팅"),
@@ -1124,6 +1137,11 @@ class ResultSection:
                 tr("All spots", "전체 spot"): None,
                 **{spot: spot for spot in registry.spots(region)},
             }
+            spots = list(registry.spots(region)) if region != "all-regions" else []
+            if spots != self.spot_checks.options:
+                kept = [spot for spot in self.spot_checks.value if spot in spots]
+                self.spot_checks.options = spots
+                self.spot_checks.value = kept or list(spots)
             self.voltage_select.options = {
                 tr("All potentials", "전체 전위"): None,
                 **{format_number_ko(value, "voltage"): value
@@ -1146,6 +1164,7 @@ class ResultSection:
         selection = GallerySelection(
             self.region_select.value, category, name, self.spot_select.value,
             self.voltage_select.value, highlight_low_r2_spots=bool(self.exclude_low_r2.value),
+            spot_ids=self._checked_spots(name),
         )
         figure = registry.build(selection)
         with MATPLOTLIB_LOCK:
@@ -1155,6 +1174,12 @@ class ResultSection:
                 plt.close(figure)
         buffer.seek(0)
         return buffer
+
+    def _checked_spots(self, name: str | None) -> tuple[str, ...] | None:
+        """The checked SPOTs for the checked-vs-all view; None for every other figure."""
+        if name != "spot-mean-selection":
+            return None
+        return tuple(sorted(self.spot_checks.value or ()))
 
     def _selected_figure(self) -> tuple[str | None, str | None]:
         value = self.figure_select.value
@@ -1178,6 +1203,7 @@ class ResultSection:
         registry = self._registry
         category, name = self._selected_figure()
         self.exclude_low_r2.visible = name == "spot-mean-slope"
+        self.spot_checks.visible = self.spot_checks_label.visible = name == "spot-mean-selection"
         if registry is None or not self.region_select.value or not name or category is None:
             self.preview.object = ""
             self.download_pdf.visible = self.download_svg.visible = False
@@ -1199,11 +1225,12 @@ class ResultSection:
                 self.region_select.value, category, name, self.spot_select.value,
                 self.voltage_select.value,
                 highlight_low_r2_spots=bool(self.exclude_low_r2.value),
+                spot_ids=self._checked_spots(name),
             )
             key = (
                 id(registry), self.region_select.value, category,
                 name, self.spot_select.value, self.voltage_select.value,
-                bool(self.exclude_low_r2.value),
+                bool(self.exclude_low_r2.value), self._checked_spots(name),
             )
             if key == self._preview_key:
                 self.preview.object = self._preview_html
@@ -1249,6 +1276,8 @@ class ResultSection:
             theme.responsive_row(self.figure_select, self.spot_select, self.voltage_select,
                    stylesheets=css),
             self.exclude_low_r2,
+            self.spot_checks_label,
+            self.spot_checks,
             self.preview,
             theme.responsive_row(self.download_pdf, self.download_svg, stylesheets=css),
             pn.pane.HTML('<h3 class="sers-heading">'
