@@ -14,6 +14,7 @@ from sers_core.multicohort_types import CohortEntry, ReferenceEntry
 from sers_core.scenarios import load_analysis_plan
 from sers_panel.app import build_app
 from sers_panel.comparison_state import ComparisonState
+from sers_panel.display import format_refusal_text, format_status_text
 from sers_panel.sections.comparison_intake import (
     SHARED_SETTINGS, ComparisonIntake, comparison_items, display_label,
 )
@@ -21,6 +22,7 @@ from sers_panel.state import SessionState
 from test_explorer_staged import _recommendation
 from test_multicohort_summary import comparison_fixture
 from test_panel_qa_source import write_spot
+from test_session_workflow import _selection_workflow
 
 
 @pytest.fixture
@@ -356,13 +358,15 @@ def test_apply_to_all_submits_identical_settings_through_every_cohort_form(intak
     assert intake.outcomes["settings"] == {}
 
 
-def test_copy_regions_reproduces_bounds_and_never_replaces_existing_regions(intake, tmp_path):
+def test_copy_regions_seeds_from_target_candidates_and_never_replaces_existing_regions(
+    intake, tmp_path,
+):
     source, fresh, occupied = _confirmed_reviews(
         intake, tmp_path, ("20260804", "20260805", "20260806"),
     )
     _discover_all(intake, (source, fresh, occupied))
-    # One bound holds this data's candidate, one holds none: the copy must seed
-    # the first from the target's own candidate and keep the second as bounds.
+    # One bound holds this data's candidate, one holds none: the copy seeds the
+    # first from the target's own candidate and does not add the second.
     peak = float(fresh.state.workflow.draft.candidates.candidates[0].center_cm1)
     seeded_bounds, empty_bounds = (peak - 15.0, peak + 15.0), (peak + 200.0, peak + 230.0)
     assert not any(
@@ -380,13 +384,20 @@ def test_copy_regions_reproduces_bounds_and_never_replaces_existing_regions(inta
     assert inside
     assert intake.discovery_tabs.objects[intake.discovery_tabs.active] is source.discovery
     intake.copy_regions_button.clicks += 1
-    seeded, manual = fresh.state.workflow.draft.selected_regions
+    (seeded,) = fresh.state.workflow.draft.selected_regions
     assert tuple(seeded.candidate_ids) == inside
     assert seeded.selection_origin != "manual"
-    assert manual.bounds_cm1 == empty_bounds
-    assert manual.selection_origin == "manual"
+    code, text = intake.outcomes["copy"][fresh.item.item_id]
+    assert code == "copied"
+    # F-03: the rebuilt target bounds are shown next to the source bounds.
+    low, high = seeded.bounds_cm1
+    assert (f"R1: source {seeded_bounds[0]:g}–{seeded_bounds[1]:g} → target "
+            f"{low:g}–{high:g} cm⁻¹") in text
+    # F-04: a bound without a candidate is reported, never added bounds-only.
+    assert (f"no candidate inside {empty_bounds[0]:g}–{empty_bounds[1]:g} cm⁻¹ in this "
+            "cohort; a bounds-only region has no starting peaks") in text
+    assert escape(text) in intake.discovery_status.object
     assert occupied.state.workflow.draft is occupied_draft
-    assert intake.outcomes["copy"][fresh.item.item_id][0] == "copied"
     assert intake.outcomes["copy"][occupied.item.item_id][0] == "skipped"
     # Copying again neither duplicates nor replaces what the first copy made.
     fresh_draft = fresh.state.workflow.draft
@@ -430,3 +441,226 @@ def test_accept_unambiguous_leaves_a_blocking_recommendation_to_the_analyst(inta
     assert f'data-cohort="{escape(blocked.item.item_id)}"' in listed
     assert f'data-cohort="{escape(clean.item.item_id)}"' not in listed
     assert 'data-reasons="near_crossing"' in listed
+
+
+def _copy_target(workflow):
+    return SimpleNamespace(
+        state=SessionState(workflow), settings_pending=lambda: False,
+        candidates=SimpleNamespace(manual_discard_notice=SimpleNamespace(object="")),
+    )
+
+
+def test_copy_checks_every_region_together_before_adding_any(tmp_path):
+    # Target candidates at 2220 and 2230 cm-1: each copied bound passes its own
+    # preview, but the region rebuilt around 2220 also holds 2230 (F-05).
+    workflow = _selection_workflow(tmp_path)
+    review = _copy_target(workflow)
+    try:
+        code, text = ComparisonIntake._copy_into(review, ((2219.0, 2221.0), (2229.0, 2231.0)))
+        assert code == "skipped"
+        assert workflow.draft.selected_regions == ()
+        assert "source 2219–2221 → target " in text
+        assert "source 2229–2231 → target " in text
+        code, text = ComparisonIntake._copy_into(review, ((2219.0, 2221.0),))
+        assert code == "copied"
+        (region,) = workflow.draft.selected_regions
+        assert region.candidate_ids == ("candidate-a",)
+        low, high = region.bounds_cm1
+        assert (low, high) != (2219.0, 2221.0)
+        assert f"R1: source 2219–2221 → target {low:g}–{high:g} cm⁻¹" in text
+    finally:
+        workflow.close()
+
+
+def test_pending_cohort_settings_are_shown_and_skipped_by_every_batch_action(intake, tmp_path):
+    first, second = _confirmed_reviews(intake, tmp_path, ("20260804", "20260805"))
+    for review in (first, second):
+        _publish(review.state)
+    pending = ("skipped", "Apply the pending settings first.")
+    attempts = second.source.form.widgets["assessment_fit_attempts"]
+    applied = attempts.value
+
+    def edit_second(unapplied):
+        attempts.value = applied + 1 if unapplied else applied
+
+    edit_second(True)
+    assert second.settings_pending()
+    # The same notice opens steps 2, 3 and 4 and names only the pending cohort.
+    for pane, column in zip(intake.pending_notices,
+                            (intake.background, intake.discovery, intake.models)):
+        assert column.objects[0] is pane
+        assert escape(intake._label(second.item.item_id)) in pane.object
+        assert escape(intake._label(first.item.item_id)) not in pane.object
+    intake.discover_all_button.clicks += 1
+    assert intake.outcomes["discovery"][second.item.item_id] == pending
+    assert intake.outcomes["discovery"][first.item.item_id][0] == "started"
+    _publish(first.state)
+    assert second.state.workflow.draft.candidates is None
+    edit_second(False)
+    assert [pane.object for pane in intake.pending_notices] == ["", "", ""]
+    intake.discover_all_button.clicks += 1
+    assert intake.outcomes["discovery"][second.item.item_id][0] == "started"
+    _publish(second.state)
+    workflow = first.state.workflow
+    ids = (workflow.draft.candidates.candidates[0].candidate_id,)
+    first.state.execute(lambda: workflow.add_candidate_regions(ids), "test", background=False)
+    assert first.state.notice == ""
+    # A pending copy source blocks the copy; a pending target is left untouched.
+    source_attempts = first.source.form.widgets["assessment_fit_attempts"]
+    source_attempts.value += 1
+    assert intake.copy_regions_button.disabled
+    assert "Apply the pending settings first." in intake.copy_source.object
+    source_attempts.value -= 1
+    edit_second(True)
+    before = second.state.workflow.draft
+    intake.copy_regions_button.clicks += 1
+    assert intake.outcomes["copy"][second.item.item_id] == pending
+    assert second.state.workflow.draft is before
+    edit_second(False)
+    intake.copy_regions_button.clicks += 1
+    assert intake.outcomes["copy"][second.item.item_id][0] == "copied"
+    for review in (first, second):
+        review.state.workflow.controller._assess_regions = lambda _paths, draft: tuple(
+            _recommendation(region.region_id) for region in draft.selected_regions
+        )
+    edit_second(True)
+    intake.assess_all_button.clicks += 1
+    assert intake.outcomes["assess"][second.item.item_id] == pending
+    assert intake.outcomes["assess"][first.item.item_id][0] == "started"
+    _publish(first.state)
+    assert first.state.workflow.draft.lifecycle in {"assessed", "awaiting_decisions"}
+    assert second.state.workflow.draft.lifecycle == "regions_selected"
+    edit_second(False)
+    intake.assess_all_button.clicks += 1
+    _publish(second.state)
+    assert second.state.workflow.draft.lifecycle in {"assessed", "awaiting_decisions"}
+    edit_second(True)
+    intake.accept_all_button.clicks += 1
+    assert intake.outcomes["accept"][second.item.item_id] == pending
+    assert intake.outcomes["accept"][first.item.item_id][0] == "accepted"
+    assert second.state.workflow.draft.partial_decisions == ()
+
+
+def test_browse_root_lists_the_new_root_and_a_typed_outside_folder_becomes_the_root(
+    tmp_path, monkeypatch,
+):
+    data, other, outside = (tmp_path / name for name in ("data", "other", "outside"))
+    for root, child in ((data, "20250911"), (other, "20260507"), (outside, "Au")):
+        (root / child).mkdir(parents=True)
+    monkeypatch.setenv("SERS_DATA_ROOT", str(data))
+    monkeypatch.setenv("SERS_BROWSE_ROOTS", str(other))
+    comparison = ComparisonState()
+    intake = ComparisonIntake(comparison)
+
+    def listed():
+        return set(intake.browser._selector.options.values())
+
+    try:
+        assert listed() == {str(data / "20250911")}
+        # F-07: the listing follows a new root at once, without a navigation press.
+        intake.browse_root_select.value = str(other)
+        assert intake.browser.directory == str(other)
+        assert listed() == {str(other / "20260507")}
+        # F-08: a typed existing folder outside the root becomes the root.
+        intake.browser._directory.value = str(outside)
+        assert intake.browse_root_select.value == str(outside)
+        assert intake.browser.root_directory == str(outside)
+        assert listed() == {str(outside / "Au")}
+        assert 'role="alert"' not in intake.browse_notice.object
+        assert escape(str(outside)) in intake.browse_notice.object
+        missing = tmp_path / "missing"
+        intake.browser._directory.value = str(missing)
+        assert 'role="alert"' in intake.browse_notice.object
+        assert escape(str(missing)) in intake.browse_notice.object
+        browser = next(item for item in intake.layout() if isinstance(item, pn.Accordion))
+        column = browser.objects[0].objects
+        assert column.index(intake.browse_notice) == column.index(intake.browser) + 1
+    finally:
+        intake.close()
+        comparison.close()
+
+
+def test_korean_multi_mode_shows_statuses_refusals_and_the_path_field_in_korean(
+    korean_interface, tmp_path,
+):
+    comparison = ComparisonState()
+    intake = ComparisonIntake(comparison)
+    try:
+        assert intake.browser._directory.name == "폴더 경로"
+        assert "현재 탐색 루트" in intake.browse_notice.object
+        (review,) = _confirmed_reviews(intake, tmp_path, ("20260804",))
+        _discover_all(intake, (review,))
+        status = review.state.workflow.status
+        assert status.startswith("Discovered candidates in ")
+        korean = format_status_text(status)
+        assert korean != status
+        assert escape(korean) in review.statuses[1].object
+        assert escape(status) not in review.statuses[1].object
+        assert escape(korean) in intake.discovery_status.object
+        workflow = review.state.workflow
+        ids = (workflow.draft.candidates.candidates[0].candidate_id,)
+        review.state.execute(lambda: workflow.add_candidate_regions(ids), "test", background=False)
+        refusal = "Draft lifecycle is not eligible for promotion."
+        reason = intake.blocked_reason()
+        assert refusal not in reason
+        assert format_refusal_text(refusal) in reason
+    finally:
+        intake.close()
+        comparison.close()
+
+
+def test_plan_digests_bind_the_request_plan_and_are_none_until_resolved(intake, tmp_path):
+    result, entry = comparison_fixture()
+    item = comparison_items(_admission(tmp_path))[0]
+    item = replace(item, entry=replace(
+        entry, source_dir=str(tmp_path),
+        member_paths=tuple(record.filepath for record in result.source_records),
+    ))
+    intake.items = {item.item_id: item}
+    intake.selection.value = [item.item_id]
+    intake.confirmed = (item.item_id,)
+    intake.reviews[item.item_id] = SimpleNamespace(
+        resolved_plan=lambda: result.plan,
+        state=SimpleNamespace(workflow=SimpleNamespace(records=result.source_records)),
+        close=lambda: None,
+    )
+    digests = intake.plan_digests()
+    assert digests == {item.item_id: intake.build_request().cohorts[0].plan_sha256}
+
+    def unresolved():
+        raise ValueError("Review candidates and models.")
+
+    intake.reviews[item.item_id] = SimpleNamespace(resolved_plan=unresolved, close=lambda: None)
+    assert intake.plan_digests() == {item.item_id: None}
+    del intake.reviews[item.item_id]
+    assert intake.plan_digests() == {item.item_id: None}
+
+
+def test_cancel_intake_stops_the_load_and_retires_the_queue(intake, tmp_path, monkeypatch):
+    first, second = tmp_path / "20260804" / "Au", tmp_path / "20260805" / "Au"
+    for root in (first, second):
+        write_spot(root)
+    loads = []
+    load_folder = intake._load_folder
+
+    def recording(folder):
+        loads.append(folder)
+        load_folder(folder)
+
+    monkeypatch.setattr(intake, "_load_folder", recording)
+    assert not intake.intake_busy
+    intake.browser.value = [str(first), str(second)]
+    intake.add_selected_button.clicks += 1
+    assert intake.intake_busy
+    intake.cancel_intake()
+    assert intake.loader.workflow.status.startswith("Cancellation requested")
+    _publish(intake.loader)
+    # Neither the cancelled folder nor the queued one was added.
+    assert not intake.intake_busy
+    assert loads == [first.resolve()]
+    assert intake.items == {}
+    assert intake.folders == set()
+    assert "Folder loading cancelled; 1 queued folders were not added." in intake.notice.object
+    assert intake.notice.object.count('role="alert"') == 1
+    _add(intake, second)
+    assert intake.folders == {second.resolve()}

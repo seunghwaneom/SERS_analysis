@@ -34,6 +34,7 @@ class SessionState:
     def __init__(self, workflow: SessionWorkflow | None = None) -> None:
         self.workflow = workflow if workflow is not None else SessionWorkflow()
         self._owns_workflow = workflow is None
+        self._closed = False
         self._subscribers: list[Callable[[], None]] = []
         self._periodic: Any = None
         self._last_revision = -1
@@ -308,6 +309,10 @@ class SessionState:
             self._periodic = None
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        atexit.unregister(self.close)
         self.stop_polling()
         if self._owns_workflow:
             try:

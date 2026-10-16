@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Callable
 
 from sers_core.multicohort_store import StoredComparison, load_comparison
 from sers_core.multicohort_types import ComparisonRequest, ItemStatus
 from sers_core.multicohort_workflow import MultiCohortWorkflow
+from sers_core.ui_text import tr
 
 from .state import POLL_PERIOD_MS
 
@@ -40,7 +42,23 @@ class ComparisonState:
             callback()
 
     def run(self, request: ComparisonRequest, output: str) -> None:
-        self.workflow.start(request, output)
+        # The store never replaces a destination (mkdir exist_ok=False), so a
+        # refused folder must not retire the currently shown result either.
+        if os.path.lexists(output):
+            raise ValueError(tr(
+                f"The comparison output folder already exists: {output}. Choose a new folder.",
+                f"비교 저장 폴더가 이미 있습니다: {output}. 새 폴더를 고르세요.",
+            ))
+        # A fresh workflow keeps the current one, and what it published, intact
+        # if starting fails; only a started run retires them.
+        workflow = MultiCohortWorkflow()
+        try:
+            workflow.start(request, output)
+        except Exception:
+            workflow.close()
+            raise
+        self.workflow.close()
+        self.workflow = workflow
         self.request, self.root = request, Path(output)
         self.stored = None
         self.notice = ""

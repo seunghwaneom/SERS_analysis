@@ -61,10 +61,15 @@ class ComparisonSection:
         request_builder: Callable[[], ComparisonRequest] | None = None,
         blocked_reason: Callable[[], str | None] | None = None,
         model_reviews: Any = None,
+        current_plan_digests: Callable[[], dict[str, str | None]] | None = None,
     ) -> None:
         self.state = state
         self.request_builder = request_builder
         self.blocked_reason = blocked_reason
+        #: Current reviewed plan digest by cohort id; None or absent when unresolved.
+        self.current_plan_digests = current_plan_digests
+        #: The started run's request and its cohorts' plan digests, by cohort id.
+        self._run_digests: tuple[ComparisonRequest, dict[str, str | None]] | None = None
         css = [theme.component_css()]
         self.output = pn.widgets.TextInput(
             label=tr("New comparison output folder", "새 비교 저장 폴더"),
@@ -86,6 +91,7 @@ class ComparisonSection:
         self.load_button = pn.widgets.Button(label=tr("Load saved comparison", "저장된 비교 불러오기"))
         self.load_button.on_click(self._load)
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
+        self.stale_banner = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.run_reason = pn.pane.Str(sizing_mode="stretch_width", stylesheets=css)
         self.cohort_table = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.references = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
@@ -120,6 +126,7 @@ class ComparisonSection:
             sizing_mode="stretch_width", stylesheets=css,
         )
         self._results_layout = pn.Column(
+            self.stale_banner,
             pn.pane.HTML(
                 '<p class="sers-muted-note">' + escape(tr(
                     "Descriptive comparison only. No pooling across SPOTs, cohorts, metals or molecules. "
@@ -152,6 +159,7 @@ class ComparisonSection:
             request = self.request_builder()
             self.state.run(request, submitted["output"])
             self._run_output = submitted["output"].strip()
+            self._run_digests = (request, {entry.cohort_id: entry.plan_sha256 for entry in request.cohorts})
         except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
             self.state.notice = str(exc)
             # Every view of this state, a console header included, shows it.
@@ -164,16 +172,34 @@ class ComparisonSection:
             self.state.notice = str(exc)
             self.state._notify()
 
+    def _changed_cohorts(self) -> list[str]:
+        """Labels of run cohorts whose current reviewed plan differs from the run's."""
+        if self._run_digests is None or self.current_plan_digests is None:
+            return []
+        request, recorded = self._run_digests
+        if self.state.request is not request:
+            # A saved load (or no run from this view) is never marked stale.
+            return []
+        current = self.current_plan_digests()
+        return [display_label(entry) for entry in request.cohorts
+                if current.get(entry.cohort_id) != recorded[entry.cohort_id]]
+
+    @property
+    def results_stale(self) -> bool:
+        """Shown run results predate a step 2-4 change to a cohort's reviewed plan."""
+        return bool(self._changed_cohorts())
+
     def _selection_changed(self, _event: Any) -> None:
         if not self._rendering:
             self._render_figure()
 
     def render(self) -> None:
         if self._run_output is not None and not self.state.busy:
-            # The finished run owns its folder; the next run needs a new one.
+            # A run that published a result owns its folder; the next run needs a
+            # new one. A refused or failed run keeps the analyst's path and notice.
             current = self.output.value.strip()
-            if ((current == self._run_output and self.state.stored is not None)
-                    or (current and Path(current).exists())):
+            if self.state.stored is not None and (
+                    current == self._run_output or (current and Path(current).exists())):
                 self.output.value = default_output_folder()
             self._run_output = None
         self._rendering = True
@@ -184,6 +210,15 @@ class ComparisonSection:
                    "1~3단계에서 비교 코호트를 선택하고 검토하세요.")
             )
             self.run_reason.object = reason or ""
+            changed = ", ".join(self._changed_cohorts())
+            self.stale_banner.object = (
+                '<div class="sers-error" role="alert">' + escape(tr(
+                    f"These results are from before a change in step 2-4 (cohorts: {changed}). "
+                    "Fit the reviewed cohorts again to update them.",
+                    f"이 결과는 2~4단계 변경 이전의 결과입니다 (코호트: {changed}). "
+                    "검토한 코호트를 다시 피팅해 갱신하세요.",
+                )) + "</div>" if changed else ""
+            )
             self.form.submit_button.disabled = self.state.busy or reason is not None
             self.cancel_button.disabled = not self.state.busy
             self.load_button.disabled = self.state.busy
@@ -319,6 +354,9 @@ class ComparisonSection:
 
     def _render_figure(self) -> None:
         stored = self.state.stored
+        # The molecule choice selects only the side-by-side figure; the other
+        # tabs always show every molecule of the chosen metal group.
+        self.molecule.visible = self.figure_tabs.active == 4
         key = (id(stored), self.metal.value, self.molecule.value, self.figure_tabs.active)
         if key == self._figure_key:
             return

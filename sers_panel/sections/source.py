@@ -80,6 +80,37 @@ def browse_roots() -> list[str]:
     return roots
 
 
+def show_browse_root(browser: Any, root: str) -> None:
+    """Bind the picker to ``root`` and list that root's folders at once.
+
+    FileSelector relists only when its own navigation runs (Enter in its
+    Directory field, its arrow or reload button, a double-click); assigning
+    ``directory`` alone leaves the previous root's entries on screen. Enter is
+    what the analyst would press, so the same event lists the new root.
+    """
+    browser.root_directory = root
+    browser.directory = root
+    browser._directory.param.trigger("enter_pressed")
+
+
+def localize_file_selector(browser: Any) -> None:
+    """Translate the picker's built-in list headings and hints in Korean mode.
+
+    FileSelector creates these labels internally without parameters, so the
+    Korean interface sets them on its own sub-widgets after construction.
+    """
+    if not is_korean():
+        return
+    selector = browser._selector
+    for column, heading in ((selector._unselected, "폴더 목록"), (selector._selected, "선택한 폴더")):
+        first = column[0]
+        if isinstance(first, pn.pane.Markdown):
+            first.object = f"#### {heading}"
+    selector._search[False].placeholder = "목록에서 찾기"
+    selector._search[True].placeholder = "선택한 폴더에서 찾기"
+    selector._placeholder.placeholder = "왼쪽 목록에서 폴더를 고른 뒤 화살표 버튼으로 오른쪽에 옮기세요."
+
+
 def column_titles(korean: dict[str, str]) -> dict[str, str]:
     """Korean column titles for stable column keys; English shows the keys."""
     return dict(korean) if is_korean() else {}
@@ -123,6 +154,7 @@ class SourceSection:
             sizing_mode="stretch_width",
             stylesheets=css,
         )
+        localize_file_selector(self.browser)
         roots = browse_roots()
         self.browse_root_select = pn.widgets.Select(
             label=tr("Browse root", "탐색 허용 루트"),
@@ -955,8 +987,7 @@ class SourceSection:
     # -- server-local browser roots -------------------------------------
 
     def _on_browse_root(self, event: Any) -> None:
-        self.browser.root_directory = event.new
-        self.browser.directory = event.new
+        show_browse_root(self.browser, event.new)
         self._render_browse_notice()
 
     def _on_range_edit(self, _event: Any) -> None:

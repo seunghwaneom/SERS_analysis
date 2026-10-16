@@ -305,3 +305,21 @@ def test_narrowed_range_confirmation_uses_matching_two_press_guard(session, tmp_
     assert workflow.background is not None
     assert tuple(workflow.draft.acquisition_profile.region_search.search_range_cm1) == status.interval
     assert (section.form.value["low"], section.form.value["high"]) == status.interval
+
+
+def test_browse_root_change_lists_the_new_root_at_once(session, tmp_path, monkeypatch):
+    data, other = tmp_path / "data", tmp_path / "other"
+    (data / "20250911").mkdir(parents=True)
+    (other / "20260507").mkdir(parents=True)
+    monkeypatch.setenv("SERS_DATA_ROOT", str(data))
+    monkeypatch.setenv("SERS_BROWSE_ROOTS", str(other))
+    section = SourceSection(session)
+
+    def listed():
+        return set(section.browser._selector.options.values())
+
+    assert listed() == {str(data / "20250911")}
+    section.browse_root_select.value = str(other)
+    assert listed() == {str(other / "20260507")}
+    section.browse_root_select.value = str(data)
+    assert listed() == {str(data / "20250911")}

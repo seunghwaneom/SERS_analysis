@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import hashlib
 from html import escape
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
@@ -13,8 +14,8 @@ import panel as pn
 import param
 
 from sers_core.config import (
-    RegionProposal, built_in_acquisition_profile, can_accept_recommended_decisions,
-    resolve_analysis_plan,
+    RegionProposal, RegionSelectionConflict, assert_region_selection_allowed,
+    built_in_acquisition_profile, can_accept_recommended_decisions, resolve_analysis_plan,
 )
 from sers_core.io import AdmissionResult, InputAdmissionError
 from sers_core.multicohort_types import CohortEntry, ComparisonRequest, ReferenceEntry
@@ -26,12 +27,14 @@ from sers_core.ui_text import tr
 
 from .. import theme
 from ..comparison_state import ComparisonState
-from ..display import region_names
+from ..display import format_refusal_text, format_status_text, region_names
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 from .candidates import CandidateSection
 from .models import ModelSection
-from .source import SourceSection, baselines, browse_root, browse_roots
+from .source import (
+    SourceSection, baselines, browse_root, browse_roots, localize_file_selector, show_browse_root,
+)
 from .summary import SummarySection
 
 
@@ -154,6 +157,15 @@ def _unsaved_reason() -> str:
               "저장하지 않은 결과가 폐기됩니다. 이 코호트 탭을 확인하세요.")
 
 
+def _pending_reason() -> str:
+    return tr("Apply the pending settings first.", "보류 중인 설정을 먼저 적용하세요.")
+
+
+def _bounds_text(bounds: tuple[float, float]) -> str:
+    low, high = bounds
+    return f"{low:g}–{high:g}"
+
+
 def _outcome_word(code: str) -> str:
     return {
         "applied": tr("Applied", "적용"), "started": tr("Started", "시작"),
@@ -225,29 +237,42 @@ class CohortReview:
         error = self.state.notice or self.state.workflow.error
         text = (
             _error_html(error) if error else
-            '<p role="status">' + escape(self.state.workflow.status) + "</p>"
+            '<p role="status">' + escape(format_status_text(self.state.workflow.status)) + "</p>"
         )
         for pane, button in zip(self.statuses, self.cancels):
             pane.object = text
             button.disabled = not self.state.busy
 
+    def settings_pending(self) -> bool:
+        """This cohort's own form holds edits that were never applied.
+
+        Until they are, every action of this cohort uses the last applied
+        settings, and ``resolved_plan`` refuses for the same reason.
+        """
+        submitted = self.source.form.value
+        return submitted is None or any(
+            self.source.form.widgets[key].value != submitted[key]
+            for key in ("baseline", "endpoint_leveling", "assessment_fit_attempts",
+                        "assessment_fit_maxfev", "auto_range", "low", "high")
+        )
+
     def resolved_plan(self):
+        item_id = self.item.item_id
         if self.state.busy:
-            raise ValueError(f"Finish the running review: {self.item.item_id}")
+            raise ValueError(tr(f"Finish the running review: {item_id}",
+                                f"실행 중인 검토를 마치세요: {item_id}"))
         workflow = self.state.workflow
         if self.state.notice or workflow.error:
             raise ValueError(self.state.notice or workflow.error)
         if set(record.filepath for record in workflow.records) != set(self.item.entry.member_paths):
-            raise ValueError(f"Apply the confirmed membership: {self.item.item_id}")
+            raise ValueError(tr(f"Apply the confirmed membership: {item_id}",
+                                f"확정한 비교 구성을 적용하세요: {item_id}"))
         if workflow.draft is None:
-            raise ValueError(f"Review candidates and models: {self.item.item_id}")
-        submitted = self.source.form.value
-        if submitted is None or any(
-            self.source.form.widgets[key].value != submitted[key]
-            for key in ("baseline", "endpoint_leveling", "assessment_fit_attempts",
-                        "assessment_fit_maxfev", "auto_range", "low", "high")
-        ):
-            raise ValueError(f"Apply the edited background settings: {self.item.item_id}")
+            raise ValueError(tr(f"Review candidates and models: {item_id}",
+                                f"후보와 모델을 검토하세요: {item_id}"))
+        if self.settings_pending():
+            raise ValueError(tr(f"Apply the edited background settings: {item_id}",
+                                f"수정한 배경 설정을 적용하세요: {item_id}"))
         return resolve_analysis_plan(workflow.draft)
 
     def close(self) -> None:
@@ -289,6 +314,10 @@ class ComparisonIntake:
                      "서버 로컬 자료 폴더 (하나 이상 · 업로드 아님)"),
             sizing_mode="stretch_width", stylesheets=css,
         )
+        # Panel names the browser's path field after its ``directory`` parameter;
+        # its list headings and hints are internal, so the notice explains them.
+        self.browser._directory.name = tr("Directory", "폴더 경로")
+        localize_file_selector(self.browser)
         roots = browse_roots()
         self.browse_root_select = pn.widgets.Select(
             label=tr("Browse root", "탐색 허용 루트"), options=roots,
@@ -296,13 +325,20 @@ class ComparisonIntake:
             stylesheets=css,
         )
         self.browse_root_select.param.watch(self._on_browse_root, "value")
+        self.browse_notice = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        # FileSelector silently reverts a path outside its root; follow the
+        # single-dataset browser: re-root at an existing folder, or say why not.
+        self.browser._directory.param.watch(self._on_browse_path, "value")
         self.add_selected_button = pn.widgets.Button(
             label=tr("Add selected folders", "선택한 폴더 추가"), stylesheets=css,
         )
         self.add_selected_button.on_click(self._add_selected)
+        self._render_browse_notice()
         self.load_status = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         #: Folders still waiting to be added; one loads at a time.
         self._queue: list[str] = []
+        #: The folder being loaded was cancelled, so its load is not added.
+        self._load_cancelled = False
         #: Why folders of the current add were refused, shown together.
         self._errors: list[str] = []
         self.selection = MembershipSelection()
@@ -376,9 +412,14 @@ class ComparisonIntake:
         shared = self.shared_form.widgets
         for name in ("low", "high"):
             shared[name].param.watch(self._on_shared_range_edit, "value")
+        #: The same pending-settings notice at the top of steps 2, 3 and 4.
+        self.pending_notices = tuple(
+            pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css) for _ in range(3)
+        )
         self.settings_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.background_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
         self.background = pn.Column(
+            self.pending_notices[0],
             pn.pane.HTML('<h3 class="sers-heading">' + escape(tr(
                 "Shared settings for all cohorts", "모든 코호트 공통 설정",
             )) + "</h3>", stylesheets=css),
@@ -413,6 +454,7 @@ class ComparisonIntake:
         self.discovery_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
         self.discovery_tabs.param.watch(lambda _event: self.render(), "active")
         self.discovery = pn.Column(
+            self.pending_notices[1],
             pn.Row(self.discover_all_button, self.copy_regions_button),
             self.copy_source, self.discovery_status, self.discovery_tabs,
             sizing_mode="stretch_width", stylesheets=css,
@@ -433,6 +475,7 @@ class ComparisonIntake:
         self.model_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
         #: Step 4 as app.py places it: batch controls, open decisions, cohort tabs.
         self.models = pn.Column(
+            self.pending_notices[2],
             pn.Row(self.assess_all_button, self.accept_all_button),
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "A cohort is accepted only when every undecided region has a recommended "
@@ -448,7 +491,8 @@ class ComparisonIntake:
             self.folder, self.add_button,
             pn.Accordion(
                 (tr("Browse server folders", "서버 폴더 찾아보기"), pn.Column(
-                    self.browse_root_select, self.browser, self.add_selected_button,
+                    self.browse_root_select, self.browser, self.browse_notice,
+                    self.add_selected_button,
                     sizing_mode="stretch_width", stylesheets=css,
                 )),
                 sizing_mode="stretch_width", stylesheets=css,
@@ -498,8 +542,46 @@ class ComparisonIntake:
         self._start(chosen)
 
     def _on_browse_root(self, event: Any) -> None:
-        self.browser.root_directory = event.new
-        self.browser.directory = event.new
+        show_browse_root(self.browser, event.new)
+        self._render_browse_notice()
+
+    def _on_browse_path(self, event: Any) -> None:
+        """A typed existing folder outside the root becomes the browse root."""
+        path = os.path.abspath(os.path.expanduser(str(event.new or "")))
+        root = str(self.browser.root_directory)
+        inside = os.path.normcase(path) == os.path.normcase(root) or os.path.normcase(
+            path
+        ).startswith(os.path.normcase(os.path.join(root, "")))
+        if not os.path.isdir(path):
+            self._render_browse_notice(tr(
+                f"Not moved: the folder does not exist: {path}",
+                f"존재하지 않는 폴더라 이동하지 않았습니다: {path}",
+            ))
+            return
+        if not inside:
+            # As in the single-dataset browser: this server listens on loopback
+            # and a typed path can already be added, so re-root, never refuse.
+            if path not in self.browse_root_select.options:
+                self.browse_root_select.options = [*self.browse_root_select.options, path]
+            self.browse_root_select.value = path
+            return
+        self._render_browse_notice()
+
+    def _render_browse_notice(self, reason: str | None = None) -> None:
+        root = self.browser.root_directory
+        add = self.add_selected_button.label
+        field = self.browser._directory.name
+        text = '<p class="sers-muted-note">' + escape(tr(
+            f"Current browse root: {root}. Pick folders in the File Browser list, move "
+            f"them to Selected files with the arrow button, then press '{add}'. For a "
+            f"folder outside this root, type its path in the {field} field and press Enter.",
+            f"현재 탐색 루트: {root}. 왼쪽 '폴더 목록'에서 폴더를 골라 화살표 버튼으로 "
+            f"오른쪽 '선택한 폴더'에 옮긴 뒤 '{add}'를 누르세요. 이 루트 밖의 폴더는 "
+            f"'{field}' 칸에 경로를 적고 Enter를 누르면 그 폴더로 이동합니다.",
+        )) + "</p>"
+        if reason:
+            text = _error_html(reason) + text
+        self.browse_notice.object = text
 
     def _start(self, paths: list[str]) -> None:
         """Queue folders; each passes the same checks, and one loads at a time."""
@@ -510,6 +592,34 @@ class ComparisonIntake:
         self._errors = []
         self._queue = list(paths)
         self._next()
+
+    @property
+    def intake_busy(self) -> bool:
+        """A dataset folder is loading or still waiting in the add queue."""
+        return bool(self.loader.busy or self._loading is not None or self._queue)
+
+    def cancel_intake(self) -> None:
+        """Stop the folder being loaded and retire every folder still queued.
+
+        Nothing of a cancelled add is admitted: the folder being loaded is not
+        added even when its load finishes first, and the queue is dropped.
+        """
+        if not self.intake_busy:
+            return
+        dropped, self._queue = len(self._queue), []
+        loading = self._loading
+        self._load_cancelled = loading is not None
+        if self.loader.busy:
+            self.loader.workflow.cancel()
+        self._errors.append(tr(
+            f"Folder loading cancelled; {dropped} queued folders were not added.",
+            f"폴더 불러오기를 취소했습니다. 대기 중이던 폴더 {dropped}개는 추가하지 않았습니다.",
+        ) + ("" if loading is None else tr(
+            f" The folder being loaded was not added: {loading}",
+            f" 불러오던 폴더도 추가하지 않았습니다: {loading}",
+        )))
+        self._show_errors()
+        self._notify()
 
     def _validated_folder(self, text: str) -> Path:
         if not text.strip():
@@ -554,6 +664,12 @@ class ComparisonIntake:
             self.render()
             return
         folder, self._loading = self._loading, None
+        if self._load_cancelled:
+            # cancel_intake already reported this folder as not added: nothing
+            # its load published is admitted, and no second refusal is shown.
+            self._load_cancelled = False
+            self._next()
+            return
         try:
             error = self.loader.notice or self.loader.workflow.error
             if error:
@@ -651,7 +767,7 @@ class ComparisonIntake:
             try:
                 self.reviews[key].resolved_plan()
             except (ValueError, RuntimeError) as exc:
-                return f"{self._label(key)}: {exc}"
+                return f"{self._label(key)}: {format_refusal_text(str(exc))}"
         return None
 
     def build_request(self) -> ComparisonRequest:
@@ -691,6 +807,26 @@ class ComparisonIntake:
             built_in_acquisition_profile().profile_id, tuple(cohorts), tuple(references),
             auto_policy="cli_auto_unambiguous", reviewed_per_cohort_profiles=True,
         )
+
+    def plan_digests(self) -> dict[str, str | None]:
+        """Each confirmed cohort's current reviewed-plan identity.
+
+        The SHA-256 of the canonical resolved plan, the identity ``build_request``
+        binds; ``None`` while a cohort has no review or its plan does not resolve.
+        """
+        digests: dict[str, str | None] = {}
+        for key in self.confirmed:
+            if not isinstance(self.items[key].entry, CohortEntry):
+                continue
+            review = self.reviews.get(key)
+            try:
+                plan = None if review is None else review.resolved_plan()
+            except (ValueError, RuntimeError):
+                plan = None
+            digests[key] = None if plan is None else hashlib.sha256(
+                canonical_json_bytes(analysis_plan_to_dict(plan))
+            ).hexdigest()
+        return digests
 
     # -- batch actions over every confirmed cohort ------------------------
 
@@ -752,6 +888,8 @@ class ComparisonIntake:
     def _discover_skip_reason(review: CohortReview) -> str | None:
         if review.state.busy:
             return _busy_reason()
+        if review.settings_pending():
+            return _pending_reason()
         reason = review.source.discover_blocked_reason()
         if reason:
             return reason
@@ -797,6 +935,8 @@ class ComparisonIntake:
         if review.state.busy:
             return tr("Wait for the running operation in the source cohort.",
                       "원본 코호트의 작업이 끝나기를 기다리세요.")
+        if review.settings_pending():
+            return tr("Source cohort: ", "원본 코호트: ") + _pending_reason()
         draft = review.state.workflow.draft
         if draft is None or not draft.selected_regions:
             return tr("Create fitting regions in the open cohort tab first.",
@@ -825,11 +965,20 @@ class ComparisonIntake:
     def _copy_into(
         review: CohortReview, bounds: tuple[tuple[float, float], ...],
     ) -> tuple[str, str]:
-        """Add the bounds as manual regions, or say why this cohort was left as it is."""
+        """Add every copyable region at once, or say why this cohort was left as it is.
+
+        Each region is rebuilt around this cohort's own candidates inside the
+        source bounds, so its bounds can differ; the outcome lists both. A bound
+        with no candidate inside is not copied: a bounds-only region has no
+        starting peaks and its fits fail. The regions are checked together
+        before the first is added, so a copy never stops halfway.
+        """
         state = review.state
         workflow = state.workflow
         if state.busy:
             return "skipped", _busy_reason()
+        if review.settings_pending():
+            return "skipped", _pending_reason()
         draft = workflow.draft
         if draft is not None and draft.lifecycle in {"assessed", "awaiting_decisions"}:
             return "skipped", tr(
@@ -842,26 +991,44 @@ class ComparisonIntake:
                 "No ready draft; find candidates in this cohort first.",
                 "준비된 초안이 없습니다. 이 코호트에서 먼저 후보를 탐색하세요.",
             )
-        # Seed each copied region with this cohort's own candidates inside the
-        # bounds; a bounds-only manual region has no starting peaks and fits
-        # fail. Only when no candidate lies inside are the bounds used as is.
         assigned = {cid for region in draft.selected_regions for cid in region.candidate_ids}
-        proposals = []
+        proposals: list[tuple[tuple[float, float], RegionProposal]] = []
+        not_added: list[str] = []
         for low, high in bounds:
-            inside = tuple(
+            span = f"{_bounds_text((low, high))} cm⁻¹"
+            within = tuple(
                 item.candidate_id for item in draft.candidates.candidates
-                if low <= float(item.center_cm1) <= high and item.candidate_id not in assigned
+                if low <= float(item.center_cm1) <= high
             )
-            proposals.append(
-                RegionProposal("candidates", inside, merge=len(inside) > 1) if inside
-                else RegionProposal("manual", bounds_cm1=(low, high))
-            )
-        # The workflow's own read-only check, so no copy is refused halfway.
-        for (low, high), proposal in zip(bounds, proposals):
+            inside = tuple(cid for cid in within if cid not in assigned)
+            if not within:
+                not_added.append(tr(
+                    f"no candidate inside {span} in this cohort; a bounds-only region "
+                    "has no starting peaks",
+                    f"이 코호트에는 {span} 안에 후보가 없습니다. 경계만 있는 영역에는 "
+                    "시작 피크가 없습니다",
+                ))
+            elif not inside:
+                return "skipped", tr(
+                    f"An existing region already holds the candidates inside {span}; "
+                    "existing regions were kept.",
+                    f"{span} 안의 후보는 이미 기존 영역에 있습니다. 기존 영역을 그대로 두었습니다.",
+                )
+            else:
+                proposals.append(((low, high), RegionProposal(
+                    "candidates", inside, merge=len(inside) > 1,
+                )))
+        skipped = " ".join(tr(f"Not added: {why}.", f"추가하지 않음: {why}.") for why in not_added)
+        if not proposals:
+            return "skipped", skipped
+        # The workflow's own read-only check of each region against this cohort...
+        previews = []
+        for (low, high), proposal in proposals:
             preview = workflow.preview_region_proposal(proposal)
             if preview is not None and preview.allowed:
+                previews.append(preview)
                 continue
-            span = f"{low:g}–{high:g} cm⁻¹"
+            span = f"{_bounds_text((low, high))} cm⁻¹"
             conflict = None if preview is None else preview.conflict
             if conflict is not None and conflict.reason_code == "overlap":
                 return "skipped", tr(
@@ -871,32 +1038,64 @@ class ComparisonIntake:
             why = _busy_reason() if preview is None else str(conflict or preview.error)
             return "skipped", tr(f"{span} cannot be added: {why}",
                                  f"{span}를 추가할 수 없습니다: {why}")
+        # ...and of all of them together, with the core's duplicate and overlap
+        # rules: a region rebuilt around one candidate can reach the next one.
+        built = tuple(region for preview in previews for region in preview.proposed)
+        try:
+            assert_region_selection_allowed(
+                previews[0].retained, built, candidates=draft.candidates.candidates,
+            )
+        except RegionSelectionConflict:
+            planned = "; ".join(
+                tr(f"source {_bounds_text(source)} → target "
+                   f"{_bounds_text(region.bounds_cm1)} cm⁻¹",
+                   f"원본 {_bounds_text(source)} → 대상 {_bounds_text(region.bounds_cm1)} cm⁻¹")
+                for (source, _proposal), preview in zip(proposals, previews)
+                for region in preview.proposed
+            )
+            return "skipped", tr(
+                "No region was added: rebuilt around this cohort's candidates, the copied "
+                f"regions would overlap each other ({planned}). Add them in this cohort's "
+                "tab, or group them into one region in the source tab.",
+                "영역을 추가하지 않았습니다: 이 코호트 후보로 다시 만들면 복사할 영역끼리 "
+                f"겹칩니다 ({planned}). 이 코호트 탭에서 직접 지정하거나 원본 탭에서 한 "
+                "영역으로 묶으세요.",
+            ) + (" " + skipped if skipped else "")
         if not state.confirm_discard(("copy_regions", bounds), review.candidates.manual_discard_notice):
             return "skipped", _unsaved_reason()
-        for index, proposal in enumerate(proposals):
+        added: list[str] = []
+        for index, (source, proposal) in enumerate(proposals):
+            before = {region.region_id for region in (workflow.draft.selected_regions if workflow.draft else ())}
             state.execute(
-                (lambda p=proposal: workflow.add_candidate_regions(p.candidate_ids, merge=p.merge))
-                if proposal.kind == "candidates" else
-                (lambda p=proposal: workflow.select_manual_region(*p.bounds_cm1)),
+                lambda p=proposal: workflow.add_candidate_regions(p.candidate_ids, merge=p.merge),
                 tr("Copied region", "복사한 영역"), background=False,
             )
             if state.notice:
                 return "failed", tr(
-                    f"Stopped after {index} of {len(bounds)} regions: {state.notice}",
-                    f"영역 {len(bounds)}개 중 {index}개 뒤 중단: {state.notice}",
+                    f"Stopped after {index} of {len(proposals)} regions: {state.notice}",
+                    f"영역 {len(proposals)}개 중 {index}개 뒤 중단: {state.notice}",
                 )
-        seeded = sum(proposal.kind == "candidates" for proposal in proposals)
+            regions = workflow.draft.selected_regions if workflow.draft else ()
+            names = region_names(region.region_id for region in regions)
+            added.extend(
+                tr(f"{names[region.region_id]}: source {_bounds_text(source)} → target "
+                   f"{_bounds_text(region.bounds_cm1)} cm⁻¹",
+                   f"{names[region.region_id]}: 원본 {_bounds_text(source)} → 대상 "
+                   f"{_bounds_text(region.bounds_cm1)} cm⁻¹")
+                for region in regions if region.region_id not in before
+            )
         return "copied", tr(
-            f"Added {len(bounds)} regions: {seeded} from this cohort's candidates inside "
-            f"the copied bounds, {len(bounds) - seeded} as manual bounds.",
-            f"영역 {len(bounds)}개 추가: 복사한 경계 안의 이 코호트 후보로 {seeded}개, "
-            f"수동 경계로 {len(bounds) - seeded}개.",
-        )
+            f"Added {len(added)} regions, each rebuilt around this cohort's own candidates "
+            "inside the copied bounds: ",
+            f"영역 {len(added)}개 추가 (복사한 경계 안의 이 코호트 후보로 다시 만든 영역): ",
+        ) + "; ".join(added) + "." + (" " + skipped if skipped else "")
 
     @staticmethod
     def _assess_skip_reason(review: CohortReview) -> str | None:
         if review.state.busy:
             return _busy_reason()
+        if review.settings_pending():
+            return _pending_reason()
         draft = review.state.workflow.draft
         if draft is None or not draft.selected_regions:
             return tr("No fitting regions yet (step 3).", "아직 피팅 영역이 없습니다 (3단계).")
@@ -935,6 +1134,8 @@ class ComparisonIntake:
     def _accept_skip_reason(review: CohortReview) -> str | None:
         if review.state.busy:
             return _busy_reason()
+        if review.settings_pending():
+            return _pending_reason()
         draft = review.state.workflow.draft
         if draft is None or draft.lifecycle not in {"assessed", "awaiting_decisions"}:
             return tr("Models are not assessed yet.", "아직 모델을 평가하지 않았습니다.")
@@ -1021,7 +1222,9 @@ class ComparisonIntake:
                     continue
                 code, text = self.outcomes[action][key]
                 state = self.reviews[key].state
-                now = state.notice or state.workflow.error or state.workflow.status
+                now = state.notice or state.workflow.error or format_status_text(
+                    state.workflow.status
+                )
                 items.append(
                     f'<li data-cohort="{escape(key)}" data-outcome="{code}">' + escape(
                         f"{self._label(key)} · {_outcome_word(code)}: {text} · "
@@ -1056,6 +1259,21 @@ class ComparisonIntake:
                 f"열린 탭({self._label(source_key)})의 영역을 복사할 대상: ",
             ) + "; ".join(self._label(key) for key in self._copy_targets(source_key))
         ) + "</p>"
+        pending = [(key, review) for key, review in reviews if review.settings_pending()]
+        notice = "" if not pending else _error_html(tr(
+            "Pending settings: " + "; ".join(self._label(key) for key, _r in pending)
+            + ". The Per-cohort override has edits that are not applied. Those tabs "
+            "still use the last applied settings, and the batch actions skip these "
+            "cohorts until you apply the pending settings with "
+            f"'{pending[0][1].source.form.submit_button.label}' in that override.",
+            "보류 중인 설정: " + "; ".join(self._label(key) for key, _r in pending)
+            + ". 코호트별 개별 설정에 적용하지 않은 변경이 있습니다. 해당 탭은 마지막으로 "
+            "적용한 설정을 그대로 쓰며, 그 개별 설정에서 "
+            f"'{pending[0][1].source.form.submit_button.label}'로 보류 중인 설정을 적용할 "
+            "때까지 일괄 작업은 이 코호트를 건너뜁니다.",
+        ))
+        for pane in self.pending_notices:
+            pane.object = notice
         self.settings_status.object = self._outcome_html(("settings",))
         self.discovery_status.object = self._outcome_html(("discovery", "copy"))
         self.models_status.object = self._outcome_html(("assess", "accept"))
@@ -1091,7 +1309,9 @@ class ComparisonIntake:
         queued = len(self._queue)
         self.load_status.object = "" if self._loading is None else (
             '<p role="status">' + escape(
-                tr(f"Loading {self._loading}", f"불러오는 중: {self._loading}")
+                (tr(f"Cancelling the load of {self._loading}",
+                    f"불러오기 취소 중: {self._loading}") if self._load_cancelled
+                 else tr(f"Loading {self._loading}", f"불러오는 중: {self._loading}"))
                 + (tr(f" · {queued} more queued", f" · 대기 {queued}개") if queued else "")
             ) + "</p>"
         )

@@ -166,6 +166,25 @@ def format_status_text(status: str) -> str:
     return text
 
 
+#: Refusals the core raises in English when a draft cannot become a reviewed
+#: plan; the comparison run shows them as its disabled reason. An unknown
+#: message is shown unchanged.
+_REFUSAL_KO = {
+    "Draft lifecycle is not eligible for promotion.":
+        "초안이 아직 확정할 수 있는 단계가 아닙니다. 먼저 모델을 평가하세요.",
+    "Promotion requires selected regions.":
+        "확정하려면 피팅 영역이 있어야 합니다.",
+    "Promotion requires exactly one final decision per selected region.":
+        "확정하려면 피팅 영역마다 최종 모델 결정이 하나씩 있어야 합니다.",
+}
+
+
+def format_refusal_text(message: str) -> str:
+    """A core refusal in the page's language; unknown text passes through."""
+    text = str(message or "")
+    return _REFUSAL_KO.get(text, text) if is_korean() else text
+
+
 # -- model and region names -------------------------------------------------
 
 _FAMILY_LABELS = {
