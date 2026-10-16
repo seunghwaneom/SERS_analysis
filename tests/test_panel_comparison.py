@@ -198,10 +198,15 @@ def test_all_quantity_tabs_render_lazily_and_keep_metal_groups(state, saved):
     assert section.metal.options == ["Au", "Ag", "no metal folder"]
     for index in range(5):
         section.figure_tabs.active = index
-        assert len(section.figure_columns[index].select(pn.pane.PNG)) == 1
+        assert len(_figures(section.figure_columns[index])) == 1
         assert all(len(column) == 0 for i, column in enumerate(section.figure_columns) if i != index)
     section.metal.value = "Ag"
-    assert len(section.figure_columns[4].select(pn.pane.PNG)) == 1
+    assert len(_figures(section.figure_columns[4])) == 1
+
+
+def _figures(column):
+    return [pane for pane in column.select(pn.pane.HTML)
+            if 'data-comparison-figure="1"' in str(pane.object)]
 
 
 def test_comparison_headings_use_the_shared_heading_class(state, saved):

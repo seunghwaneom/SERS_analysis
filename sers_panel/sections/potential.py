@@ -732,7 +732,7 @@ class RoleRow:
         Every field stays visible whatever the origin, so no hidden value can
         reach the payload unseen.
         """
-        self.use.label = tr("Include in the joint fit", "joint 피팅에 포함")
+        self.use.label = tr("Include in the joint fit", "결합 피팅에 포함")
         self.origin.label = tr("Candidate origin", "후보 출처")
         self.candidate.label = tr("Reviewed candidate (ID · center cm⁻¹)",
                                   "검토 후보 (ID · 중심 cm⁻¹)")
@@ -851,7 +851,8 @@ class PotentialResponseSection:
         self.summary_table = pn.widgets.Tabulator(
             _frame((), SUMMARY_COLUMNS), titles=summary_column_titles(),
             show_index=False, pagination="local", page_size=12, disabled=True,
-            sizing_mode="stretch_width", stylesheets=css)
+            sizing_mode="stretch_width", stylesheets=css,
+            configuration=theme.tabulator_configuration())
         self.summary_note = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.summary_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.summary_details = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -872,7 +873,7 @@ class PotentialResponseSection:
         # Optional, so never the step's primary action: "Next" is.
         self.joint_button = pn.widgets.Button(
             label=tr("Start joint fit from the confirmed regions",
-                     "확정한 영역으로 joint 피팅 시작"),
+                     "확정한 영역으로 결합 피팅 시작"),
             disabled=True, stylesheets=[*css, theme.ACTION_BUTTON_CSS])
         self.joint_button.on_click(self._on_joint)
         #: Why the joint fit cannot start, or what starting it means.
@@ -1887,7 +1888,7 @@ class PotentialResponseSection:
         workflow = self.state.workflow
         items = self.save_substeps()
         self.save_progress.object = substeps_html(
-            items, tr("Step 6 progress · joint fit", "6단계 진행 · joint 피팅"))
+            items, tr("Step 6 progress · joint fit", "6단계 진행 · 결합 피팅"))
         now = next((item["number"] for item in items if item["status"] == "current"), None)
         reviewed = workflow.potential_result_review is not None
         for button, part in ((self.prepare_figure_button, "6.1"),
@@ -2092,7 +2093,7 @@ class PotentialResponseSection:
                 f"역할 {used - missing}/{used} 완료")
              if used and not settings else ""),
             ("5.3", tr("Approve the inputs", "입력 승인"), bool(workflow.potential_approved), ""),
-            ("5.4", tr("Run the joint fit", "joint 피팅 실행"),
+            ("5.4", tr("Run the joint fit", "결합 피팅 실행"),
              workflow.potential_result is not None, ""),
             ("5.5", tr("Approve result and evidence review", "결과·근거 검토 승인"),
              workflow.potential_result_review is not None, ""),
@@ -2106,7 +2107,7 @@ class PotentialResponseSection:
             return
         items = self.joint_substeps()
         self.joint_progress.object = substeps_html(
-            items, tr("Joint fit progress", "joint 피팅 진행"))
+            items, tr("Joint fit progress", "결합 피팅 진행"))
         current = next((item["number"] for item in items if item["status"] == "current"),
                        None)
         prepared = (workflow.potential_result_ref is not None
@@ -2167,7 +2168,7 @@ class PotentialResponseSection:
         applied = self.state.workflow.potential_settings
         if not used:
             ready, lead, items = False, tr("Include at least one role in the joint fit.",
-                                           "joint 피팅에 포함할 역할을 하나 이상 고르세요."), []
+                                           "결합 피팅에 포함할 역할을 하나 이상 고르세요."), []
         elif issues:
             ready = False
             lead = tr(f"Roles complete: {used - len(issues)} of {used}. Before applying:",
@@ -2186,7 +2187,7 @@ class PotentialResponseSection:
             lead = tr("Changed since the last apply. Apply again to use these values; "
                       "that clears the input approval and any joint result.",
                       "마지막 적용 이후 바뀌었습니다. 이 값을 쓰려면 다시 적용하세요. "
-                      "입력 승인과 joint 결과는 해제됩니다.")
+                      "입력 승인과 결합 결과는 해제됩니다.")
         else:
             ready = True
             lead = tr(f"All {used} roles are complete. Apply them together with the settings.",
@@ -3166,7 +3167,7 @@ class PotentialResponseSection:
             part(tr("3 · Approve and run", "3 · 승인과 실행")),
             self.approve_button, self.approval_evidence,
             self.run_button, self.run_reason,
-            part(tr("4 · Joint result", "4 · joint 결과")),
+            part(tr("4 · Joint result", "4 · 결합 결과")),
             self.result_summary, self.result_warnings, self.result_figures,
             self.result_folds,
             part(tr("5 · Result and evidence review", "5 · 결과·근거 검토")),
@@ -3180,7 +3181,7 @@ class PotentialResponseSection:
             sizing_mode="stretch_width", stylesheets=css,
         )
         joint_card = pn.Column(
-            heading(tr("Optional · joint fit across potentials", "선택 · 전위 전체 joint 피팅")),
+            heading(tr("Optional · joint fit across potentials", "선택 · 전위 전체 결합 피팅")),
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "Fits each confirmed region across all potentials together, with "
                 "component roles that you confirm. It reuses the confirmed raw records "
@@ -3245,13 +3246,13 @@ class PotentialResponseSection:
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "This approval covers the prepared joint figure and its exact CSV "
                 "(summary in 6.1, preview on the right) and the new folder below.",
-                "이 승인에는 준비된 joint 그림과 정확한 CSV(6.1 요약, 오른쪽 미리보기), "
+                "이 승인에는 준비된 결합 그림과 정확한 CSV(6.1 요약, 오른쪽 미리보기), "
                 "그리고 아래의 새 저장 폴더가 포함됩니다.")) + "</p>", stylesheets=css),
             self.export_path,
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
                 "A new folder that does not exist yet, outside the input data folder. "
                 "The joint approval is separate from the A approval.",
-                "아직 없는 새 폴더여야 하며 입력 자료 폴더 밖에 있어야 합니다. joint 승인은 "
+                "아직 없는 새 폴더여야 하며 입력 자료 폴더 밖에 있어야 합니다. 결합 승인은 "
                 "A 승인과 별개입니다.")) + "</p>", stylesheets=css),
             self.approve_figure_button, self.approve_gate,
             part(tr("6.3 · Save", "6.3 · 저장")),

@@ -12,6 +12,7 @@ from html import escape
 import io
 import re
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +148,7 @@ class ResultSection:
             disabled=True, show_index=False, selectable=False,
             pagination="local", page_size=12,
             sizing_mode="stretch_width", stylesheets=css,
+            configuration=theme.tabulator_configuration(),
         )
         self.failed_fit_ledger = pn.widgets.Tabulator(
             pd.DataFrame(columns=list(FAILED_FIT_COLUMNS)),
@@ -155,6 +157,7 @@ class ResultSection:
             disabled=True, show_index=False, selectable=False,
             pagination="local", page_size=12,
             sizing_mode="stretch_width", stylesheets=css,
+            configuration=theme.tabulator_configuration(),
         )
 
         self.region_select = pn.widgets.Select(label=tr("Result region", "결과 영역"),
@@ -264,13 +267,14 @@ class ResultSection:
             stylesheets=[*css, ".choices__list--multiple { display: block; max-height: 12rem; "
                          "overflow-y: auto; }"])
         self.figure_components_select = pn.widgets.MultiChoice(
-            label=tr("Components", "성분"), options={}, value=[], stylesheets=css)
+            label=tr("Components", "성분"), options={}, value=[], stylesheets=css,
+            placeholder=tr("Components", "성분"))
         self.figure_width_input = pn.widgets.FloatInput(
             label=tr("Figure width (mm)", "그림 폭 (mm)"), value=None, start=0,
-            stylesheets=css)
+            placeholder=tr("Figure width (mm)", "그림 폭 (mm)"), stylesheets=css)
         self.figure_height_input = pn.widgets.FloatInput(
             label=tr("Figure height (mm)", "그림 높이 (mm)"), value=None, start=0,
-            stylesheets=css)
+            placeholder=tr("Figure height (mm)", "그림 높이 (mm)"), stylesheets=css)
         self.figure_svg_checkbox = AccessibleCheckbox(
             label=tr("Add SVG (PDF · 600 dpi PNG always included)",
                      "SVG 추가 (PDF·600 dpi PNG 필수)"), value=False, stylesheets=css)
@@ -304,6 +308,10 @@ class ResultSection:
         self.save_gate = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         #: A prepared, current figure folds to one line until "Edit" reopens it.
         self._editing_figure = False
+        #: While a figure is prepared: its record count and start time, shown in 6.1.
+        self._figure_preparing: tuple[int, str] | None = None
+        self.figure_progress = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css,
+                                            visible=False)
         self.prepared_summary = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.edit_figure_button = pn.widgets.Button(
             label=tr("Edit figure or size", "그림·크기 수정"), stylesheets=css)
@@ -502,6 +510,7 @@ class ResultSection:
             self.state.refresh(force=True)
             return
         self.figure_approval_form.invalidate()
+        self._figure_preparing = (len(selection.record_ids), time.strftime("%H:%M:%S"))
         self.state.execute(
             lambda: self.state.workflow.prepare_a_figure(selection, spec),
             tr("Prepare selected figure · CSV", "선택 그림·CSV 준비"))
@@ -680,6 +689,21 @@ class ResultSection:
                              (self.reviewed_export_button, "6.3")):
             button.color = "primary" if reviewed and now == part else "default"
 
+        if not workflow.busy:
+            self._figure_preparing = None
+        self.figure_progress.visible = self._figure_preparing is not None
+        if self._figure_preparing is not None:
+            records, started = self._figure_preparing
+            # No progress fraction exists, so say what runs and roughly how long.
+            self.figure_progress.object = (
+                '<p class="sers-gate-note" role="status" data-figure-progress="1">' + escape(tr(
+                    f"Preparing the figure and CSV for {count_noun(records, 'record')} "
+                    f"(started {started}). Many records at 600 dpi can take several "
+                    "minutes; the status returns to Ready when the figure is shown.",
+                    f"기록 {records}개의 그림·CSV를 준비하는 중입니다({started} 시작). 기록이 "
+                    "많고 600 dpi이면 몇 분 걸릴 수 있으며, 그림이 나오면 상태가 준비로 "
+                    "돌아옵니다.",
+                )) + '</p>')
         prepared, data = workflow.a_prepared_figure, workflow.a_prepared_data
         current = self._prepared_matches_submission()
         folded = current and not self._editing_figure and prepared is not None
@@ -1000,7 +1024,8 @@ class ResultSection:
         quant = (tr("centre quantification allowed", "중심 정량 허용")
                  if row["center_quantification"] == "allowed"
                  else tr("centre quantification withheld", "중심 정량 보류")
-                 + (f" ({', '.join(row['quantification_reasons'])})" if row["quantification_reasons"] else ""))
+                 + (f" ({', '.join(dict.fromkeys(row['quantification_reasons']))})"
+                    if row["quantification_reasons"] else ""))
         parts = [
             tr(f"observed {row['observed']}", f"관측 {row['observed']}"),
             tr(f"fitted {row['fitted']}/{row['observed']}", f"피팅 {row['fitted']}/{row['observed']}"),
@@ -1267,6 +1292,7 @@ class ResultSection:
         left = pn.Column(
             part(tr("6.1 · Prepare figure and CSV", "6.1 · 그림·CSV 준비")),
             self.prepared_summary, self.edit_figure_button, self.figure_inputs,
+            self.figure_progress,
             part(tr("6.2 · Final approval", "6.2 · 최종 승인")),
             self.binding_note,
             self.export_path,

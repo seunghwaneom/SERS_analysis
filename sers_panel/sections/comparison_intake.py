@@ -546,6 +546,7 @@ class CohortBar:
         self.next_button.disabled = index == len(keys) - 1
         self.attention_button.disabled = self.attention_index() is None
         waiting = sum(1 for code, _text in statuses if code in ATTENTION_CODES)
+        running = sum(1 for code, _text in statuses if code == "running")
         code, text = statuses[index]
         facts = (
             (tr("Current cohort", "현재 코호트"), short_label(self.intake.items[keys[index]].entry)),
@@ -553,7 +554,9 @@ class CohortBar:
              tr(f"{index + 1} of {len(keys)}", f"{len(keys)}개 중 {index + 1}번째")),
             (tr("This step", "이 단계"), text),
             (tr("Needing a decision", "결정 필요"),
-             tr(f"{waiting} of {len(keys)} cohorts", f"코호트 {len(keys)}개 중 {waiting}개")),
+             tr(f"{waiting} of {len(keys)} cohorts", f"코호트 {len(keys)}개 중 {waiting}개")
+             # While cohorts run, 0 needing a decision is not yet an answer.
+             + (tr(f" · {running} still running", f" · {running}개 실행 중") if running else "")),
         )
         self.current.object = (
             f'<ul class="sers-facts" role="status" data-cohort="{escape(keys[index])}" '
@@ -592,6 +595,7 @@ class ComparisonIntake:
         )
         self.folder = pn.widgets.TextInput(
             label=tr("Dataset folder (server-local)", "자료 폴더 (서버 로컬)"),
+            placeholder=tr("Dataset folder (server-local)", "자료 폴더 (서버 로컬)"),
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.add_button = pn.widgets.Button(label=tr("Add folder", "폴더 추가"), stylesheets=css)
@@ -810,11 +814,11 @@ class ComparisonIntake:
             theme.responsive_row(self.assess_all_button, self.accept_all_button),
             self.accept_scope,
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
-                "A cohort is accepted only when every undecided region has a recommended "
-                "model without blocking warnings, the rule of the automatic comparison "
-                "policy. Everything else stays your decision in the cohort tab.",
-                "결정하지 않은 모든 영역에 차단 경고 없는 권장 모델이 있을 때만 그 코호트를 "
-                "수락합니다(자동 비교 정책과 같은 규칙). 나머지는 코호트 탭에서 직접 정하세요.",
+                "Each undecided region whose recommended model has no blocking warning is "
+                "accepted, region by region. Regions with a blocking warning stay your "
+                "decision in the cohort tab.",
+                "차단 경고 없는 권장 모델이 있는 미결정 영역을 영역별로 수락합니다. 차단 경고가 "
+                "있는 영역은 코호트 탭에서 직접 정하세요.",
             )) + "</p>", sizing_mode="stretch_width", stylesheets=css),
             self.models_status, self.decision_list, self.model_tabs, self.run_readiness,
             sizing_mode="stretch_width", stylesheets=css,
@@ -865,6 +869,9 @@ class ComparisonIntake:
 
     def _add(self, _event: Any = None) -> None:
         self._start([self.folder.value])
+        if not self._errors:
+            # Queued: clear the box so a second click cannot re-add the same folder.
+            self.folder.value = ""
 
     def _add_selected(self, _event: Any = None) -> None:
         chosen = [str(path) for path in self.browser.value]
@@ -1115,8 +1122,14 @@ class ComparisonIntake:
             self._show_errors()
 
     def _label(self, key: str) -> str:
+        # One cohort name across steps 3-5: the selector's short label, with the
+        # folder added only when two items would otherwise read the same.
         entry = self.items[key].entry
-        return f"{entry.date} | {entry.metal_group} | {entry.molecule} | {Path(entry.source_dir).name}"
+        label = short_label(entry)
+        if any(other != key and short_label(item.entry) == label
+               for other, item in self.items.items()):
+            label += f" · {Path(entry.source_dir).name}"
+        return label
 
     def blocked_reason(self) -> str | None:
         if not self.membership_current:
@@ -1506,17 +1519,69 @@ class ComparisonIntake:
                       "결정이 필요한 영역이 있습니다. 결정이 필요한 항목을 보세요.")
         return None
 
+    @staticmethod
+    def _unambiguous_regions(review: CohortReview) -> tuple[str, ...]:
+        """Undecided regions whose recommendation carries no blocking reason.
+
+        Used when another region of the same cohort still needs the analyst:
+        these regions are then accepted one at a time through ``decide``, which
+        records the recommended choice as an analyst acceptance.
+        """
+        if review.state.busy or review.settings_pending():
+            return ()
+        draft = review.state.workflow.draft
+        if draft is None or draft.lifecycle not in {"assessed", "awaiting_decisions"}:
+            return ()
+        recommended = {
+            item.region_id: item.recommendation for item in draft.recommendations
+            if item.status == "recommended" and item.recommendation is not None
+        }
+        return tuple(region_id for region_id, reasons in auto_accept_blockers(draft).items()
+                     if not reasons and region_id in recommended)
+
     def _accept_all(self, _event: Any = None) -> None:
-        """Accept a cohort only when every undecided recommendation is unambiguous."""
+        """Accept every unambiguous recommendation, region by region.
+
+        A cohort whose undecided regions are all unambiguous is accepted in one
+        step; otherwise its unambiguous regions are decided one at a time and
+        the blocked ones stay the analyst's decision.
+        """
         outcomes: dict[str, tuple[str, str]] = {}
         for key, review in self._applied_reviews():
             reason = self._accept_skip_reason(review)
+            partial = self._unambiguous_regions(review) if reason is not None else ()
+            if partial:
+                reason = None
             if reason is None and not review.state.confirm_discard(
                 ("accept",), review.models.accept_discard_notice,
             ):
                 reason = _unsaved_reason()
             if reason is not None:
                 outcomes[key] = ("skipped", reason)
+                continue
+            if partial:
+                workflow = review.state.workflow
+                draft = workflow.draft
+                choices = {item.region_id: item.recommendation
+                           for item in (draft.recommendations if draft is not None else ())
+                           if item.recommendation is not None}
+                for region_id in partial:
+                    review.state.execute(
+                        lambda region_id=region_id: workflow.decide(region_id, choices[region_id]),
+                        tr("Accepting recommended models", "권장 모델 수락"), background=False,
+                    )
+                    if review.state.notice:
+                        break
+                left = sum(1 for reasons in auto_accept_blockers(workflow.draft).values()
+                           if reasons)
+                outcomes[key] = ("failed", review.state.notice) if review.state.notice else (
+                    "accepted", tr(
+                        f"Accepted {count_noun(len(partial), 'unambiguous region')}; "
+                        f"{count_noun(left, 'region')} still need{'s' if left == 1 else ''} your decision.",
+                        f"명확한 영역 {len(partial)}개를 수락했습니다. 영역 {left}개는 직접 "
+                        "결정해야 합니다.",
+                    ),
+                )
                 continue
             review.state.execute(
                 review.state.workflow.accept_recommendations,
@@ -1547,6 +1612,9 @@ class ComparisonIntake:
                   or draft.lifecycle not in {"assessed", "awaiting_decisions"}):
                 counts["waiting_cohorts"] += 1
             elif blockers := auto_accept_blockers(draft):
+                if unambiguous := self._unambiguous_regions(review):
+                    counts["cohorts"] += 1
+                    counts["regions"] += len(unambiguous)
                 counts["decision_cohorts"] += 1
                 counts["decision_regions"] += (
                     sum(1 for reasons in blockers.values() if reasons) or len(blockers))
@@ -1585,10 +1653,10 @@ class ComparisonIntake:
                 f"코호트 {counts['cohorts']}개의 미결정 영역 {counts['regions']}개")),
             (tr("Not included · needs your decision", "제외 · 분석자 결정 필요"), tr(
                 f"{count_noun(counts['decision_regions'], 'region')} in "
-                f"{count_noun(counts['decision_cohorts'], 'cohort')}; such a cohort is "
-                "skipped as a whole",
+                f"{count_noun(counts['decision_cohorts'], 'cohort')}; their other unambiguous "
+                "regions are still accepted",
                 f"코호트 {counts['decision_cohorts']}개의 영역 {counts['decision_regions']}개 · "
-                "해당 코호트는 통째로 건너뜀")),
+                "같은 코호트의 명확한 영역은 수락됨")),
             (tr("Not included · not ready", "제외 · 준비 전"), tr(
                 f"{count_noun(counts['waiting_cohorts'], 'cohort')} (models not assessed, "
                 "running or settings not applied)",
@@ -1711,20 +1779,14 @@ class ComparisonIntake:
                                              "아직 모델을 평가하지 않았습니다.")))
             else:
                 blockers = auto_accept_blockers(draft)
-                held = any(blockers.values())
                 names = region_names(region.region_id for region in draft.selected_regions)
                 spans = {region.region_id: region.bounds_cm1 for region in draft.selected_regions}
                 for region_id, reasons in blockers.items():
                     if reasons:
                         why = tr("Not automatic: ", "자동 수락 불가: ") + ", ".join(reasons)
-                    elif held:
-                        why = tr(
-                            "Unambiguous; accepted in a batch once this cohort's other "
-                            "regions are decided.",
-                            "명확함 · 이 코호트의 다른 영역을 정한 뒤 일괄 수락됩니다.",
-                        )
                     else:
-                        why = tr("Unambiguous; ready for ", "명확함 · 다음 버튼으로 수락: ") + (
+                        why = tr("Recommended model has no blocking warning; ready for ",
+                                 "권장 모델에 차단 경고 없음 · 다음 버튼으로 수락: ") + (
                             self.accept_all_button.label)
                     low, high = spans[region_id]
                     rows.append((key, region_id, reasons,
@@ -1752,9 +1814,11 @@ class ComparisonIntake:
                 now = state.notice or state.workflow.error or format_status_text(
                     state.workflow.status
                 )
+                # A started action's own text only repeats its word; show the now-state.
+                said = "" if code == "started" else f": {text}"
                 items.append(
                     f'<li data-cohort="{escape(key)}" data-outcome="{code}">' + escape(
-                        f"{self._label(key)} · {_outcome_word(code)}: {text} · "
+                        f"{self._label(key)} · {_outcome_word(code)}{said} · "
                         f"{tr('now', '현재')}: {now}"
                     ) + "</li>"
                 )
@@ -1775,7 +1839,8 @@ class ComparisonIntake:
             self._assess_skip_reason(review) is not None for _key, review in reviews
         )
         self.accept_all_button.disabled = all(
-            self._accept_skip_reason(review) is not None for _key, review in reviews
+            self._accept_skip_reason(review) is not None
+            and not self._unambiguous_regions(review) for _key, review in reviews
         )
         copy_reason = self._copy_blocked_reason()
         source_key = self._copy_source_key()

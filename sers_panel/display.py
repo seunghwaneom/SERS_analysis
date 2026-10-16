@@ -106,21 +106,21 @@ _STATUS_KO = {
     "Reviewed A figure, data and destination approved.":
         "그림·CSV·저장 폴더를 승인했습니다. 패키지를 저장하세요.",
     "C native review prepared from the confirmed A raw cohort; confirm component roles.":
-        "확인된 A 원자료로 joint 피팅 검토를 준비했습니다. 성분 역할을 확인하세요.",
+        "확인된 A 원자료로 결합 피팅 검토를 준비했습니다. 성분 역할을 확인하세요.",
     "Potential-response source configured; review candidates next.":
         "전위 응답 자료 설정을 적용했습니다. 다음은 후보 검토입니다.",
     "Reviewed potential-response settings applied; approval is required.":
         "역할·설정을 적용했습니다. 실행 전에 승인이 필요합니다.",
     "Current potential-response inputs approved.":
-        "현재 joint 피팅 입력을 승인했습니다.",
+        "현재 결합 피팅 입력을 승인했습니다.",
     "Stored potential-response result references prepared for review.":
-        "joint 피팅 결과 검토 근거를 준비했습니다.",
+        "결합 피팅 결과 검토 근거를 준비했습니다.",
     "Current potential-response result review acknowledged.":
-        "joint 피팅 결과 검토를 승인했습니다.",
+        "결합 피팅 결과 검토를 승인했습니다.",
     "Reviewed potential-response figure and data prepared.":
-        "joint 피팅 그림과 CSV를 준비했습니다.",
+        "결합 피팅 그림과 CSV를 준비했습니다.",
     "Reviewed potential-response figure approval cleared.":
-        "입력이 바뀌어 joint 피팅 그림 승인을 해제했습니다.",
+        "입력이 바뀌어 결합 피팅 그림 승인을 해제했습니다.",
     "Cancellation requested; waiting for the current operation to stop.":
         "취소를 요청했습니다. 현재 계산이 멈출 때까지 기다리는 중입니다.",
     "Operation cancelled; previous valid state retained.":
@@ -149,9 +149,9 @@ _STATUS_PATTERNS = (
     (r"Potential-response report saved: (.+)", "전위 응답 보고서를 저장했습니다: {0}"),
     (r"Frozen CPA batch export saved: (.+)", "CPA 일괄 결과를 저장했습니다: {0}"),
     (r"Potential-response run (.+); observed profile remains uncalibrated\.",
-     "joint 피팅 실행 {0}. 관측 프로파일은 보정되지 않은 값입니다."),
+     "결합 피팅 실행 {0}. 관측 프로파일은 보정되지 않은 값입니다."),
     (r"Potential-response review run (.+); immutable references ready\.",
-     "검토용 joint 피팅 실행 {0}. 검토 근거가 준비되었습니다."),
+     "검토용 결합 피팅 실행 {0}. 검토 근거가 준비되었습니다."),
     (r"(.+) complete\.", "{0} 완료."),
 )
 

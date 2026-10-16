@@ -23,6 +23,7 @@ Accessibility notes, from DESIGN.md section 8 and a WCAG 2.2 AA review:
 
 from __future__ import annotations
 
+import re
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -166,7 +167,8 @@ class ConsoleShell:
             '<span class="sers-status-dot" aria-hidden="true" '
             f'style="background:{_dot_color(workflow, bool(pending))};"></span>'
             f'<span class="sers-state-word">{word}</span>'
-            f'<span class="sers-status__message">{escape(status_text)}</span></div>'
+            f'<span class="sers-status__message" title="{escape(status_text)}">'
+            f'{escape(status_text)}</span></div>'
         )
         self.session_info.object = (
             f'<div class="sers-session">{escape(_session_text(workflow))}</div>'
@@ -181,6 +183,11 @@ class ConsoleShell:
         self.error.visible = any(message for message, _label in messages)
         self.error.object = "".join(
             '<div class="sers-error" role="alert">' + escape(label)
+            # The last line is usually the readable reason; keep it in view.
+            + '<p class="sers-error__reason">'
+            + escape(re.sub(r"^[\w.]*(?:Error|Exception): ", "", next(
+                (line.strip() for line in reversed(str(message).splitlines()) if line.strip()), "",
+            ))) + "</p>"
             + f'<details><summary>{escape(tr("Details", "상세"))}</summary>'
             '<pre class="sers-evidence">'
             + escape(str(message)) + '</pre></details></div>'
@@ -306,7 +313,7 @@ def step_titles(multiple: bool = False) -> dict[str, str]:
         "discovery": tr("Candidates & regions", "후보·영역"),
         "review": tr("Model fitting & review", "모델 피팅·결과 검토"),
         "potential": tr("Potential summary (+ optional joint fit)",
-                        "전위별 정리 (+ 선택 joint 피팅)"),
+                        "전위별 정리 (+ 선택 결합 피팅)"),
         "save": tr("Approve & save figure and data", "그림·데이터 승인·저장"),
     }
     if multiple:
@@ -346,7 +353,7 @@ def step_purposes(multiple: bool = False) -> dict[str, str]:
             "Summarize the confirmed result by applied potential. This view "
             "never refits; a joint fit is optional.",
             "확정된 결과를 인가 전위별로 정리합니다. 이 화면은 다시 피팅하지 "
-            "않으며 joint 피팅은 선택 사항입니다.",
+            "않으며 결합 피팅은 선택 사항입니다.",
         ),
         "save": tr(
             "Prepare the figure and its exact CSV, approve them together with a "
@@ -507,7 +514,7 @@ class SaveLanes:
         self.state = state
         css = [theme.component_css()]
         self.switch = pn.widgets.RadioButtonGroup(
-            options={tr("A result", "A 결과"): "a", tr("Joint fit", "joint 피팅"): "c"},
+            options={tr("A result", "A 결과"): "a", tr("Joint fit", "결합 피팅"): "c"},
             value="a", color="primary", variant="outline",
             stylesheets=css)
         self.note = pn.pane.HTML(stylesheets=css)
@@ -532,11 +539,11 @@ class SaveLanes:
             '<p class="sers-gate-note">' + escape(tr(
                 "Each result is approved and saved on its own; the A approval never "
                 "covers the joint fit.",
-                "결과마다 따로 승인하고 저장합니다. A 승인이 joint 피팅을 대신하지 않습니다."))
+                "결과마다 따로 승인하고 저장합니다. A 승인이 결합 피팅을 대신하지 않습니다."))
             + "</p>" if available else
             '<p class="sers-gate-note">' + escape(tr(
                 "Saving the A result. Joint fit: no result to save.",
-                "A 결과를 저장합니다. joint 피팅: 저장할 결과가 없습니다.")) + "</p>"
+                "A 결과를 저장합니다. 결합 피팅: 저장할 결과가 없습니다.")) + "</p>"
         )
         self.a.visible = self.switch.value == "a"
         self.c.visible = self.switch.value == "c"
@@ -783,7 +790,7 @@ class StepNavigator:
             return tr(
                 "Comparison packages are saved in step 4. Switch to Single dataset for "
                 "optional joint fitting and reviewed publication.",
-                "비교 패키지는 4단계에서 저장합니다. 선택적 joint 피팅과 검토된 출판은 "
+                "비교 패키지는 4단계에서 저장합니다. 선택적 결합 피팅과 검토된 출판은 "
                 "단일 자료 모드에서 진행하세요.",
             )
         needed = self._prerequisite_label(key)
@@ -871,13 +878,13 @@ class StepNavigator:
                 potentials = len({row.potential_v for row in rows
                                   if row.potential_v is not None})
                 joint = (
-                    tr("joint fit reviewed", "joint 피팅 검토됨")
+                    tr("joint fit reviewed", "결합 피팅 검토됨")
                     if workflow.potential_result_review is not None else
-                    tr("joint fit run", "joint 피팅 실행됨")
+                    tr("joint fit run", "결합 피팅 실행됨")
                     if workflow.potential_result is not None else
-                    tr("joint fit started", "joint 피팅 시작됨")
+                    tr("joint fit started", "결합 피팅 시작됨")
                     if workflow.joint_role_proposals else
-                    tr("no joint fit", "joint 피팅 안 함")
+                    tr("no joint fit", "결합 피팅 안 함")
                 )
                 return tr(f"{done} · {count_noun(potentials, 'potential')} · {joint}",
                           f"{done} · 전위 {potentials} · {joint}")
@@ -960,6 +967,10 @@ class StepNavigator:
             elif (saved and key in {"background", "discovery", "review"}
                   and not self.comparison_intake.membership_current):
                 note = tr("Not used by a saved result", "저장된 결과 보기에는 필요 없음")
+            elif self.multiple and key == "save":
+                # Multi mode never unlocks step 6; say where comparisons are saved.
+                note = tr("Single dataset only · comparisons save in step 4",
+                          "단일 자료 전용 · 비교는 4단계에서 저장")
             else:
                 needed = self._prerequisite_label(key).split(" · ", 1)[0]
                 note = tr(f"Locked · after step {needed}", f"잠김 · {needed}단계 후")
@@ -1314,9 +1325,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     dimensionless = tr("dimensionless", "무차원")
     integer_unit = tr("integer", "정수")
     potential_descriptions = {
-        "models": (tr("Joint-fit models to compare.", "비교할 joint-fit 모형을 선택합니다."),
+        "models": (tr("Joint-fit models to compare.", "비교할 결합 피팅 모형을 선택합니다."),
                    tr("model list", "모형 목록"), tr("Models to compare", "비교할 모형")),
-        "background": (tr("Background model of the joint fit.", "joint 피팅의 배경 모형입니다."),
+        "background": (tr("Background model of the joint fit.", "결합 피팅의 배경 모형입니다."),
                        model_unit, tr("Background model", "배경 모형")),
         "knot_spacing_cm1": (tr("Knot spacing of the spline background.", "스플라인 배경의 knot 간격입니다."),
                              cm1, tr("Knot spacing", "knot 간격")),
@@ -1324,9 +1335,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
                              dimensionless, tr("Background curvature penalty", "배경 곡률 패널티")),
         "noise_model": (tr("Residual noise model.", "잔차 잡음 모형입니다."),
                         model_unit, tr("Noise model", "잡음 모형")),
-        "starts": (tr("Number of joint optimizer starts.", "joint optimizer 시작점 수입니다."),
+        "starts": (tr("Number of 결합 최적화기 starts.", "결합 최적화기 시작점 수입니다."),
                    starts_unit, tr("Optimizer starts", "최적화 시작점 수")),
-        "max_nfev": (tr("Function-evaluation limit of the joint optimizer.", "joint optimizer 함수 평가 상한입니다."),
+        "max_nfev": (tr("Function-evaluation limit of the 결합 최적화기.", "결합 최적화기 함수 평가 상한입니다."),
                      evaluations_unit, tr("Optimizer evaluation limit", "최적화 평가 한도")),
         "seed": (tr("Random seed for a reproducible initialization.", "재현 가능한 초기화 난수 시드입니다."),
                  integer_unit, tr("Random seed", "난수 시드")),
@@ -1350,7 +1361,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     }
     inherited_reason = tr(
         "The joint observation window and acquisition metadata come from the confirmed A raw cohort.",
-        "joint 관측 창과 획득 메타데이터는 확인된 A 원자료 코호트에서 가져옵니다.",
+        "결합 피팅 관측 창과 획득 메타데이터는 확인된 A 원자료 코호트에서 가져옵니다.",
     )
     path_unit = tr("file path", "파일 경로")
     for key, widget in form_widgets.items():

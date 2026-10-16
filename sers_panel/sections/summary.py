@@ -19,6 +19,13 @@ from .. import theme
 from ..display import baseline_label, spot_column_titles
 from ..state import SelectionTracker, SessionState
 
+#: Korean words for the baseline solver's stop codes; English shows the code.
+_TERMINATION_KO = {
+    "iteration_limit": "반복 한도 도달",
+    "fixed_iteration_limit": "고정 반복 횟수 도달",
+    "insufficient_negative_residuals": "음의 잔차 부족",
+}
+
 def display_modes() -> dict[str, str]:
     return {
         tr("Background-removed mean (same as candidate search)",
@@ -58,7 +65,7 @@ class SummarySection:
             selectable="checkbox", hidden_columns=["spot_id"], show_index=False,
             titles=spot_column_titles(),
             page_size=10, pagination="local", disabled=True, sizing_mode="stretch_width",
-            stylesheets=css,
+            stylesheets=css, configuration=theme.tabulator_configuration(),
         )
         self.table.param.watch(self._on_selection, "selection")
 
@@ -306,7 +313,7 @@ class SummarySection:
             units = "units unknown"
         preview_key = (id(trace), background.display_window_cm1, tuple(candidates), regions, units)
         warning = (
-            f' · {escape(tr("not converged", "수렴하지 않음"))} ({escape(trace.termination)}) · '
+            f' · {escape(tr("not converged", "수렴하지 않음"))} ({escape(tr(str(trace.termination), _TERMINATION_KO.get(str(trace.termination), str(trace.termination))))}) · '
             f'{escape(tr("included in the mean", "평균에 포함"))}'
             if trace.converged is False else ''
         )

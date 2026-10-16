@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 from datetime import datetime
@@ -122,6 +123,7 @@ class ComparisonSection:
         self.cancel_button.on_click(lambda _event: state.cancel())
         self.load_path = pn.widgets.TextInput(
             label=tr("Saved comparison folder", "저장된 비교 폴더"),
+            placeholder=tr("Saved comparison folder", "저장된 비교 폴더"),
             sizing_mode="stretch_width", stylesheets=css,
         )
         self.load_button = pn.widgets.Button(
@@ -583,10 +585,22 @@ class ComparisonSection:
                 return
             image = io.BytesIO()
             with MATPLOTLIB_LOCK:
+                # Shown no wider than drawn: a one-panel figure is not blown up.
+                width_px = round(figure.get_figwidth() * 120)
                 figure.savefig(image, format="png", dpi=120)
                 figure.clear()
             column.append(self._figure_caption(stored, metal, index))
-            column.append(pn.pane.PNG(image.getvalue(), sizing_mode="stretch_width"))
+            # An <img> sized by its width leaves no empty band under the figure; on a
+            # phone it keeps a readable width and scrolls inside its own box.
+            encoded = base64.b64encode(image.getvalue()).decode("ascii")
+            alt = escape(tr("Comparison figure", "비교 그림"))
+            column.append(pn.pane.HTML(
+                '<div class="sers-figure-scroll" style="overflow-x:auto;max-width:100%;">'
+                f'<img src="data:image/png;base64,{encoded}" alt="{alt}" data-comparison-figure="1" '
+                f'style="display:block;width:100%;max-width:{width_px}px;'
+                f'min-width:{min(720, width_px)}px;height:auto;"></div>',
+                sizing_mode="stretch_width", stylesheets=self._css,
+            ))
         self._figure_key = key
 
     def _figure_caption(self, stored: Any, metal: str, index: int) -> pn.pane.HTML:

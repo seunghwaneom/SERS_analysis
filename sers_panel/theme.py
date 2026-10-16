@@ -11,6 +11,8 @@ from __future__ import annotations
 from html import escape
 from typing import Any
 
+from sers_core.ui_text import is_korean
+
 #: DESIGN.md section 2. Keys match ``sers_local_gui.frames.COLORS`` exactly.
 COLORS: dict[str, str] = {
     "canvas": "#F2F0E9",
@@ -73,6 +75,21 @@ SHRINK_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: hidd
 
 #: The folder picker itself scrolls sideways when its two lists do not fit.
 SCROLL_X_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: auto; }"
+
+
+def tabulator_configuration() -> dict[str, Any]:
+    """Tabulator options that put its pagination words in the UI language.
+
+    English keeps Tabulator's own defaults, so only Korean adds a locale.
+    """
+    if not is_korean():
+        return {}
+    return {"locale": "ko", "langs": {"ko": {"pagination": {
+        "first": "처음", "first_title": "첫 페이지", "last": "마지막", "last_title": "마지막 페이지",
+        "prev": "이전", "prev_title": "이전 페이지", "next": "다음", "next_title": "다음 페이지",
+        "page_size": "페이지 크기", "page_title": "페이지 보기", "all": "전체",
+        "counter": {"showing": "표시", "of": "/", "rows": "행", "pages": "페이지"},
+    }}}}
 
 #: A titled area of a step (the cohort selector bar, step 2's settings and
 #: preview): a bordered box whose padding stays inside the column width.
@@ -235,6 +252,15 @@ _COMPONENT_CLASSES = """
 .sers-status__message {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+/* On a phone a long saved path stacked a narrow pill five lines deep; the pill
+   takes the full row there, so the whole text wraps in fewer lines. */
+@media (max-width: 599px) {
+  .sers-status {
+    width: 100%;
+    margin-left: 0;
+    border-radius: 12px;
+  }
 }
 .sers-session {
   font-family: var(--sers-font-ui);
@@ -842,8 +868,9 @@ MOTION_CSS = """
 
 FOCUS_CSS = """
 :where(button, [role="button"], a, input, select, textarea, [tabindex]):focus-visible {
-  outline: 3px solid var(--sers-accent, #087F78);
-  outline-offset: 2px;
+  /* :where() has zero specificity; Bokeh's own grey focus style would win. */
+  outline: 3px solid var(--sers-accent, #087F78) !important;
+  outline-offset: 2px !important;
 }
 """
 

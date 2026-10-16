@@ -10,6 +10,7 @@ from typing import Any, Literal
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 
 from .multicohort_store import StoredComparison
@@ -86,11 +87,25 @@ def _finish(fig: Figure, comparison: StoredComparison, entries: list[CohortEntry
     fig.suptitle(title, fontsize=13)
     fig.text(
         0.01, 0.012,
-        f"{len(entries)} cohorts / {spots} region-SPOTs / {records} source records | "
+        f"{len(entries)} cohort{'' if len(entries) == 1 else 's'} / "
+        f"{spots} region-SPOT{'' if spots == 1 else 's'} / "
+        f"{records} source record{'' if records == 1 else 's'} | "
         "descriptive, no pooling | metal from folder name\n"
         "C/A: region-window; incompatible stored windows withheld. Shape: native selected-region grids.",
         fontsize=8,
     )
+
+
+def _spot_handles(comparison: StoredComparison, entries: list[CohortEntry]) -> list[Line2D]:
+    """Legend proxies for the SPOT markers, which follow SPOT order within a cohort."""
+    names: dict[int, set[str]] = {}
+    for entry in entries:
+        for region in _regions(comparison, entry):
+            for index, spot in enumerate(region.spots):
+                names.setdefault(index, set()).add(spot.spot_id)
+    return [Line2D([], [], ls="none", color="#444444", marker=SPOT_MARKERS[index % len(SPOT_MARKERS)],
+                   ms=5, label=f"SPOT {next(iter(ids))}" if len(ids) == 1 else f"SPOT #{index + 1}")
+            for index, ids in sorted(names.items())]
 
 
 def _forest(
@@ -113,13 +128,19 @@ def _forest(
         for region_index, region in enumerate(regions):
             ranks = [None] if quantity == "Q1" else list(range(1, region.component_count + 1))
             for rank in ranks:
-                label = entry.date if compact else f"{entry.molecule} | {entry.date}"
-                if len(regions) > 1:
-                    label += f" | region {region_index + 1}"
+                # A compact column holds one cohort, dated in its title, so a row
+                # names only its region and stays inside the label margin.
+                if compact:
+                    label = f"region {region_index + 1}" if len(regions) > 1 else entry.date
+                else:
+                    label = f"{entry.molecule} | {entry.date}"
+                    if len(regions) > 1:
+                        label += f" | region {region_index + 1}"
                 if rank is not None:
                     centres = [c.median_center_cm1 for s in region.spots for c in s.centre_slopes
                                if c.rank == rank and c.median_center_cm1 is not None]
-                    label = f"K{rank}" if compact else label + f" | component {rank}"
+                    label = ((f"R{region_index + 1} K{rank}" if len(regions) > 1 else f"K{rank}")
+                             if compact else label + f" | component {rank}")
                     if centres:
                         label += f"\n~{np.median(centres):.1f} cm-1" if compact else f" (~{np.median(centres):.1f} cm-1)"
                 labels.append(label)
@@ -164,10 +185,21 @@ def _forest(
                 position += 1
     ax.set_yticks(range(len(labels)), labels, fontsize=8)
     ax.set_ylim(max(position - 0.5, 0.5), -0.5)
+    if not (ax.lines or ax.collections):
+        # No slope at all: no dummy 0-1 scale beside the n/a notes.
+        ax.set_xticks([])
     ax.axvline(0, color="#777777", lw=0.6)
     ax.grid(axis="x", alpha=0.2)
     ax.set_xlabel("Slope (cm-1/V)")
-    ax.set_title("Q1 region-window C: OLS +/-1 SE" if quantity == "Q1" else "Q2 model centre: GLS +/-1 SE")
+    title = "Q1 region-window C: OLS +/-1 SE" if quantity == "Q1" else "Q2 model centre: GLS +/-1 SE"
+    if compact:
+        ax.set_title(title)
+    elif handles := _spot_handles(comparison, entries):
+        ax.set_title(title, loc="left")
+        ax.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=min(len(handles), 6),
+                  fontsize=7, frameon=False, handletextpad=0.2, columnspacing=0.8)
+    else:
+        ax.set_title(title)
 
 
 def build_slope_figure(
@@ -304,6 +336,10 @@ def _curves(
     for index, (cell, mol) in enumerate(zip(cells, cell_molecules)):
         ax = fig.add_subplot(grid[0, index])
         _curve_cell(ax, comparison, metal, mol, cell, quantity, rows)
+    drawn = any(axis.lines or axis.collections for axis in fig.axes)
+    if quantity == "Q3" and drawn and (handles := _spot_handles(comparison, entries)):
+        fig.legend(handles=handles, loc="center", bbox_to_anchor=(0.5, 0.115),
+                   ncol=min(len(handles), 8), fontsize=8, frameon=False)
     _finish(fig, comparison, entries, f"{metal} | {quantity} | "
             + ("relative region-window A (SE conditional on SPOT mean)" if quantity == "Q3"
                else "native shape; shading = SPOT spread, not SE"))
@@ -334,12 +370,20 @@ def _curve_cell(
                 _relative_a(ax, comparison, entry, region, rows, colour)
             else:
                 _shape(ax, entry, region, rows, colour)
+    drawn = bool(ax.lines or ax.collections)
     if unavailable:
         ax.text(0.03, 0.96, "\n\n".join(unavailable), transform=ax.transAxes, fontsize=7,
                 va="top", bbox={"facecolor": "white", "alpha": 0.85, "edgecolor": "none"})
-    nspots = sum(len(r.spots) for e in entries for r in _regions(comparison, e))
-    ax.set_title(f"{molecule} | {nspots} SPOTs", fontsize=10)
-    if quantity == "Q3":
+    # Distinct SPOTs, not SPOT-region pairs: five SPOTs over three regions are five.
+    spots = {(e.cohort_id, s.spot_id) for e in entries for r in _regions(comparison, e) for s in r.spots}
+    nregions = max((len(_regions(comparison, e)) for e in entries), default=0)
+    ax.set_title(f"{molecule} | {len(spots)} SPOT{'' if len(spots) == 1 else 's'}"
+                 + (f" x {nregions} regions" if nregions > 1 else ""), fontsize=10)
+    if not drawn:
+        # Nothing plotted: no dummy 0-1 scale beside the n/a note.
+        ax.set_xticks([])
+        ax.set_yticks([])
+    elif quantity == "Q3":
         ax.axhline(1, color="#777777", lw=0.6)
         ax.set_xlabel("Applied potential (V)")
         ax.set_ylabel("region-window A / SPOT mean")
@@ -381,9 +425,15 @@ def build_side_by_side_figure(
         colours = {e.cohort_id: PALETTE[i % len(PALETTE)] for i, e in enumerate(comparison.request.cohorts)}
         for col, entry in enumerate(entries):
             for index, q in enumerate(("Q1", "Q2")):
-                _forest(fig.add_subplot(grid[index, col]), comparison, [entry], q, rows, colours, compact=True)
+                ax = fig.add_subplot(grid[index, col])
+                _forest(ax, comparison, [entry], q, rows, colours, compact=True)
+                if index == 0:
+                    ax.set_title(f"{entry.date}\n{ax.get_title()}", fontsize=9)
             for index, q in enumerate(("Q3", "Q4"), start=2):
                 _curve_cell(fig.add_subplot(grid[index, col]), comparison, metal, molecule, [entry], q, rows)
+        if handles := _spot_handles(comparison, entries):
+            fig.legend(handles=handles, loc="center", bbox_to_anchor=(0.5, 0.052),
+                       ncol=min(len(handles), 8), fontsize=8, frameon=False)
         _finish(fig, comparison, entries, f"{molecule} | {metal} | experiments side by side")
         return fig, rows
 

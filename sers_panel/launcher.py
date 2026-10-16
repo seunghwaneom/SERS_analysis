@@ -26,6 +26,10 @@ def _option(argv: list[str], name: str) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in argv or "--help" in argv:
+        # Print usage instead of starting a server for an unknown request.
+        print((__doc__ or "").strip())
+        return 0
 
     from sers_core.ui_text import set_language
 

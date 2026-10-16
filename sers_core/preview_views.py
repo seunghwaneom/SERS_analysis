@@ -22,6 +22,8 @@ ACCENT = "#087F78"
 ACCENT_DARK = "#075F5B"
 ACCENT_SOFT = "#D6EAE6"
 SIGNAL = "#E4A13A"
+# Candidate markers: a neutral slate, so they never read as a yellow potential trace.
+CANDIDATE = "#647477"
 BORDER = "#C8D0C8"
 INK = "#173034"
 #: Previews are shown stretched to the console column (about 1100 CSS px), so
@@ -57,7 +59,7 @@ def raw_preview(record: SpectralRecord, draft: AnalysisPlanDraft | None,
             axis.set_xlim(*draft.acquisition_profile.region_search.search_range_cm1)
             if draft.candidates is not None:
                 for candidate in draft.candidates.candidates:
-                    axis.axvline(candidate.center_cm1, color=SIGNAL, alpha=.65, ls=":")
+                    axis.axvline(candidate.center_cm1, color=CANDIDATE, alpha=.65, ls=":")
             for region in draft.selected_regions:
                 axis.axvspan(*region.bounds_cm1, color=ACCENT_SOFT, alpha=.55)
         for center in selected_centers:
@@ -86,7 +88,7 @@ def background_record_preview(
                  title=Path(trace.filepath).name)
         axis.set_xlim(*search_range_cm1)
         for candidate in candidates:
-            axis.axvline(candidate.center_cm1, color=SIGNAL, alpha=.65, ls=":")
+            axis.axvline(candidate.center_cm1, color=CANDIDATE, alpha=.65, ls=":")
         for low, high in selected_regions:
             axis.axvspan(low, high, color=ACCENT_SOFT, alpha=.55)
         axis.grid(alpha=.16, color=BORDER)
@@ -148,7 +150,7 @@ def candidate_decision_preview(
                          if index == 0 else None)
         for candidate in candidates:
             chosen = candidate.candidate_id in selected
-            axis.axvline(candidate.center_cm1, color=ACCENT_DARK if chosen else SIGNAL,
+            axis.axvline(candidate.center_cm1, color=ACCENT_DARK if chosen else CANDIDATE,
                          lw=1.6 if chosen else 1.0, alpha=0.95 if chosen else 0.7, ls="-" if chosen else ":")
         axis.set_xlim(*search_range_cm1)
         for group in _label_groups(candidates, search_range_cm1):
@@ -174,7 +176,7 @@ def background_spot_mean_preview(
         figure = build_spot_mean_figure(summary)
         for axis in figure.axes:
             for candidate in candidates:
-                axis.axvline(candidate.center_cm1, color=SIGNAL, alpha=.65, ls=":")
+                axis.axvline(candidate.center_cm1, color=CANDIDATE, alpha=.65, ls=":")
         return _png(figure)
 
 
