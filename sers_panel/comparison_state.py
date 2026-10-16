@@ -22,6 +22,8 @@ class ComparisonState:
         self.request: ComparisonRequest | None = None
         self.stored: StoredComparison | None = None
         self.root: Path | None = None
+        #: The shown result was loaded from disk, not produced by a run here.
+        self.saved = False
         self.notice = ""
         self._subscribers: list[Callable[[], None]] = []
         self._periodic: Any = None
@@ -61,6 +63,7 @@ class ComparisonState:
         self.workflow = workflow
         self.request, self.root = request, Path(output)
         self.stored = None
+        self.saved = False
         self.notice = ""
         self._notify()
 
@@ -70,6 +73,7 @@ class ComparisonState:
         self.workflow.close()
         self.workflow = MultiCohortWorkflow()
         self.stored, self.request, self.root = stored, stored.request, Path(root)
+        self.saved = True
         self.notice = ""
         self._notify()
 

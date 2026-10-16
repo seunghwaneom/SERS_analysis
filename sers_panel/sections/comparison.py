@@ -92,6 +92,7 @@ class ComparisonSection:
         self.load_button.on_click(self._load)
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.stale_banner = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
+        self.saved_banner = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.run_reason = theme.wrapping_str(sizing_mode="stretch_width", stylesheets=css)
         self.cohort_table = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         self.references = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
@@ -126,7 +127,7 @@ class ComparisonSection:
             sizing_mode="stretch_width", stylesheets=css,
         )
         self._results_layout = pn.Column(
-            self.stale_banner,
+            self.saved_banner, self.stale_banner,
             pn.pane.HTML(
                 '<p class="sers-muted-note">' + escape(tr(
                     "Descriptive comparison only. No pooling across SPOTs, cohorts, metals or molecules. "
@@ -218,6 +219,19 @@ class ComparisonSection:
                     f"이 결과는 2~4단계 변경 이전의 결과입니다 (코호트: {changed}). "
                     "검토한 코호트를 다시 피팅해 갱신하세요.",
                 )) + "</div>" if changed else ""
+            )
+            root = self.state.root
+            self.saved_banner.object = (
+                '<p class="sers-muted-note" role="status"><b>' + escape(tr(
+                    "Saved comparison · read-only.", "저장된 비교 · 읽기 전용.",
+                )) + "</b> " + escape(tr(
+                    f"Shows the cohorts, model decisions and common windows recorded in {root}. "
+                    "Nothing here refits or reloads spectra; to change anything, set up a new "
+                    "comparison in steps 1-4.",
+                    f"{root}에 기록된 코호트·모델 결정·공통 창을 보여 줍니다. 여기서는 다시 피팅하거나 "
+                    "스펙트럼을 다시 읽지 않습니다. 바꾸려면 1~4단계에서 새 비교를 구성하세요.",
+                )) + "</p>"
+                if self.state.saved and self.state.stored is not None and root is not None else ""
             )
             self.form.submit_button.disabled = self.state.busy or reason is not None
             self.cancel_button.disabled = not self.state.busy

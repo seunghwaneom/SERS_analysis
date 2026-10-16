@@ -1,6 +1,7 @@
 """Independent comparison publication, replay, submitted forms and lazy figures."""
 
 import re
+from types import SimpleNamespace
 from dataclasses import replace
 from datetime import datetime
 from html import escape
@@ -456,9 +457,45 @@ def test_saved_comparison_loads_from_step_one_and_opens_step_five(saved, tmp_pat
         assert not navigator.is_open("review")
         assert "Comparison results" in navigator.header.object
         assert len(comparison.cohort_table.object.split("data-cohort-id=")) - 1 == 2
+        # The loaded result is marked as a read-only saved view everywhere.
+        assert comparison.state.saved and navigator.showing_saved
+        assert saved.name in app.shell.session_info.object
+        assert 'role="status"' in comparison.saved_banner.object
     finally:
         intake.close()
         comparison.state.close()
+        session.close()
+
+
+def test_rail_counts_cohorts_that_finished_each_per_cohort_step():
+    session = SessionState()
+    app = build_app(session)
+    intake, navigator = app.comparison_intake, app.navigator
+    region = SimpleNamespace(region_id="R1")
+
+    def review(background, regions, decided):
+        draft = None if regions is None else SimpleNamespace(
+            selected_regions=regions,
+            partial_decisions=tuple(SimpleNamespace(region_id=r.region_id) for r in decided),
+        )
+        return SimpleNamespace(state=SimpleNamespace(
+            workflow=SimpleNamespace(background=background, draft=draft)))
+
+    try:
+        intake.mode.value = "multiple"
+        intake.reviews = {
+            "a": review(object(), (region,), (region,)),
+            "b": review(object(), (region,), ()),
+            "c": review(None, None, ()),
+        }
+        assert navigator.cohort_progress("background") == (2, 3)
+        assert navigator.cohort_progress("discovery") == (2, 3)
+        assert navigator.cohort_progress("review") == (1, 3)
+        assert navigator.cohort_progress("potential") is None
+    finally:
+        intake.reviews = {}
+        intake.close()
+        app.comparison.state.close()
         session.close()
 
 

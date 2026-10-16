@@ -68,7 +68,10 @@ def responsive_row(*objects: Any, **params: Any) -> Any:
 
 #: Lets a wide composite (the server folder browser) shrink to a phone width
 #: and scroll inside itself instead of widening the whole page.
-SHRINK_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: auto; }"
+SHRINK_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: hidden; }"
+
+#: The folder picker itself scrolls sideways when its two lists do not fit.
+SCROLL_X_CSS = ":host { min-width: 0 !important; max-width: 100%; overflow-x: auto; }"
 
 #: Panel sums fixed child widths into each layout's min-width without knowing
 #: that rows wrap; on a narrow screen that sum would widen the whole page.

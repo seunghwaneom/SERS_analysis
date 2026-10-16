@@ -312,7 +312,7 @@ class ComparisonIntake:
             directory=browse_root(), only_files=False, show_hidden=False, file_pattern="",
             label=tr("Server-local dataset folders (one or more · not an upload)",
                      "서버 로컬 자료 폴더 (하나 이상 · 업로드 아님)"),
-            sizing_mode="stretch_width", stylesheets=[*css, theme.SHRINK_CSS],
+            sizing_mode="stretch_width", stylesheets=[*css, theme.SCROLL_X_CSS],
         )
         # Panel names the browser's path field after its ``directory`` parameter;
         # its list headings and hints are internal, so the notice explains them.
@@ -346,7 +346,18 @@ class ComparisonIntake:
         #: One checkbox per item, keyed by its stable id, in the order added.
         self.item_checks: dict[str, AccessibleCheckbox] = {}
         self._syncing = False
-        self.items_list = pn.Column(sizing_mode="stretch_width", stylesheets=css)
+        # Cohorts first; references (OCV, non-EC) in their own section, since
+        # they carry no applied potential and are never compared as 0 V.
+        self.cohort_rows = pn.Column(sizing_mode="stretch_width", stylesheets=css)
+        self.reference_rows = pn.Column(sizing_mode="stretch_width", stylesheets=css)
+        self.reference_heading = pn.pane.HTML('<h4 class="sers-heading">' + escape(tr(
+            "References · OCV / non-EC · no applied potential",
+            "참조 · OCV / 비전기화학 · 인가 전위 없음",
+        )) + "</h4>", visible=False, sizing_mode="stretch_width", stylesheets=css)
+        self.items_list = pn.Column(
+            self.cohort_rows, self.reference_heading, self.reference_rows,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
         self._no_items = pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
             "Add a dataset folder to list its cohorts and references.",
             "자료 폴더를 추가하면 코호트와 참조가 여기에 나옵니다.",
@@ -628,9 +639,25 @@ class ComparisonIntake:
         folder = Path(text.strip()).expanduser().resolve(strict=True)
         if not folder.is_dir():
             raise ValueError("Choose a folder containing ASC files.")
-        if any(folder == old or folder.is_relative_to(old) or old.is_relative_to(folder)
-               for old in self.folders):
-            raise ValueError("This folder overlaps an already added dataset.")
+        for old in sorted(self.folders):
+            if folder == old:
+                raise ValueError(tr(
+                    f"This folder overlaps an already added dataset: it is the same folder ({old}). "
+                    "Nothing new was added.",
+                    f"이미 추가한 자료와 겹칩니다: 같은 폴더입니다 ({old}). 새로 추가한 항목은 없습니다.",
+                ))
+            if folder.is_relative_to(old):
+                raise ValueError(tr(
+                    f"This folder overlaps an already added dataset: it is inside {old}, "
+                    "whose records are already listed.",
+                    f"이미 추가한 자료와 겹칩니다: {old} 안의 폴더이며, 그 기록은 이미 목록에 있습니다.",
+                ))
+            if old.is_relative_to(folder):
+                raise ValueError(tr(
+                    f"This folder overlaps an already added dataset: it contains {old}. "
+                    "Add its other subfolders one by one instead.",
+                    f"이미 추가한 자료와 겹칩니다: {old}를 포함합니다. 나머지 하위 폴더를 하나씩 추가하세요.",
+                ))
         return folder
 
     def _next(self) -> None:
@@ -680,9 +707,16 @@ class ComparisonIntake:
                 raise ValueError("The load finished without a new admission ledger.")
             self._admission = admission
             items = comparison_items(admission)
-            old_members = {path for item in self.items.values() for path in item.entry.member_paths}
-            if any(old_members.intersection(item.entry.member_paths) for item in items):
-                raise ValueError("A discovered member is already in another dataset.")
+            for old in self.items.values():
+                shared = set(old.entry.member_paths).intersection(
+                    path for item in items for path in item.entry.member_paths)
+                if shared:
+                    raise ValueError(tr(
+                        f"{len(shared)} files are already in {display_label(old.entry)}; "
+                        "the folder was not added.",
+                        f"파일 {len(shared)}개가 이미 {display_label(old.entry)}에 있어 이 폴더는 "
+                        "추가하지 않았습니다.",
+                    ))
             self.items.update((item.item_id, item) for item in items)
             self.folders.add(folder)
             self._add_rows(items)
@@ -705,7 +739,10 @@ class ComparisonIntake:
                 + escape(item.entry.source_dir) + "</code></div>"
                 "<div>ID: <code>" + escape(item.item_id) + "</code></div></details>"
             )
-            self.items_list.append(pn.Column(
+            rows = (self.reference_rows if isinstance(item.entry, ReferenceEntry)
+                    else self.cohort_rows)
+            self.reference_heading.visible |= rows is self.reference_rows
+            rows.append(pn.Column(
                 box, pn.pane.HTML(details, sizing_mode="stretch_width", stylesheets=css),
                 sizing_mode="stretch_width", stylesheets=css,
             ))
@@ -1304,7 +1341,19 @@ class ComparisonIntake:
         busy = self.loader.busy or self.comparison.busy
         self.add_button.disabled = busy
         self.add_selected_button.disabled = busy
-        self.confirm_button.disabled = busy
+        chosen = [self.items[key].entry for key in self.selection.value if key in self.items]
+        cohorts = sum(1 for entry in chosen if isinstance(entry, CohortEntry))
+        references = len(chosen) - cohorts
+        # The button names exactly what it will confirm.
+        self.confirm_button.label = (
+            tr(f"Confirm {cohorts} cohorts and {references} references for comparison",
+               f"코호트 {cohorts}개와 참조 {references}개를 비교 대상으로 확정")
+            if references else
+            tr(f"Confirm {cohorts} selected cohorts for comparison",
+               f"선택한 코호트 {cohorts}개를 비교 대상으로 확정")
+            if cohorts else tr("Confirm comparison membership", "비교 구성 확정")
+        )
+        self.confirm_button.disabled = busy or not cohorts
         for box in self.item_checks.values():
             box.disabled = self.comparison.busy
         queued = len(self._queue)

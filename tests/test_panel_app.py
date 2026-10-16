@@ -671,7 +671,7 @@ def test_multiple_mode_runs_in_step_four_and_shows_results_in_step_five(session)
 
 def test_multiple_mode_step_four_waits_for_step_three_and_results_open_step_five(session):
     workflow = SimpleNamespace(background=object(), draft=SimpleNamespace(selected_regions=()))
-    comparison = SimpleNamespace(stored=None)
+    comparison = SimpleNamespace(stored=None, saved=False)
     intake = SimpleNamespace(
         multiple=True, membership_current=True, confirmed=("cohort",),
         reviews={"cohort": SimpleNamespace(state=SimpleNamespace(workflow=workflow))},
@@ -686,7 +686,8 @@ def test_multiple_mode_step_four_waits_for_step_three_and_results_open_step_five
     assert not steps["review"].visible
     assert "Finish 3 · Candidates &amp; regions first." in navigator.locked_notice.object
 
-    workflow.draft = SimpleNamespace(selected_regions=("R1",))
+    workflow.draft = SimpleNamespace(
+        selected_regions=(SimpleNamespace(region_id="R1"),), partial_decisions=())
     navigator.render()
     assert navigator.is_open("review")
     assert steps["review"].visible

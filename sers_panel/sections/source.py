@@ -152,7 +152,7 @@ class SourceSection:
                 "서버 로컬 ASC 파일/폴더 선택 (하나만 · 업로드 아님)",
             ),
             sizing_mode="stretch_width",
-            stylesheets=[*css, theme.SHRINK_CSS],
+            stylesheets=[*css, theme.SCROLL_X_CSS],
         )
         localize_file_selector(self.browser)
         roots = browse_roots()

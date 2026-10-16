@@ -247,7 +247,16 @@ class ComparisonHeader:
     def render(self) -> None:
         shell, intake = self.shell, self.intake
         busy = self.cancellable()
-        if intake.membership_current:
+        comparison = intake.comparison
+        saved = (
+            tr(f"Saved comparison · read-only · {comparison.root.name}",
+               f"저장된 비교 · 읽기 전용 · {comparison.root.name}")
+            if comparison.saved and comparison.stored is not None and comparison.root is not None
+            else ""
+        )
+        if saved and not intake.items:
+            session = saved
+        elif intake.membership_current:
             session = tr(
                 f"Comparison · {len(intake.confirmed)} confirmed items",
                 f"비교 · 확정 항목 {len(intake.confirmed)}개",
@@ -259,6 +268,9 @@ class ComparisonHeader:
                 f"Comparison · membership not confirmed ({selected} selected)",
                 f"비교 · 구성 미확정 (선택 {selected}개)",
             )
+        if saved and session != saved:
+            # A new comparison is being set up while the saved one is shown.
+            session = f"{saved} · {tr('new', '새 비교')}: {session.split(' · ', 1)[1]}"
         shell.session_info.object = '<div class="sers-session">' + escape(session) + "</div>"
         shell.status.object = (
             '<div class="sers-status" role="status" aria-live="polite">'
@@ -839,25 +851,71 @@ class StepNavigator:
             return done
         return done
 
+    @property
+    def showing_saved(self) -> bool:
+        """Step 5 shows a comparison loaded from disk, read-only."""
+        intake = self.comparison_intake
+        return bool(self.multiple and intake is not None and intake.comparison.saved
+                    and intake.comparison.stored is not None)
+
+    def cohort_progress(self, key: str) -> tuple[int, int] | None:
+        """How many confirmed cohorts finished a per-cohort step (2-4), of all."""
+        intake = self.comparison_intake
+        if not self.multiple or intake is None or key not in {"background", "discovery", "review"}:
+            return None
+        reviews = tuple(intake.reviews.values())
+        if not reviews:
+            return None
+
+        def finished(workflow: Any) -> bool:
+            if key == "background":
+                return workflow.background is not None
+            draft = workflow.draft
+            if draft is None or not draft.selected_regions:
+                return False
+            if key == "discovery":
+                return True
+            decided = {item.region_id for item in draft.partial_decisions}
+            return all(region.region_id in decided for region in draft.selected_regions)
+
+        return sum(1 for review in reviews if finished(review.state.workflow)), len(reviews)
+
     def _items(self) -> list[dict[str, Any]]:
         items = []
+        saved = self.showing_saved
         for position, key in enumerate(self.keys):
             open_ = self.is_open(key)
             done = self.flags[position] and open_
             status = "done" if done else "open" if open_ else "locked"
             stale = key == "potential" and open_ and self.results_stale
+            progress = self.cohort_progress(key) if open_ and not done else None
+            cohorts = (
+                tr(f"{progress[0]} of {progress[1]} cohorts done",
+                   f"코호트 {progress[1]}개 중 {progress[0]}개 완료")
+                if progress is not None else ""
+            )
             if key == self.current:
                 note = tr("Current step", "현재 단계") + (
-                    " · " + tr("done", "완료") if done
+                    " · " + tr("saved result · read-only", "저장된 결과 · 읽기 전용")
+                    if saved and key == "potential"
+                    else " · " + tr("done", "완료") if done
                     else " · " + tr("stale · fit again", "최신 아님 · 다시 피팅") if stale
+                    else " · " + cohorts if cohorts
                     else ""
                 )
             elif stale:
                 note = tr("Stale · fit again", "최신 아님 · 다시 피팅")
+            elif saved and key == "potential":
+                note = tr("Saved result · read-only", "저장된 결과 · 읽기 전용")
             elif done:
                 note = self._done_note(key)
+            elif cohorts:
+                note = cohorts
             elif open_:
                 note = tr("Open", "열림")
+            elif (saved and key in {"background", "discovery", "review"}
+                  and not self.comparison_intake.membership_current):
+                note = tr("Not used by a saved result", "저장된 결과 보기에는 필요 없음")
             else:
                 needed = self._prerequisite_label(key).split(" · ", 1)[0]
                 note = tr(f"Locked · after step {needed}", f"잠김 · {needed}단계 후")
@@ -930,10 +988,15 @@ class StepNavigator:
             1 for index, key in enumerate(self.keys)
             if self.flags[index] and self.is_open(key)
         )
+        intake = self.comparison_intake
         self.selector.param.update(
             steps=self._items(),
-            progress_text=tr(f"{done_count} of {len(self.keys)} done",
-                             f"{done_count} / {len(self.keys)} 완료"),
+            progress_text=(
+                tr("Saved result", "저장된 결과")
+                if self.showing_saved and intake is not None and not intake.membership_current
+                else tr(f"{done_count} of {len(self.keys)} done",
+                        f"{done_count} / {len(self.keys)} 완료")
+            ),
         )
         if self.selector.value != self.current:
             self.selector.value = self.current
