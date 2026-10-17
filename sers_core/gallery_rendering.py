@@ -236,7 +236,7 @@ class AnalysisGalleryRegistry:
                       ha="center", va="center", transform=axis.transAxes)
             return figure
         if name == "peak-vs-potential":
-            return plotting.build_peak_vs_potential_figure(region)
+            return plotting.build_peak_vs_potential_figure(region, result=self.result)
         if name == "spot-mean-slope":
             return plotting.build_spot_mean_slope_figure(
                 region, highlight_low_r2_spots=selection.highlight_low_r2_spots)

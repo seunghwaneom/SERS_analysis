@@ -663,7 +663,8 @@ def test_peak_vs_potential_uses_the_registered_slope_and_marks_withheld_centres(
     try:
         assert "Peak centre vs potential" in figure._suptitle.get_text()
         boxes = "\n".join(text.get_text() for axis in figure.axes for text in axis.texts)
-        assert all(tag in boxes for tag in ("(a) mean of SPOT slopes", "(b) SPOT-mean centre", "(c) registered"))
+        assert all(tag in boxes for tag in ("(a) mean of SPOT slopes", "(b) SPOT-mean spectrum refit", "(b′) mean of SPOT fitted centres",
+                                       "(c) registered"))
     finally:
         close_figure(figure)
     choice = region.final_decision.choice
@@ -674,5 +675,33 @@ def test_peak_vs_potential_uses_the_registered_slope_and_marks_withheld_centres(
     figure = plotting.build_peak_vs_potential_figure(withheld)
     try:
         assert "Centres withheld" in figure._suptitle.get_text()
+    finally:
+        close_figure(figure)
+
+
+def test_spot_mean_spectrum_refit_recovers_the_centre_slope():
+    from sers_core.models import pseudo_voigt
+
+    result = scientific_result(correlated=False)
+    region = result.region_results[0]
+    x = np.linspace(2190.0, 2245.0, 221)
+    noise = np.random.default_rng(0).normal(0.0, 0.05, x.size)
+    fits = tuple(
+        replace(fit, x_corrected=x, fit_mask=(x >= 2200.0) & (x <= 2235.0),
+                y_corrected=sum(pseudo_voigt(x, c.height, c.center_cm1, c.sigma_cm1, c.eta)
+                                for c in fit.components) + noise)
+        for fit in region.fits)
+    region = replace(region, fits=fits)
+    result = replace(result, region_results=(region, *result.region_results[1:]))
+    refit = plotting.spot_mean_refit_centres(result, region)
+    assert refit["reason"] is None and len(refit["rows"]) == 3
+    assert all(row["success"] for row in refit["rows"])
+    summary = plotting.peak_vs_potential_summary(region, result)
+    slopes = [item["spot_mean_refit"]["slope"] for item in summary["components"]]
+    assert slopes == pytest.approx([0.8, 0.55], abs=0.05)
+    figure = plotting.build_peak_vs_potential_figure(region, result=result)
+    try:
+        boxes = "\n".join(text.get_text() for axis in figure.axes for text in axis.texts)
+        assert "(b) SPOT-mean spectrum refit centre" in boxes and "(b′) mean of SPOT fitted centres" in boxes
     finally:
         close_figure(figure)
