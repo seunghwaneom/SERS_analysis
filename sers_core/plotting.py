@@ -2065,6 +2065,9 @@ def peak_vs_potential_summary(region_result: RegionAnalysisResult) -> dict[str, 
         intercept = (float(all_c.mean() - mean_slope * all_v.mean())
                      if mean_slope is not None and all_v.size else None)
         r2_values = [float(item["r2"]) for item in spots if item["r2"] is not None]
+        spot_slopes = [float(item["slope"]) for item in spots
+                       if item["slope"] is not None and np.isfinite(item["slope"])]
+        slope_sd = float(np.std(spot_slopes, ddof=1)) if len(spot_slopes) > 1 else None
         components.append({
             "candidate_id": candidate_id, "component_id": component_id,
             "position": _component_position(region_result, candidate_id, component_id),
@@ -2079,6 +2082,11 @@ def peak_vs_potential_summary(region_result: RegionAnalysisResult) -> dict[str, 
             "between_spot_sd": None if aggregate is None else aggregate.between_spot_sd,
             "intercept_at_0v": intercept,
             "median_spot_r2": float(np.median(r2_values)) if r2_values else None,
+            "spot_slope_mean": float(np.mean(spot_slopes)) if spot_slopes else None,
+            "spot_slope_sd": slope_sd,
+            "spot_slope_se": None if slope_sd is None else slope_sd / float(np.sqrt(len(spot_slopes))),
+            "spot_slope_n": len(spot_slopes),
+            "spot_mean_centre_fit": _spot_mean_centre_fit(spots),
         })
     return {
         "region_id": region_result.region.region_id,
@@ -2087,6 +2095,63 @@ def peak_vs_potential_summary(region_result: RegionAnalysisResult) -> dict[str, 
         "withheld_reasons": status.reasons if status else (),
         "components": components, "display_only": True,
     }
+
+
+def _spot_mean_centre_fit(spots: list[dict[str, Any]]) -> dict[str, Any]:
+    """OLS of the equal-weight SPOT mean of fitted centres against potential.
+
+    Replicates are averaged within a SPOT first; only potentials present for every
+    plotted SPOT are used, so each mean point has the same SPOT composition.
+    """
+    per_spot: list[dict[float, float]] = []
+    for spot in spots:
+        grouped: dict[float, list[float]] = {}
+        for voltage, center in zip(spot["voltages"], spot["centers"]):
+            if np.isfinite(voltage) and np.isfinite(center):
+                grouped.setdefault(float(voltage), []).append(float(center))
+        if grouped:
+            per_spot.append({voltage: float(np.mean(values)) for voltage, values in grouped.items()})
+    common = sorted(set.intersection(*(set(item) for item in per_spot))) if per_spot else []
+    voltages = np.asarray(common, dtype=float)
+    centers = np.asarray([np.mean([item[voltage] for item in per_spot]) for voltage in common], dtype=float)
+    fit: dict[str, Any] = {"voltages": voltages, "centers": centers, "spot_count": len(per_spot),
+                           "potential_count": len(common), "slope": None, "standard_error": None,
+                           "intercept": None, "r2": None,
+                           "reason": None if len(common) >= 3 else "fewer than 3 common potentials"}
+    if len(common) < 3 or float(np.ptp(voltages)) == 0.0:
+        fit["reason"] = fit["reason"] or "no potential spread"
+        return fit
+    slope, intercept = np.polyfit(voltages, centers, 1)
+    residuals = centers - (intercept + slope * voltages)
+    sxx = float(np.sum((voltages - voltages.mean()) ** 2))
+    sst = float(np.sum((centers - centers.mean()) ** 2))
+    ssr = float(np.sum(residuals ** 2))
+    fit.update(slope=float(slope), intercept=float(intercept),
+               standard_error=float(np.sqrt(ssr / (len(common) - 2) / sxx)),
+               r2=None if sst == 0.0 else 1.0 - ssr / sst)
+    return fit
+
+
+def _slope_definition_lines(item: Mapping[str, Any]) -> list[str]:
+    unit = f"{CM_INV}/V"
+    if item["spot_slope_mean"] is None:
+        first = "(a) mean of SPOT slopes: unavailable"
+    else:
+        first = (f"(a) mean of SPOT slopes: {item['spot_slope_mean']:.3g}"
+                 + ("" if item["spot_slope_sd"] is None
+                    else f" ± {item['spot_slope_sd']:.2g} SD (SE {item['spot_slope_se']:.2g})")
+                 + f" {unit}, n={item['spot_slope_n']}")
+    fit = item["spot_mean_centre_fit"]
+    second = (f"(b) SPOT-mean centre fit (OLS): {fit['slope']:.3g} ± {fit['standard_error']:.2g} SE {unit}"
+              + ("" if fit["r2"] is None else f", R² {fit['r2']:.3f}") + f", {fit['potential_count']} potentials"
+              if fit["slope"] is not None else f"(b) SPOT-mean centre fit: unavailable ({fit['reason']})")
+    third = ("(c) registered all-SPOT slope: unavailable: " + str(item["aggregate_reason"] or "no estimate")
+             if item["aggregate_slope"] is None
+             else f"(c) registered all-SPOT slope: {item['aggregate_slope']:.3g}"
+             + ("" if item["aggregate_standard_error"] is None
+                else f" ± {item['aggregate_standard_error']:.2g} SE")
+             + f" {unit}" + (f" · {item['aggregate_method']}" if item["aggregate_method"] else ""))
+    return [first, second, third]
 
 
 @_serialized_matplotlib
@@ -2099,7 +2164,7 @@ def build_peak_vs_potential_figure(
     components = summary["components"]
     withheld = summary["center_quantification"] != "allowed"
     rows = max(1, len(components))
-    figure, axes = _subplots(rows, 1, figsize=(8.4, 3.9 * rows + 1.2), squeeze=False,
+    figure, axes = _subplots(rows, 1, figsize=(8.4, 4.4 * rows + 1.4), squeeze=False,
                              constrained_layout=True)
     try:
         if not components:
@@ -2122,20 +2187,31 @@ def build_peak_vs_potential_figure(
                     axis.plot(grid, spot["intercept"] + spot["line_slope"] * grid, color=color,
                               lw=1.0, alpha=0.7)
             all_v = np.concatenate([spot["voltages"] for spot in item["spots"]])
+            all_c = np.concatenate([spot["centers"] for spot in item["spots"]])
+            grid = np.linspace(float(all_v.min()), float(all_v.max()), 50) if all_v.size else all_v
+            fit = item["spot_mean_centre_fit"]
+            if fit["voltages"].size:
+                axis.plot(fit["voltages"], fit["centers"], marker="D", linestyle="None", markersize=6.5,
+                          color=visual.accent, markeredgecolor=visual.text, zorder=5,
+                          label="SPOT-mean centre")
+            if fit["slope"] is not None:
+                axis.plot(grid, fit["intercept"] + fit["slope"] * grid, color=visual.accent, lw=2.0,
+                          linestyle="-.", zorder=4, label="(b) SPOT-mean centre fit")
+            if item["spot_slope_mean"] is not None and all_v.size:
+                axis.plot(grid, all_c.mean() + item["spot_slope_mean"] * (grid - all_v.mean()),
+                          color=visual.accent_alt, lw=2.0, linestyle=":", zorder=4,
+                          label="(a) mean of SPOT slopes")
             if item["aggregate_slope"] is not None and all_v.size:
-                grid = np.linspace(float(all_v.min()), float(all_v.max()), 50)
                 axis.plot(grid, item["intercept_at_0v"] + item["aggregate_slope"] * grid,
                           color=visual.error if withheld else visual.text, lw=2.4,
-                          linestyle="--" if withheld else "-", label="all-SPOT slope")
-            slope_text = ("unavailable: " + str(item["aggregate_reason"] or "no estimate")
-                          if item["aggregate_slope"] is None
-                          else f"{item['aggregate_slope']:.3g}"
-                          + ("" if item["aggregate_standard_error"] is None
-                             else f" ± {item['aggregate_standard_error']:.2g} (1 SE)")
-                          + f" {CM_INV}/V")
-            lines = [f"all-SPOT slope: {slope_text}"
-                     + (f" · {item['aggregate_method']}" if item["aggregate_method"] else ""),
-                     f"SPOTs: {item['valid_spot_count']}/{item['total_spot_count']} valid"
+                          linestyle="--" if withheld else "-", zorder=4,
+                          label="(c) registered all-SPOT slope")
+            axis.text(0.01, 0.98, "\n".join(_slope_definition_lines(item)), transform=axis.transAxes,
+                      va="top", fontsize=8.2, weight="semibold",
+                      color=visual.error if withheld else visual.text,
+                      bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background,
+                            "edgecolor": visual.error if withheld else visual.edge, "alpha": 0.95})
+            lines = [f"SPOTs: {item['valid_spot_count']}/{item['total_spot_count']} valid"
                      + ("" if item["between_spot_sd"] is None
                         else f" · between-SPOT SD {item['between_spot_sd']:.3g} {CM_INV}/V")]
             if item["intercept_at_0v"] is not None:
@@ -2152,7 +2228,7 @@ def build_peak_vs_potential_figure(
             axis.set_xlabel("Potential (V)")
             axis.set_ylabel(f"Peak centre ({CM_INV})")
             axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-            axis.margins(y=0.35)
+            axis.margins(y=0.6)
             axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
         handles: dict[str, Any] = {}
         for axis in axes[:, 0]:
@@ -2160,8 +2236,9 @@ def build_peak_vs_potential_figure(
                 handles.setdefault(label, handle)
         if handles:
             figure.legend(handles.values(), handles.keys(), loc="outside lower center",
-                          ncol=min(6, len(handles)), fontsize=8, frameon=False)
-        title = f"Peak centre vs potential · {summary['region_id']} · {summary['model']}"
+                          ncol=min(5, len(handles)), fontsize=8, frameon=False)
+        title = (f"Peak centre vs potential · {summary['region_id']} · {summary['model']}"
+                 "\nslope: (a) mean SPOT slope · (b) SPOT-mean centre OLS · (c) registered")
         if withheld:
             title += "\nCentres withheld for this model · slopes are descriptive, not conclusions"
         figure.suptitle(title, fontsize=visual.title_size, weight="semibold",

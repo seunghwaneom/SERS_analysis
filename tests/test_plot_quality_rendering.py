@@ -648,11 +648,22 @@ def test_peak_vs_potential_uses_the_registered_slope_and_marks_withheld_centres(
         assert {spot["spot_id"] for spot in item["spots"]} == {
             slope.spot_id for slope in region.spot_slopes
             if (slope.candidate_id, slope.component_id) == (item["candidate_id"], item["component_id"])}
+        slopes = [spot["slope"] for spot in item["spots"] if spot["slope"] is not None]
+        assert item["spot_slope_n"] == len(slopes)
+        assert item["spot_slope_mean"] == pytest.approx(np.mean(slopes))
+        if len(slopes) > 1:
+            assert item["spot_slope_se"] == pytest.approx(np.std(slopes, ddof=1) / np.sqrt(len(slopes)))
+        fit = item["spot_mean_centre_fit"]
+        if fit["slope"] is not None:
+            expected = np.polyfit(fit["voltages"], fit["centers"], 1)[0]
+            assert fit["slope"] == pytest.approx(expected) and fit["standard_error"] >= 0
     registry = AnalysisGalleryRegistry(scientific_result(correlated=False))
     assert "peak-vs-potential" in dict(registry.choices("voltage", "region-one"))
     figure = registry.build(GallerySelection("region-one", "voltage", "peak-vs-potential"))
     try:
         assert "Peak centre vs potential" in figure._suptitle.get_text()
+        boxes = "\n".join(text.get_text() for axis in figure.axes for text in axis.texts)
+        assert all(tag in boxes for tag in ("(a) mean of SPOT slopes", "(b) SPOT-mean centre", "(c) registered"))
     finally:
         close_figure(figure)
     choice = region.final_decision.choice
