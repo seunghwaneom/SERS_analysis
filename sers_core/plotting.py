@@ -2389,6 +2389,155 @@ def build_peak_vs_potential_figure(
         raise
 
 
+def peak_vs_potential_outlier_summary(region_result: RegionAnalysisResult) -> dict[str, Any]:
+    """Per component: drop the SPOT farthest from the others, OLS the mean of the rest.
+
+    Display only. Criterion: over the potentials shared by every SPOT, the RMS distance
+    between a SPOT's centres and the equal-weight mean of the other SPOTs; the largest
+    is excluded (needs at least 3 SPOTs). Replicates are averaged within SPOT first.
+    """
+    base = peak_vs_potential_summary(region_result)
+    components: list[dict[str, Any]] = []
+    for item in base["components"]:
+        per_spot: dict[str, dict[float, float]] = {}
+        for spot in item["spots"]:
+            grouped: dict[float, list[float]] = {}
+            for voltage, center in zip(spot["voltages"], spot["centers"]):
+                if np.isfinite(voltage) and np.isfinite(center):
+                    grouped.setdefault(float(voltage), []).append(float(center))
+            if grouped:
+                per_spot[spot["spot_id"]] = {v: float(np.mean(c)) for v, c in grouped.items()}
+        common = sorted(set.intersection(*(set(v) for v in per_spot.values()))) if per_spot else []
+        ids = sorted(per_spot)
+        matrix = np.asarray([[per_spot[spot][v] for v in common] for spot in ids], dtype=float)
+        voltages = np.asarray(common, dtype=float)
+        entry: dict[str, Any] = {
+            "candidate_id": item["candidate_id"], "component_id": item["component_id"],
+            "label": item["label"], "spots": item["spots"], "voltages": voltages,
+            "criterion": "max RMS distance (cm-1) to the mean of the other SPOTs over common potentials",
+            "excluded_spot": None, "distances": {}, "spot_slope_differences": {},
+            "reason": None, "all": _ols_centre_slope(voltages, matrix.mean(axis=0)) if len(ids) else None,
+        }
+        if len(ids) < 3 or len(common) < 3:
+            entry["reason"] = "needs at least 3 SPOTs and 3 common potentials"
+            components.append(entry)
+            continue
+        slopes = {spot: _ols_centre_slope(voltages, matrix[index])["slope"] for index, spot in enumerate(ids)}
+        for index, spot in enumerate(ids):
+            others = np.delete(matrix, index, axis=0).mean(axis=0)
+            entry["distances"][spot] = float(np.sqrt(np.mean((matrix[index] - others) ** 2)))
+            other_slope = _ols_centre_slope(voltages, others)["slope"]
+            entry["spot_slope_differences"][spot] = (None if slopes[spot] is None or other_slope is None
+                                                     else float(slopes[spot] - other_slope))
+        excluded = max(ids, key=lambda spot: (entry["distances"][spot], spot))
+        kept = np.delete(matrix, ids.index(excluded), axis=0)
+        entry.update(excluded_spot=excluded, kept_spots=[spot for spot in ids if spot != excluded],
+                     mean=kept.mean(axis=0), minimum=kept.min(axis=0), maximum=kept.max(axis=0),
+                     excluded_centers=matrix[ids.index(excluded)],
+                     kept=_ols_centre_slope(voltages, kept.mean(axis=0)))
+        components.append(entry)
+    return {"region_id": base["region_id"], "model": base["model"],
+            "center_quantification": base["center_quantification"],
+            "withheld_reasons": base["withheld_reasons"], "components": components, "display_only": True,
+            "error_bars": "min-max of the remaining SPOTs at each potential"}
+
+
+@_serialized_matplotlib
+def build_peak_vs_potential_exclude_outlier_figure(
+    region_result: RegionAnalysisResult, *, style: VisualStyle | None = None,
+) -> Figure:
+    """Mean centre of the SPOTs left after dropping the farthest SPOT, min-max bars, OLS line."""
+    visual = _scientific_style(style)
+    summary = peak_vs_potential_outlier_summary(region_result)
+    components = summary["components"]
+    withheld = summary["center_quantification"] != "allowed"
+    rows = max(1, len(components))
+    figure, axes = _subplots(rows, 1, figsize=(8.4, 4.4 * rows + 1.4), squeeze=False,
+                             constrained_layout=True)
+    try:
+        if not components:
+            axes[0, 0].set_axis_off()
+            axes[0, 0].text(0.5, 0.5, "No centre-vs-potential results available", ha="center",
+                            va="center", transform=axes[0, 0].transAxes)
+        unit = f"{CM_INV}/V"
+        excluded_names = []
+        for axis, item in zip(axes[:, 0], components):
+            excluded = item["excluded_spot"]
+            voltages = item["voltages"]
+            for spot in item["spots"]:
+                if spot["spot_id"] == excluded or not spot["voltages"].size:
+                    continue
+                axis.plot(spot["voltages"], spot["centers"], marker="o", linestyle="None", markersize=3.5,
+                          color=visual.muted_text, alpha=0.45, label="remaining SPOT centres")
+            lines: list[str] = []
+            if excluded is None:
+                lines.append(f"no SPOT excluded: {item['reason']}")
+            else:
+                excluded_names.append(f"{excluded}")
+                axis.plot(voltages, item["excluded_centers"], marker="x", linestyle="--", color="#9e9e9e",
+                          lw=1.2, markersize=6, label=f"excluded SPOT (grey)")
+                axis.errorbar(voltages, item["mean"], yerr=(item["mean"] - item["minimum"],
+                                                            item["maximum"] - item["mean"]),
+                              fmt="s", color=visual.accent, ecolor=visual.accent, elinewidth=1.3, capsize=4,
+                              markersize=6.5, markeredgecolor=visual.text, zorder=5,
+                              label="mean of remaining SPOTs (bars: min-max)")
+                kept, every = item["kept"], item["all"]
+                grid = np.linspace(float(voltages.min()), float(voltages.max()), 50)
+                if kept["slope"] is not None:
+                    axis.plot(grid, kept["intercept"] + kept["slope"] * grid, color=visual.accent, lw=2.2,
+                              zorder=4, label="OLS, outlier SPOT excluded")
+                if every is not None and every["slope"] is not None:
+                    axis.plot(grid, every["intercept"] + every["slope"] * grid, color=visual.text, lw=1.4,
+                              linestyle=":", zorder=4, label="OLS, all SPOTs")
+                diff = item["spot_slope_differences"][excluded]
+                lines = [
+                    f"excluded: SPOT {excluded} · RMS distance {item['distances'][excluded]:.2f} {CM_INV}"
+                    + ("" if diff is None else f" · slope − others {diff:+.2f} {unit}"),
+                    "without it (n={}): {}".format(len(item["kept_spots"]), "unavailable" if kept["slope"] is None
+                                                    else f"{kept['slope']:.3g} ± {kept['standard_error']:.2g} SE {unit}"
+                                                    + ("" if kept["r2"] is None else f", R² {kept['r2']:.3f}")),
+                    "all SPOTs (n={}): {}".format(len(item["kept_spots"]) + 1, "unavailable"
+                                                  if every is None or every["slope"] is None
+                                                  else f"{every['slope']:.3g} ± {every['standard_error']:.2g} SE {unit}"
+                                                  + ("" if every["r2"] is None else f", R² {every['r2']:.3f}")),
+                    "error bars: min–max of remaining SPOTs",
+                ]
+            axis.text(0.01, 0.98, "\n".join(lines), transform=axis.transAxes, va="top", fontsize=8.2,
+                      weight="semibold", color=visual.error if withheld else visual.text,
+                      bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background,
+                            "edgecolor": visual.error if withheld else visual.edge, "alpha": 0.95})
+            axis.set_title(item["label"] + (f" · SPOT {excluded} excluded" if excluded else ""),
+                           fontsize=visual.subtitle_size)
+            axis.set_xlabel("Potential (V)")
+            axis.set_ylabel(f"Peak centre ({CM_INV})")
+            axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+            axis.margins(y=0.6)
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+        handles: dict[str, Any] = {}
+        for axis in axes[:, 0]:
+            for handle, label in zip(*axis.get_legend_handles_labels()):
+                handles.setdefault(label, handle)
+        if excluded_names and "excluded SPOT (grey)" in handles:
+            handles[f"excluded SPOT {'/'.join(dict.fromkeys(excluded_names))} (grey)"] = \
+                handles.pop("excluded SPOT (grey)")
+        if handles:
+            figure.legend(handles.values(), handles.keys(), loc="outside lower center",
+                          ncol=min(3, len(handles)), fontsize=8, frameon=False)
+        title = (f"Peak centre vs potential · {summary['region_id']} · {summary['model']}"
+                 "\nfarthest SPOT excluded (max RMS distance to the other SPOTs)")
+        if excluded_names:
+            title += f"\nexcluded: SPOT {', '.join(dict.fromkeys(excluded_names))}"
+        if withheld:
+            title += "\nCentres withheld for this model · slopes are descriptive, not conclusions"
+        figure.suptitle(title, fontsize=visual.title_size, weight="semibold",
+                        color=visual.error if withheld else visual.text)
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
 def flag_low_r2_spots(
     r2_by_spot: Mapping[str, float | None],
     *,

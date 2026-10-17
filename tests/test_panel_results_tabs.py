@@ -118,3 +118,15 @@ def test_dependence_tab_leads_with_peak_centre_vs_potential():
         assert section.preview.object.startswith("<img")
     finally:
         session.workflow.close()
+
+
+def test_dependence_tab_offers_the_outlier_excluded_view_second():
+    session, section = _section()
+    try:
+        section.category_select.value = "dependence"
+        values = list(section.figure_select.options.values())
+        assert values[1] == "voltage|peak-vs-potential-exclude-outlier"
+        section.figure_select.value = values[1]
+        assert section.preview.object.startswith("<img")
+    finally:
+        session.workflow.close()

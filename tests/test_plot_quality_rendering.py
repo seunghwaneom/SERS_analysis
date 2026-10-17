@@ -705,3 +705,27 @@ def test_spot_mean_spectrum_refit_recovers_the_centre_slope():
         assert "(b) SPOT-mean spectrum refit centre" in boxes and "(b′) mean of SPOT fitted centres" in boxes
     finally:
         close_figure(figure)
+
+
+def test_exclude_outlier_drops_the_farthest_spot_and_uses_min_max_bars():
+    voltages = np.array([-0.2, 0.0, 0.2])
+    offsets = {"A": 0.0, "B": 0.4, "C": -0.3, "D": 5.0}
+    spots = [{"spot_id": spot, "voltages": voltages, "centers": 2224.0 + offset + 4.0 * voltages}
+             for spot, offset in offsets.items()]
+    base = {"region_id": "region-one", "model": "pV · K=1", "center_quantification": "allowed",
+            "withheld_reasons": (), "components": [{"candidate_id": "c", "component_id": "k",
+                                                   "label": "Peak ≈ 2224 cm⁻¹", "spots": spots}]}
+    region = scientific_result(correlated=False).region_results[0]
+    with patch.object(plotting, "peak_vs_potential_summary", return_value=base):
+        summary = plotting.peak_vs_potential_outlier_summary(region)
+        figure = plotting.build_peak_vs_potential_exclude_outlier_figure(region)
+    try:
+        item = summary["components"][0]
+        assert item["excluded_spot"] == "D" and item["kept_spots"] == ["A", "B", "C"]
+        assert item["kept"]["slope"] == pytest.approx(4.0)
+        np.testing.assert_allclose(item["minimum"], 2224.0 - 0.3 + 4.0 * voltages)
+        np.testing.assert_allclose(item["maximum"], 2224.0 + 0.4 + 4.0 * voltages)
+        assert "SPOT D excluded" in figure.axes[0].get_title()
+        assert "excluded: SPOT D" in figure._suptitle.get_text()
+    finally:
+        close_figure(figure)
