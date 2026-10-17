@@ -2176,12 +2176,18 @@ def _refit_row(voltage: float, item: Any) -> dict[str, Any]:
             "warnings": tuple(item.warnings)}
 
 
-def _residual_rms(item: Any) -> float | None:
+SHARED_SHAPE_RESIDUAL_METRIC = (
+    "per-potential RMSE_joint / RMSE_free, RMSE = sqrt(RSS / N) over the fit-window points, "
+    "unweighted (sigma is constant within a potential, so it equals the sigma-weighted ratio), "
+    "no degrees-of-freedom correction; warning when the maximum over potentials exceeds the limit")
+
+
+def _fit_residual(item: Any) -> tuple[np.ndarray, np.ndarray] | None:
     values = _fit_curve_xy(item) if item.success else None
     if values is None:
         return None
-    _x, observed, fitted = values
-    return float(np.sqrt(np.mean((observed - fitted) ** 2)))
+    x, observed, fitted = values
+    return x, observed - fitted
 
 
 def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysisResult) -> dict[str, Any]:
@@ -2193,8 +2199,9 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
     mixing, asymmetry) with a centre and height per potential, as in the registered
     voltage-set fits. ``free_rows``: diagnostic fit of each potential with a free shape.
     ``centroid_rows``: intensity centroid in the fixed fit window (auxiliary observable).
-    The joint fit is flagged not representative when its residual RMS exceeds the free
-    fit's by more than ``SHARED_SHAPE_RESIDUAL_LIMIT`` at any potential.
+    ``shape_sharing_warning`` is set when the joint fit's per-potential RMSE exceeds the free
+    fit's by more than ``SHARED_SHAPE_RESIDUAL_LIMIT`` at any potential (provisional warning line;
+    it never marks (b) representative).
     Registered fits, slopes and exports are untouched.
     """
     from .fitters import RegionModelInput, StagedRegionFitter
@@ -2209,8 +2216,9 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
         return cached[1]
     out: dict[str, Any] = {"display_only": True, "rows": [], "free_rows": [], "centroid_rows": [],
                            "residual_rows": [], "model": None, "reason": None, "spot_count": 0,
-                           "shared_shape": False, "representative": False, "residual_ratio_max": None,
+                           "shared_shape": False, "shape_sharing_warning": True, "residual_ratio_max": None,
                            "residual_limit": SHARED_SHAPE_RESIDUAL_LIMIT,
+                           "residual_metric": SHARED_SHAPE_RESIDUAL_METRIC, "residual_totals": None,
                            "fit_settings": "StagedRegionFitter defaults; joint voltage-set fit, shape shared"}
     if result.plan is None or decision is None:
         out["reason"] = "no resolved plan or final model"
@@ -2268,9 +2276,15 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
                                       spot_folder="spot-mean", spot_letter="spot-mean",
                                       wavenumbers=x, intensities=y)
             for record_id, voltage, x, y in zip(record_ids, voltages, xs, ys)}
+        from .fitters import BACKGROUND_MODES
+
         profile = result.plan.acquisition_profile
-        shared = StagedRegionFitter(region_result.region, profile).fit_voltage_sets(inputs, choice, records)
+        fitter = StagedRegionFitter(region_result.region, profile)
+        shared = fitter.fit_voltage_sets(inputs, choice, records)
         free = StagedRegionFitter(region_result.region, profile).fit(inputs, choice)
+        shape_size = choice.component_count * (3 if choice.family == "asymmetric_pseudo_voigt" else 2)
+        background_size = BACKGROUND_MODES.index(fitter.residual_background)
+        record_size = max((len(item.parameter_order) for item in free), default=0)
         out["shared_shape"] = all(item.fit_strategy == "global_voltage_set" for item in shared)
         ratios: list[float] = []
         for voltage, x, y, mask, shared_item, free_item in zip(voltages, xs, ys, masks, shared, free):
@@ -2282,15 +2296,39 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
                 "voltage": voltage, "success": total > 0.0, "error": None if total > 0.0 else "no positive intensity",
                 "centers": (float(np.sum(x[mask] * weights) / total),) if total > 0.0 else (),
                 "component_ids": ()})
-            shared_rms, free_rms = _residual_rms(shared_item), _residual_rms(free_item)
-            out["residual_rows"].append({"voltage": voltage, "shared_rms": shared_rms, "free_rms": free_rms})
-            if shared_rms is not None and free_rms is not None and free_rms > 0.0:
-                ratios.append(shared_rms / free_rms)
-            else:
-                ratios.append(float("inf"))
+            shared_res, free_res = _fit_residual(shared_item), _fit_residual(free_item)
+            row: dict[str, Any] = {"voltage": voltage, "noise_sigma": float(sigmas[len(out["residual_rows"])][0])}
+            for name, values in (("shared", shared_res), ("free", free_res)):
+                row[f"{name}_x"] = None if values is None else values[0]
+                row[f"{name}_residual"] = None if values is None else values[1]
+                row[f"{name}_n"] = None if values is None else int(values[1].size)
+                row[f"{name}_rss"] = None if values is None else float(np.sum(values[1] ** 2))
+                row[f"{name}_rms"] = None if values is None else float(np.sqrt(np.mean(values[1] ** 2)))
+            ratio = (row["shared_rms"] / row["free_rms"]
+                     if row["shared_rms"] is not None and row["free_rms"] else float("inf"))
+            row["rmse_ratio"] = ratio
+            out["residual_rows"].append(row)
+            ratios.append(ratio)
         out["residual_ratio_max"] = max(ratios) if ratios else None
-        out["representative"] = bool(out["shared_shape"] and ratios
-                                     and max(ratios) <= SHARED_SHAPE_RESIDUAL_LIMIT)
+        out["shape_sharing_warning"] = not (out["shared_shape"] and ratios
+                                            and max(ratios) <= SHARED_SHAPE_RESIDUAL_LIMIT)
+        rows = out["residual_rows"]
+        if rows and all(row["shared_rss"] is not None and row["free_rss"] is not None for row in rows):
+            count = len(rows)
+            n_points = sum(row["shared_n"] for row in rows)
+            rss_joint, rss_free = sum(row["shared_rss"] for row in rows), sum(row["free_rss"] for row in rows)
+            p_joint = count * (record_size - shape_size + background_size) + shape_size
+            p_free = count * (record_size + background_size)
+            out["residual_totals"] = {
+                "potentials": count, "n_points": n_points, "weighting": "unweighted (constant sigma per potential)",
+                "joint": {"rss": rss_joint, "rmse": float(np.sqrt(rss_joint / n_points)), "parameters": p_joint,
+                          "residual_sd_dof": float(np.sqrt(rss_joint / (n_points - p_joint)))
+                          if n_points > p_joint else None},
+                "free": {"rss": rss_free, "rmse": float(np.sqrt(rss_free / n_points)), "parameters": p_free,
+                         "residual_sd_dof": float(np.sqrt(rss_free / (n_points - p_free)))
+                         if n_points > p_free else None},
+                "rss_ratio": rss_joint / rss_free if rss_free > 0.0 else None,
+            }
     for name in ("rows", "free_rows", "centroid_rows", "residual_rows"):
         out[name].sort(key=lambda row: row["voltage"])
     if not out["rows"]:
@@ -2321,7 +2359,8 @@ def _spot_mean_refit_fit(refit: dict[str, Any] | None, component_id: str, rank: 
                            "centers": np.asarray(centers, dtype=float),
                            "potential_count": len(voltages),
                            "failed_potentials": sum(1 for row in refit[rows] if not row["success"]),
-                           "shared_shape": refit["shared_shape"], "representative": refit["representative"],
+                           "shared_shape": refit["shared_shape"],
+                           "shape_sharing_warning": refit["shape_sharing_warning"],
                            "residual_ratio_max": refit["residual_ratio_max"]}
     fit.update(_ols_centre_slope(fit["voltages"], fit["centers"]))
     if refit["reason"] is not None:
@@ -2347,11 +2386,14 @@ def _slope_definition_lines(item: Mapping[str, Any]) -> list[str]:
               if refit["slope"] is not None
               else f"(b) SPOT-mean joint refit: unavailable ({refit['reason']})")
     extra = []
-    if refit is not None and refit["slope"] is not None and not refit["representative"]:
-        extra.append("    (b) not representative: "
-                     + ("shape could not be shared" if not refit["shared_shape"] else
-                        f"joint residual {refit['residual_ratio_max']:.2f}× free-shape fit"
-                        f" (limit {SHARED_SHAPE_RESIDUAL_LIMIT:g}×)"))
+    if refit is not None and refit["slope"] is not None and refit["shape_sharing_warning"]:
+        extra.append("    (b) shape-sharing fit warning (SPOT-mean spectrum) · not adopted as representative")
+        extra.append("        " + ("shape could not be shared" if not refit["shared_shape"] else
+                                   f"max RMSE ratio joint/free {refit['residual_ratio_max']:.2f}× > "
+                                   f"{SHARED_SHAPE_RESIDUAL_LIMIT:g}× (provisional line)"))
+    elif refit is not None and refit["slope"] is not None:
+        extra.append(f"    (b) max RMSE ratio joint/free {refit['residual_ratio_max']:.2f}× ≤ "
+                     f"{SHARED_SHAPE_RESIDUAL_LIMIT:g}× (warning line only)")
     for key, name in (("spot_mean_refit_free", "(b, diagnostic) free-shape refit per potential"),
                       ("spot_mean_centroid", "centroid in fixed window (auxiliary)")):
         value = item.get(key)

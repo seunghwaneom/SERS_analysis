@@ -698,6 +698,11 @@ def test_spot_mean_spectrum_refit_recovers_the_centre_slope():
     assert all(row["success"] for row in refit["rows"])
     assert refit["shared_shape"] is True and len(refit["free_rows"]) == 3
     assert refit["residual_ratio_max"] is not None
+    totals = refit["residual_totals"]
+    assert totals["n_points"] == sum(row["shared_n"] for row in refit["residual_rows"])
+    assert totals["joint"]["parameters"] < totals["free"]["parameters"]
+    assert max(row["rmse_ratio"] for row in refit["residual_rows"]) == pytest.approx(refit["residual_ratio_max"])
+    assert refit["shape_sharing_warning"] == (refit["residual_ratio_max"] > plotting.SHARED_SHAPE_RESIDUAL_LIMIT)
     summary = plotting.peak_vs_potential_summary(region, result)
     slopes = [item["spot_mean_refit"]["slope"] for item in summary["components"]]
     assert slopes == pytest.approx([0.8, 0.55], abs=0.05)
