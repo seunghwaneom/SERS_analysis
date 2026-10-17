@@ -33,6 +33,7 @@ from .config import (
     assert_region_selection_allowed,
     build_analysis_plan_draft,
     candidate_region_bounds,
+    group_candidates_for_regions,
     built_in_acquisition_profile,
     can_accept_recommended_decisions,
     derive_acquisition_profile,
@@ -4037,6 +4038,25 @@ class SessionWorkflow:
         controller = self._require_controller()
         controller.select_regions(candidate_ids=() if merge else tuple(ids),
                                   merged_candidate_groups=(tuple(ids),) if merge else ())
+        self._clear_extra_search()
+        self._invalidate_result()
+        self._invalidate_cpa_batch()
+        self._changed("Regions selected; fit the candidate models next.")
+        return self.draft
+
+    def select_all_candidates(self):
+        """Replace the regions with every candidate; close candidates share a multi-peak region."""
+        draft = self.draft
+        candidates = None if draft is None else draft.candidates
+        if draft is None or candidates is None:
+            raise ValueError("Discover candidates before selecting fitting regions.")
+        groups = group_candidates_for_regions(
+            draft.acquisition_profile, candidates.candidates, candidates.search_range_cm1,
+        )
+        if not groups:
+            raise ValueError("No peak candidate was found to make regions from.")
+        controller = self._require_controller()
+        controller.select_regions(merged_candidate_groups=groups)
         self._clear_extra_search()
         self._invalidate_result()
         self._invalidate_cpa_batch()

@@ -1307,3 +1307,20 @@ def test_candidate_plot_shows_candidates_and_follows_the_selection(session):
     assert section._plot_key != before
     assert section._plot_key[3] == (section._rows[0]["candidate_id"],)
     assert section._plot_key[5]
+
+
+def test_all_candidates_button_asks_once_before_replacing_regions(session, tmp_path):
+    section = _f09_candidate_section(session, tmp_path)
+    assert section.all_button.disabled is False
+    session.workflow.select_manual_region(2268.0, 2278.0)
+    session.refresh(force=True)
+    before = session.workflow.draft
+
+    section.all_button.clicks += 1
+
+    assert session.workflow.draft is before
+    assert section.all_button.label in section.replace_notice.object
+    section.all_button.clicks += 1
+    region, = session.workflow.draft.selected_regions
+    assert region.candidate_ids == ("candidate-a", "candidate-b", "candidate-c")
+    assert section.replace_notice.object == ""

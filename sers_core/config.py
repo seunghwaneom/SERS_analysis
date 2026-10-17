@@ -1217,6 +1217,32 @@ def candidate_region_bounds(
     return max(search_low, low), min(search_high, high)
 
 
+def group_candidates_for_regions(
+    profile: AcquisitionProfile,
+    candidates: Sequence[PeakCandidate],
+    search_range_cm1: tuple[float, float],
+) -> tuple[tuple[str, ...], ...]:
+    """Every candidate in a region; candidates whose windows touch share one region.
+
+    Groups follow ascending centre. A candidate joins the previous group when the
+    two closed region windows from ``candidate_region_bounds`` touch, so the
+    resulting regions never touch each other (the rule region selection
+    enforces). A group of N candidates is assessed at 1..N components.
+    """
+    groups: list[list[PeakCandidate]] = []
+    for candidate in sorted(candidates, key=lambda item: (item.center_cm1, item.candidate_id)):
+        groups.append([candidate])
+        while len(groups) > 1:
+            low, high = candidate_region_bounds(profile, tuple(groups[-1]), search_range_cm1)
+            previous_low, previous_high = candidate_region_bounds(
+                profile, tuple(groups[-2]), search_range_cm1,
+            )
+            if low > previous_high or previous_low > high:
+                break
+            groups[-2].extend(groups.pop())
+    return tuple(tuple(item.candidate_id for item in group) for group in groups)
+
+
 def can_accept_recommended_decisions(draft: AnalysisPlanDraft) -> bool:
     try:
         validate_analysis_plan_draft(draft)

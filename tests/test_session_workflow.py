@@ -1021,3 +1021,23 @@ def test_remove_region_keeps_other_regions_and_returns_to_discovered_when_empty(
     assert emptied.lifecycle == "discovered"
     assert emptied.selected_regions == ()
     assert workflow.select_manual_region(2200.0, 2210.0).selected_regions[0].bounds_cm1 == (2200.0, 2210.0)
+
+
+def test_select_all_candidates_groups_touching_windows_and_keeps_separate_peaks(tmp_path):
+    from sers_core.fitters import assessment_policy_for_selected_peaks
+
+    narrow = _selection_workflow(tmp_path, narrow=True)
+    narrow.select_candidates(("candidate-a",))
+    regions = narrow.select_all_candidates().selected_regions
+    assert [region.candidate_ids for region in regions] == [
+        ("candidate-a",), ("candidate-b",), ("candidate-c",),
+    ]
+    assert all(left.bounds_cm1[1] < right.bounds_cm1[0]
+               for left, right in zip(regions, regions[1:]))
+
+    wide = _selection_workflow(tmp_path)
+    region, = wide.select_all_candidates().selected_regions
+    assert region.candidate_ids == ("candidate-a", "candidate-b", "candidate-c")
+    status, choices, _ = assessment_policy_for_selected_peaks(region)
+    assert status == "ready"
+    assert {choice.component_count for choice in choices} == {1, 2, 3}

@@ -183,6 +183,17 @@ class CandidateSection:
             description=tr("Merges the overlapping new region with the existing one.",
                            "겹친 새 영역을 기존 영역과 합칩니다."))
         self.merge_overlap_button.on_click(self._on_merge_overlap)
+        # Every candidate at once: touching windows share one multi-peak region.
+        self.all_button = pn.widgets.Button(
+            label=tr("Make regions for all candidates", "모든 후보로 영역 만들기"),
+            color="primary", button_style="outline", disabled=True, stylesheets=action_css,
+            description=tr("Replaces the regions: one region per peak; close peaks share one "
+                           "multi-peak region; "
+                           "step 4 compares 1..N components in a group of N.",
+                           "영역을 바꿉니다: 피크마다 한 영역, 가까운 피크는 한 다중 피크 영역; "
+                           "4단계에서 N개 묶음은 1..N 성분을 비교합니다."))
+        self.all_button.on_click(self._on_select_all)
+        self._all_armed: Any = None
         self.replace_notice = notice()
 
         self.regions = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -435,6 +446,30 @@ class CandidateSection:
             return
         self.merge_checkbox.value = True
         self._on_create(None)
+
+    def _on_select_all(self, _event: Any) -> None:
+        """Replace the regions with every candidate; ask once more if regions exist."""
+        workflow = self.state.workflow
+        retained = self._retained()
+        if retained and self._all_armed is not workflow.draft:
+            self._all_armed = workflow.draft
+            self.replace_notice.object = (
+                '<div class="sers-error" role="alert">' + escape(tr(
+                    f"This removes {', '.join(self._retained_names())} and makes regions for "
+                    f"every candidate. Press \"{self.all_button.label}\" again to replace them.",
+                    f"{', '.join(self._retained_names())}을(를) 지우고 모든 후보로 영역을 "
+                    f"만듭니다. 바꾸려면 \"{self.all_button.label}\"을(를) 한 번 더 누르세요.",
+                )) + "</div>"
+            )
+            return
+        self._all_armed = None
+        self.replace_notice.object = ""
+        if not self.state.confirm_discard(("select-all",), self.region_discard_notice):
+            return
+        self.state.execute(
+            workflow.select_all_candidates, tr("Regions for all candidates", "모든 후보 영역"),
+            background=False,
+        )
 
     def _on_select(self, _event: Any) -> None:
         ids = self.selected_ids()
@@ -750,6 +785,14 @@ class CandidateSection:
         )
         self.merge_overlap_button.disabled = merge_proposal is None
         self.merge_overlap_button.visible = merge_proposal is not None
+        draft = workflow.draft
+        self.all_button.disabled = busy or not (
+            draft is not None and draft.candidates is not None
+            and bool(draft.candidates.candidates)
+            and getattr(draft, "lifecycle", None) in {"discovered", "regions_selected"}
+        )
+        if self._all_armed is not None and self._all_armed is not draft:
+            self._all_armed = None
 
         # A first "replace" press is forgotten when anything it named changes.
         armed = self._replace_armed
@@ -806,7 +849,7 @@ class CandidateSection:
             self.preview,
             pn.FlexBox(
                 self.create_button, self.group_button, self.merge_overlap_button,
-                flex_wrap="wrap", gap="8px", align_items="center", stylesheets=css,
+                self.all_button, flex_wrap="wrap", gap="8px", align_items="center", stylesheets=css,
             ),
             self.create_reason,
             self.replace_notice,
