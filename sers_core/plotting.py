@@ -2019,6 +2019,160 @@ def build_spot_slope_small_multiples_figure(
         raise
 
 
+def peak_vs_potential_summary(region_result: RegionAnalysisResult) -> dict[str, Any]:
+    """Per-component centre-vs-potential points, SPOT lines and the registered all-SPOT slope.
+
+    Display only: SPOT lines are the per-SPOT trend diagnostics, the all-SPOT slope is the
+    registered aggregate, and its line passes through the mean of every plotted point.
+    """
+    from .fit_status import assessment_status
+
+    decision = region_result.final_decision
+    choice = decision.choice if decision is not None else None
+    assessment = next((item for item in region_result.recommendation.assessments
+                       if item.choice == choice), None)
+    status = (assessment_status(assessment, region_result.recommendation.recommendation)
+              if assessment is not None else None)
+    diagnostics = _region_center_trends(region_result)
+    aggregates = {(item.candidate_id, item.component_id): item for item in region_result.aggregate_slopes}
+    keys = sorted({(item.candidate_id, item.component_id) for item in region_result.spot_slopes},
+                  key=lambda key: (_component_position(region_result, *key) or 10**6, key))
+    components: list[dict[str, Any]] = []
+    for candidate_id, component_id in keys:
+        spots: list[dict[str, Any]] = []
+        for slope in sorted((item for item in region_result.spot_slopes
+                             if (item.candidate_id, item.component_id) == (candidate_id, component_id)),
+                            key=lambda item: item.spot_id):
+            diagnostic = diagnostics.get(slope.identity)
+            if diagnostic is not None:
+                voltages = np.asarray(diagnostic["voltages"], dtype=float)
+                centers = np.asarray(diagnostic["centers"], dtype=float)
+            else:
+                points = _globally_fitted_center_points(region_result, slope)
+                voltages, centers = (np.asarray(points, dtype=float).T if points
+                                     else (np.empty(0), np.empty(0)))
+            spots.append({
+                "spot_id": slope.spot_id, "voltages": voltages, "centers": centers,
+                "slope": slope.slope, "standard_error": slope.standard_error, "status": slope.status,
+                "intercept": None if diagnostic is None else float(diagnostic["intercept"]),
+                "line_slope": None if diagnostic is None else float(diagnostic["slope"]),
+                "r2": None if diagnostic is None else diagnostic["r2"],
+            })
+        all_v = np.concatenate([item["voltages"] for item in spots]) if spots else np.empty(0)
+        all_c = np.concatenate([item["centers"] for item in spots]) if spots else np.empty(0)
+        aggregate = aggregates.get((candidate_id, component_id))
+        mean_slope = None if aggregate is None else aggregate.mean_slope
+        intercept = (float(all_c.mean() - mean_slope * all_v.mean())
+                     if mean_slope is not None and all_v.size else None)
+        r2_values = [float(item["r2"]) for item in spots if item["r2"] is not None]
+        components.append({
+            "candidate_id": candidate_id, "component_id": component_id,
+            "position": _component_position(region_result, candidate_id, component_id),
+            "label": _slope_peak_label(region_result, candidate_id, component_id),
+            "spots": spots, "aggregate_slope": mean_slope,
+            "aggregate_standard_error": None if aggregate is None else aggregate.standard_error,
+            "aggregate_method": None if aggregate is None else aggregate.method,
+            "aggregate_status": None if aggregate is None else aggregate.status,
+            "aggregate_reason": None if aggregate is None else aggregate.uncertainty_unavailable_reason,
+            "valid_spot_count": None if aggregate is None else aggregate.valid_spot_count,
+            "total_spot_count": None if aggregate is None else aggregate.total_spot_count,
+            "between_spot_sd": None if aggregate is None else aggregate.between_spot_sd,
+            "intercept_at_0v": intercept,
+            "median_spot_r2": float(np.median(r2_values)) if r2_values else None,
+        })
+    return {
+        "region_id": region_result.region.region_id,
+        "model": _model_label(region_result),
+        "center_quantification": status.center_quantification if status else "unavailable",
+        "withheld_reasons": status.reasons if status else (),
+        "components": components, "display_only": True,
+    }
+
+
+@_serialized_matplotlib
+def build_peak_vs_potential_figure(
+    region_result: RegionAnalysisResult, *, style: VisualStyle | None = None,
+) -> Figure:
+    """One panel per component: every SPOT's centres vs potential, SPOT lines, all-SPOT slope."""
+    visual = _scientific_style(style)
+    summary = peak_vs_potential_summary(region_result)
+    components = summary["components"]
+    withheld = summary["center_quantification"] != "allowed"
+    rows = max(1, len(components))
+    figure, axes = _subplots(rows, 1, figsize=(8.4, 3.9 * rows + 1.2), squeeze=False,
+                             constrained_layout=True)
+    try:
+        if not components:
+            axes[0, 0].set_axis_off()
+            axes[0, 0].text(0.5, 0.5, "No centre-vs-potential results available", ha="center",
+                            va="center", transform=axes[0, 0].transAxes)
+        spot_ids = sorted({spot["spot_id"] for item in components for spot in item["spots"]})
+        palette = plt.get_cmap("viridis")(np.linspace(0.0, 0.85, max(1, len(spot_ids))))
+        colors = dict(zip(spot_ids, palette))
+        for axis, item in zip(axes[:, 0], components):
+            for spot in item["spots"]:
+                if not spot["voltages"].size:
+                    continue
+                color = colors[spot["spot_id"]]
+                axis.plot(spot["voltages"], spot["centers"], marker="o", linestyle="None",
+                          color=color, markeredgecolor=visual.text, markersize=5,
+                          label=f"SPOT {spot['spot_id']}")
+                if spot["line_slope"] is not None:
+                    grid = np.linspace(float(spot["voltages"].min()), float(spot["voltages"].max()), 50)
+                    axis.plot(grid, spot["intercept"] + spot["line_slope"] * grid, color=color,
+                              lw=1.0, alpha=0.7)
+            all_v = np.concatenate([spot["voltages"] for spot in item["spots"]])
+            if item["aggregate_slope"] is not None and all_v.size:
+                grid = np.linspace(float(all_v.min()), float(all_v.max()), 50)
+                axis.plot(grid, item["intercept_at_0v"] + item["aggregate_slope"] * grid,
+                          color=visual.error if withheld else visual.text, lw=2.4,
+                          linestyle="--" if withheld else "-", label="all-SPOT slope")
+            slope_text = ("unavailable: " + str(item["aggregate_reason"] or "no estimate")
+                          if item["aggregate_slope"] is None
+                          else f"{item['aggregate_slope']:.3g}"
+                          + ("" if item["aggregate_standard_error"] is None
+                             else f" ± {item['aggregate_standard_error']:.2g} (1 SE)")
+                          + f" {CM_INV}/V")
+            lines = [f"all-SPOT slope: {slope_text}"
+                     + (f" · {item['aggregate_method']}" if item["aggregate_method"] else ""),
+                     f"SPOTs: {item['valid_spot_count']}/{item['total_spot_count']} valid"
+                     + ("" if item["between_spot_sd"] is None
+                        else f" · between-SPOT SD {item['between_spot_sd']:.3g} {CM_INV}/V")]
+            if item["intercept_at_0v"] is not None:
+                lines.append(f"centre at 0 V (line through mean point): {item['intercept_at_0v']:.2f} {CM_INV}")
+            if item["median_spot_r2"] is not None:
+                lines.append(f"median per-SPOT R² (unweighted): {item['median_spot_r2']:.3f}")
+            if withheld:
+                lines.append("centres withheld: descriptive only, not a conclusion")
+            axis.text(0.01, 0.02, "\n".join(lines), transform=axis.transAxes, va="bottom", fontsize=7.2,
+                      color=visual.error if withheld else visual.text,
+                      bbox={"boxstyle": "round,pad=0.3", "facecolor": visual.panel_background,
+                            "edgecolor": visual.error if withheld else visual.edge, "alpha": 0.92})
+            axis.set_title(item["label"], fontsize=visual.subtitle_size)
+            axis.set_xlabel("Potential (V)")
+            axis.set_ylabel(f"Peak centre ({CM_INV})")
+            axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+            axis.margins(y=0.35)
+            axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+        handles: dict[str, Any] = {}
+        for axis in axes[:, 0]:
+            for handle, label in zip(*axis.get_legend_handles_labels()):
+                handles.setdefault(label, handle)
+        if handles:
+            figure.legend(handles.values(), handles.keys(), loc="outside lower center",
+                          ncol=min(6, len(handles)), fontsize=8, frameon=False)
+        title = f"Peak centre vs potential · {summary['region_id']} · {summary['model']}"
+        if withheld:
+            title += "\nCentres withheld for this model · slopes are descriptive, not conclusions"
+        figure.suptitle(title, fontsize=visual.title_size, weight="semibold",
+                        color=visual.error if withheld else visual.text)
+        _style_scientific_figure(figure, visual)
+        return figure
+    except BaseException:
+        plt.close(figure)
+        raise
+
+
 def flag_low_r2_spots(
     r2_by_spot: Mapping[str, float | None],
     *,

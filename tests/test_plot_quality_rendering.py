@@ -636,3 +636,32 @@ def test_within_spot_scales_make_spot_means_independent_of_each_spot_intensity()
     for volt in (0.0, 1.0):
         a, b = (curves[(volt, spot)][0][2] / scales[spot] for spot in ("A", "B"))
         np.testing.assert_allclose(a, b)
+
+
+def test_peak_vs_potential_uses_the_registered_slope_and_marks_withheld_centres():
+    region = scientific_result(correlated=False).region_results[0]
+    summary = plotting.peak_vs_potential_summary(region)
+    aggregates = {(item.candidate_id, item.component_id): item.mean_slope for item in region.aggregate_slopes}
+    assert summary["components"] and summary["display_only"] is True
+    for item in summary["components"]:
+        assert item["aggregate_slope"] == aggregates.get((item["candidate_id"], item["component_id"]))
+        assert {spot["spot_id"] for spot in item["spots"]} == {
+            slope.spot_id for slope in region.spot_slopes
+            if (slope.candidate_id, slope.component_id) == (item["candidate_id"], item["component_id"])}
+    registry = AnalysisGalleryRegistry(scientific_result(correlated=False))
+    assert "peak-vs-potential" in dict(registry.choices("voltage", "region-one"))
+    figure = registry.build(GallerySelection("region-one", "voltage", "peak-vs-potential"))
+    try:
+        assert "Peak centre vs potential" in figure._suptitle.get_text()
+    finally:
+        close_figure(figure)
+    choice = region.final_decision.choice
+    withheld = replace(region, recommendation=replace(region.recommendation, assessments=tuple(
+        replace(item, warning_codes=(*item.warning_codes, "ill_conditioned_covariance"))
+        if item.choice == choice else item for item in region.recommendation.assessments)))
+    assert plotting.peak_vs_potential_summary(withheld)["center_quantification"] == "withheld"
+    figure = plotting.build_peak_vs_potential_figure(withheld)
+    try:
+        assert "Centres withheld" in figure._suptitle.get_text()
+    finally:
+        close_figure(figure)

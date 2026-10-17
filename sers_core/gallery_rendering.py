@@ -18,7 +18,7 @@ GALLERY_CATEGORIES = (("quality", "Fit quality"), ("voltage", "Voltage changes")
                       ("publication", "Publication figures"))
 INTERACTIVE_ONLY_FIGURE_NAMES = (
     "spot-mean-slope", "residual-atlas", "spot-mean-voltage-fit", "protocol-observables", "shape-summary",
-    "spot-mean-selection",
+    "spot-mean-selection", "peak-vs-potential",
 )
 _CATEGORY_CHOICES = {
     "quality": (("representative-fit-residual", "Observed, fit & residual"),
@@ -26,6 +26,7 @@ _CATEGORY_CHOICES = {
     "voltage": (("spot-mean-voltage-fit", "Fits by potential · SPOT mean"),
                 ("spot-mean-selection", "Checked SPOTs vs all SPOTs · mean"),
                 ("global-fit-voltage-set", "Voltage overview"),
+                ("peak-vs-potential", "Peak centre vs potential"),
                 ("spot-slope-small-multiples", "Spot center trends"),
                 ("aggregate-slope-forest", "Combined slopes"),
                 ("spot-mean-slope", "Mean spot slope"),
@@ -234,6 +235,8 @@ class AnalysisGalleryRegistry:
             axis.text(0.5, 0.5, "선택한 기록에 유한한 피팅 결과가 없습니다.",
                       ha="center", va="center", transform=axis.transAxes)
             return figure
+        if name == "peak-vs-potential":
+            return plotting.build_peak_vs_potential_figure(region)
         if name == "spot-mean-slope":
             return plotting.build_spot_mean_slope_figure(
                 region, highlight_low_r2_spots=selection.highlight_low_r2_spots)

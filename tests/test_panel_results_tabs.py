@@ -106,3 +106,15 @@ def test_review_record_options_distinguish_ocv_and_missing_potential():
         assert "0 V" not in by_path[region.fits[-1].filepath]
     finally:
         session.workflow.close()
+
+
+def test_dependence_tab_leads_with_peak_centre_vs_potential():
+    session, section = _section()
+    try:
+        section.category_select.value = "dependence"
+        values = list(section.figure_select.options.values())
+        assert values[0] == "voltage|peak-vs-potential"
+        section.figure_select.value = values[0]
+        assert section.preview.object.startswith("<img")
+    finally:
+        session.workflow.close()
