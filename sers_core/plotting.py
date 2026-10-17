@@ -2071,6 +2071,8 @@ def peak_vs_potential_summary(
         spot_slopes = [float(item["slope"]) for item in spots
                        if item["slope"] is not None and np.isfinite(item["slope"])]
         slope_sd = float(np.std(spot_slopes, ddof=1)) if len(spot_slopes) > 1 else None
+        ols_slopes = [value for value in (_spot_ols_slope(item) for item in spots) if value is not None]
+        ols_sd = float(np.std(ols_slopes, ddof=1)) if len(ols_slopes) > 1 else None
         components.append({
             "candidate_id": candidate_id, "component_id": component_id,
             "position": _component_position(region_result, candidate_id, component_id),
@@ -2090,7 +2092,14 @@ def peak_vs_potential_summary(
             "spot_slope_se": None if slope_sd is None else slope_sd / float(np.sqrt(len(spot_slopes))),
             "spot_slope_n": len(spot_slopes),
             "spot_mean_centre_fit": _spot_mean_centre_fit(spots),
+            "spot_ols_slope_mean": float(np.mean(ols_slopes)) if ols_slopes else None,
+            "spot_ols_slope_sd": ols_sd,
+            "spot_ols_slope_se": None if ols_sd is None else ols_sd / float(np.sqrt(len(ols_slopes))),
+            "spot_ols_slope_n": len(ols_slopes),
             "spot_mean_refit": _spot_mean_refit_fit(refit, component_id, rank, len(keys)),
+            "spot_mean_refit_free": _spot_mean_refit_fit(refit, component_id, rank, len(keys), "free_rows"),
+            "spot_mean_centroid": (_spot_mean_refit_fit(refit, component_id, rank, len(keys), "centroid_rows")
+                                   if len(keys) == 1 else None),
         })
     return {
         "region_id": region_result.region.region_id,
@@ -2099,7 +2108,7 @@ def peak_vs_potential_summary(
         "withheld_reasons": status.reasons if status else (),
         "components": components, "display_only": True,
         "spot_mean_refit": None if refit is None else {
-            key: value for key, value in refit.items() if key != "rows"},
+            key: value for key, value in refit.items() if key not in ("rows", "free_rows", "centroid_rows")},
     }
 
 
@@ -2128,6 +2137,16 @@ def _spot_mean_centre_fit(spots: list[dict[str, Any]]) -> dict[str, Any]:
     return fit
 
 
+def _spot_ols_slope(spot: Mapping[str, Any]) -> float | None:
+    """Unweighted OLS slope of one SPOT's plotted centres (replicates averaged per potential)."""
+    grouped: dict[float, list[float]] = {}
+    for voltage, center in zip(spot["voltages"], spot["centers"]):
+        if np.isfinite(voltage) and np.isfinite(center):
+            grouped.setdefault(float(voltage), []).append(float(center))
+    voltages = np.asarray(sorted(grouped), dtype=float)
+    return _ols_centre_slope(voltages, np.asarray([np.mean(grouped[v]) for v in voltages]))["slope"]
+
+
 def _ols_centre_slope(voltages: np.ndarray, centers: np.ndarray) -> dict[str, Any]:
     fit: dict[str, Any] = {"slope": None, "standard_error": None, "intercept": None, "r2": None,
                            "reason": None if len(voltages) >= 3 else "fewer than 3 potentials"}
@@ -2146,19 +2165,41 @@ def _ols_centre_slope(voltages: np.ndarray, centers: np.ndarray) -> dict[str, An
 
 
 _SPOT_MEAN_REFIT_CACHE: dict[tuple[int, str], tuple[Any, dict[str, Any]]] = {}
+SHARED_SHAPE_RESIDUAL_LIMIT = 1.2
+
+
+def _refit_row(voltage: float, item: Any) -> dict[str, Any]:
+    ordered = sorted(item.components, key=lambda component: component.center_cm1)
+    return {"voltage": voltage, "success": bool(item.success), "error": item.error,
+            "centers": tuple(float(component.center_cm1) for component in ordered),
+            "component_ids": tuple(component.component_id for component in ordered),
+            "warnings": tuple(item.warnings)}
+
+
+def _residual_rms(item: Any) -> float | None:
+    values = _fit_curve_xy(item) if item.success else None
+    if values is None:
+        return None
+    _x, observed, fitted = values
+    return float(np.sqrt(np.mean((observed - fitted) ** 2)))
 
 
 def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysisResult) -> dict[str, Any]:
-    """Refit the SPOT-mean corrected spectrum at each potential with the region's selected model.
+    """Refit the SPOT-mean corrected spectrum over potential with the region's selected model.
 
     Display only. Replicates are averaged within SPOT, each SPOT is divided by its
-    within-SPOT scale (as in the SPOT-mean view), SPOTs are averaged equally on the
-    native grid, and the mean spectrum is fitted independently per potential.
+    within-SPOT scale (as in the SPOT-mean view) and SPOTs are averaged equally on the
+    native grid. ``rows``: one joint fit over all potentials sharing the shape (width,
+    mixing, asymmetry) with a centre and height per potential, as in the registered
+    voltage-set fits. ``free_rows``: diagnostic fit of each potential with a free shape.
+    ``centroid_rows``: intensity centroid in the fixed fit window (auxiliary observable).
+    The joint fit is flagged not representative when its residual RMS exceeds the free
+    fit's by more than ``SHARED_SHAPE_RESIDUAL_LIMIT`` at any potential.
     Registered fits, slopes and exports are untouched.
     """
     from .fitters import RegionModelInput, StagedRegionFitter
     from .preprocess import first_difference_mad_sigma
-    from .types import freeze_json_mapping
+    from .types import SpectralRecord, freeze_json_mapping
 
     region_id = region_result.region.region_id
     decision = region_result.final_decision
@@ -2166,8 +2207,11 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
     cached = _SPOT_MEAN_REFIT_CACHE.get(key)
     if cached is not None and cached[0] is region_result:
         return cached[1]
-    out: dict[str, Any] = {"display_only": True, "rows": [], "model": None, "reason": None,
-                           "spot_count": 0, "fit_settings": "StagedRegionFitter defaults, independent per potential"}
+    out: dict[str, Any] = {"display_only": True, "rows": [], "free_rows": [], "centroid_rows": [],
+                           "residual_rows": [], "model": None, "reason": None, "spot_count": 0,
+                           "shared_shape": False, "representative": False, "residual_ratio_max": None,
+                           "residual_limit": SHARED_SHAPE_RESIDUAL_LIMIT,
+                           "fit_settings": "StagedRegionFitter defaults; joint voltage-set fit, shape shared"}
     if result.plan is None or decision is None:
         out["reason"] = "no resolved plan or final model"
         return out
@@ -2197,11 +2241,13 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
             mask = fit_mask if mask is None else mask & fit_mask
             means.append(np.mean([np.asarray(fit.y_corrected, dtype=float) for fit in group], axis=0) / scales[spot])
         if not means or grid is None or mask is None or not np.any(mask):
-            out["rows"].append({"voltage": voltage, "success": False, "centers": (),
-                                "component_ids": (), "error": "SPOT mean unavailable on a shared native grid"})
+            failed = {"voltage": voltage, "success": False, "centers": (),
+                      "component_ids": (), "error": "SPOT mean unavailable on a shared native grid"}
+            for name in ("rows", "free_rows", "centroid_rows"):
+                out[name].append(dict(failed))
             continue
         mean = np.mean(means, axis=0)
-        record_ids.append(f"spot-mean@{voltage:g}V")
+        record_ids.append(f"spot-mean/{voltage:+.4f}V")
         xs.append(grid)
         ys.append(mean)
         masks.append(mask)
@@ -2217,14 +2263,36 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
                                       if item in candidates),
             baseline_provenance=freeze_json_mapping({"method": "spot_mean_of_corrected_spectra"}),
         )
-        fitted = StagedRegionFitter(region_result.region, result.plan.acquisition_profile).fit(inputs, choice)
-        for voltage, item in zip(voltages, fitted):
-            ordered = sorted(item.components, key=lambda component: component.center_cm1)
-            out["rows"].append({"voltage": voltage, "success": bool(item.success), "error": item.error,
-                                "centers": tuple(float(component.center_cm1) for component in ordered),
-                                "component_ids": tuple(component.component_id for component in ordered),
-                                "warnings": tuple(item.warnings)})
-    out["rows"].sort(key=lambda row: row["voltage"])
+        records = {
+            record_id: SpectralRecord(filepath=record_id, datetime=None, voltage=voltage, suffix=0,
+                                      spot_folder="spot-mean", spot_letter="spot-mean",
+                                      wavenumbers=x, intensities=y)
+            for record_id, voltage, x, y in zip(record_ids, voltages, xs, ys)}
+        profile = result.plan.acquisition_profile
+        shared = StagedRegionFitter(region_result.region, profile).fit_voltage_sets(inputs, choice, records)
+        free = StagedRegionFitter(region_result.region, profile).fit(inputs, choice)
+        out["shared_shape"] = all(item.fit_strategy == "global_voltage_set" for item in shared)
+        ratios: list[float] = []
+        for voltage, x, y, mask, shared_item, free_item in zip(voltages, xs, ys, masks, shared, free):
+            out["rows"].append(_refit_row(voltage, shared_item))
+            out["free_rows"].append(_refit_row(voltage, free_item))
+            weights = np.clip(y[mask], 0.0, None)
+            total = float(np.sum(weights))
+            out["centroid_rows"].append({
+                "voltage": voltage, "success": total > 0.0, "error": None if total > 0.0 else "no positive intensity",
+                "centers": (float(np.sum(x[mask] * weights) / total),) if total > 0.0 else (),
+                "component_ids": ()})
+            shared_rms, free_rms = _residual_rms(shared_item), _residual_rms(free_item)
+            out["residual_rows"].append({"voltage": voltage, "shared_rms": shared_rms, "free_rms": free_rms})
+            if shared_rms is not None and free_rms is not None and free_rms > 0.0:
+                ratios.append(shared_rms / free_rms)
+            else:
+                ratios.append(float("inf"))
+        out["residual_ratio_max"] = max(ratios) if ratios else None
+        out["representative"] = bool(out["shared_shape"] and ratios
+                                     and max(ratios) <= SHARED_SHAPE_RESIDUAL_LIMIT)
+    for name in ("rows", "free_rows", "centroid_rows", "residual_rows"):
+        out[name].sort(key=lambda row: row["voltage"])
     if not out["rows"]:
         out["reason"] = "no corrected spectra with fit masks for the SPOT mean"
     if len(_SPOT_MEAN_REFIT_CACHE) > 16:
@@ -2233,12 +2301,13 @@ def spot_mean_refit_centres(result: AnalysisResult, region_result: RegionAnalysi
     return out
 
 
-def _spot_mean_refit_fit(refit: dict[str, Any] | None, component_id: str, rank: int, count: int) -> dict[str, Any] | None:
+def _spot_mean_refit_fit(refit: dict[str, Any] | None, component_id: str, rank: int, count: int,
+                         rows: str = "rows") -> dict[str, Any] | None:
     """OLS of one component's refit centre against potential (matched by id, else by centre rank)."""
     if refit is None:
         return None
     voltages, centers = [], []
-    for row in refit["rows"]:
+    for row in refit[rows]:
         if not row["success"] or not row["centers"]:
             continue
         if component_id in row["component_ids"]:
@@ -2251,7 +2320,9 @@ def _spot_mean_refit_fit(refit: dict[str, Any] | None, component_id: str, rank: 
     fit: dict[str, Any] = {"voltages": np.asarray(voltages, dtype=float),
                            "centers": np.asarray(centers, dtype=float),
                            "potential_count": len(voltages),
-                           "failed_potentials": sum(1 for row in refit["rows"] if not row["success"])}
+                           "failed_potentials": sum(1 for row in refit[rows] if not row["success"]),
+                           "shared_shape": refit["shared_shape"], "representative": refit["representative"],
+                           "residual_ratio_max": refit["residual_ratio_max"]}
     fit.update(_ols_centre_slope(fit["voltages"], fit["centers"]))
     if refit["reason"] is not None:
         fit["reason"] = refit["reason"]
@@ -2260,20 +2331,32 @@ def _spot_mean_refit_fit(refit: dict[str, Any] | None, component_id: str, rank: 
 
 def _slope_definition_lines(item: Mapping[str, Any]) -> list[str]:
     unit = f"{CM_INV}/V"
-    if item["spot_slope_mean"] is None:
-        first = "(a) mean of SPOT slopes: unavailable"
+    if item.get("spot_ols_slope_mean") is None:
+        first = "(a) mean of per-SPOT OLS slopes: unavailable"
     else:
-        first = (f"(a) mean of SPOT slopes: {item['spot_slope_mean']:.3g}"
-                 + ("" if item["spot_slope_sd"] is None
-                    else f" ± {item['spot_slope_sd']:.2g} SD (SE {item['spot_slope_se']:.2g})")
-                 + f" {unit}, n={item['spot_slope_n']}")
+        first = (f"(a) mean of per-SPOT OLS slopes: {item['spot_ols_slope_mean']:.3g}"
+                 + ("" if item["spot_ols_slope_sd"] is None
+                    else f" ± {item['spot_ols_slope_sd']:.2g} SD (SE {item['spot_ols_slope_se']:.2g})")
+                 + f" {unit}, n={item['spot_ols_slope_n']}"
+                 + ("" if item["spot_slope_mean"] is None
+                    else f" · registered GLS mean {item['spot_slope_mean']:.3g}"))
     refit = item.get("spot_mean_refit")
     second = (None if refit is None
-              else f"(b) SPOT-mean spectrum refit centre (OLS): {refit['slope']:.3g} ± {refit['standard_error']:.2g}"
+              else f"(b) SPOT-mean joint refit, shape shared: {refit['slope']:.3g} ± {refit['standard_error']:.2g}"
               f" SE {unit}" + ("" if refit["r2"] is None else f", R² {refit['r2']:.3f}")
-              + f", {refit['potential_count']} potentials"
               if refit["slope"] is not None
-              else f"(b) SPOT-mean spectrum refit: unavailable ({refit['reason']})")
+              else f"(b) SPOT-mean joint refit: unavailable ({refit['reason']})")
+    extra = []
+    if refit is not None and refit["slope"] is not None and not refit["representative"]:
+        extra.append("    (b) not representative: "
+                     + ("shape could not be shared" if not refit["shared_shape"] else
+                        f"joint residual {refit['residual_ratio_max']:.2f}× free-shape fit"
+                        f" (limit {SHARED_SHAPE_RESIDUAL_LIMIT:g}×)"))
+    for key, name in (("spot_mean_refit_free", "(b, diagnostic) free-shape refit per potential"),
+                      ("spot_mean_centroid", "centroid in fixed window (auxiliary)")):
+        value = item.get(key)
+        if value is not None and value["slope"] is not None:
+            extra.append(f"{name}: {value['slope']:.3g} ± {value['standard_error']:.2g} SE {unit}")
     fit = item["spot_mean_centre_fit"]
     prime = (f"(b′) mean of SPOT fitted centres (OLS): {fit['slope']:.3g} ± {fit['standard_error']:.2g} SE {unit}"
              + ("" if fit["r2"] is None else f", R² {fit['r2']:.3f}")
@@ -2284,7 +2367,7 @@ def _slope_definition_lines(item: Mapping[str, Any]) -> list[str]:
              + ("" if item["aggregate_standard_error"] is None
                 else f" ± {item['aggregate_standard_error']:.2g} SE")
              + f" {unit}" + (f" · {item['aggregate_method']}" if item["aggregate_method"] else ""))
-    return [line for line in (first, second, prime, third) if line is not None]
+    return [line for line in (first, second, *extra, prime, third) if line is not None]
 
 
 @_serialized_matplotlib
@@ -2332,14 +2415,18 @@ def build_peak_vs_potential_figure(
             if refit is not None and refit["voltages"].size:
                 axis.plot(refit["voltages"], refit["centers"], marker="s", linestyle="None", markersize=6.5,
                           color=visual.accent, markeredgecolor=visual.text, zorder=6,
-                          label="(b) SPOT-mean spectrum refit centre")
+                          label="(b) SPOT-mean joint refit centre (shared shape)")
+            free_fit = item.get("spot_mean_refit_free")
+            if free_fit is not None and free_fit["voltages"].size:
+                axis.plot(free_fit["voltages"], free_fit["centers"], marker="x", linestyle="None", markersize=6,
+                          color=visual.muted_text, zorder=5, label="(b, diagnostic) free-shape refit centre")
             if refit is not None and refit["slope"] is not None:
                 axis.plot(grid, refit["intercept"] + refit["slope"] * grid, color=visual.accent, lw=2.0,
                           linestyle="-.", zorder=4, label="(b) refit line")
-            if item["spot_slope_mean"] is not None and all_v.size:
-                axis.plot(grid, all_c.mean() + item["spot_slope_mean"] * (grid - all_v.mean()),
+            if item.get("spot_ols_slope_mean") is not None and all_v.size:
+                axis.plot(grid, all_c.mean() + item["spot_ols_slope_mean"] * (grid - all_v.mean()),
                           color=visual.accent_alt, lw=2.0, linestyle=":", zorder=4,
-                          label="(a) mean of SPOT slopes")
+                          label="(a) mean of per-SPOT OLS slopes")
             if item["aggregate_slope"] is not None and all_v.size:
                 axis.plot(grid, item["intercept_at_0v"] + item["aggregate_slope"] * grid,
                           color=visual.error if withheld else visual.text, lw=2.4,
@@ -2377,7 +2464,7 @@ def build_peak_vs_potential_figure(
             figure.legend(handles.values(), handles.keys(), loc="outside lower center",
                           ncol=min(4, len(handles)), fontsize=8, frameon=False)
         title = (f"Peak centre vs potential · {summary['region_id']} · {summary['model']}"
-                 "\nslope: (a) mean SPOT slope · (b) SPOT-mean spectrum refit · (c) registered")
+                 "\nslope: (a) mean per-SPOT OLS · (b) SPOT-mean joint refit · (c) registered")
         if withheld:
             title += "\nCentres withheld for this model · slopes are descriptive, not conclusions"
         figure.suptitle(title, fontsize=visual.title_size, weight="semibold",

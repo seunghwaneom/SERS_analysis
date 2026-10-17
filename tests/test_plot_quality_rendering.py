@@ -663,7 +663,7 @@ def test_peak_vs_potential_uses_the_registered_slope_and_marks_withheld_centres(
     try:
         assert "Peak centre vs potential" in figure._suptitle.get_text()
         boxes = "\n".join(text.get_text() for axis in figure.axes for text in axis.texts)
-        assert all(tag in boxes for tag in ("(a) mean of SPOT slopes", "(b) SPOT-mean spectrum refit", "(b′) mean of SPOT fitted centres",
+        assert all(tag in boxes for tag in ("(a) mean of per-SPOT OLS slopes", "(b) SPOT-mean joint refit", "(b′) mean of SPOT fitted centres",
                                        "(c) registered"))
     finally:
         close_figure(figure)
@@ -696,13 +696,18 @@ def test_spot_mean_spectrum_refit_recovers_the_centre_slope():
     refit = plotting.spot_mean_refit_centres(result, region)
     assert refit["reason"] is None and len(refit["rows"]) == 3
     assert all(row["success"] for row in refit["rows"])
+    assert refit["shared_shape"] is True and len(refit["free_rows"]) == 3
+    assert refit["residual_ratio_max"] is not None
     summary = plotting.peak_vs_potential_summary(region, result)
     slopes = [item["spot_mean_refit"]["slope"] for item in summary["components"]]
     assert slopes == pytest.approx([0.8, 0.55], abs=0.05)
+    free = [item["spot_mean_refit_free"]["slope"] for item in summary["components"]]
+    assert free == pytest.approx([0.8, 0.55], abs=0.05)
+    assert all(item["spot_mean_centroid"] is None for item in summary["components"])
     figure = plotting.build_peak_vs_potential_figure(region, result=result)
     try:
         boxes = "\n".join(text.get_text() for axis in figure.axes for text in axis.texts)
-        assert "(b) SPOT-mean spectrum refit centre" in boxes and "(b′) mean of SPOT fitted centres" in boxes
+        assert "(b) SPOT-mean joint refit, shape shared" in boxes and "free-shape refit" in boxes and "(b′) mean of SPOT fitted centres" in boxes
     finally:
         close_figure(figure)
 
