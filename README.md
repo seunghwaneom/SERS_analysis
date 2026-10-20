@@ -40,15 +40,30 @@ See [USER_WORKFLOW.md](docs/USER_WORKFLOW.md) for the actual controls and
 
 | Stage | Main work | Result to inspect |
 | --- | --- | --- |
-| 1. Source and cohort | Select files/folders, apply source and preprocessing settings, review admitted/excluded records, and select the experimental cohort. | Source identities, metadata conflicts, exclusion reasons, and observed spectral coverage. |
-| 2. Background and SPOT summary | Inspect corrected records and descriptive SPOT means. Repeats are averaged within a SPOT/condition, then SPOT means receive equal weight. | Baseline behavior, contributing SPOTs, and between-SPOT sample SD. Display means do not replace fitting records. |
-| 3. Candidates and regions | Discover supported candidates, select peaks, and create candidate-based or manual fitting regions. | Candidate support, region bounds, overlap, and the model alternatives to compare. |
-| 4. Model assessment and final fit | Compare finite solutions and diagnostics, optionally increase the search budget, explicitly confirm models, and run final analysis. | Native-grid fits, minimum-chi-square solutions, AICc recommendations, residuals, parameter boundaries, covariance, and warnings. |
-| 5. Potential-dependent results | Review fitted positions and other spectral quantities; use the separately reviewed joint potential-response route when needed. | The declared estimator, potential range, uncertainty status, and sensitivity of the result to model assumptions. |
-| 6. Review and save | Prepare and review figures/data, then save the applicable report or approved export package. | Result identity, settings, source provenance, manifests, and the exact exported quantities. |
+| 1. Data & cohort | Select files/folders, apply source and preprocessing settings, review admitted/excluded records, and select the experimental cohort. | Source identities, metadata conflicts, exclusion reasons, and observed spectral coverage. |
+| 2. Background & SPOT mean | Inspect corrected records and descriptive SPOT means. Repeats are averaged within a SPOT/condition, then SPOT means receive equal weight. | Baseline behavior, contributing SPOTs, and between-SPOT sample SD. Display means do not replace fitting records. |
+| 3. Candidates & regions | Discover supported candidates, select peaks, and create candidate-based or manual fitting regions. | Candidate support, region bounds, overlap, and the model alternatives to compare. |
+| 4. Model fitting & review | Compare finite solutions and diagnostics, optionally increase the search budget, explicitly confirm models, run final analysis, and approve the result and evidence review (4.4). | Native-grid fits, minimum-chi-square solutions, AICc recommendations, residuals, parameter boundaries, covariance, warnings, and the potential-dependence gallery described below. |
+| 5. Potential summary (+ optional joint fit) | Review fitted positions and other spectral quantities by potential; use the separately reviewed joint potential-response route when needed. | The declared estimator, potential range, uncertainty status, and sensitivity of the result to model assumptions. |
+| 6. Approve & save figure and data | After the 4.4 approval, prepare a figure and CSV (6.1), approve them with a new destination folder (6.2), and save the approved package (6.3). Other report and sensitivity saves are separate. | Result identity, settings, source provenance, manifests, and the exact exported quantities. |
 
 In **Multiple datasets** mode, the comparison output is saved during stage 4
-and viewed in stage 5; that workflow does not use stage 6.
+and viewed in stage 5, which is titled **Comparison results**; that workflow
+does not use stage 6.
+
+**Peak centre versus potential.** The **Potential dependence** tab of the
+stage-4 gallery shows, for each region component, every SPOT's fitted centres
+against applied potential. Its slope box lists (a) the mean ± SD of per-SPOT
+OLS slopes beside the registered GLS mean; (b) a joint refit of the SPOT-mean
+spectrum in which width, mixing, and asymmetry are shared across potentials,
+with a free-shape diagnostic and a provisional warning when the maximum
+per-potential RMSE ratio (joint/free) exceeds 1.2; (b′) an OLS fit of the
+equal-weight mean of SPOT centres; and (c) the registered all-SPOT slope. A
+companion view excludes the SPOT farthest from the mean of the others (it needs
+at least three SPOTs and three common potentials), and the **Overall trend**
+tab compares the checked-SPOT mean with the all-SPOT mean. These views are
+interactive-only: they are not exported gallery figures and do not change the
+registered slopes.
 
 **Current model policy.** `best_finite_native_chi2_aicc/v2` keeps finite fits
 available for review, recommends among comparable finite AICc values, and
@@ -57,12 +72,16 @@ recommendation is not scientific acceptance. The CLI's automatic-confirm route
 has additional warning gates; explicit analyst decisions remain part of the
 workflow.
 
-**Extra search.** Panel **Search further**, or CLI `--extra-search FACTOR`
-with `FACTOR >= 2`, is available before any model decisions have been made. It
-reassesses the same undecided plan with more starts and more evaluations per
-start, retaining a comparison with the prior assessment. It does not choose a
-model or change the source records/regions. Doubling both budgets means roughly
-four times the search work. The older three-to-six-round retry described in
+**Extra search.** Panel **Search further** is available before any model
+decision has been confirmed and doubles both budgets. CLI
+`--extra-search FACTOR`, with `FACTOR >= 2`, requires an assessed or
+awaiting-decisions plan and cannot be combined with `--decide` in the same
+call; partial decisions already stored in the input plan are carried into the
+new plan. Either route reassesses the same plan with `FACTOR` times the starts
+and `FACTOR` times the evaluations per start, retaining a comparison with the
+prior assessment. It does not choose a model or change the source
+records/regions. Doubling both budgets means roughly four times the search
+work. The older three-to-six-round retry described in
 [ITERATIVE_FIT_RECOVERY.md](docs/ITERATIVE_FIT_RECOVERY.md) is historical; it is
 not the current staged-v2 search action.
 
@@ -86,8 +105,10 @@ historical independent-result compatibility.
 
 Run the examples from a repository checkout. The packaged application declares
 **Python 3.13 or newer** in [pyproject.toml](pyproject.toml). Use an interpreter
-meeting that declaration; older Python 3.11/3.12 compatibility notes in migration
-documents describe earlier environments, not a current installation guarantee.
+meeting that declaration. The pip requirements files do not enforce a Python
+version, and the Python 3.11/3.12 notes in migration documents and in the
+comment of [requirements-panel-lock.txt](requirements-panel-lock.txt) describe
+earlier environments, not a current installation guarantee.
 
 ### Base CLI / Tk environment on Windows
 
@@ -108,14 +129,22 @@ with Tcl/Tk support.
 ```powershell
 python -m venv .venv-panel
 .\.venv-panel\Scripts\python.exe -m pip install -r requirements-panel-lock.txt
-& "./SERS panel.cmd" --port 5006
+& ".\SERS panel.cmd"
 ```
 
-The launcher uses `.venv-panel`. The console displays English by default; use
-`--lang ko` or `SERS_UI_LANGUAGE=ko` for Korean display text:
+The launcher uses `.venv-panel` and serves on port 5006 (or `SERS_PANEL_PORT`).
+Without arguments it first checks whether that port is free or already used by
+a running SERS Panel server. With any argument, for example `--port 5010`, the
+arguments go straight to the Panel entry point, this check is skipped, and
+`SERS_PANEL_PORT` is ignored.
+
+The console displays English by default; use `--lang ko` or
+`SERS_UI_LANGUAGE=ko` for Korean display text. Setting the environment
+variable keeps the port check:
 
 ```powershell
-& "./SERS panel.cmd" --port 5006 --lang ko
+$env:SERS_UI_LANGUAGE = "ko"
+& ".\SERS panel.cmd"
 ```
 
 Language selection changes display text, not record identities, results, or
@@ -205,16 +234,16 @@ it requires explicitly reviewed settings as described in
 
 | Modules | Main objects / entry points | Responsibility |
 | --- | --- | --- |
-| [types.py](sers_core/types.py), [config.py](sers_core/config.py), [run_spec.py](sers_core/run_spec.py), [scenarios.py](sers_core/scenarios.py) | `SpectralRecord`, `AnalysisConfig`, `AnalysisPlanDraft`, `ResolvedAnalysisPlan`, result types, run specifications | Represent spectra and settings; validate and serialize record identities, candidate/region decisions, model choices, and reproducible run plans. |
+| [types.py](sers_core/types.py), [config.py](sers_core/config.py), [run_spec.py](sers_core/run_spec.py), [scenarios.py](sers_core/scenarios.py) | `SpectralRecord`, `AnalysisPlanDraft`, `ResolvedAnalysisPlan`, and result types in `types.py`; `AnalysisConfig` in `config.py`; run specifications | Represent spectra and settings; validate and serialize record identities, candidate/region decisions, model choices, and reproducible run plans. |
 | [io.py](sers_core/io.py), [reference_records.py](sers_core/reference_records.py) | `load_spectral_record`, `load_spectral_data`, admission results | Read acquired samples and filename/footer metadata, retain source identity and exclusion reasons, and distinguish applied potentials from reference records. |
-| [preprocess.py](sers_core/preprocess.py), [discovery_background.py](sers_core/discovery_background.py) | `despike_spectrum`, `ProjectBaselineProvider`, `als_baseline`, `arpls_baseline` | Audited despiking, endpoint leveling, baseline estimation, normalization, and noise estimates; keep requested/effective settings and provider provenance. |
+| [preprocess.py](sers_core/preprocess.py), [discovery_background.py](sers_core/discovery_background.py) | `despike_spectrum`, `ProjectBaselineProvider`, `als_baseline`, `arpls_baseline` in `preprocess.py`; `prepare_discovery_background` in `discovery_background.py` | Audited despiking, endpoint leveling, baseline estimation, normalization, and noise estimates; keep requested/effective settings and provider provenance. |
 | [candidate_discovery.py](sers_core/candidate_discovery.py), [fit_window_review.py](sers_core/fit_window_review.py) | Candidate discovery and region-support evidence | Find candidate bands, retain support information, and review regions before fitting. Discovery decisions are separate from final fit acceptance. |
 | [pipeline.py](sers_core/pipeline.py) | `run_analysis`, `run_analysis_on_records` | Prepare recorded inputs, discover/assess alternatives, apply explicit plan decisions, and assemble final native-grid results. |
-| [models.py](sers_core/models.py), [fitters.py](sers_core/fitters.py) | `StagedRegionFitter`, `build_voltage_matrices`, `assess_region_models` | Evaluate line profiles, optimize bounded multistart fits, share shape within a voltage matrix, compare models, and retain covariance/diagnostic evidence. |
+| [models.py](sers_core/models.py), [fitters.py](sers_core/fitters.py) | Line profiles in `models.py`; `StagedRegionFitter`, `build_voltage_matrices`, `assess_region_models` in `fitters.py` | Evaluate line profiles, optimize bounded multistart fits, share shape within a voltage matrix, compare models, and retain covariance/diagnostic evidence. |
 | [background_projection.py](sers_core/background_projection.py), [spectral_projection.py](sers_core/spectral_projection.py) | Linear projection primitives | Separate suitable linear background/amplitude terms from nonlinear spectral parameters, with the constraints defined by the calling analysis. |
 | [analysis.py](sers_core/analysis.py) | `compute_correlated_slope_inference` | Estimate potential slopes after peak fitting, using center covariance when it is available and suitable. |
 | [extra_search.py](sers_core/extra_search.py) | Fixed-plan reassessment support | Increase optimization budgets and compare old/new per-model evidence without changing the scientific input plan. |
-| [spot_summary.py](sers_core/spot_summary.py), [spot_combination.py](sers_core/spot_combination.py) | `summarize_spots`, `build_spot_mean_figure`, `export_spot_summary` | Build descriptive SPOT summaries. Explicit record combination is a separate opt-in operation; a displayed mean is not automatically a fit input. |
+| [spot_summary.py](sers_core/spot_summary.py), [spot_combination.py](sers_core/spot_combination.py) | `summarize_spots`, `build_spot_mean_figure`, `export_spot_summary` in `spot_summary.py`; `combine_spot_records` in `spot_combination.py` | Build descriptive SPOT summaries. Explicit record combination is a separate opt-in operation; a displayed mean is not automatically a fit input. |
 
 ### Specialized analyses and evidence
 
@@ -379,7 +408,7 @@ assignment of the current dataset's 2176 cm⁻¹ feature.
 
 | ID / method | Reference | Connection to this code |
 | --- | --- | --- |
-| M1 — Savitzky–Golay | Savitzky, A.; Golay, M. J. E. (1964). *Smoothing and Differentiation of Data by Simplified Least Squares Procedures*. **Analytical Chemistry 36**, 1627–1639. [10.1021/ac60214a047](https://doi.org/10.1021/ac60214a047). | `scipy.signal.savgol_filter` calls in [preprocess.py](sers_core/preprocess.py) and [fitters.py](sers_core/fitters.py), including background masking and seed/diagnostic processing. This does not mean final fitting operates on a smoothed display spectrum. |
+| M1 — Savitzky–Golay | Savitzky, A.; Golay, M. J. E. (1964). *Smoothing and Differentiation of Data by Simplified Least Squares Procedures*. **Analytical Chemistry 36**, 1627–1639. [10.1021/ac60214a047](https://doi.org/10.1021/ac60214a047). | `scipy.signal.savgol_filter` calls in [preprocess.py](sers_core/preprocess.py), [fitters.py](sers_core/fitters.py), and [candidate_discovery.py](sers_core/candidate_discovery.py), including background masking, discovery curvature, and seed/diagnostic processing. This does not mean final fitting operates on a smoothed display spectrum. |
 | M2 — AIC | Akaike, H. (1974). *A new look at the statistical model identification*. **IEEE Transactions on Automatic Control 19**, 716–723. [10.1109/TAC.1974.1100705](https://doi.org/10.1109/TAC.1974.1100705). | Likelihood-based model comparison in `estimated_noise_information_criteria` and related helpers in [fitters.py](sers_core/fitters.py). Comparable scores require comparable data and likelihood definitions. |
 | M3 — AICc | Hurvich, C. M.; Tsai, C.-L. (1989). *Regression and time series model selection in small samples*. **Biometrika 76**, 297–307. [10.1093/biomet/76.2.297](https://doi.org/10.1093/biomet/76.2.297). | Finite-sample correction in fit-metric helpers and the specialized CC/potential models. Its use in constrained nonlinear fits is a criterion choice, not a proof of exact finite-sample unbiasedness. |
 | M4 — BIC | Schwarz, G. (1978). *Estimating the Dimension of a Model*. **The Annals of Statistics 6**, 461–464. [10.1214/aos/1176344136](https://doi.org/10.1214/aos/1176344136). | Parameter-count/log-sample-size penalty; the model review retains AICc/BIC disagreement. Project-specific warning thresholds are not supplied by this citation. |
@@ -399,11 +428,12 @@ provider and saved settings identify which method actually ran.
 These are acknowledgments for numerical/plotting software actually used, with
 bibliographic details supplied by the projects' official citation pages.
 
-| Software | Recommended paper | Official citation guidance |
+| Software | Recommended citation | Official citation guidance |
 | --- | --- | --- |
 | NumPy | Harris, C. R., et al. (2020). *Array programming with NumPy*. **Nature 585**, 357–362. [10.1038/s41586-020-2649-2](https://doi.org/10.1038/s41586-020-2649-2). | [Citing NumPy](https://numpy.org/citing-numpy/) |
 | SciPy | Virtanen, P., et al. (2020). *SciPy 1.0: fundamental algorithms for scientific computing in Python*. **Nature Methods 17**, 261–272. [10.1038/s41592-019-0686-2](https://doi.org/10.1038/s41592-019-0686-2). | [Citing SciPy](https://scipy.org/citing-scipy/) |
 | Matplotlib | Hunter, J. D. (2007). *Matplotlib: A 2D Graphics Environment*. **Computing in Science & Engineering 9**(3), 90–95. [10.1109/MCSE.2007.55](https://doi.org/10.1109/MCSE.2007.55). | [Citing Matplotlib](https://matplotlib.org/stable/project/citing.html) |
+| pybaselines | Erb, D. *pybaselines: A Python library of algorithms for the baseline correction of experimental data* (software). [10.5281/zenodo.5608581](https://doi.org/10.5281/zenodo.5608581); this concept DOI covers all versions, and Zenodo lists version-specific DOIs. | [Citing pybaselines](https://pybaselines.readthedocs.io/en/stable/citing.html), which also asks that the original algorithm papers be cited. |
 
 When reporting an analysis, cite the algorithms and software actually selected,
 and preserve the SERS_analysis commit, package versions, analysis plan, and
@@ -426,14 +456,14 @@ upstream projects or their official documentation.
 | [ipywidgets](https://ipywidgets.readthedocs.io/) | `>=8,<9` / `8.1.9` | Notebook explorer controls in `explorer_redesign.py`, distinct from Panel controls. |
 | [jupyterlab_widgets](https://github.com/jupyter-widgets/ipywidgets/tree/main/python/jupyterlab_widgets) | `>=3,<4` / `3.0.17` | JupyterLab frontend support for ipywidgets; a notebook compatibility dependency. |
 | [nbformat](https://nbformat.readthedocs.io/) | `>=5,<6` / `5.11.1` | Read, validate, and create recorded/replay notebooks in `recording.py`; notebook contract checks. |
-| [pypdf](https://pypdf.readthedocs.io/) | `>=6.16,<7` / `6.16.2` | Declared base dependency. A specific direct application call is not established by this documentation audit; figure rendering is attributed to Matplotlib. |
+| [pypdf](https://pypdf.readthedocs.io/) | `>=6.16,<7` / `6.16.2` | Declared base dependency, but not imported by the application code. Tests use `pypdf.PdfReader` to inspect exported PDFs (for example [test_publication_export.py](tests/test_publication_export.py)); figure rendering is done by Matplotlib. |
 
 ### Browser stack, tabular data, and development dependencies
 
 | Project | Manifest / recorded version | Use in this repository |
 | --- | --- | --- |
 | [Panel](https://panel.holoviz.org/) | Panel requirements and `pyproject.toml`: `1.9.4` | Browser application shell, stage sections, widgets, callbacks, and state presentation in `sers_panel`. |
-| [HoloViews](https://holoviews.org/) | Panel requirements and `pyproject.toml`: `1.23.2` | Declared visualization dependency in the optional Panel environment. |
+| [HoloViews](https://holoviews.org/) | Panel requirements and `pyproject.toml`: `1.23.2` | Declared and pinned in the optional Panel environment, but not imported by the repository code. |
 | [Bokeh](https://bokeh.org/) | Panel lock and `pyproject.toml`: `3.9.2` | Panel's browser stack and direct `CheckboxGroup` use in [widgets.py](sers_panel/widgets.py). |
 | [Param](https://param.holoviz.org/) | Panel lock and `pyproject.toml`: `2.4.2` | Parameters/events in the Panel shell and comparison intake. |
 | [pandas](https://pandas.pydata.org/) | `pyproject.toml`: `>=2.2`; `uv.lock`: `3.0.6` | `DataFrame` tables in Panel source, candidate, summary, results, and potential-response sections. It is not an explicit line in the requirements pin files. |
@@ -446,7 +476,10 @@ upstream projects or their official documentation.
 **pybaselines 1.2.1** directly for `arpls`, `asls`, `iarpls`, `rolling_ball`, and
 `snip`. It checks the provider version, records requested/effective settings and
 diagnostics, and restores the baseline to the original axis when the selected
-irregular-grid policy uses an intermediate grid.
+irregular-grid policy uses an intermediate grid. The same provider also runs the
+project's own `endpoint` method. On the CLI, `--baseline-method` accepts
+`arpls` or `endpoint`, and `--baseline-challengers` takes a subset of `iarpls`,
+`rolling_ball`, and `snip`; `asls` is not a CLI choice.
 
 The repository also implements native `als_baseline` and `arpls_baseline`
 functions. [test_open_source_parity.py](tests/test_open_source_parity.py) contains
@@ -531,11 +564,12 @@ changes, and plotting-only changes distinguishable.
 | [CPA_BAND_COMPARISON.md](docs/CPA_BAND_COMPARISON.md) | Independent empirical CPA fits and sensitivity; earlier fallback descriptions must be read in their policy context. |
 | [POTENTIAL_RESPONSE.md](docs/POTENTIAL_RESPONSE.md) | Optional joint observed profiles, raw provenance, literature boundaries, uncertainty, and reviewed packages. |
 | [BACKGROUND_NORMALIZATION.md](BACKGROUND_NORMALIZATION.md) | Baseline and normalization behavior. |
+| [SCREENING_POLICY.md](docs/SCREENING_POLICY.md) | Evidence-aware screening: the `nir-cn-stable-v2` baseline output-stability profile, saturation evidence, and explicit candidate ranges. |
 | [Band-descriptor decision](docs/decisions/2026-10-13-band-descriptor.md), [protocols/](docs/protocols/) | Definition and validation of band observables and targeted numerical studies. |
 | [ITERATIVE_FIT_RECOVERY.md](docs/ITERATIVE_FIT_RECOVERY.md) | Historical multi-round recovery behavior; use FIT_WARNINGS for the current v2 action. |
 | [VERIFY_PANEL_OUTPUT.md](docs/VERIFY_PANEL_OUTPUT.md) | Comparing console exports with archived real-acquisition results. |
 | [DESIGN.md](DESIGN.md), [TK_WORKFLOW_REVIEW.md](docs/TK_WORKFLOW_REVIEW.md), [PANEL_MIGRATION_PLAN.md](docs/PANEL_MIGRATION_PLAN.md) | Design decisions and dated workflow/migration reviews. |
-| [GUI_TROUBLESHOOTING.md](GUI_TROUBLESHOOTING.md) | Desktop application troubleshooting. |
+| [GUI_TROUBLESHOOTING.md](GUI_TROUBLESHOOTING.md) | Notebook widget (ipywidgets/Google Colab) display troubleshooting, in Korean. |
 | [FRONTEND_TECH_SURVEY.md](docs/FRONTEND_TECH_SURVEY.md) | Dated survey of spectroscopy packages, frontends, skills, and MCP tooling; consideration is not adoption. |
 | [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) | Retained third-party license notice. |
 
