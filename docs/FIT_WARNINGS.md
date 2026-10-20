@@ -393,13 +393,29 @@ not accept a model, relabel components, or change the source data.
 - CLI: `--extra-search FACTOR`, with `FACTOR >= 2`, requires
   `--analysis-plan` and a distinct `--write-analysis-plan`. It cannot be
   combined with explicit decisions, replacement regions, `--fit-attempts`, or
-  `--fit-maxfev`.
+  `--fit-maxfev`. The input must be an `assessed` or `awaiting_decisions`
+  draft; it may contain saved model decisions.
+  When changed assessment inputs require reassessment, the core clears those
+  decisions; review the new recommendations and confirm models again. If the
+  assessment evidence still matches the current inputs, the core can reuse
+  that assessment and retain its decisions.
 - Panel: use **Search further** before confirming any model decision. It
-  doubles starts and the evaluation budget per start, so it is about 4x the
-  total work.
-- Effect: the input plan is preserved. The new assessment uses the same
-  regions, `FACTOR` times the prior starts, and `FACTOR` times the prior
-  evaluation budget. The sidecar comparison classifies every model as
+  doubles the assessment starts and evaluation budget per start, so it is
+  about 4x the total assessment work. Final-fit budgets stay unchanged.
+- Budget basis: the CLI multiplies the saved `fit_attempts` and `fit_maxfev`
+  values and uses the multiplied values for both assessment and final-fit
+  budgets. Panel instead multiplies `assessment_fit_attempts` and
+  `assessment_fit_maxfev`. When an imported plan has different assessment and
+  final-fit budgets, the CLI's resulting assessment budget may be unchanged
+  or smaller than the previous assessment budget. Matching assessment
+  evidence can therefore be reused without an additional model search.
+- Check the input and output plans' `preprocessing_provenance.fitting`
+  entries, particularly `assessment_fit_attempts` and `assessment_fit_maxfev`,
+  to verify that the actual assessment budgets increased. The CLI sidecar's
+  prior/new budget fields use `fit_attempts` and `fit_maxfev`; read them
+  alongside the plan's assessment-specific values.
+- Comparison: the input plan is preserved and the selected regions stay the
+  same. The sidecar comparison classifies every model as
   `improved`, `unchanged`, `worse`, or `not_comparable` by its negative twice
   log likelihood. A difference is unchanged within
   `1e-6 * max(1, abs(prior))`.

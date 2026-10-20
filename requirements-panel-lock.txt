@@ -1,6 +1,5 @@
 # Exact pins for the Panel surface's direct dependencies; pip resolves the
-# transitives. Panel 1.9.4 pins bokeh <3.10, which is what keeps this stack
-# installable on Python 3.11 as well as 3.12.
+# transitives. Use Python 3.13 or newer, as declared in pyproject.toml.
 -r requirements-lock.txt
 panel==1.9.4
 holoviews==1.23.2

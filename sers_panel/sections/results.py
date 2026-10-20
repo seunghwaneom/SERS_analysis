@@ -820,8 +820,8 @@ class ResultSection:
         workflow = self.state.workflow
         if workflow.a_result_review is not None:
             return tr("Approved. The result and its evidence are bound; continue to "
-                      "step 5 to prepare figures.",
-                      "승인됨. 결과와 근거가 연결되었습니다. 5단계에서 그림을 준비하세요.")
+                      "step 6.1 to prepare the figure and CSV.",
+                      "승인됨. 결과와 근거가 연결되었습니다. 6.1단계에서 그림·CSV를 준비하세요.")
         if self._export_blocked():
             if workflow.busy:
                 return tr("Available after the running operation finishes.",

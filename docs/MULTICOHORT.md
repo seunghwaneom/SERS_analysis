@@ -155,6 +155,23 @@ metal group and literal molecule to inspect cohort status and reasons,
 references, and any comparison window audit. A running comparison stops with
 **Cancel comparison** in step 4 or the header **Cancel**.
 
+Review **Common windows and exclusions** before interpreting C/A comparisons.
+The table lists each literal molecule's applied common bounds, participating
+items, and exclusions or unavailable reasons. The folded window-detail card
+shows the contributing item IDs and exact bounds. An empty intersection
+(`empty_intersection`) or more than one selected fitting region in a
+participating item (`unmatched_multiple_regions`) makes that molecule's C/A
+unavailable; the current comparison requires exactly one selected region per
+participating item. Legacy stores with unequal stored windows report that
+their C/A comparison is withheld (`incompatible_region_windows`). These window
+restrictions apply to **C slopes** (Q1) and **Relative A(V)** (Q3); model-centre
+slopes (Q2) and mean shapes (Q4) keep their own availability conditions.
+
+To resolve a region-selection issue, review the affected cohorts in step 3,
+reassess and confirm their models in step 4, and run the comparison into a new
+output folder. Loading a saved comparison preserves its stored windows and
+unavailable reasons.
+
 ```powershell
 .\.venv-panel\Scripts\python.exe "SERS data analysis panel.py" --no-show --port 5010
 ```

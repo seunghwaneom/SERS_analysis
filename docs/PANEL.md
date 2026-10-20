@@ -15,8 +15,18 @@ SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에�
 .\.venv-panel\Scripts\python.exe "SERS data analysis panel.py"
 ```
 
-또는 `SERS panel.cmd`를 사용한다. 기본 주소는 `http://127.0.0.1:5006`이다.
-포트는 `--port 5010`처럼 지정할 수 있다.
+Windows에서는 `SERS panel.cmd`를 인자 없이 실행하면 포트 충돌과 기존 SERS Panel
+실행 여부를 먼저 확인한다. 기본 주소는 `http://127.0.0.1:5006`이며, 이 실행
+경로의 포트는 `SERS_PANEL_PORT` 환경변수로 지정한다.
+
+```powershell
+& ".\SERS panel.cmd"
+```
+
+인자를 하나라도 주면 이 사전 검사를 건너뛰고 Panel 진입점에 인자를 직접 넘기며,
+`SERS_PANEL_PORT`는 적용되지 않는다. 위의 직접 Python 실행과 아래의 `uv run`
+경로도 이 Windows 런처 검사를 거치지 않는다. 이 경로들의 포트는
+`--port 5010`처럼 지정한다.
 
 ### 화면 언어
 
@@ -25,7 +35,13 @@ SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에�
 
 ```powershell
 .\.venv-panel\Scripts\python.exe "SERS data analysis panel.py" --lang ko
-& "./SERS panel.cmd" --port 5006 --lang ko
+```
+
+Windows 런처의 사전 검사를 유지하려면 환경변수로 언어를 정하고 인자 없이 실행한다.
+
+```powershell
+$env:SERS_UI_LANGUAGE = "ko"
+& ".\SERS panel.cmd"
 ```
 
 언어는 서버 프로세스 단위로 정해지며, 화면에 보이는 문구만 바뀐다. 기록 ID,
@@ -38,9 +54,9 @@ SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에�
 `requirements-lock.txt`와 `requirements-panel-lock.txt`의 고정 버전을 따른다.
 
 ```powershell
-uv sync                      # 저장소 체크아웃에서 환경 준비 (uv.lock 사용)
-uv run sers-panel            # http://127.0.0.1:5006
-uv run sers-panel --no-show --port 5010
+uv sync --locked             # 저장소 체크아웃에서 환경 준비 (uv.lock 사용)
+uv run --locked sers-panel   # http://127.0.0.1:5006
+uv run --locked sers-panel --no-show --port 5010
 
 uv build --wheel             # dist\sers_analysis-<버전>-py3-none-any.whl
 uv tool install dist\sers_analysis-0.1.0-py3-none-any.whl
@@ -49,9 +65,10 @@ sers-panel                   # 설치본 실행
 
 체크아웃에서 실행하면 기본 자료 폴더와 저장 폴더는 저장소의 `Data`와
 `output`이다. 설치본은 실행한 현재 폴더 아래의 `Data`와 `output`을 쓴다.
-자료 위치는 `SERS_DATA_ROOT`로 바꿀 수 있다. `uv sync`는 lock에 없는 패키지를
-지우므로 기존 `.venv`를 그대로 두려면 `UV_PROJECT_ENVIRONMENT`로 다른 폴더를
-지정한다.
+자료 위치는 `SERS_DATA_ROOT`로 바꿀 수 있다. `uv sync`는 현재 설치 대상으로
+선택되지 않은 패키지를 지우므로 기존 pip용 `.venv`를 보존하려면 실행 전에
+`UV_PROJECT_ENVIRONMENT`로 다른 폴더를 지정한다. 운영체제별 설정 예시는
+[README의 환경 분리 안내](../README.md#environment-isolation)를 따른다.
 
 ## 화면 구성과 단계 전환
 
