@@ -22,6 +22,7 @@ from .multicohort_types import CohortEntry, CohortProjection, ComparisonRequest,
 from .pipeline import _staged_preprocessing_provenance, auto_confirm_blocking_codes, run_analysis, run_analysis_on_records
 from .reference_records import reference_coverage, reference_rows
 from .scenarios import analysis_plan_to_dict, load_analysis_plan
+from .spot_summary import navigational_folder
 from .types import AnalysisPlanDraft, AnalysisResult, ResolvedAnalysisPlan, canonical_json_bytes
 
 
@@ -135,10 +136,14 @@ def default_config(request: ComparisonRequest) -> AnalysisConfig:
 
 
 def _admit(entry: CohortEntry | ReferenceEntry, cancel_check: Callable[[], None]) -> AdmissionResult:
-    # Inspect filenames first: sibling literal compounds are outside this item.
+    # Inspect filenames first: sibling literal compounds are outside this item,
+    # and so is a nested folder such as ``OCV/`` that intake made its own item.
+    # New files in the item's own folders, sibling SPOT folders included, are not.
+    folders = {navigational_folder(path) for path in entry.member_paths}
     discovered = tuple(sorted(
         path for path in iter_asc_filepaths(entry.source_dir)
-        if parse_metadata(path, Path(path).name, "none", "unknown", False)["sam_compound"] == entry.molecule
+        if navigational_folder(path) in folders
+        and parse_metadata(path, Path(path).name, "none", "unknown", False)["sam_compound"] == entry.molecule
     ))
     if set(discovered) != set(entry.member_paths):
         raise MembershipMismatch(

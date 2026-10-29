@@ -43,6 +43,18 @@ _UNVERIFIED_KEYS = (
 )
 
 
+def navigational_folder(filepath: str) -> str:
+    """The folder a source path is grouped under, from its path alone.
+
+    Explicit sibling directories named ``Spot A``, ``spot-B``, and similar are
+    grouped under their parent; any other subdirectory is its own folder.
+    """
+    parent = Path(filepath).resolve().parent
+    if re.fullmatch(r"spot[\s_-]*[a-z0-9]+", parent.name, flags=re.IGNORECASE):
+        parent = parent.parent
+    return str(parent)
+
+
 def summary_cohort_id(record: SpectralRecord) -> str:
     """Return a navigational acquisition cohort, not comparability evidence.
 
@@ -50,10 +62,7 @@ def summary_cohort_id(record: SpectralRecord) -> str:
     grouped under their parent. All acquisition metadata is still checked when
     a summary is built.
     """
-    parent = Path(record.filepath).resolve().parent
-    if re.fullmatch(r"spot[\s_-]*[a-z0-9]+", parent.name, flags=re.IGNORECASE):
-        parent = parent.parent
-    return str(parent)
+    return navigational_folder(record.filepath)
 
 
 def _cohort_key(record: SpectralRecord) -> str:

@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import textwrap
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
+import matplotlib as mpl
 import numpy as np
+from matplotlib import font_manager
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
@@ -16,6 +23,7 @@ from matplotlib.ticker import MaxNLocator
 from .multicohort_store import StoredComparison
 from .multicohort_types import (
     CohortEntry,
+    ItemStatus,
     ReferenceRow,
     RegionProjection,
     SpotQuantities,
@@ -26,6 +34,34 @@ from .plotting import MATPLOTLIB_LOCK, SPOT_MARKERS
 Series = dict[str, Any]
 Quantity = Literal["Q1", "Q2", "Q3", "Q4"]
 PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#6F4E7C")
+# Hangul in folder or compound labels otherwise draws as empty boxes. Only
+# installed fonts are added, after the configured ones, as glyph fallbacks.
+CJK_FALLBACK_FONTS = (
+    "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans KR",
+    "Apple SD Gothic Neo", "AppleGothic", "WenQuanYi Zen Hei",
+)
+STATE_TEXT = {
+    "pending": "pending", "needs_analyst_decision": "needs analyst decision",
+    "membership_mismatch": "source files changed", "failed": "analysis failed", "cancelled": "cancelled",
+}
+# A drive letter, UNC share, POSIX root or quoted list starts a path: a note keeps the text before it.
+_PATH_START = re.compile(r"[A-Za-z]:[\\/]|\\\\|(?<![\w.])/(?=\w)|\['")
+
+
+@cache
+def _installed_fallback_fonts() -> tuple[str, ...]:
+    installed = {font.name for font in font_manager.fontManager.ttflist}
+    return tuple(name for name in CJK_FALLBACK_FONTS if name in installed)
+
+
+@contextmanager
+def _figure_context() -> Iterator[None]:
+    """The shared Matplotlib lock, with glyph fallback fonts while texts are made."""
+    with MATPLOTLIB_LOCK:
+        families = list(mpl.rcParams["font.family"])
+        fallback = [name for name in _installed_fallback_fonts() if name not in families]
+        with mpl.rc_context({"font.family": families + fallback}):
+            yield
 
 
 def _series(
@@ -43,15 +79,83 @@ def _entries(comparison: StoredComparison, metal: str) -> list[CohortEntry]:
     return [e for e in comparison.request.cohorts if e.metal_group == metal]
 
 
+def _status(comparison: StoredComparison, item_id: str) -> ItemStatus | None:
+    return next((s for s in comparison.statuses if s.item_id == item_id), None)
+
+
 def _reason(comparison: StoredComparison, entry: CohortEntry) -> str:
-    status = next((s for s in comparison.statuses if s.item_id == entry.cohort_id), None)
+    status = _status(comparison, entry.cohort_id)
     return "; ".join(status.reasons) if status and status.reasons else (status.state if status else "pending")
 
 
-def _display_reason(reason: str, width: int = 38) -> str:
-    parts = [p.strip().removeprefix("lifecycle=") for p in reason.split(";") if not p.strip().startswith("region-")]
-    parts = ["no common C/A window (see table)" if p == "incompatible_region_windows" else p.replace("_", " ") for p in parts]
-    return textwrap.fill("; ".join(parts), width=width, break_long_words=False, break_on_hyphens=False)
+def _membership_counts(reason: str) -> str | None:
+    """``missing=[...]; unexpected=[...]`` as file counts; the paths stay in the table and ledger."""
+    match = re.fullmatch(r"missing=(\[.*\]); unexpected=(\[.*\])", reason, flags=re.DOTALL)
+    if match is None:
+        return None
+    try:
+        counts = [len(ast.literal_eval(group)) for group in match.groups()]
+    except (ValueError, SyntaxError, TypeError):
+        return None
+    return ", ".join(f"{count} {name} file{'' if count == 1 else 's'}"
+                     for count, name in zip(counts, ("missing", "unexpected")) if count)
+
+
+def _display_reason(reason: str, width: int = 38, lines: int = 2) -> str:
+    """A short n/a note: codes as words, no file paths, at most ``lines`` lines."""
+    parts = []
+    raw = [p.strip() for p in reason.split(";")]
+    # A region's undecided status says more than the plan stage it stopped at.
+    regional = any(re.fullmatch(r"region-\d+:\w+", part) for part in raw)
+    for part in raw:
+        if not part or (regional and part.startswith("lifecycle=")):
+            continue
+        if part.startswith("lifecycle="):
+            part = "plan " + part.removeprefix("lifecycle=")
+        if match := re.fullmatch(r"region-(\d+):(\w+)", part):
+            part = f"region {match.group(1)} {match.group(2)}"
+        if part == "incompatible_region_windows":
+            part = "no common C/A window (see table)"
+        elif match := re.fullmatch(r"cohort_(\w+):.*", part, flags=re.DOTALL):
+            part = "cohort " + STATE_TEXT.get(match.group(1), match.group(1).replace("_", " "))
+        elif match := _PATH_START.search(part):
+            part = part[:match.start()].rstrip(" :=([{'\"") + " (paths in table)"
+        else:
+            part = part.replace("_", " ")
+        parts.append(part)
+    return textwrap.fill("; ".join(dict.fromkeys(parts)) or "unavailable", width=width, max_lines=lines,
+                         placeholder=" ...", break_long_words=False, break_on_hyphens=False)
+
+
+def _wrap_label(label: str, width: int) -> str:
+    """Break a long label at its `` | `` fields, so it stays inside its margin or cell."""
+    lines: list[str] = []
+    for part in label.split(" | "):
+        if lines and len(lines[-1]) + 3 + len(part) <= width:
+            lines[-1] += " | " + part
+        else:
+            lines.extend(textwrap.wrap(part, width, break_on_hyphens=False) or [part])
+    return "\n".join(lines)
+
+
+def _legend_rows(count: int) -> int:
+    """Rows of the SPOT legend above a forest, at most seven entries per row."""
+    return -(-count // 7)
+
+
+def _status_note(comparison: StoredComparison, item_id: str, width: int, lines: int = 2) -> str:
+    """Why an item has no values: its state first, then a path-free reason."""
+    status = _status(comparison, item_id)
+    if status is None or status.state == "resolved":
+        return _display_reason("pending" if status is None else "no selected region", width, lines)
+    details = [_membership_counts(reason) or reason for reason in status.reasons]
+    state = STATE_TEXT.get(status.state, status.state)
+    detail = _display_reason("; ".join(details), 10**6, 1) if details else ""
+    # An in-cohort reference repeats its cohort's state ("cohort source files changed").
+    text = (state if detail in ("", state, status.state.replace("_", " "))
+            else detail if detail.endswith(state) else f"{state}: {detail}")
+    return textwrap.fill(text, width=width, max_lines=lines, placeholder=" ...",
+                         break_long_words=False, break_on_hyphens=False)
 
 
 def _regions(comparison: StoredComparison, entry: CohortEntry) -> tuple[RegionProjection, ...]:
@@ -72,6 +176,27 @@ def _references(comparison: StoredComparison, metal: str, molecule: str) -> list
     return rows
 
 
+def _reference_note(comparison: StoredComparison, metal: str, molecule: str, rows: list[Series]) -> str:
+    """Why a reference strip is empty: none requested, or each requested set's state."""
+    notes = []
+    for entry in comparison.request.references:
+        if metal_group(entry.metal_folder_label) != metal or entry.molecule != molecule:
+            continue
+        status = _status(comparison, entry.reference_id)
+        note = ("no reference rows" if status is not None and status.state == "resolved"
+                else _status_note(comparison, entry.reference_id, 22, 3))
+        notes.append(f"{entry.date}: n/a\n{note}")
+        rows.append({
+            "axes_role": "reference", "kind": "unavailable", "cohort": entry.reference_id,
+            "molecule": entry.molecule, "metal": metal, "SPOT": None, "x": [], "y": [],
+            "reason": "; ".join(status.reasons) if status and status.reasons else (status.state if status else "pending"),
+        })
+    if len(notes) > 1:
+        # A narrow strip holds one note; several sets are counted, their states are in the table.
+        return f"{len(notes)} reference sets n/a\n(see table)"
+    return notes[0] if notes else "no references"
+
+
 def _reference_series(rows: list[Series], owner: Any, row: ReferenceRow, role: str, x: Any, y: Any) -> None:
     rows.append({
         "axes_role": role, "kind": "reference", "cohort": row.owner_id,
@@ -84,16 +209,30 @@ def _reference_series(rows: list[Series], owner: Any, row: ReferenceRow, role: s
 def _finish(fig: Figure, comparison: StoredComparison, entries: list[CohortEntry], title: str) -> None:
     spots = sum(len(r.spots) for e in entries for r in _regions(comparison, e))
     records = sum(len(e.member_paths) for e in entries)
-    fig.suptitle(title, fontsize=13)
+    resolved = sum(1 for e in entries if (status := _status(comparison, e.cohort_id)) and status.state == "resolved")
+    # A fixed inch from the top: a fraction would drift into the header of a tall figure.
+    fig.suptitle(title, fontsize=13, y=1 - 0.1 / fig.get_figheight())
     fig.text(
         0.01, 0.012,
-        f"{len(entries)} cohort{'' if len(entries) == 1 else 's'} / "
+        f"{len(entries)} cohort{'' if len(entries) == 1 else 's'}"
+        f"{'' if resolved == len(entries) else f' ({resolved} resolved)'} / "
         f"{spots} region-SPOT{'' if spots == 1 else 's'} / "
         f"{records} source record{'' if records == 1 else 's'} | "
         "descriptive, no pooling | metal from folder name\n"
         "C/A: region-window; incompatible stored windows withheld. Shape: native selected-region grids.",
         fontsize=8,
     )
+
+
+def _spot_label(spot_id: str) -> str:
+    return spot_id if spot_id.casefold().startswith("spot") else f"SPOT {spot_id}"
+
+
+def _open_marker_handles(rows: list[Series]) -> list[Line2D]:
+    """Explain the hollow forest markers: a slope drawn without a standard error."""
+    if any(r["axes_role"] == "slope" and r["kind"] == "spot" and r.get("se") is None for r in rows):
+        return [Line2D([], [], ls="none", color="#444444", marker="o", mfc="none", ms=5, label="open: no SE")]
+    return []
 
 
 def _spot_handles(comparison: StoredComparison, entries: list[CohortEntry]) -> list[Line2D]:
@@ -104,7 +243,7 @@ def _spot_handles(comparison: StoredComparison, entries: list[CohortEntry]) -> l
             for index, spot in enumerate(region.spots):
                 names.setdefault(index, set()).add(spot.spot_id)
     return [Line2D([], [], ls="none", color="#444444", marker=SPOT_MARKERS[index % len(SPOT_MARKERS)],
-                   ms=5, label=f"SPOT {next(iter(ids))}" if len(ids) == 1 else f"SPOT #{index + 1}")
+                   ms=5, label=_spot_label(next(iter(ids))) if len(ids) == 1 else f"SPOT #{index + 1}")
             for index, ids in sorted(names.items())]
 
 
@@ -120,8 +259,8 @@ def _forest(
         conflict = quantity == "Q1" and entry.cohort_id in comparison.window_conflicts
         _series(rows, entry, "slope", "cohort", state="resolved" if regions else _reason(comparison, entry))
         if not regions:
-            labels.append(entry.date if compact else f"{entry.molecule} | {entry.date}")
-            ax.text(0.02, position, "n/a: " + _display_reason(_reason(comparison, entry), 25 if compact else 45),
+            labels.append(entry.date if compact else _wrap_label(f"{entry.molecule} | {entry.date}", 52))
+            ax.text(0.02, position, "n/a: " + _status_note(comparison, entry.cohort_id, 25 if compact else 45),
                     transform=ax.get_yaxis_transform(), fontsize=7, va="center")
             _series(rows, entry, "slope", "unavailable", reason=_reason(comparison, entry))
             position += 1
@@ -143,7 +282,7 @@ def _forest(
                              if compact else label + f" | component {rank}")
                     if centres:
                         label += f"\n~{np.median(centres):.1f} cm-1" if compact else f" (~{np.median(centres):.1f} cm-1)"
-                labels.append(label)
+                labels.append(label if compact else _wrap_label(label, 52))
                 values = []
                 reasons = []
                 for index, spot in enumerate(region.spots):
@@ -172,8 +311,9 @@ def _forest(
                             spot=spot.spot_id, se=se, region=region.region_id, component_rank=rank, reason=reason)
                 if values:
                     median = float(np.median(values))
-                    ax.plot([min(values), max(values)], [position, position], color="black", lw=0.8)
-                    ax.plot(median, position, "kD", ms=4)
+                    if len(values) > 1:
+                        ax.plot([min(values), max(values)], [position, position], color="black", lw=0.8)
+                        ax.plot(median, position, "kD", ms=4)
                     _series(rows, entry, "slope", "median_range", [median], [position],
                             minimum=min(values), maximum=max(values), component_rank=rank, region=region.region_id)
                 else:
@@ -185,19 +325,20 @@ def _forest(
                 position += 1
     ax.set_yticks(range(len(labels)), labels, fontsize=8)
     ax.set_ylim(max(position - 0.5, 0.5), -0.5)
-    if not (ax.lines or ax.collections):
-        # No slope at all: no dummy 0-1 scale beside the n/a notes.
+    if ax.lines or ax.collections:
+        ax.axvline(0, color="#777777", lw=0.6)
+        ax.grid(axis="x", alpha=0.2)
+    else:
+        # No slope at all: no dummy 0-1 scale, zero line or grid beside the n/a notes.
         ax.set_xticks([])
-    ax.axvline(0, color="#777777", lw=0.6)
-    ax.grid(axis="x", alpha=0.2)
     ax.set_xlabel("Slope (cm-1/V)")
     title = "Q1 region-window C: OLS +/-1 SE" if quantity == "Q1" else "Q2 model centre: GLS +/-1 SE"
     if compact:
         ax.set_title(title)
-    elif handles := _spot_handles(comparison, entries):
-        # Title lifted above the legend row so a narrow forest never overlaps them.
-        ax.set_title(title, loc="left", pad=16)
-        ax.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=min(len(handles), 6),
+    elif handles := _spot_handles(comparison, entries) + _open_marker_handles(rows):
+        # Title lifted above every legend row, so a wide legend never runs into it.
+        ax.set_title(title, loc="left", pad=6 + 14 * _legend_rows(len(handles)))
+        ax.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=min(len(handles), 7),
                   fontsize=7, frameon=False, handletextpad=0.2, columnspacing=0.8)
     else:
         ax.set_title(title)
@@ -207,7 +348,7 @@ def build_slope_figure(
     comparison: StoredComparison, metal: str, quantity: Literal["Q1", "Q2"] = "Q1",
 ) -> tuple[Figure, list[Series]]:
     """One metal's forest, retaining unresolved cohorts and unavailable SPOTs."""
-    with MATPLOTLIB_LOCK:
+    with _figure_context():
         entries = _entries(comparison, metal)
         molecules = list(dict.fromkeys(e.molecule for e in entries))
         molecules += [r.molecule for r in comparison.request.references
@@ -215,10 +356,17 @@ def build_slope_figure(
         molecules = list(dict.fromkeys(molecules))
         nrows = sum(sum(r.component_count if quantity == "Q2" else 1 for r in _regions(comparison, e)) or 1
                     for e in entries)
-        fig = Figure(figsize=(13, max(4.5, 2.2 + 0.45 * nrows)))
+        # Header and footer bands in inches, not fractions: a short figure keeps room for the
+        # title and legend, and a tall one gets no empty band above the footer.
+        height = max(4.5, 2.2 + 0.45 * nrows)
+        # One extra entry for a possible "open: no SE" handle; no SPOTs draw no legend.
+        spot_count = len(_spot_handles(comparison, entries))
+        legend_rows = _legend_rows(spot_count + 1) if spot_count else 0
+        fig = Figure(figsize=(13, height + 0.2 * max(legend_rows - 1, 0)))
         grid = fig.add_gridspec(max(1, len(molecules)), 2, width_ratios=(4, 1.3),
                                left=0.36, right=0.97 if quantity == "Q1" else 0.92,
-                               top=0.83, bottom=0.23, hspace=1.5, wspace=0.6)
+                               top=1 - (0.65 + 0.2 * legend_rows) / fig.get_figheight(),
+                               bottom=1.05 / fig.get_figheight(), hspace=1.5, wspace=0.6)
         rows: list[Series] = []
         colours = {e.cohort_id: PALETTE[i % len(PALETTE)] for i, e in enumerate(comparison.request.cohorts)}
         # One forest axis keeps cohort/component row order stable; ref strips have their own C scale.
@@ -228,7 +376,7 @@ def build_slope_figure(
             for index, molecule in enumerate(molecules):
                 ax = fig.add_subplot(grid[index, 1])
                 refs = _references(comparison, metal, molecule)
-                ax.set_title(f"{molecule}: ref", fontsize=9)
+                ax.set_title(_wrap_label(f"{molecule}: ref", 22), fontsize=9)
                 labels = []
                 for i, (owner, row) in enumerate(refs):
                     labels.append(f"{'OCV' if row.kind == 'ocv' else 'non-EC'} {i + 1}")
@@ -243,8 +391,13 @@ def build_slope_figure(
                 ax.xaxis.set_major_locator(MaxNLocator(nbins=2))
                 ax.ticklabel_format(axis="x", style="plain", useOffset=False)
                 ax.margins(x=0.2, y=0.25)
+                ax.invert_yaxis()  # Reference 1 on top, as the forest reads.
+                if not ax.lines:
+                    # No absolute C at all: no dummy scale under the n/a notes.
+                    ax.set_xticks([])
                 if not refs:
-                    ax.text(0.5, 0.5, "no references", transform=ax.transAxes, ha="center", fontsize=8)
+                    ax.text(0.5, 0.5, _reference_note(comparison, metal, molecule, rows), transform=ax.transAxes,
+                            ha="center", va="center", fontsize=7, linespacing=1.3)
         _finish(fig, comparison, entries, f"{metal} | {quantity} | different quantities; SPOT markers within cohort")
         return fig, rows
 
@@ -361,7 +514,7 @@ def _curve_cell(
         colour = PALETTE[list(comparison.request.cohorts).index(entry) % len(PALETTE)]
         regions = _regions(comparison, entry)
         if not regions:
-            unavailable.append(f"{entry.date}: n/a\n{_display_reason(_reason(comparison, entry), 30)}")
+            unavailable.append(f"{entry.date}: n/a\n{_status_note(comparison, entry.cohort_id, 30)}")
             _series(rows, entry, "potential" if quantity == "Q3" else "wavenumber",
                     "unavailable", reason=_reason(comparison, entry))
         for region in regions:
@@ -372,14 +525,20 @@ def _curve_cell(
             else:
                 _shape(ax, entry, region, rows, colour)
     drawn = bool(ax.lines or ax.collections)
+    unavailable = list(dict.fromkeys(unavailable))  # one note per cohort, not one per region
+    if len(unavailable) > 4:
+        # Each note is at most three lines; more than four would leave the axes.
+        unavailable[3:] = [f"+{len(unavailable) - 3} more n/a (see table)"]
     if unavailable:
         ax.text(0.03, 0.96, "\n\n".join(unavailable), transform=ax.transAxes, fontsize=7,
                 va="top", bbox={"facecolor": "white", "alpha": 0.85, "edgecolor": "none"})
     # Distinct SPOTs, not SPOT-region pairs: five SPOTs over three regions are five.
     spots = {(e.cohort_id, s.spot_id) for e in entries for r in _regions(comparison, e) for s in r.spots}
     nregions = max((len(_regions(comparison, e)) for e in entries), default=0)
-    ax.set_title(f"{molecule} | {len(spots)} SPOT{'' if len(spots) == 1 else 's'}"
-                 + (f" x {nregions} regions" if nregions > 1 else ""), fontsize=10)
+    # An unresolved cohort has no SPOT count, not zero SPOTs.
+    count = (f"{len(spots)} SPOT{'' if len(spots) == 1 else 's'}" + (f" x {nregions} regions" if nregions > 1 else "")
+             if spots else "no applied cohort" if not entries else "no resolved SPOT")
+    ax.set_title(_wrap_label(f"{molecule} | {count}", 34), fontsize=10)
     if not drawn:
         # Nothing plotted: no dummy 0-1 scale beside the n/a note.
         ax.set_xticks([])
@@ -404,12 +563,12 @@ def _curve_cell(
 
 
 def build_relative_a_figure(comparison: StoredComparison, metal: str) -> tuple[Figure, list[Series]]:
-    with MATPLOTLIB_LOCK:
+    with _figure_context():
         return _curves(comparison, metal, "Q3")
 
 
 def build_shape_figure(comparison: StoredComparison, metal: str) -> tuple[Figure, list[Series]]:
-    with MATPLOTLIB_LOCK:
+    with _figure_context():
         return _curves(comparison, metal, "Q4")
 
 
@@ -417,11 +576,11 @@ def build_side_by_side_figure(
     comparison: StoredComparison, molecule: str, metal: str,
 ) -> tuple[Figure, list[Series]]:
     """One molecule and literal metal; experiments are columns, quantities are rows."""
-    with MATPLOTLIB_LOCK:
+    with _figure_context():
         entries = [e for e in _entries(comparison, metal) if e.molecule == molecule]
         fig = Figure(figsize=(max(6, 4.6 * len(entries)), 13))
         grid = fig.add_gridspec(4, max(1, len(entries)), left=0.16, right=0.91, top=0.91,
-                               bottom=0.09, hspace=0.8, wspace=0.6)
+                               bottom=0.1, hspace=0.8, wspace=0.6)
         rows: list[Series] = []
         colours = {e.cohort_id: PALETTE[i % len(PALETTE)] for i, e in enumerate(comparison.request.cohorts)}
         for col, entry in enumerate(entries):
@@ -432,8 +591,8 @@ def build_side_by_side_figure(
                     ax.set_title(f"{entry.date}\n{ax.get_title()}", fontsize=9)
             for index, q in enumerate(("Q3", "Q4"), start=2):
                 _curve_cell(fig.add_subplot(grid[index, col]), comparison, metal, molecule, [entry], q, rows)
-        if handles := _spot_handles(comparison, entries):
-            fig.legend(handles=handles, loc="center", bbox_to_anchor=(0.5, 0.052),
+        if handles := _spot_handles(comparison, entries) + _open_marker_handles(rows):
+            fig.legend(handles=handles, loc="center", bbox_to_anchor=(0.5, 0.047),
                        ncol=min(len(handles), 8), fontsize=8, frameon=False)
         _finish(fig, comparison, entries, f"{molecule} | {metal} | experiments side by side")
         return fig, rows
