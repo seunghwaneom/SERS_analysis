@@ -506,6 +506,19 @@ def load_spectral_record_source(filepath: str) -> tuple[SpectralRecord, str]:
     )
     timestamp = parse_datetime(content)
     voltage, suffix, voltage_kind, voltage_label, is_voltage_applied = extract_voltage_info(filename)
+    ocv_folders = [
+        str(parent) for parent in reversed(Path(filepath).absolute().parents)
+        if parent.name.strip().casefold() == "ocv"
+    ]
+    if ocv_folders:
+        if any(_VOLTAGE_TOKEN_RE.fullmatch(token) for token in _potential_tokens(Path(filename).stem)):
+            voltage, suffix, voltage_kind, voltage_label, is_voltage_applied = (
+                0.0, 0, "none", "ambiguous", False,
+            )
+        elif voltage_label != "ambiguous":
+            voltage, suffix, voltage_kind, voltage_label, is_voltage_applied = (
+                0.0, 0, "ocv", "OCV", False,
+            )
     spot_letter = extract_spot_letter(spot_folder, filename)
     wavenumbers, intensities, counts = parse_wavenumber_intensity_with_counts(content)
     if counts.valid_points < MIN_SPECTRAL_POINTS:
@@ -523,6 +536,8 @@ def load_spectral_record_source(filepath: str) -> tuple[SpectralRecord, str]:
         is_voltage_applied=is_voltage_applied,
     )
     metadata["encoding"] = encoding
+    if ocv_folders:
+        metadata["ocv_folder_markers"] = ocv_folders
     metadata["asc_parse"] = {
         "data_rows": counts.data_rows,
         "valid_points": counts.valid_points,
