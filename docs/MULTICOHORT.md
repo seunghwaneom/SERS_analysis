@@ -138,6 +138,12 @@ tab in steps 2-4.
 Editing membership or unapplied settings blocks the run until the matching
 review is current.
 
+At run time each item lists its source folder again and stops as
+`membership_mismatch` if a file of its molecule was added or removed. Only the
+folders its own members came from count, sibling `SPOT…` folders included; a
+nested folder that step 1 listed as its own item, such as `OCV/` under a
+cohort folder, is not a membership change.
+
 Panel requests explicitly set `reviewed_per_cohort_profiles=true`: every applied
 cohort must supply a hash-bound decided plan, and that plan supplies its own
 reviewed preprocessing profile. The request profile still controls automatic

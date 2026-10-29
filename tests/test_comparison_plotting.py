@@ -1,9 +1,12 @@
 """Comparison figure contracts: no pooling, separate metals and reference axes."""
 
 from dataclasses import replace
+import io
 from types import MappingProxyType
+import warnings
 
 import matplotlib
+import matplotlib.text
 import numpy as np
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -203,3 +206,145 @@ def test_render_agg_series_ledger_and_no_replace(tmp_path, monkeypatch):
         assert {s["metal"] for s in ledger["series"] if s["figure"] == figure["figure"]} <= {figure["metal"]}
     with pytest.raises(FileExistsError):
         render_multicohort_figures(comparison, tmp_path / "figures")
+
+
+def _membership_mismatch_comparison():
+    """One Ag cohort refused because ten OCV files under it were 'unexpected'."""
+    root = "G:\\공유 드라이브\\KAIST\\NIR\\20261027\\Ag\\PhCN"
+    name = "PhCN SAM 633nm 5mW 20Xlense 100um grating2 5sx7 cell 2000"
+    members = tuple(f"{root}\\{name} {v}V {s}.asc" for v in (-0.2, 0, 0.2) for s in range(1, 8))
+    ocv = sorted(f"{root}\\OCV\\{name} OCV {i}.asc" for i in range(1, 11))
+    cohort = _cohort(cohort_id="ag-phcn", molecule="PhCN SAM", metal_folder_label="Ag", date="20261027",
+                     source_dir=root, member_paths=members, plan_source="automatic",
+                     plan_path=None, plan_sha256=None)
+    ref = replace(_request_fixture().references[1], reference_id="ag-phcn-ocv", molecule="PhCN SAM",
+                  metal_folder_label="Ag", date="20261027", source_dir=root + "\\OCV",
+                  member_paths=tuple(ocv), voltage_kinds=("ocv",) * len(ocv))
+    reason = f"missing=[]; unexpected={ocv!r}"
+    return StoredComparison(
+        ComparisonRequest("shot", "profile", (cohort,), references=(ref,)),
+        (ItemStatus("ag-phcn", "cohort", "membership_mismatch", (reason,)),
+         ItemStatus("ag-phcn-ocv", "reference", "needs_analyst_decision",
+                    ("lifecycle=assessed", "region-1:ambiguous"))),
+        MappingProxyType({}), MappingProxyType({}),
+    ), reason
+
+
+def _builders(comparison, metal, molecule):
+    return {
+        "Q1": lambda: build_slope_figure(comparison, metal, "Q1"),
+        "Q2": lambda: build_slope_figure(comparison, metal, "Q2"),
+        "Q3": lambda: build_relative_a_figure(comparison, metal),
+        "Q4": lambda: build_shape_figure(comparison, metal),
+        "side": lambda: build_side_by_side_figure(comparison, molecule, metal),
+    }
+
+
+@pytest.mark.parametrize("quantity", ["Q1", "Q2", "Q3", "Q4", "side"])
+def test_unresolved_reason_is_summarised_inside_its_axes(quantity):
+    comparison, reason = _membership_mismatch_comparison()
+    fig, series = _builders(comparison, "Ag", "PhCN SAM")[quantity]()
+    canvas = FigureCanvasAgg(fig)
+    canvas.draw()
+    renderer = canvas.get_renderer()
+    shown = [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
+    # Counts, not ten raw Windows paths, and no list repr in any drawn text.
+    assert any("source files changed: 10 unexpected" in " ".join(text.split()) for text in shown)
+    assert not any(":\\" in text or "unexpected=[" in text for text in shown)
+    for ax in fig.axes:
+        for text in ax.texts:
+            bounds = text.get_window_extent(renderer)
+            assert ax.bbox.y0 - 1 <= bounds.y0 <= bounds.y1 <= ax.bbox.y1 + 1, text.get_text()
+    # The ledger keeps the full reason for audit.
+    assert any(s.get("reason") == reason for s in series if s["kind"] == "unavailable")
+    assert "1 cohort (0 resolved)" in fig.texts[-1].get_text()
+    if quantity == "Q1":
+        strip = fig.axes[1]
+        assert len(strip.get_xticks()) == 0
+        assert "needs analyst decision" in " ".join(strip.texts[0].get_text().split())
+        assert any(s["axes_role"] == "reference" and s["kind"] == "unavailable" for s in series)
+    if quantity in ("Q3", "Q4"):
+        assert fig.axes[0].get_title() == "PhCN SAM | no resolved SPOT"
+
+
+def _crowded_comparison():
+    """Seven cohorts: long names, five SPOTs over two regions, failures with paths."""
+    base = _projection()
+    region = base.regions[0]
+    spots = tuple(replace(region.spots[0], spot_id=f"SPOT{c}1") for c in "ABCDE")
+    two = replace(base, regions=(replace(region, spots=spots), replace(region, region_id="r2", spots=spots[:3])))
+    cohorts, projections, statuses = [], {}, []
+    for i in range(7):
+        molecule = "4-aminobenzenethiol EG long compound label" if i % 2 else "BN EG"
+        projection = replace(two if i < 4 else base, cohort_id=f"c{i}", molecule=molecule,
+                             source_record_ids=tuple(f"c{i}-{r}" for r in base.source_record_ids))
+        cohorts.append(_cohort(cohort_id=f"c{i}", molecule=molecule, date=f"2026080{i}",
+                               member_paths=projection.source_record_ids))
+        if i < 5:
+            projections[f"c{i}"] = projection
+            statuses.append(ItemStatus(f"c{i}", "cohort", "resolved"))
+        else:
+            statuses.append(ItemStatus(f"c{i}", "cohort", "failed",
+                                       ("FileNotFoundError: [Errno 2] No such file: '/data/NIR/x.asc'",)))
+    return StoredComparison(ComparisonRequest("crowded", "profile", tuple(cohorts)), tuple(statuses),
+                            MappingProxyType(projections), MappingProxyType({}))
+
+
+def _drawn_texts(fig):
+    items = [t for t in fig.texts if t.get_text()] + list(fig.legends)
+    for ax in fig.axes:
+        items += [t for t in (ax.title, ax._left_title, ax._right_title, ax.xaxis.label, ax.yaxis.label)
+                  if t.get_text()] + list(ax.texts) + ([ax.get_legend()] if ax.get_legend() else [])
+        for axis, (low, high) in ((ax.xaxis, sorted(ax.get_xlim())), (ax.yaxis, sorted(ax.get_ylim()))):
+            index = 0 if axis is ax.xaxis else 1
+            items += [t for t in axis.get_ticklabels()
+                      if t.get_text() and low - 1e-9 <= t.get_position()[index] <= high + 1e-9]
+    return items
+
+
+@pytest.mark.parametrize("scenario", ["fixture", "crowded", "mismatch"])
+@pytest.mark.parametrize("quantity", ["Q1", "Q2", "Q3", "Q4", "side"])
+def test_figure_texts_neither_overlap_nor_leave_the_canvas(scenario, quantity):
+    comparison, metal = {
+        "fixture": (_comparison(), "Au"), "crowded": (_crowded_comparison(), "Au"),
+        "mismatch": (_membership_mismatch_comparison()[0], "Ag"),
+    }[scenario]
+    molecule = "PhCN SAM" if scenario == "mismatch" else "BN EG"
+    fig, _ = _builders(comparison, metal, molecule)[quantity]()
+    canvas = FigureCanvasAgg(fig)
+    canvas.draw()
+    renderer = canvas.get_renderer()
+    boxes = [(item, item.get_window_extent(renderer)) for item in _drawn_texts(fig)]
+    for item, box in boxes:
+        assert -1 <= box.x0 <= box.x1 <= fig.bbox.width + 1, item
+        assert -1 <= box.y0 <= box.y1 <= fig.bbox.height + 1, item
+    for index, (first, a) in enumerate(boxes):
+        for second, b in boxes[index + 1:]:
+            if a.overlaps(b):
+                shared = a.intersection(a, b)
+                assert shared.width <= 1 or shared.height <= 1, (first, second)
+
+
+def test_spot_legend_does_not_repeat_spot_and_explains_open_markers():
+    fig, _ = build_slope_figure(_comparison(), "Au", "Q1")
+    labels = [t.get_text() for t in fig.axes[0].get_legend().get_texts()]
+    assert labels == ["SPOT A", "open: no SE"]
+
+
+def test_hangul_labels_draw_with_an_installed_fallback_font():
+    import sers_core.comparison_plotting as plotting
+
+    if not plotting._installed_fallback_fonts():
+        pytest.skip("No CJK fallback font installed here.")
+    comparison = _comparison()
+    projection = comparison.cohorts["cohort-Au"]
+    korean = replace(projection, molecule="벤조니트릴 EG")
+    entries = tuple(replace(e, molecule="벤조니트릴 EG") if e.cohort_id == "cohort-Au" else e
+                    for e in comparison.request.cohorts)
+    comparison = replace(comparison, request=replace(comparison.request, cohorts=entries),
+                         cohorts={**comparison.cohorts, "cohort-Au": korean})
+    fig, _ = build_slope_figure(comparison, "Au", "Q1")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fig.savefig(io.BytesIO(), format="png")
+    assert not [w for w in caught if "missing from font" in str(w.message)]

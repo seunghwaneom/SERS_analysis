@@ -84,6 +84,28 @@ def test_membership_mismatch_never_calls_fitting(monkeypatch):
     assert "unexpected" in outcome.status.reasons[0]
 
 
+@pytest.mark.parametrize("extra, mismatch", [
+    (None, False), ("PhCN/new 0.1V.asc", True), ("PhCN/SPOT B/new 0.1V.asc", True),
+])
+def test_admission_scope_matches_intake_folders(tmp_path, monkeypatch, extra, mismatch):
+    # Intake makes PhCN/OCV its own reference item; the PhCN cohort's admission
+    # must not count those files as unexpected, yet still catch new own files.
+    files = ["PhCN/SPOT A/phcn -0.1V.asc", "PhCN/SPOT A/phcn 0.1V.asc", "PhCN/OCV/phcn OCV 1.asc"]
+    for name in files + ([extra] if extra else []):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("")
+    members = tuple(str(tmp_path / name) for name in files[:2])
+    entry = _automatic_entry(source_dir=str(tmp_path / "PhCN"), member_paths=members)
+    monkeypatch.setattr(batch, "parse_metadata", lambda *args: {"sam_compound": entry.molecule})
+    monkeypatch.setattr(batch, "load_spectral_record", lambda path: SimpleNamespace(
+        metadata={"date_dir": entry.date, "metal_group_path": entry.metal_folder_label}))
+    if mismatch:
+        with pytest.raises(batch.MembershipMismatch, match="unexpected"):
+            batch._admit(entry, lambda: None)
+    else:
+        assert batch._admit(entry, lambda: None).discovered == tuple(sorted(members))
+
+
 @pytest.mark.parametrize("decided", [False, True])
 def test_decided_and_automatic_routing(tmp_path, monkeypatch, decided):
     entry = _automatic_entry(member_paths=_projection().source_record_ids)
