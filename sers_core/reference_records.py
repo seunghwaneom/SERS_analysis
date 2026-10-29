@@ -21,12 +21,14 @@ applied series has no relative A.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from pathlib import Path
 from typing import get_args
 
 import numpy as np
 
 from .band_observables import Observable, band_area, centroid
+from .fit_status import _CENTER_QUANTIFICATION_WARNINGS
 from .multicohort_types import (
     REFERENCE_LABELS,
     CWindowRule,
@@ -40,6 +42,7 @@ from .types import (
     AdmissionLedgerExclusion,
     AnalysisResult,
     FitResult,
+    PeakComponentFit,
     RegionAnalysisResult,
     SpectralRecord,
 )
@@ -181,15 +184,155 @@ def _centre(fit: FitResult) -> tuple[float | None, float | None, str | None]:
         return None, None, "fit_failed"
     if len(fit.components) != 1:
         return None, None, "multiple_components" if fit.components else "no_components"
-    component = fit.components[0]
+    centre, error, reason, _ = _component_centre(fit, fit.components[0])
+    return centre, error, reason
+
+
+def _component_centre(
+    fit: FitResult, component: PeakComponentFit,
+) -> tuple[float | None, float | None, str | None, str | None]:
+    if not fit.success:
+        return None, None, "fit_failed", None
+    withheld = tuple(code for code in fit.warnings if code in _CENTER_QUANTIFICATION_WARNINGS)
+    if withheld:
+        return None, None, "; ".join(withheld), None
     centre = float(component.center_cm1)
     if not np.isfinite(centre):
-        return None, None, "non_finite_centre"
+        return None, None, "non_finite_centre", None
     errors = [item.standard_error for item in component.standard_errors if item.name.endswith(".center_cm1")]
     error = float(errors[0]) if len(errors) == 1 else None
     if error is not None and (not np.isfinite(error) or error < 0.0):
-        error = None
-    return centre, error, None
+        return centre, None, None, "invalid_centre_standard_error"
+    return centre, error, None, None if error is not None else "centre_standard_error_unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class ReferencePeakGroup:
+    """Conservative repeat identity, scoped to one owner and source/SPOT folder."""
+
+    owner_id: str
+    region_id: str
+    region_bounds_cm1: tuple[float, float]
+    spot_id: str
+    spot_folder: str
+    source_folder: str
+    kind: ReferenceKind
+    model_family: str
+    component_count: int
+    component_id: str | None
+    candidate_id: str | None
+    metal_group: str | None
+    compound: str | None
+    background_method: str | None
+    likelihood: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReferencePeakRow(ReferencePeakGroup):
+    """Stored individual-component centre and fit SE, not calibrated uncertainty."""
+
+    record_id: str
+    fit_status: str
+    centre_cm1: float | None
+    centre_se_cm1: float | None
+    reason: str | None
+    centre_se_reason: str | None
+    fit_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReferencePeakRepeatSummary:
+    """Unweighted descriptive scatter of available centres; never a fit SE or CI."""
+
+    group: ReferencePeakGroup
+    total: int
+    n: int
+    n_failed: int
+    n_unavailable: int
+    mean_centre_cm1: float | None
+    sample_sd_cm1: float | None
+    min_centre_cm1: float | None
+    max_centre_cm1: float | None
+    range_cm1: float | None
+
+
+def reference_peak_rows(
+    result: AnalysisResult, region_id: str, *, owner_id: str,
+) -> tuple[ReferencePeakRow, ...]:
+    """Read each reference component, including failures and withheld centres.
+
+    No fitting or potential objective is invoked. Quantification warning codes
+    use the same policy as ``fit_status.assessment_status``; staged individual
+    fitting already copies those assessment codes into ``FitResult.warnings``.
+    Missing SE does not become zero or prevent descriptive repeat scatter.
+    A componentless failure has one explicit unavailable row.
+    """
+    from .plotting import _fit_spot_identity
+
+    rows = []
+    for fit in _region(result, region_id).fits:
+        if not is_reference_fit(fit):
+            continue
+        for component in fit.components or (None,):
+            centre, se, reason, se_reason = (
+                _component_centre(fit, component) if component is not None else
+                (None, None, "no_components" if fit.success else "fit_failed", None)
+            )
+            rows.append(ReferencePeakRow(
+                owner_id=owner_id, region_id=region_id,
+                region_bounds_cm1=fit.region_bounds_cm1,
+                spot_id=_fit_spot_identity(fit), spot_folder=fit.spot_folder,
+                source_folder=str(Path(fit.filepath).parent),
+                kind=reference_kind(fit), model_family=fit.model_family,
+                component_count=len(fit.components),
+                component_id=component.component_id if component is not None else None,
+                candidate_id=component.candidate_id if component is not None else None,
+                metal_group=fit.metal_group, compound=fit.compound,
+                background_method=fit.background_method, likelihood=fit.likelihood,
+                record_id=fit.filepath, fit_status="fit_success" if fit.success else "fit_failed",
+                centre_cm1=centre, centre_se_cm1=se, reason=reason,
+                centre_se_reason=se_reason, fit_error=fit.error,
+            ))
+    return tuple(rows)
+
+
+def reference_peak_repeat_summary(
+    rows: Iterable[ReferencePeakRow],
+) -> tuple[ReferencePeakRepeatSummary, ...]:
+    """Group only matching owner/region/SPOT/source/model/component contexts.
+
+    ``n`` counts available centres; ``n_failed`` and ``n_unavailable`` count
+    disjoint excluded rows. Sample SD uses ddof=1 and is unavailable for n<2.
+    No precision weighting, standard error of the mean or confidence claim.
+    """
+    grouped: dict[ReferencePeakGroup, list[ReferencePeakRow]] = {}
+    seen: set[tuple[ReferencePeakGroup, str]] = set()
+    for row in rows:
+        group = ReferencePeakGroup(**{field.name: getattr(row, field.name) for field in fields(ReferencePeakGroup)})
+        identity = (group, row.record_id)
+        if identity in seen:
+            raise ValueError(f"Reference component {row.record_id!r} is listed twice.")
+        seen.add(identity)
+        grouped.setdefault(group, []).append(row)
+    summaries = []
+    for group, members in grouped.items():
+        values = [
+            row.centre_cm1 for row in members
+            if row.fit_status == "fit_success" and row.reason is None
+            and row.centre_cm1 is not None and np.isfinite(row.centre_cm1)
+        ]
+        failed = sum(row.fit_status == "fit_failed" for row in members)
+        n = len(values)
+        low, high = (float(min(values)), float(max(values))) if values else (None, None)
+        summaries.append(ReferencePeakRepeatSummary(
+            group=group, total=len(members), n=n, n_failed=failed,
+            n_unavailable=len(members) - n - failed,
+            mean_centre_cm1=float(np.mean(values)) if n else None,
+            sample_sd_cm1=float(np.std(values, ddof=1)) if n > 1 else None,
+            min_centre_cm1=low, max_centre_cm1=high,
+            range_cm1=high - low if high is not None and low is not None else None,
+        ))
+    return tuple(summaries)
 
 
 def _raw_digests(result: AnalysisResult) -> dict[str, str]:
@@ -368,9 +511,14 @@ __all__ = [
     "REFERENCE_AREA_UNAVAILABLE",
     "WINDOW_NOT_COVERING_SEARCH_RANGE",
     "ReferenceCoverage",
+    "ReferencePeakGroup",
+    "ReferencePeakRow",
+    "ReferencePeakRepeatSummary",
     "is_reference_fit",
     "reference_coverage",
     "reference_kind",
     "reference_label",
     "reference_rows",
+    "reference_peak_rows",
+    "reference_peak_repeat_summary",
 ]

@@ -130,3 +130,43 @@ def test_dependence_tab_offers_the_outlier_excluded_view_second():
         assert section.preview.object.startswith("<img")
     finally:
         session.workflow.close()
+
+
+def test_reference_errors_show_repeat_scatter_separately_and_clear_stale_rows():
+    from dataclasses import replace
+    import pytest
+    from sers_core.types import ParameterUncertainty
+
+    session = SessionState(SessionWorkflow())
+    result = reference_result()
+    region = result.region_results[0]
+    reference = region.fits[-1]
+    component = reference.components[0]
+    references = tuple(replace(
+        reference, filepath=f"C:/synthetic/A/repeat{index}.asc",
+        components=(replace(
+            component, center_cm1=centre,
+            standard_errors=(ParameterUncertainty(
+                name=f"{component.component_id}.center_cm1", standard_error=0.2,
+            ),),
+        ),),
+    ) for index, centre in enumerate((2220.0, 2221.0, 2222.0)))
+    region.fits = (*region.fits[:-1], *references)
+    session.workflow._state.result = result
+    try:
+        section = ResultSection(session)
+        assert section.reference_results.visible
+        assert section.reference_peaks.value["fit_se_cm1"].tolist() == [0.2] * 3
+        summary = section.reference_repeats.value.iloc[0]
+        assert summary["n"] == 3
+        assert summary["mean_cm1"] == pytest.approx(2221.0)
+        assert summary["sd_cm1"] == pytest.approx(1.0)
+        assert summary["range_cm1"] == pytest.approx(2.0)
+        assert section.reference_peaks.value["reference"].tolist() == ["OCV"] * 3
+        session.workflow._state.result = None
+        section._refresh_registry()
+        assert not section.reference_results.visible
+        assert section.reference_peaks.value.empty
+        assert section.reference_repeats.value.empty
+    finally:
+        session.workflow.close()

@@ -9,9 +9,11 @@ import pytest
 from sers_core import plotting
 from sers_core.band_observables import band_area, centroid
 from sers_core.preprocess import first_difference_mad_sigma
-from sers_core.reference_records import reference_coverage, reference_rows
+from sers_core.reference_records import (
+    reference_coverage, reference_peak_repeat_summary, reference_peak_rows, reference_rows,
+)
 from sers_core.types import (
-    ProducerAdmissionBinding, SPECTRAL_RECORD_CONTENT_SCHEMA, SpectralRecord,
+    ParameterUncertainty, ProducerAdmissionBinding, SPECTRAL_RECORD_CONTENT_SCHEMA, SpectralRecord,
 )
 from test_plot_quality_rendering import scientific_result
 
@@ -185,6 +187,184 @@ def test_reference_multicomponent_centre_is_unavailable_without_hiding_band_desc
     row, = reference_rows(result, region.region.region_id, owner_id="cohort")
     assert row.centre_cm1 is None and row.reason is not None and "multiple_components" in row.reason
     assert row.c_cm1 is not None and row.a is not None
+
+
+def test_reference_peak_projection_distinguishes_fit_se_and_repeat_sample_scatter():
+    result = reference_result()
+    region = result.region_results[0]
+    reference = region.fits[-1]
+    original = reference.components[0]
+    refs = tuple(replace(
+        reference, filepath=f"C:/synthetic/A/repeat{index}.asc", warnings=(),
+        components=(replace(
+            original, center_cm1=centre,
+            standard_errors=(ParameterUncertainty(f"{original.component_id}.center_cm1", 0.25),),
+        ),),
+    ) for index, centre in enumerate((2210.0, 2212.0, 2214.0)))
+    region.fits = (*region.fits[:-1], *refs)
+    before = tuple((fit.filepath, fit.components, fit.warnings) for fit in region.fits)
+    slopes = region.spot_slopes
+    rows = reference_peak_rows(result, region.region.region_id, owner_id="cohort")
+    assert len(rows) == 3 and all(row.kind == "ocv" for row in rows)
+    assert [row.centre_se_cm1 for row in rows] == [0.25] * 3
+    summary, = reference_peak_repeat_summary(rows)
+    assert (summary.total, summary.n, summary.n_failed, summary.n_unavailable) == (3, 3, 0, 0)
+    assert summary.mean_centre_cm1 == 2212.0
+    assert summary.sample_sd_cm1 == 2.0
+    assert (summary.min_centre_cm1, summary.max_centre_cm1, summary.range_cm1) == (2210, 2214, 4)
+    assert region.spot_slopes == slopes
+    assert before == tuple((fit.filepath, fit.components, fit.warnings) for fit in region.fits)
+    assert all(not fit.is_voltage_applied and fit.fit_strategy == "individual" for fit in refs)
+
+
+def test_reference_peak_missing_se_failure_and_withheld_centres_are_not_zero():
+    result = reference_result()
+    region = result.region_results[0]
+    reference = replace(region.fits[-1], warnings=())
+    component = replace(reference.components[0], center_cm1=2210.0, standard_errors=())
+    reference = replace(reference, components=(component,))
+    region.fits = (
+        reference,
+        replace(reference, filepath="C:/synthetic/A/fail.asc", success=False, error="synthetic failure"),
+        replace(reference, filepath="C:/synthetic/A/withheld.asc",
+                warnings=("component_identity_ambiguous",)),
+        replace(reference, filepath="C:/synthetic/A/nonfinite.asc",
+                components=(replace(component, center_cm1=float("nan")),)),
+    )
+    rows = reference_peak_rows(result, region.region.region_id, owner_id="cohort")
+    assert rows[0].centre_cm1 == 2210 and rows[0].centre_se_cm1 is None
+    assert rows[0].centre_se_reason == "centre_standard_error_unavailable"
+    assert rows[1].reason == "fit_failed" and rows[1].fit_error == "synthetic failure"
+    assert rows[2].reason == "component_identity_ambiguous" and rows[2].centre_cm1 is None
+    assert rows[3].reason == "non_finite_centre" and rows[3].centre_cm1 is None
+    summary, = reference_peak_repeat_summary(rows)
+    assert (summary.total, summary.n, summary.n_failed, summary.n_unavailable) == (4, 1, 1, 2)
+    assert summary.sample_sd_cm1 is None and summary.mean_centre_cm1 == 2210
+    assert (summary.min_centre_cm1, summary.max_centre_cm1, summary.range_cm1) == (2210, 2210, 0)
+    failed, = reference_peak_repeat_summary(rows[1:2])
+    assert failed.n == 0 and failed.n_failed == 1
+    assert failed.mean_centre_cm1 is None and failed.range_cm1 is None
+    assert failed.sample_sd_cm1 is None
+    with pytest.raises(ValueError, match="listed twice"):
+        reference_peak_repeat_summary((rows[0], rows[0]))
+
+
+@pytest.mark.parametrize("warning", [
+    "multi_start_no_common_basin", "ill_conditioned_covariance", "covariance_unavailable",
+    "insufficient_component_separation", "active_parameter_bound",
+])
+def test_reference_peak_uses_existing_quantification_withholding_policy(warning):
+    result = reference_result()
+    region = result.region_results[0]
+    reference = replace(region.fits[-1], warnings=(warning,))
+    region.fits = (reference,)
+    row, = reference_peak_rows(result, region.region.region_id, owner_id="cohort")
+    assert row.centre_cm1 is None and row.centre_se_cm1 is None and row.reason == warning
+    existing, = reference_rows(result, region.region.region_id, owner_id="cohort")
+    assert existing.centre_cm1 is None and existing.reason is not None
+    assert warning in existing.reason
+
+
+@pytest.mark.parametrize("se", [-1.0, float("nan"), float("inf")])
+def test_reference_peak_invalid_se_is_unavailable_but_not_a_fabricated_zero(se):
+    result = reference_result()
+    region = result.region_results[0]
+    fit = region.fits[-1]
+    component = fit.components[0]
+    region.fits = (replace(fit, warnings=(), components=(replace(
+        component, standard_errors=(ParameterUncertainty(f"{component.component_id}.center_cm1", se),),
+    ),)),)
+    row, = reference_peak_rows(result, region.region.region_id, owner_id="cohort")
+    assert row.centre_cm1 is not None and row.centre_se_cm1 is None
+    assert row.centre_se_reason == "invalid_centre_standard_error"
+
+
+def test_reference_peak_components_and_contexts_are_not_pooled():
+    result = reference_result()
+    region = result.region_results[0]
+    reference = replace(region.fits[-1], warnings=())
+    components = (reference.components[0], replace(
+        reference.components[0], component_id="other", candidate_id="other-candidate", center_cm1=2224,
+    ))
+    region.fits = (
+        replace(reference, components=components),
+        replace(reference, filepath="C:/synthetic/A/fail.asc", success=False, components=()),
+        replace(reference, filepath="C:/synthetic/A/global-reference.asc", fit_strategy="global_voltage_set"),
+        *region.fits[:-1],
+    )
+    rows = reference_peak_rows(result, region.region.region_id, owner_id="cohort")
+    assert len(rows) == 3
+    assert [row.component_id for row in rows] == [components[0].component_id, "other", None]
+    assert rows[-1].reason == "fit_failed"
+    base = rows[0]
+    other_contexts = (
+        replace(base, owner_id="another-cohort"),
+        replace(base, region_id="other-region"),
+        replace(base, region_bounds_cm1=(2200, 2250)),
+        replace(base, spot_id="B"),
+        replace(base, source_folder="C:/another/A"),
+        replace(base, spot_folder="other-A"),
+        replace(base, kind="none"),
+        replace(base, model_family="asymmetric_pseudo_voigt"),
+        replace(base, component_count=1),
+        replace(base, component_id="different-component"),
+        replace(base, candidate_id="different-candidate"),
+        replace(base, metal_group="different-metal"),
+        replace(base, compound="different-compound"),
+        replace(base, background_method="different-background"),
+        replace(base, likelihood="different-likelihood"),
+    )
+    summaries = reference_peak_repeat_summary((base, *other_contexts))
+    assert len(summaries) == 16
+    assert all(summary.n == 1 and summary.sample_sd_cm1 is None for summary in summaries)
+
+
+def test_standalone_ocv_folder_discovers_assesses_and_runs_final_individual_fits(tmp_path):
+    from sers_core.models import pseudo_voigt
+    from sers_core.session_workflow import SessionWorkflow
+
+    source = tmp_path / "OCV" / "Spot A"
+    source.mkdir(parents=True)
+    x = np.linspace(2160, 2320, 321)
+    for index in range(3):
+        y = 80 + pseudo_voigt(x, 160, 2240 + index * 0.1, 4, 0.45)
+        y += np.random.default_rng(index).normal(0, 0.08, x.size)
+        np.savetxt(source / f"sample 633nm repeat{index}.asc", np.c_[x, y])
+    hashes = {path: sha256(path.read_bytes()).hexdigest() for path in source.glob("*.asc")}
+    workflow = SessionWorkflow()
+    try:
+        workflow.configure(str(source), 2200, 2280, "endpoint")
+        discovered = workflow.discover()
+        assert len(workflow.records) == 3
+        assert all(record.metadata["voltage_kind"] == "ocv" for record in workflow.records)
+        candidate = min(discovered.candidates.candidates, key=lambda item: abs(item.center_cm1 - 2240))
+        workflow.select_candidates((candidate.candidate_id,))
+        assessed = workflow.assess()
+        recommendation, = assessed.recommendations
+        fitted = [item for item in recommendation.assessments if item.fit_status == "fit_success"]
+        assert fitted
+        workflow.decide(
+            assessed.selected_regions[0].region_id,
+            recommendation.recommendation or fitted[0].choice,
+        )
+        result = workflow.run_final()
+        assert result.plan is not None and result.draft is None
+        region, = result.region_results
+        assert len(region.fits) == 3
+        assert all(fit.success and fit.fit_strategy == "individual" and not fit.is_voltage_applied
+                   for fit in region.fits)
+        assert not region.spot_slopes and not region.aggregate_slopes
+        assert all(row.row_status == "individual_only_non_applied"
+                   for matrix in region.voltage_matrices for row in matrix.rows)
+        rows = reference_peak_rows(result, region.region.region_id, owner_id="standalone")
+        assert len(rows) == 3 and all(row.kind == "ocv" for row in rows)
+        summary, = reference_peak_repeat_summary(rows)
+        assert summary.n == 3
+        assert summary.sample_sd_cm1 == pytest.approx(0.1, abs=0.01)
+        assert all(path.read_bytes() and sha256(path.read_bytes()).hexdigest() == digest
+                   for path, digest in hashes.items())
+    finally:
+        workflow.close()
 
 
 @pytest.mark.parametrize("reference_only", [False, True])

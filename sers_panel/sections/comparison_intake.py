@@ -33,8 +33,9 @@ from ..widgets import AccessibleCheckbox
 from .candidates import CandidateSection
 from .models import ModelSection
 from .source import (
-    SourceSection, baselines, browse_root, browse_roots, localize_file_selector, show_browse_root,
+    SourceSection, baselines, browse_root, browse_roots, default_source, localize_file_selector, show_browse_root,
 )
+from ..folder_preferences import FolderShortcuts
 from .summary import SummarySection
 
 
@@ -595,6 +596,7 @@ class ComparisonIntake:
         )
         self.folder = pn.widgets.TextInput(
             label=tr("Dataset folder (server-local)", "자료 폴더 (서버 로컬)"),
+            value=default_source(),
             placeholder=tr("Dataset folder (server-local)", "자료 폴더 (서버 로컬)"),
             sizing_mode="stretch_width", stylesheets=css,
         )
@@ -627,6 +629,13 @@ class ComparisonIntake:
             label=tr("Add selected folders", "선택한 폴더 추가"), stylesheets=css,
         )
         self.add_selected_button.on_click(self._add_selected)
+        self.folder_shortcuts = FolderShortcuts(self.browser, self._navigate_folder)
+        self.add_current_button = pn.widgets.Button(
+            label=tr("Add this folder", "현재 폴더 추가"), stylesheets=css,
+        )
+        self.add_current_button.on_click(
+            lambda _event: self._start([self.browser.directory])
+        )
         self._render_browse_notice()
         self.load_status = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         #: Folders still waiting to be added; one loads at a time.
@@ -827,8 +836,11 @@ class ComparisonIntake:
             self.folder, self.add_button,
             pn.Card(
                 pn.Column(
-                    self.browse_root_select, self.browser, self.browse_notice,
-                    self.add_selected_button,
+                    self.browse_root_select, self.folder_shortcuts.layout,
+                    self.browser, self.browse_notice,
+                    theme.responsive_row(
+                        self.add_current_button, self.add_selected_button, stylesheets=css,
+                    ),
                     sizing_mode="stretch_width", stylesheets=css,
                 ),
                 title=tr("Browse server folders", "서버 폴더 찾아보기"), collapsed=True,
@@ -884,6 +896,13 @@ class ComparisonIntake:
 
     def _on_browse_root(self, event: Any) -> None:
         show_browse_root(self.browser, event.new)
+        self._render_browse_notice()
+
+    def _navigate_folder(self, path: str) -> None:
+        if path not in self.browse_root_select.options:
+            self.browse_root_select.options = [*self.browse_root_select.options, path]
+        self.browse_root_select.value = path
+        show_browse_root(self.browser, path)
         self._render_browse_notice()
 
     def _on_browse_path(self, event: Any) -> None:
@@ -1917,6 +1936,7 @@ class ComparisonIntake:
         busy = self.loader.busy or self.comparison.busy
         self.add_button.disabled = busy
         self.add_selected_button.disabled = busy
+        self.add_current_button.disabled = busy
         chosen = [self.items[key].entry for key in self.selection.value if key in self.items]
         cohorts = sum(1 for entry in chosen if isinstance(entry, CohortEntry))
         references = len(chosen) - cohorts

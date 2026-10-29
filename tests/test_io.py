@@ -36,6 +36,68 @@ class IOTests(unittest.TestCase):
         self.assertEqual(metadata["voltage_label"], "0.10V")
         self.assertEqual(metadata["voltage_type"], "V")
 
+    def test_exact_ocv_ancestor_folder_is_case_insensitive_and_not_applied_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for index, marker in enumerate(("OCV", "ocv", " oCv", "sample_oCv_run", "myOCVdata", "OCV2")):
+                marker_path = root / str(index) / marker
+                folder = marker_path / "nested" / "Spot A"
+                folder.mkdir(parents=True)
+                path = folder / "sample.asc"
+                path.write_text("2200 1\n2201 2\n", encoding="utf-8")
+                record = load_spectral_record(str(path))
+                marked = marker in ("OCV", "ocv", " oCv")
+                self.assertEqual(record.metadata["voltage_kind"], "ocv" if marked else "none")
+                self.assertEqual(record.metadata["voltage_label"], "OCV" if marked else "unknown")
+                self.assertFalse(record.metadata["is_voltage_applied"])
+                self.assertEqual(record.voltage, 0.0)  # Identity sentinel, never applied 0 V.
+                self.assertEqual(record.metadata["potential_tokens"], [])
+                self.assertEqual(
+                    record.metadata.get("ocv_folder_markers"),
+                    [str(marker_path)] if marked else None,
+                )
+                self.assertIsNotNone(record.admission_binding)
+
+    def test_ocv_token_in_project_or_temp_ancestor_does_not_reclassify_applied_records(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sers-browse-ocv-") as tmpdir:
+            folder = Path(tmpdir) / "test_ocv_data" / "Spot A"
+            folder.mkdir(parents=True)
+            path = folder / "sample 0V.asc"
+            path.write_text("2200 1\n2201 2\n", encoding="utf-8")
+            record = load_spectral_record(str(path))
+            self.assertTrue(record.metadata["is_voltage_applied"])
+            self.assertEqual(record.metadata["voltage_kind"], "applied")
+            self.assertEqual(record.metadata["voltage_label"], "0.00V")
+            self.assertNotIn("ocv_folder_markers", record.metadata)
+
+    def test_ocv_folder_keeps_filename_potential_conflicts_and_marker_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir) / "OCV" / "ocv" / "Spot B"
+            folder.mkdir(parents=True)
+            for filename, expected in (
+                ("sample 0V.asc", "ambiguous"),
+                ("sample -0_10V2.asc", "ambiguous"),
+                ("sample 0V OCV.asc", "ambiguous"),
+                ("sample 0V 1V.asc", "ambiguous"),
+                ("sample OCV.asc", "OCV"),
+            ):
+                path = folder / filename
+                path.write_text("2200 1\n2201 2\n", encoding="utf-8")
+                record = load_spectral_record(str(path))
+                self.assertEqual(record.metadata["voltage_label"], expected)
+                self.assertEqual(record.metadata["voltage_kind"], "ocv" if expected == "OCV" else "none")
+                self.assertFalse(record.metadata["is_voltage_applied"])
+                self.assertEqual(record.voltage, 0.0)
+                self.assertEqual(record.suffix, 0)
+                self.assertEqual(
+                    record.metadata["ocv_folder_markers"],
+                    [str(folder.parent.parent), str(folder.parent)],
+                )
+                self.assertEqual(
+                    record.metadata["potential_tokens"],
+                    parse_metadata(str(path), filename, "none", expected, False)["potential_tokens"],
+                )
+
     def test_loader_retains_ordered_potential_tokens_and_authoritative_state(self) -> None:
         cases: tuple[tuple[str, list[str], tuple[float, int, str, str, bool]], ...] = (
             ("sample.asc", [], (0.0, 0, "none", "unknown", False)),

@@ -39,6 +39,39 @@ datasets**(여러 자료)를 고른다. 그 흐름은 아래 [여러 자료 비�
 
 OCV는 인가 전위 0 V가 아니다. 기록의 전위와 OCV 표시는 별도로 확인한다.
 
+### Folder shortcuts and saved default
+
+The file browser opens in step 1. **Parent folder** moves above the current
+browse root; **Go to default** returns to the saved location. In single mode,
+**Use this folder** selects the displayed directory without loading it. In
+multiple mode, **Add this folder** admits that directory without requiring a
+two-list selection.
+
+Expand **Default folder**, enter an existing directory and press **Save default**,
+or press **Use current folder as default**. New sessions use this preference
+before `SERS_DATA_ROOT`; saving it does not change loaded records. Invalid paths
+leave the previous preference intact. A removed saved directory falls back to
+`SERS_DATA_ROOT`, then the workspace's `Data` directory. The preference belongs
+to the server's OS user, not an individual browser tab.
+
+### OCV folders and peak errors
+
+A dedicated ancestor folder named exactly `OCV` (case-insensitive, with outer
+whitespace ignored) identifies reference spectra even when their filenames omit
+OCV. A name merely containing OCV does not. An explicit applied-potential token
+in a file under an OCV folder is conflicting metadata: it remains ambiguous and
+non-applied, never an inferred 0 V.
+
+For OCV-only fitting, load the folder in single-dataset mode and use the normal
+candidate, region and model-review steps. The final pipeline fits each reference
+individually, outside applied-potential objectives and slopes. Step 4 shows
+**OCV / reference peak errors** with individual model-conditional centre standard
+errors and descriptive repeat statistics. Repeats are kept separate by source,
+SPOT, region, model/component and material metadata. Sample SD requires at least
+two usable centres; failed or withheld centres are counted separately. Blank
+uncertainties are unavailable, not zero. These statistics are neither calibrated
+accuracy nor independent-electrode uncertainty.
+
 ## 2 · 배경 제거·SPOT 평균
 
 cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 보정된 개별 기록과
