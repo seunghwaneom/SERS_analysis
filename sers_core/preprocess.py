@@ -23,7 +23,7 @@ from .types import (
 if TYPE_CHECKING:
     from .config import AnalysisConfig
 
-DESPIKE_ALGORITHM = "guarded_modified_z_aggregate_edges/v2"
+DESPIKE_ALGORITHM = "guarded_modified_z_aggregate_edges/v3"
 ENDPOINT_LEVELING_ALGORITHM = "robust_edge_median_linear_tilt/v1"
 FULL_RANGE_PREPROCESSING_SCHEMA = "nir-full-range-preprocessing/v2"
 FULL_RANGE_PREPROCESSING_ORDER = (
@@ -60,6 +60,7 @@ class DespikeInputError(ValueError):
 class DespikeAudit(TypedDict):
     algorithm: str
     aggregate_candidates: list[dict[str, Any]]
+    unrepaired_proposals: NotRequired[list[dict[str, Any]]]
     input_sha256: NotRequired[str]
     output_sha256: NotRequired[str]
     corrected_values_before: NotRequired[list[float]]
@@ -265,6 +266,7 @@ def despike_spectrum(
     rejected_indices: set[int] = set()
     rejection_reasons: dict[str, str] = {}
     aggregate_candidates: dict[tuple[int, ...], dict[str, Any]] = {}
+    unrepaired_proposals: dict[tuple[int, ...], dict[str, Any]] = {}
 
     for _ in range(max_passes):
         differences = np.diff(corrected)
@@ -284,12 +286,16 @@ def despike_spectrum(
             differences,
             high_edges,
         )
+        edge_points = {point for points, _, _ in primitive_components for point in points}
+        supplemental_points: set[int] = set()
         if not zero_mad:
             existing_points = {point for points, _, _ in primitive_components for point in points}
             for points, width, endpoint, evidence in _aggregate_despike_components(
                 x_values, differences, median_difference, mad, threshold, max_width_cm1,
             ):
-                if existing_points.intersection(points):
+                if existing_points.intersection(
+                    [points[0] - 1, *points, points[-1] + 1]
+                ):
                     continue
                 aggregate_candidates.setdefault(tuple(points), evidence)
                 primitive_components.append((points, width, endpoint))
@@ -375,7 +381,28 @@ def despike_spectrum(
                 if float(residual) > threshold * local_scale
             ]
             if not surviving_points:
-                continue
+                unrepaired_proposals[tuple(points)] = {
+                    "indices": points,
+                    "residuals": residuals.tolist(),
+                    "threshold": float(threshold * local_scale),
+                    "reason": "local_significance",
+                }
+                # Only an already isolated high-edge impulse may use the
+                # pass-level noise when elevated neighbors inflate local MAD.
+                # Spread/aggregate proposals retain their original local gate.
+                if (
+                    zero_mad or len(points) > 3
+                    or component_width > max_width_cm1
+                    or not set(points).issubset(edge_points)
+                ):
+                    continue
+                surviving_points = [
+                    point for point, residual in zip(points, residuals)
+                    if float(residual) > threshold * noise_scale
+                ]
+                if not surviving_points:
+                    continue
+                supplemental_points.update(surviving_points)
 
             surviving_runs: list[list[int]] = []
             for point in surviving_points:
@@ -475,6 +502,9 @@ def despike_spectrum(
             else:
                 reason = ""
 
+            if reason and set(points).issubset(supplemental_points):
+                unrepaired_proposals.setdefault(tuple(points), {"indices": points})["reason"] = reason
+                continue
             candidate_indices.update(points)
             if reason:
                 for point in points:
@@ -501,6 +531,10 @@ def despike_spectrum(
     audit: DespikeAudit = {
         "algorithm": DESPIKE_ALGORITHM,
         "aggregate_candidates": [aggregate_candidates[key] for key in sorted(aggregate_candidates)],
+        "unrepaired_proposals": [
+            unrepaired_proposals[key] for key in sorted(unrepaired_proposals)
+            if not corrected_indices.intersection(key)
+        ],
         "enabled": True,
         "threshold": float(threshold),
         "max_passes": int(max_passes),

@@ -810,6 +810,44 @@ class IsolatedImpulseTests(unittest.TestCase):
                     np.testing.assert_array_equal(result, observed)
                     self.assertEqual(audit["corrected_indices"], [])
 
+    def test_despike_uses_noise_not_contaminated_flank_levels(self) -> None:
+        x = 1900.0 + np.arange(1024) * 0.6
+        clean = 1000.0 + np.random.default_rng(981).normal(0, 1, x.size)
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                observed = clean.copy()
+                observed[397:401] = 1000.0 + sign * np.asarray([20., 35., 45., 125.])
+                before = observed.copy()
+
+                result, audit = preprocess.despike_spectrum(x, observed)
+
+                self.assertIn(400, audit["corrected_indices"])
+                expected = np.interp(x[400], x[[399, 401]], before[[399, 401]])
+                self.assertAlmostEqual(result[400], expected)
+                np.testing.assert_array_equal(observed, before)
+                outside = np.ones(x.size, dtype=bool)
+                outside[audit["corrected_indices"]] = False
+                np.testing.assert_array_equal(result[outside], before[outside])
+
+    def test_despike_audits_contaminated_but_resolved_shoulders(self) -> None:
+        x = 1900.0 + np.arange(1024) * 0.6
+        clean = 1000.0 + np.random.default_rng(981).normal(0, 1, x.size)
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                observed = clean.copy()
+                observed[397:405] = 1000.0 + sign * np.asarray(
+                    [20., 40., 70., 130., 125., 85., 40., 20.]
+                )
+
+                result, audit = preprocess.despike_spectrum(x, observed)
+
+                np.testing.assert_array_equal(result[400:402], observed[400:402])
+                proposal = next(
+                    item for item in audit["unrepaired_proposals"]
+                    if {400, 401}.issubset(item["indices"])
+                )
+                self.assertEqual(proposal["reason"], "ambiguous_shape")
+
     def test_despike_leaves_gaussian_measurement_noise_unchanged(self) -> None:
         x = 1900.0 + np.arange(1024) * 0.64
         rng = np.random.default_rng(87002)
@@ -887,6 +925,12 @@ class IsolatedImpulseTests(unittest.TestCase):
                     self.assertEqual(audit['corrected_indices'], [])
                     if sigma < 1.0:
                         self.assertTrue(any(item['indices'] == [499, 500, 501] for item in audit['aggregate_candidates']))
+                    if sigma == 0.7:
+                        proposal = next(
+                            item for item in audit["unrepaired_proposals"]
+                            if 500 in item["indices"]
+                        )
+                        self.assertEqual(proposal["reason"], "local_significance")
 
     def test_aggregate_entry_requires_two_monotone_legs_above_threshold(self) -> None:
         x = np.arange(7) * 0.5
