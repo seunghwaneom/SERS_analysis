@@ -638,6 +638,13 @@ def load_spectral_data(
         if cancel_check is not None:
             cancel_check()
         filepaths.append(path)
+    if not filepaths:
+        # The GUI and workflow share this intake path.  Convert into a staged
+        # cohort only when the selected tree has no ASC files at all.
+        from .sif_auto import convert_missing_asc
+
+        convert_missing_asc(base_dir, cancel_check=cancel_check)
+        filepaths.extend(iter_asc_filepaths(base_dir))
     filepaths.sort()
 
     loaded: list[AdmissionEntry] = []
@@ -709,3 +716,4 @@ def load_spectral_data(
     else:
         executor.shutdown(wait=True)
     return AdmissionResult(tuple(filepaths), tuple(loaded), tuple(skipped))
+

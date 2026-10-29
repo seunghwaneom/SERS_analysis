@@ -20,8 +20,12 @@ dependencies = [
     "pandas>=2.2",
 ]
 
+[project.optional-dependencies]
+sif = ["sif_parser>=0.3.6,<0.4"]
+
 [project.scripts]
 sers-panel = "sers_panel.launcher:main"
+sers-sif-to-asc = "sers_core.sif_to_asc:main"
 
 [dependency-groups]
 dev = ["pytest==9.1.1"]
@@ -85,3 +89,4 @@ extend-exclude = [
 
 [tool.ruff.lint]
 select = ["F821", "F841", "F402"]
+
