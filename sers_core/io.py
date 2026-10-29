@@ -716,4 +716,3 @@ def load_spectral_data(
     else:
         executor.shutdown(wait=True)
     return AdmissionResult(tuple(filepaths), tuple(loaded), tuple(skipped))
-

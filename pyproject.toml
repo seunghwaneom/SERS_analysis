@@ -89,4 +89,3 @@ extend-exclude = [
 
 [tool.ruff.lint]
 select = ["F821", "F841", "F402"]
-
