@@ -1031,10 +1031,33 @@ def _aggregate_candidates(
         threshold = (
             dominant * profile.discovery.minimum_relative_prominence
         )
+        # A resolved secondary band can have low prominence beside a dominant
+        # band. Retain unanimous evidence for review, without admitting the
+        # narrow repeated ripples this relative filter is intended to remove.
+        unanimous_resolved = {
+            candidate.candidate_id
+            for candidate in candidates
+            if total_record_count > 1
+            and candidate.support_record_count == total_record_count
+            and candidate.width_cm1 is not None
+            and candidate.width_cm1 >= profile.discovery.minimum_separation_cm1
+        }
+        for candidate in candidates:
+            if (
+                candidate.candidate_id in unanimous_resolved
+                and relative_prominence[candidate.candidate_id] < threshold
+            ):
+                warnings.append(
+                    "unanimous_resolved_candidate_retained:"
+                    f"center={candidate.center_cm1:.17g}:"
+                    f"support={candidate.support_record_count}:"
+                    f"relative_prominence={relative_prominence[candidate.candidate_id]:.17g}"
+                )
         rejected = tuple(
             candidate
             for candidate in candidates
             if relative_prominence[candidate.candidate_id] < threshold
+            and candidate.candidate_id not in unanimous_resolved
         )
         if rejected:
             warnings.append(
@@ -1048,6 +1071,7 @@ def _aggregate_candidates(
                 candidate
                 for candidate in candidates
                 if relative_prominence[candidate.candidate_id] >= threshold
+                or candidate.candidate_id in unanimous_resolved
             ]
 
     maximum = profile.discovery.maximum_candidates

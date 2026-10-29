@@ -420,6 +420,61 @@ def test_explicit_relative_prominence_filter_rejects_repeated_ripples() -> None:
     )
 
 
+@pytest.mark.parametrize("scales", [(1.0, 1.0, 1.0), (0.01, 2.0, 100.0)])
+def test_unanimous_resolved_secondary_survives_relative_filter(scales) -> None:
+    x = np.linspace(2200.0, 2280.0, 801)
+    records = [
+        _record(
+            f"secondary-{index}", x,
+            scale * (_gaussian(x, 2220.0, 3.0)
+                     + _gaussian(x, 2255.0, 3.0, 0.15)),
+        )
+        for index, scale in enumerate(scales)
+    ]
+    profile = _endpoint_profile(minimum_width_cm1=0.5)
+
+    result = discover_peak_candidates(records, profile, ProjectBaselineProvider())
+    reverse = discover_peak_candidates(list(reversed(records)), profile, ProjectBaselineProvider())
+
+    assert [item.center_cm1 for item in result.candidates] == pytest.approx([2220.0, 2255.0])
+    assert result.candidates == reverse.candidates
+    assert result.candidates[1].support_record_count == len(records)
+    assert result.candidates[1].width_cm1 >= profile.discovery.minimum_separation_cm1
+    assert any(warning.startswith("unanimous_resolved_candidate_retained:") for warning in result.warnings)
+
+
+def test_partial_support_does_not_exempt_weak_resolved_secondary() -> None:
+    x = np.linspace(2200.0, 2280.0, 801)
+    records = [
+        _record(
+            f"partial-{index}", x,
+            _gaussian(x, 2220.0, 3.0)
+            + (_gaussian(x, 2255.0, 3.0, 0.15) if index < 2 else 0.0),
+        )
+        for index in range(3)
+    ]
+
+    result = discover_peak_candidates(
+        records, _endpoint_profile(minimum_width_cm1=0.5), ProjectBaselineProvider(),
+    )
+
+    assert [item.center_cm1 for item in result.candidates] == pytest.approx([2220.0])
+
+
+def test_single_record_does_not_exempt_weak_resolved_secondary() -> None:
+    x = np.linspace(2200.0, 2280.0, 801)
+    record = _record(
+        "singleton-secondary", x,
+        _gaussian(x, 2220.0, 3.0) + _gaussian(x, 2255.0, 3.0, 0.15),
+    )
+
+    result = discover_peak_candidates(
+        [record], _endpoint_profile(minimum_width_cm1=0.5), ProjectBaselineProvider(),
+    )
+
+    assert [item.center_cm1 for item in result.candidates] == pytest.approx([2220.0])
+
+
 def test_broad_overlapping_envelope_is_split_into_supported_overlap_candidates() -> None:
     x = np.linspace(1800.0, 2200.0, 4001)
     records = []
