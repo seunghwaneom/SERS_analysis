@@ -21,6 +21,9 @@ from queue import Empty, Queue
 from threading import Event, Thread, current_thread, local
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
+if TYPE_CHECKING:
+    from .sif_to_asc import Options as SIFOptions
+
 import numpy as np
 
 from .candidate_discovery import common_record_domain, record_content_digests
@@ -3641,7 +3644,7 @@ class SessionWorkflow:
             preprocessing_provenance=provenance,
         )
 
-    def load_native_records(self) -> AdmissionResult:
+    def load_native_records(self, *, sif_options: SIFOptions | None = None) -> AdmissionResult:
         """Load a complete native admission ledger without candidate discovery."""
         controller = self._require_controller()
         self._check_cancel()
@@ -3651,8 +3654,9 @@ class SessionWorkflow:
             entry = AdmissionEntry(self._state.source, record=record)
             admission = AdmissionResult((self._state.source,), (entry,), ())
         else:
+            conversion = {} if sif_options is None else {"sif_options": sif_options}
             admission = load_spectral_data(
-                self._state.source, cancel_check=self._check_cancel
+                self._state.source, cancel_check=self._check_cancel, **conversion
             )
         try:
             self._state.a_source_admission = self._capture_admitted_scope(
