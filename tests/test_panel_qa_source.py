@@ -308,6 +308,7 @@ def test_narrowed_range_confirmation_uses_matching_two_press_guard(session, tmp_
 
 
 def test_browse_root_change_lists_the_new_root_at_once(session, tmp_path, monkeypatch):
+    monkeypatch.setenv("SERS_PANEL_PREFERENCES", str(tmp_path / "default-folder.txt"))
     data, other = tmp_path / "data", tmp_path / "other"
     (data / "20250911").mkdir(parents=True)
     (other / "20260507").mkdir(parents=True)

@@ -545,6 +545,7 @@ def test_pending_cohort_settings_are_shown_and_skipped_by_every_batch_action(int
 def test_browse_root_lists_the_new_root_and_a_typed_outside_folder_becomes_the_root(
     tmp_path, monkeypatch,
 ):
+    monkeypatch.setenv("SERS_PANEL_PREFERENCES", str(tmp_path / "default-folder.txt"))
     data, other, outside = (tmp_path / name for name in ("data", "other", "outside"))
     for root, child in ((data, "20250911"), (other, "20260507"), (outside, "Au")):
         (root / child).mkdir(parents=True)

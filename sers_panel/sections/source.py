@@ -16,6 +16,7 @@ from sers_core.ui_text import count_noun, is_korean, tr
 
 from .. import theme, workspace_root
 from ..display import baseline_label, potential_sort_value, spot_column_titles
+from ..folder_preferences import FolderShortcuts, default_folder
 from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
@@ -53,7 +54,7 @@ PROCESSING_RECORD_PREFIXES = (
 
 
 def default_source() -> str:
-    return os.environ.get("SERS_DATA_ROOT", str(workspace_root() / "Data"))
+    return default_folder()
 
 
 def browse_root() -> str:
@@ -178,6 +179,7 @@ class SourceSection:
             ),
         )
         self.use_folder_button.on_click(self._on_use_folder)
+        self.folder_shortcuts = FolderShortcuts(self.browser, self._navigate_folder)
         self._render_browse_notice()
         self.form = SubmitForm(
             {
@@ -1006,6 +1008,13 @@ class SourceSection:
 
     # -- server-local browser roots -------------------------------------
 
+    def _navigate_folder(self, path: str) -> None:
+        if path not in self.browse_root_select.options:
+            self.browse_root_select.options = [*self.browse_root_select.options, path]
+        self.browse_root_select.value = path
+        show_browse_root(self.browser, path)
+        self._render_browse_notice()
+
     def _on_browse_root(self, event: Any) -> None:
         show_browse_root(self.browser, event.new)
         self._render_browse_notice()
@@ -1135,6 +1144,7 @@ class SourceSection:
             pn.Card(
                 pn.Column(
                     self.browse_root_select,
+                    self.folder_shortcuts.layout,
                     self.browse_notice,
                     widgets["browse"],
                     self.use_folder_button,
@@ -1142,7 +1152,7 @@ class SourceSection:
                     stylesheets=css,
                 ),
                 title=tr("Server-local file browser", "서버 로컬 파일 브라우저"),
-                collapsed=True,
+                collapsed=False,
                 stylesheets=[*css, theme.SHRINK_CSS],
                 sizing_mode="stretch_width",
             ),

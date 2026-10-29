@@ -28,6 +28,7 @@ from ..display import (
 from ..widgets import AccessibleCheckbox
 from sers_core import workspace_ux as ux
 from sers_core.ui_text import count_noun, tr
+from sers_core.reference_records import reference_peak_repeat_summary, reference_peak_rows
 from sers_core.workspace_ux import (
     format_number_ko, format_path_notice_ko, format_rejection_ko,
     format_review_binding_ko, format_status_ko, format_warning_ko,
@@ -162,6 +163,69 @@ class ResultSection:
             pagination="local", page_size=12,
             sizing_mode="stretch_width", stylesheets=css,
             configuration=theme.tabulator_configuration(),
+        )
+        self.reference_peaks = pn.widgets.Tabulator(
+            pd.DataFrame(columns=[
+                "region", "record", "center_cm1", "fit_se_cm1",
+                "spot", "reference", "model", "component", "reason",
+            ]),
+            titles={
+                "region": tr("Region", "영역"), "record": tr("Record", "기록"),
+                "spot": "SPOT", "reference": tr("Reference", "참조"),
+                "model": tr("Model", "모델"),
+                "component": tr("Component", "성분"),
+                "center_cm1": tr("Centre (cm⁻¹)", "피크 위치 (cm⁻¹)"),
+                "fit_se_cm1": tr("Fit SE (cm⁻¹)", "피팅 표준오차 (cm⁻¹)"),
+                "reason": tr("Unavailable reason", "산출 불가 사유"),
+            },
+            disabled=True, show_index=False, selectable=False,
+            pagination="local", page_size=8, sizing_mode="stretch_width",
+            stylesheets=css, configuration=theme.tabulator_configuration(),
+        )
+        self.reference_repeats = pn.widgets.Tabulator(
+            pd.DataFrame(columns=[
+                "region", "spot", "n", "mean_cm1", "sd_cm1", "failed", "unavailable",
+                "reference", "model", "component", "min_cm1", "max_cm1",
+                "range_cm1", "folder",
+            ]),
+            titles={
+                "region": tr("Region", "영역"), "folder": tr("Folder", "폴더"),
+                "spot": "SPOT", "reference": tr("Reference", "참조"),
+                "model": tr("Model", "모델"),
+                "component": tr("Component", "성분"),
+                "n": tr("Usable repeats (n)", "유효 반복 수 (n)"),
+                "failed": tr("Failed fits", "피팅 실패"),
+                "unavailable": tr("Withheld centres", "위치 산출 불가"),
+                "mean_cm1": tr("Mean (cm⁻¹)", "평균 위치 (cm⁻¹)"),
+                "sd_cm1": tr("Repeat SD (cm⁻¹)", "반복 표준편차 (cm⁻¹)"),
+                "min_cm1": tr("Min (cm⁻¹)", "최솟값 (cm⁻¹)"),
+                "max_cm1": tr("Max (cm⁻¹)", "최댓값 (cm⁻¹)"),
+                "range_cm1": tr("Range (cm⁻¹)", "범위 폭 (cm⁻¹)"),
+            },
+            disabled=True, show_index=False, selectable=False,
+            pagination="local", page_size=8, sizing_mode="stretch_width",
+            stylesheets=css, configuration=theme.tabulator_configuration(),
+        )
+        self.reference_results = pn.Column(
+            pn.pane.HTML(
+                '<h3 class="sers-heading">' + tr(
+                    "OCV / reference peak errors", "OCV / 참조 피크 오차",
+                ) + '</h3><p class="sers-muted-note">' + tr(
+                    "References are fitted individually, not as 0 V. Fit SE is the "
+                    "model-conditional uncertainty of one fitted centre. Repeat SD "
+                    "is the sample standard deviation of centres within the same "
+                    "folder, SPOT, region and model/component (n ≥ 2). It is not "
+                    "a confidence interval or an independent-electrode error. "
+                    "Blank values are unavailable, never zero.",
+                    "참조 스펙트럼은 0 V로 취급하지 않고 각각 독립 피팅합니다. "
+                    "피팅 표준오차는 개별 피크 위치의 모델 조건부 불확도입니다. "
+                    "반복 표준편차는 같은 폴더·SPOT·영역·모델/성분의 피크 위치 "
+                    "표본 표준편차(n ≥ 2)이며 신뢰구간이나 독립 전극 간 오차가 "
+                    "아닙니다. 빈 값은 산출 불가이며 0이 아닙니다.",
+                ) + "</p>", stylesheets=css, sizing_mode="stretch_width",
+            ),
+            self.reference_repeats, self.reference_peaks,
+            visible=False, stylesheets=css, sizing_mode="stretch_width",
         )
 
         self.region_select = pn.widgets.Select(label=tr("Result region", "결과 영역"),
@@ -917,7 +981,49 @@ class ResultSection:
                 ) + "</p>"
             )
         self._render_result_rows()
+        self._render_reference_errors()
         self._sync_gallery_options()
+
+    def _render_reference_errors(self) -> None:
+        result = self.state.workflow.result
+        resolved = result is not None and result.plan is not None and result.draft is None
+        rows = tuple(
+            row
+            for region in (result.region_results if resolved else ())
+            for row in reference_peak_rows(result, region.region.region_id, owner_id="session")
+        )
+        self.reference_results.visible = bool(rows)
+        names = short_record_names([row.record_id for row in rows])
+        regions = region_names(row.region_id for row in rows)
+        component_labels = {}
+        for region_id in dict.fromkeys(row.region_id for row in rows):
+            ids = dict.fromkeys(row.component_id for row in rows if row.region_id == region_id)
+            for index, component_id in enumerate(ids, start=1):
+                component_labels[region_id, component_id] = (
+                    tr(f"Component {index}", f"성분 {index}") if component_id is not None
+                    else tr("Unavailable", "산출 불가")
+                )
+        self.reference_peaks.value = pd.DataFrame(({
+            "region": regions.get(row.region_id, row.region_id),
+            "record": names[row.record_id], "spot": row.spot_folder,
+            "reference": "OCV" if row.kind == "ocv" else tr("No potential", "전위 없음"),
+            "model": model_label(row.model_family, row.component_count),
+            "component": component_labels[row.region_id, row.component_id],
+            "center_cm1": row.centre_cm1, "fit_se_cm1": row.centre_se_cm1,
+            "reason": row.reason or row.centre_se_reason or "",
+        } for row in rows), columns=self.reference_peaks.value.columns)
+        self.reference_repeats.value = pd.DataFrame(({
+            "region": regions.get(item.group.region_id, item.group.region_id),
+            "folder": item.group.source_folder, "spot": item.group.spot_folder,
+            "reference": "OCV" if item.group.kind == "ocv" else tr("No potential", "전위 없음"),
+            "model": model_label(item.group.model_family, item.group.component_count),
+            "component": component_labels[item.group.region_id, item.group.component_id],
+            "n": item.n, "failed": item.n_failed, "unavailable": item.n_unavailable,
+            "mean_cm1": item.mean_centre_cm1, "sd_cm1": item.sample_sd_cm1,
+            "min_cm1": item.min_centre_cm1, "max_cm1": item.max_centre_cm1,
+            "range_cm1": item.range_cm1,
+        } for item in reference_peak_repeat_summary(rows)),
+            columns=self.reference_repeats.value.columns)
 
     def _render_result_rows(self) -> None:
         workflow = self.state.workflow
@@ -1278,6 +1384,7 @@ class ResultSection:
             self.final_reason,
             self.summary,
             self.status_strip,
+            self.reference_results,
             theme.responsive_row(self.region_select, self.category_select, stylesheets=css),
             theme.responsive_row(self.figure_select, self.spot_select, self.voltage_select,
                    stylesheets=css),

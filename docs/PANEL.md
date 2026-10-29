@@ -53,6 +53,13 @@ sers-panel                   # 설치본 실행
 지우므로 기존 `.venv`를 그대로 두려면 `UV_PROJECT_ENVIRONMENT`로 다른 폴더를
 지정한다.
 
+Step 1 also supports a saved default through **Default folder**. A valid saved
+path takes precedence over `SERS_DATA_ROOT` for new sessions. On Windows it is
+stored in `%LOCALAPPDATA%/SERS_analysis/default-folder.txt`; elsewhere it uses
+`~/.config/SERS_analysis/default-folder.txt`. `SERS_PANEL_PREFERENCES` can select
+an isolated preference file for testing or a separate installation. A missing
+or unavailable saved folder falls back to the configured source path.
+
 ## 화면 구성과 단계 전환
 
 - **머리 띠**: 제목, 적용된 코호트와 기록 수를 알려 주는 한 줄, 상태 표시
