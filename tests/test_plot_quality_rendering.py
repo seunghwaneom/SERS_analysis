@@ -679,6 +679,82 @@ def test_peak_vs_potential_uses_the_registered_slope_and_marks_withheld_centres(
         close_figure(figure)
 
 
+def test_spot_mean_centres_sd_uses_equal_weight_spots_after_averaging_repeats():
+    # Given unequal repeats and a potential missing from one SPOT.
+    spots = [
+        {"voltages": np.array([-0.2, -0.2, 0.0, 0.1, 0.2]),
+         "centers": np.array([2200.0, 2202.0, 2203.0, 2205.0, 2210.0])},
+        {"voltages": np.array([-0.2, 0.0, 0.1, 0.2]),
+         "centers": np.array([2205.0, 2209.0, 2205.0, np.nan])},
+    ]
+    # When the same summary used by the figure is built.
+    fit = plotting._spot_mean_centre_fit(spots)
+    # Then repeats do not overweight a SPOT, and bars are sample SD, not SE.
+    np.testing.assert_array_equal(fit["voltages"], [-0.2, 0.0, 0.1])
+    np.testing.assert_allclose(fit["centers"], [2203.0, 2206.0, 2205.0])
+    np.testing.assert_allclose(fit["center_sd"], [np.sqrt(8), np.sqrt(18), 0.0])
+    assert fit["spot_count"] == 2
+
+
+@pytest.mark.parametrize("spots, expected_size", [
+    ([], 0),
+    ([{"voltages": np.array([0.0]), "centers": np.array([2201.0])}], 1),
+    ([{"voltages": np.array([0.0]), "centers": np.array([2201.0])},
+      {"voltages": np.array([0.1]), "centers": np.array([2203.0])}], 0),
+])
+def test_spot_mean_sd_is_unavailable_without_replicate_spots(spots, expected_size):
+    # Given empty, singleton, or disjoint SPOT observations.
+    # When their mean-centre summary is built.
+    fit = plotting._spot_mean_centre_fit(spots)
+    # Then unavailable dispersion is never reported as zero.
+    assert fit["center_sd"].size == expected_size
+    assert np.all(np.isnan(fit["center_sd"]))
+
+
+def test_peak_vs_potential_places_mean_sd_bars_below_each_component():
+    # Given the real gallery result with distinct component/SPOT centres.
+    result = scientific_result(correlated=False)
+    region = result.region_results[0]
+    summary = plotting.peak_vs_potential_summary(region)
+    # When the gallery builds the peak-centre figure.
+    figure = AnalysisGalleryRegistry(result).build(
+        GallerySelection("region-one", "voltage", "peak-vs-potential"))
+    try:
+        FigureCanvasAgg(figure).draw()
+        # Then each component has a separate lower panel with correct bar endpoints.
+        assert len(figure.axes) == 2 * len(summary["components"])
+        for index, item in enumerate(summary["components"]):
+            upper, lower = figure.axes[2 * index:2 * index + 2]
+            fit = item["spot_mean_centre_fit"]
+            bars = next(container for container in lower.containers
+                        if isinstance(container, ErrorbarContainer))
+            np.testing.assert_allclose(bars.lines[0].get_xdata(), fit["voltages"])
+            np.testing.assert_allclose(bars.lines[0].get_ydata(), fit["centers"])
+            segments = bars.lines[2][0].get_segments()
+            for voltage, mean, sd, segment in zip(
+                    fit["voltages"], fit["centers"], fit["center_sd"], segments, strict=True):
+                if np.isfinite(sd):
+                    np.testing.assert_allclose(segment, [[voltage, mean - sd], [voltage, mean + sd]])
+                else:
+                    assert segment.size == 0
+            assert lower.get_position().y1 < upper.get_position().y0
+            assert lower.get_shared_x_axes().joined(upper, lower)
+            # Means are not joined point-to-point; the trend is the (b′) OLS line.
+            assert bars.lines[0].get_linestyle() == "None"
+            fit_lines = [line for line in lower.get_lines()
+                         if line.get_label() == "(b′) OLS line of SPOT-mean centres"]
+            if fit["slope"] is None:
+                assert not fit_lines
+            else:
+                (fit_line,) = fit_lines
+                grid = np.asarray(fit_line.get_xdata(), dtype=float)
+                np.testing.assert_allclose(grid[[0, -1]], [fit["voltages"].min(), fit["voltages"].max()])
+                np.testing.assert_allclose(fit_line.get_ydata(), fit["intercept"] + fit["slope"] * grid)
+                assert f"{fit['slope']:.3g}" in lower.get_title()
+    finally:
+        close_figure(figure)
+
+
 def test_spot_mean_spectrum_refit_recovers_the_centre_slope():
     from sers_core.models import pseudo_voigt
 

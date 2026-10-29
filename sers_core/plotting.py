@@ -2129,7 +2129,12 @@ def _spot_mean_centre_fit(spots: list[dict[str, Any]]) -> dict[str, Any]:
     common = sorted(set.intersection(*(set(item) for item in per_spot))) if per_spot else []
     voltages = np.asarray(common, dtype=float)
     centers = np.asarray([np.mean([item[voltage] for item in per_spot]) for voltage in common], dtype=float)
+    center_sd = np.asarray([
+        np.std([item[voltage] for item in per_spot], ddof=1) if len(per_spot) > 1 else np.nan
+        for voltage in common
+    ], dtype=float)
     fit: dict[str, Any] = {"voltages": voltages, "centers": centers, "spot_count": len(per_spot),
+                           "center_sd": center_sd,
                            "potential_count": len(common), "slope": None, "standard_error": None,
                            "intercept": None, "r2": None,
                            "reason": None if len(common) >= 3 else "fewer than 3 common potentials"}
@@ -2417,13 +2422,15 @@ def build_peak_vs_potential_figure(
     region_result: RegionAnalysisResult, *, result: AnalysisResult | None = None,
     style: VisualStyle | None = None,
 ) -> Figure:
-    """One panel per component: every SPOT's centres vs potential, SPOT lines, all-SPOT slope."""
+    """Per component: SPOT trends followed by mean centres with between-SPOT SD."""
     visual = _scientific_style(style)
     summary = peak_vs_potential_summary(region_result, result)
     components = summary["components"]
     withheld = summary["center_quantification"] != "allowed"
-    rows = max(1, len(components))
-    figure, axes = _subplots(rows, 1, figsize=(8.4, 4.4 * rows + 1.4), squeeze=False,
+    rows = max(1, 2 * len(components))
+    figure, axes = _subplots(rows, 1, figsize=(8.4, 7.4 * len(components) + 1.4 if components else 5.8),
+                             gridspec_kw={"height_ratios": [4.4, 3.0] * len(components) if components else [1]},
+                             squeeze=False,
                              constrained_layout=True)
     try:
         if not components:
@@ -2433,7 +2440,8 @@ def build_peak_vs_potential_figure(
         spot_ids = sorted({spot["spot_id"] for item in components for spot in item["spots"]})
         palette = plt.get_cmap("viridis")(np.linspace(0.0, 0.85, max(1, len(spot_ids))))
         colors = dict(zip(spot_ids, palette))
-        for axis, item in zip(axes[:, 0], components):
+        for index, item in enumerate(components):
+            axis, mean_axis = axes[2 * index:2 * index + 2, 0]
             for spot in item["spots"]:
                 if not spot["voltages"].size:
                     continue
@@ -2498,13 +2506,52 @@ def build_peak_vs_potential_figure(
             axis.ticklabel_format(axis="y", style="plain", useOffset=False)
             axis.margins(y=0.6)
             axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            mean_axis.sharex(axis)
+            if fit["voltages"].size:
+                # Points stay unconnected: the trend is the (b′) OLS line, not a polyline.
+                mean_axis.errorbar(
+                    fit["voltages"], fit["centers"], yerr=fit["center_sd"],
+                    fmt="o", color=visual.accent, ecolor=visual.accent, markeredgecolor=visual.text,
+                    markersize=6, elinewidth=1.1, capsize=3.5, alpha=0.9, zorder=5,
+                    label="Mean SPOT centre ± 1 SD",
+                )
+            else:
+                mean_axis.text(0.5, 0.5, "No common potentials across SPOTs",
+                               ha="center", va="center", transform=mean_axis.transAxes)
+            if fit["slope"] is not None:
+                mean_grid = np.linspace(float(fit["voltages"].min()), float(fit["voltages"].max()), 50)
+                mean_axis.plot(mean_grid, fit["intercept"] + fit["slope"] * mean_grid, color=visual.success,
+                               lw=2.2, zorder=4, label="(b′) OLS line of SPOT-mean centres")
+                slope_text = (f"(b′) OLS slope {fit['slope']:.3g} ± {fit['standard_error']:.2g} SE {CM_INV}/V"
+                              + ("" if fit["r2"] is None else f" · R² {fit['r2']:.3f}"))
+            else:
+                slope_text = f"(b′) OLS slope unavailable ({fit['reason']})"
+            note = (f"n={fit['spot_count']} SPOTs · common potentials · repeats averaged within SPOT"
+                    "\nError bars: between-SPOT sample SD (not SE)")
+            if fit["spot_count"] < 2:
+                note += " · SD unavailable (n < 2)"
+            if withheld:
+                note += "\nCentres withheld: descriptive only, not a conclusion"
+            mean_axis.set_title(f"{item['label']} · SPOT mean ± SD\n{slope_text}", fontsize=visual.subtitle_size)
+            # Keep the note in the corner the fitted line leaves empty.
+            falling = fit["slope"] is not None and fit["slope"] < 0
+            mean_axis.text(0.99 if falling else 0.01, 0.97, note, transform=mean_axis.transAxes, va="top",
+                           ha="right" if falling else "left", fontsize=7.2,
+                           color=visual.error if withheld else visual.text,
+                           bbox={"boxstyle": "round,pad=0.3", "facecolor": visual.panel_background,
+                                 "edgecolor": visual.error if withheld else visual.edge, "alpha": 0.9})
+            mean_axis.set_xlabel("Potential (V)")
+            mean_axis.set_ylabel(f"Mean peak centre ({CM_INV})")
+            mean_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+            mean_axis.margins(y=0.35)
+            mean_axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
         handles: dict[str, Any] = {}
         for axis in axes[:, 0]:
             for handle, label in zip(*axis.get_legend_handles_labels()):
                 handles.setdefault(label, handle)
         if handles:
             figure.legend(handles.values(), handles.keys(), loc="outside lower center",
-                          ncol=min(4, len(handles)), fontsize=8, frameon=False)
+                          ncol=min(4, len(handles)), fontsize=8, frameon=False, labelcolor=visual.text)
         title = (f"Peak centre vs potential · {summary['region_id']} · {summary['model']}"
                  "\nslope: (a) mean per-SPOT OLS · (b) SPOT-mean joint refit · (c) registered")
         if withheld:
