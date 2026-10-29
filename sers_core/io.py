@@ -10,9 +10,12 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .sif_to_asc import Options as SIFOptions
 
 from .constants import DATE_DIR_RE as _DATE_DIR_RE, METAL_DIR_RE as _METAL_DIR_RE
 from .nir_publication_types import JsonObject
@@ -639,6 +642,7 @@ def load_spectral_data(
     max_workers: int = 1,
     *,
     cancel_check: CancelCheck | None = None,
+    sif_options: SIFOptions | None = None,
 ) -> AdmissionResult:
     if cancel_check is not None:
         cancel_check()
@@ -658,7 +662,7 @@ def load_spectral_data(
         # cohort only when the selected tree has no ASC files at all.
         from .sif_auto import convert_missing_asc
 
-        convert_missing_asc(base_dir, cancel_check=cancel_check)
+        convert_missing_asc(base_dir, cancel_check=cancel_check, options=sif_options)
         filepaths.extend(iter_asc_filepaths(base_dir))
     filepaths.sort()
 

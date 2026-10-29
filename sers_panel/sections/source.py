@@ -200,6 +200,23 @@ class SourceSection:
                     stylesheets=css,
                 ),
                 "browse": self.browser,
+                "sif_axis": pn.widgets.Select(
+                    label=tr("SIF calibration axis", "SIF 보정축 단위"),
+                    options={
+                        tr("Automatic (metadata or paired ASC)", "자동 (메타데이터 또는 대응 ASC)"): "auto",
+                        tr("Wavelength (nm)", "파장 (nm)"): "nm",
+                        tr("Raman shift (cm⁻¹)", "Raman shift (cm⁻¹)"): "raman",
+                    },
+                    value="auto", stylesheets=css,
+                ),
+                "sif_laser_nm": pn.widgets.TextInput(
+                    label=tr("Excitation wavelength (nm; auto = SIF)", "여기 파장 (nm; auto = SIF 기록값)"),
+                    value="auto", stylesheets=css,
+                ),
+                "sif_reference_dir": pn.widgets.TextInput(
+                    label=tr("Original Solis ASC folder (optional)", "원본 Solis ASC 폴더 (선택사항)"),
+                    value="", sizing_mode="stretch_width", stylesheets=css,
+                ),
                 "low": pn.widgets.FloatInput(
                     label=tr("Search start (cm⁻¹)", "탐색 시작 (cm⁻¹)"),
                     value=2200.0, stylesheets=css,
@@ -425,9 +442,21 @@ class SourceSection:
         def action() -> None:
             if selection["error"] is not None:
                 raise ValueError(selection["error"])
+            axis = values.get("sif_axis", "auto")
+            laser_text = values.get("sif_laser_nm", "auto").strip().lower()
+            reference = values.get("sif_reference_dir", "").strip()
+            conversion = {}
+            if axis != "auto" or laser_text not in ("auto", "") or reference:
+                from sers_core.sif_to_asc import Options
+
+                conversion["sif_options"] = Options(
+                    sif_axis=axis,
+                    laser_nm=None if laser_text in ("auto", "") else float(laser_text),
+                    reference_dir=Path(reference) if reference else None,
+                )
             workflow = self.state.workflow
             workflow.configure(**settings)
-            workflow.load_native_records()
+            workflow.load_native_records(**conversion)
             if self.fixed_cohort_id is not None:
                 workflow.select_native_cohort(
                     self.fixed_cohort_id, member_paths=self.member_paths,
@@ -1139,6 +1168,21 @@ class SourceSection:
         return pn.Column(
             widgets["source_mode"],
             widgets["source"],
+            pn.Card(
+                pn.pane.Markdown(tr(
+                    "Used only when the selected folder has no ASC. Choose the verified "
+                    "calibration unit, or supply matching original Solis ASC files for auto detection. "
+                    "An existing ASC export can establish the unit without a new instrument measurement.",
+                    "선택 폴더에 ASC가 없을 때만 적용합니다. 확인된 보정축 단위를 선택하거나 "
+                    "같은 파일의 원본 Solis ASC 폴더를 지정하면 자동 대조합니다. "
+                    "기존 ASC로 단위를 확인할 수 있으면 장비에서 다시 확인할 필요가 없습니다.",
+                )),
+                widgets["sif_axis"],
+                widgets["sif_laser_nm"],
+                widgets["sif_reference_dir"],
+                title=tr("SIF conversion settings (folders without ASC)", "SIF 변환 설정 (ASC 없는 폴더)"),
+                collapsed=True, stylesheets=css, sizing_mode="stretch_width",
+            ),
             # A collapsed Card rather than an Accordion: the Accordion's own
             # cards take no stylesheet, so they could not shrink on a phone.
             pn.Card(

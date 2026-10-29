@@ -7,13 +7,17 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from .sif_to_asc import Options as SIFOptions
 
 
 def convert_missing_asc(
     base_dir: str,
     *,
     cancel_check: Callable[[], None] | None = None,
+    options: SIFOptions | None = None,
 ) -> None:
     """Convert only if no ASC was discovered, publishing all files together.
 
@@ -41,9 +45,16 @@ def convert_missing_asc(
     if not sources:
         return
 
+    options = options or Options()
+    if options.dry_run or not options.recursive:
+        raise InputAdmissionError("Folder intake requires recursive conversion with dry_run=False")
     with tempfile.TemporaryDirectory(prefix="sers_sif_") as tmp:
         staged = Path(tmp)
-        result = convert_tree(root, staged, Options(), progress=lambda _line: None)
+        def progress(_line: str) -> None:
+            if cancel_check:
+                cancel_check()
+
+        result = convert_tree(root, staged, options, progress=progress)
         if cancel_check:
             cancel_check()
         failures = [item for item in result["files"] if item["status"] == "error"]
@@ -52,7 +63,9 @@ def convert_missing_asc(
             raise InputAdmissionError(
                 "SIF 자동 변환이 중단되어 분석하지 않았습니다.\n"
                 + (details or "ASC 출력이 없습니다.") + "\n"
-                "보정 축과 여기광을 확인하고, 다음 예시의 nm를 실제 단위에 맞게 "
+                "Panel의 SIF 변환 설정에서 보정축(nm/Raman shift)을 선택하거나 "
+                "같은 파일의 원본 Solis ASC 폴더를 지정할 수 있습니다. "
+                "CLI에서는 다음 예시의 nm를 실제 단위에 맞게 "
                 "nm 또는 raman으로 지정하세요.\n"
                 f'python -m sers_core.sif_to_asc "{root}" -o "{root}" --sif-axis nm\n'
                 "메타데이터에 여기광이 없을 때만 확인된 값을 "
