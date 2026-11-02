@@ -200,6 +200,55 @@ def test_unknown_voltage_warning_scopes_intake_and_cohort_with_colliding_names(
     assert section.cohort_voltage_warning in section.layout().objects
 
 
+@pytest.mark.parametrize("upper_start", [1211.0, 1800.0])
+def test_non_voltage_ranges_can_be_selected_without_moving_files(
+    session, tmp_path, upper_start,
+):
+    for spot in ("SPOT A1", "SPOT B1"):
+        folder = tmp_path / spot
+        folder.mkdir()
+        for name, bounds in (
+            ("750", (48.0, 1375.0)),
+            ("1800", (upper_start, 2328.0)),
+        ):
+            grid = np.linspace(*bounds, 180)
+            peak = 120 + 900 * np.exp(-0.5 * ((grid - sum(bounds) / 2) / 20) ** 2)
+            np.savetxt(folder / f"CPA SAM plate {name}.asc", np.c_[grid, peak])
+    section = SourceSection(session)
+    section.form.widgets["source"].value = str(tmp_path)
+    section.form.widgets["baseline"].value = "endpoint"
+    section.form._submit()
+    session.workflow._worker.join(timeout=20)
+    assert not session.workflow._worker.is_alive()
+    session.refresh(force=True)
+
+    admission = session.workflow.native_admission
+    assert len(admission.records) == 4
+    assert 'role="alert"' not in section.intake_voltage_warning.object
+    assert 'data-voltage-category="unknown" data-count="4"' in section.intake_voltage_warning.object
+    assert len(section.cohort_select.options) == 3
+
+    for low, high in ((upper_start, 2328.0), (48.0, 1375.0)):
+        section.cohort_select.value = next(
+            value for label, value in section.cohort_select.options.items()
+            if f"{low:g}–{high:g}" in label
+        )
+        section._on_cohort(None)
+        session.workflow._worker.join(timeout=20)
+        assert not session.workflow._worker.is_alive()
+        session.refresh(force=True)
+        assert session.workflow.error is None
+        assert section.state.notice == ""
+        assert session.workflow.native_admission is admission
+        assert len(session.workflow.records) == 2
+        assert session.workflow.native_range_status.code == "ready"
+        assert session.workflow.native_range_status.interval == (low, high)
+        assert session.workflow.background is not None
+        assert len(session.workflow.background.traces) == 2
+        assert ux.voltage_ledger(session.workflow.records)["applied_records"] == 0
+        assert section.discover_blocked_reason() is None
+
+
 def _mixed_range_proposal(session, tmp_path):
     write_spot(tmp_path, narrow_voltage=0.0)
     section = SourceSection(session)

@@ -39,6 +39,19 @@ def test_fits_tab_offers_the_spot_mean_beside_fits_by_potential():
         mean = values.index("voltage|spot-mean-voltage-fit")
         assert values[mean + 1] == "voltage|spot-mean-selection"
         assert values[mean + 2] == "voltage|global-fit-voltage-set"
+        assert values[mean + 3] == "voltage|voltage-set-mean"
+    finally:
+        session.workflow.close()
+
+
+def test_overall_voltage_mean_is_selectable_and_downloadable():
+    session, section = _section()
+    try:
+        section.category_select.value = "fits"
+        section.figure_select.value = "voltage|voltage-set-mean"
+
+        assert section.preview.object.startswith("<img")
+        assert b"mean-relative-shift" in section._figure_file("svg").read()
     finally:
         session.workflow.close()
 
