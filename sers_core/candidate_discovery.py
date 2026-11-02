@@ -24,6 +24,7 @@ from .types import (
     SpectralRecord,
     canonical_sha256,
     freeze_json_mapping,
+    peak_candidate_content_key,
 )
 
 
@@ -1085,10 +1086,18 @@ def _aggregate_candidates(
                 -item.support_fraction,
                 -relative_prominence[item.candidate_id],
                 item.center_cm1,
+                peak_candidate_content_key(item),
                 item.candidate_id,
             ),
         )[:maximum]
-    candidates.sort(key=lambda item: (item.center_cm1, item.candidate_id))
+    # candidate_id hashes record paths; content breaks exact ties before it.
+    candidates.sort(
+        key=lambda item: (
+            item.center_cm1,
+            peak_candidate_content_key(item),
+            item.candidate_id,
+        )
+    )
     _check_cancel(cancel_check)
     return tuple(candidates)
 
@@ -1197,6 +1206,7 @@ def _apply_challenger_evidence(
                     - challenger[index].center_cm1
                 ),
                 challenger[index].center_cm1,
+                peak_candidate_content_key(challenger[index]),
                 challenger[index].candidate_id,
             ),
         )

@@ -76,6 +76,7 @@ from .types import (
     VoltageSetMatrix,
     canonical_sha256,
     freeze_json_mapping,
+    peak_candidate_content_key,
 )
 
 
@@ -701,7 +702,12 @@ def _suggest_staged_regions(
                 candidate for candidate in candidates.candidates
                 if domain_low <= candidate.center_cm1 <= domain_high
             ),
-            key=lambda item: (item.center_cm1, item.candidate_id),
+            # Ids carry record paths, so content breaks exact ties before them.
+            key=lambda item: (
+                item.center_cm1,
+                peak_candidate_content_key(item),
+                item.candidate_id,
+            ),
         )
     )
     if not ordered:
@@ -738,7 +744,14 @@ def _suggest_staged_regions(
             profile, (candidate,), candidates.search_range_cm1,
         )
         windows.append((max(domain_low, low), min(domain_high, high), candidate))
-    windows.sort(key=lambda item: (item[0], item[1], item[2].candidate_id))
+    windows.sort(
+        key=lambda item: (
+            item[0],
+            item[1],
+            peak_candidate_content_key(item[2]),
+            item[2].candidate_id,
+        )
+    )
     merged: list[tuple[float, float, list[PeakCandidate]]] = []
     for low, high, candidate in windows:
         if merged and low <= merged[-1][1]:
@@ -754,7 +767,13 @@ def _suggest_staged_regions(
 
     suggestions: list[SelectedRegion] = []
     for low, high, members in merged:
-        members.sort(key=lambda item: (item.center_cm1, item.candidate_id))
+        members.sort(
+            key=lambda item: (
+                item.center_cm1,
+                peak_candidate_content_key(item),
+                item.candidate_id,
+            )
+        )
         observed_left = min(
             (
                 observation.left_base_cm1
@@ -1473,6 +1492,7 @@ def _run_staged_final_fits(
             f"{choice.family}_{choice.component_count}",
             fits,
             provenance_by_region[region.region_id],
+            location_free_order=fit_policy != LEGACY_FIT_POLICY,
         )
         region_results.append(
             RegionAnalysisResult(

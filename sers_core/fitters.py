@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import combinations
-from math import sqrt
+from math import fsum, sqrt
 from concurrent.futures import CancelledError
 import json
 import os
@@ -73,6 +73,7 @@ from .types import (
     WarningEvidence,
     freeze_json_mapping,
     is_numerically_recoverable,
+    peak_candidate_content_key,
 )
 
 
@@ -3178,6 +3179,12 @@ class StagedRegionFitter:
             tuple(details),
         )
 
+    def _candidate_tie_key(self, candidate: PeakCandidate) -> tuple[object, ...]:
+        # The frozen legacy policy keeps its archived candidate_id tie order.
+        if self.policy == LEGACY_FIT_POLICY:
+            return ()
+        return peak_candidate_content_key(candidate)
+
     def _selected_candidates(
         self,
         inputs: RegionModelInput,
@@ -3186,6 +3193,8 @@ class StagedRegionFitter:
             candidate.candidate_id: candidate
             for candidate in inputs.selected_candidates
         }
+        # This order picks multistart subsets; ids carry paths, so an exact
+        # centre tie is broken by candidate content before the id.
         return tuple(
             sorted(
                 (
@@ -3193,7 +3202,11 @@ class StagedRegionFitter:
                     for candidate_id in self.region.candidate_ids
                     if candidate_id in by_id
                 ),
-                key=lambda item: (item.center_cm1, item.candidate_id),
+                key=lambda item: (
+                    item.center_cm1,
+                    self._candidate_tie_key(item),
+                    item.candidate_id,
+                ),
             )
         )
 
@@ -3282,6 +3295,7 @@ class StagedRegionFitter:
                 -item.prominence,
                 -item.support_fraction,
                 item.center_cm1,
+                self._candidate_tie_key(item),
                 item.candidate_id,
             ),
         )
@@ -3577,6 +3591,7 @@ class StagedRegionFitter:
                 key=lambda item: (
                     abs(item.center_cm1 - center),
                     item.center_cm1,
+                    self._candidate_tie_key(item),
                     item.candidate_id,
                 ),
             )
@@ -5206,6 +5221,32 @@ def _worst_covariance(
     return max(covariances, key=condition)
 
 
+_ORDER_FREE_SUM_RESCALE = 2.0**64
+
+
+def _order_free_sum(values: Iterable[float]) -> float:
+    """Exactly rounded sum, so the result cannot depend on the order of terms.
+
+    Record and matrix order follow file paths; the staged policy pools its
+    likelihood and chi-square terms with this sum. Overflow and inf - inf keep
+    the IEEE outcome a running sum would report instead of raising.
+    """
+    terms = [float(value) for value in values]
+    non_finite = [term for term in terms if not np.isfinite(term)]
+    if non_finite:
+        # inf, -inf and nan decide the IEEE outcome on their own.
+        return float(sum(non_finite))
+    try:
+        return fsum(terms)
+    except OverflowError:
+        # Dividing by a power of two is exact for normal terms, so the scaled
+        # exact sum keeps both its sign and its order-freedom.
+        return (
+            fsum(term / _ORDER_FREE_SUM_RESCALE for term in terms)
+            * _ORDER_FREE_SUM_RESCALE
+        )
+
+
 def _alternative_evidence(
     inputs: RegionModelInput,
     choice: ModelChoice,
@@ -5244,17 +5285,19 @@ def _alternative_evidence(
         if result.success
         for component in result.components
     )
-    neg2_log_likelihood = (
-        float(
-            sum(
-                float(result.neg2_log_likelihood)
-                for result in results
-                if result.neg2_log_likelihood is not None
-            )
+    neg2_log_likelihood = float("nan")
+    if complete:
+        neg2_terms = [
+            float(result.neg2_log_likelihood)
+            for result in results
+            if result.neg2_log_likelihood is not None
+        ]
+        # Records arrive in path order; legacy keeps its archived sum.
+        neg2_log_likelihood = float(
+            sum(neg2_terms)
+            if policy == LEGACY_FIT_POLICY
+            else _order_free_sum(neg2_terms)
         )
-        if complete
-        else float("nan")
-    )
     count = choice.component_count
     center_spans = tuple(
         max(
@@ -5295,6 +5338,7 @@ def _alternative_evidence(
     chi2_dof: int | None = None
     if complete:
         pooled = 0.0
+        record_chi2_terms: list[float] = []
         valid_operands = True
         for result in results:
             if (
@@ -5319,9 +5363,16 @@ def _alternative_evidence(
             ):
                 valid_operands = False
                 break
-            pooled += float(
+            record_chi2_terms.append(float(
                 np.sum(((observed - prediction) / sigma) ** 2)
-            )
+            ))
+        if policy == LEGACY_FIT_POLICY:
+            for term in record_chi2_terms:
+                pooled += term
+        else:
+            # Per-record terms keep one-record evidence bit-identical while the
+            # pooled value no longer follows the path order of the records.
+            pooled = _order_free_sum(record_chi2_terms)
         degrees_of_freedom = n_points - n_parameters
         if (
             valid_operands
@@ -5532,14 +5583,24 @@ def _pooled_global_assessment(
         prediction = np.concatenate(prediction_chunks)
         sigma = np.concatenate(sigma_chunks)
         standardized = (observed - prediction) / sigma
-        chi2 = float(standardized @ standardized)
-        neg2_log_likelihood = float(
-            np.sum(
-                standardized**2
-                + 2.0 * np.log(sigma)
-                + np.log(2.0 * np.pi)
+        if policy == LEGACY_FIT_POLICY:
+            chi2 = float(standardized @ standardized)
+            neg2_log_likelihood = float(
+                np.sum(
+                    standardized**2
+                    + 2.0 * np.log(sigma)
+                    + np.log(2.0 * np.pi)
+                )
             )
-        )
+        else:
+            # Runs follow (canonical_parent, matrix_id) order, which moves with
+            # parent folders. Exactly rounded sums of the elementwise terms do
+            # not depend on the concatenation order.
+            squared = standardized**2
+            chi2 = _order_free_sum(squared.tolist())
+            neg2_log_likelihood = _order_free_sum(
+                (squared + 2.0 * np.log(sigma) + np.log(2.0 * np.pi)).tolist()
+            )
         degrees_of_freedom = n_points - parameter_count
         chi2_dof = degrees_of_freedom if degrees_of_freedom > 0 else None
     covariance_values = tuple(

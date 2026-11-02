@@ -24,6 +24,7 @@ from .types import (
     SlopeCovarianceOrderEntry,
     SpectralRecord,
     SpotSlopeResult,
+    canonical_sha256,
 )
 
 
@@ -176,6 +177,8 @@ def _annotate_aggregate(
 def aggregate_spot_slopes(
     spot_slopes: Iterable[SpotSlopeResult],
     slope_covariance: SlopeCovariance | None,
+    *,
+    location_free_order: bool = True,
 ) -> tuple[AggregateSlopeResult, ...]:
     """Aggregate spot estimates without pooling raw fitted centers."""
 
@@ -197,7 +200,12 @@ def aggregate_spot_slopes(
         }
     )
     results: list[AggregateSlopeResult] = []
-    for identity in sorted(grouped):
+    # Groups keep the first-appearance order of the input rows.  Region,
+    # candidate and component ids hash folder paths, so sorting by them would
+    # reorder the output when data move.  Member order and arithmetic follow the
+    # input as given, which archived reports rely on when replaying stored rows.
+    # The frozen legacy policy keeps its archived id order.
+    for identity in grouped if location_free_order else sorted(grouped):
         region_id, candidate_id, component_id = identity
         all_spots = grouped[identity]
         if len({item.selected_choice_id for item in all_spots}) != 1:
@@ -357,6 +365,7 @@ def compute_correlated_slope_inference(
     *,
     diagnostic_collector: dict[tuple[str, ...], dict[str, Any]] | None = None,
     basis_collector: dict[tuple[str, ...], dict[str, Any]] | None = None,
+    location_free_order: bool = True,
 ) -> tuple[
     tuple[SpotSlopeResult, ...],
     SlopeCovariance | None,
@@ -367,26 +376,35 @@ def compute_correlated_slope_inference(
     Covariance-aware estimates retain every correlation induced by the shared
     spectral fit.  When any required covariance solve is unsafe, only an
     explicitly descriptive point estimate is returned.
+
+    Output order does not depend on folder location: matrix blocks follow
+    their SPOT ids and fitted content, and rows inside a block follow the
+    fitted-centre component index and then the SPOT id.
     """
 
     fits = tuple(fit_results)
     provenances = tuple(
-        sorted(
-            (
-                item
-                for item in matrix_fit_provenance
-                if item.fit_status == "fit_success"
-                and item.choice_id == selected_choice_id
-            ),
-            key=lambda item: item.matrix_id,
-        )
+        item
+        for item in matrix_fit_provenance
+        if item.fit_status == "fit_success"
+        and item.choice_id == selected_choice_id
     )
+    if not location_free_order:
+        # The frozen legacy policy keeps its archived matrix_id order.
+        provenances = tuple(sorted(provenances, key=lambda item: item.matrix_id))
     spot_results: list[SpotSlopeResult] = []
     voltage_ranges: dict[tuple[str, ...], tuple[float, float] | None] = {}
     covariance_blocks: list[np.ndarray] = []
     covariance_orders: list[SlopeCovarianceOrderEntry] = []
+    # Per matrix: order key, slice of spot_results, usable slope block and its
+    # row order.  Blocks are placed only after every matrix is evaluated.
+    matrix_outputs: list[
+        tuple[tuple[Any, ...], int, int, np.ndarray | None, list[SlopeCovarianceOrderEntry]]
+    ] = []
 
     for provenance in provenances:
+        matrix_start = len(spot_results)
+        matrix_block: np.ndarray | None = None
         center_covariance = provenance.center_covariance
         order = () if center_covariance is None else center_covariance.order
         if center_covariance is None:
@@ -463,8 +481,21 @@ def compute_correlated_slope_inference(
         )
         matrix_maps: list[np.ndarray] = []
         matrix_map_orders: list[SlopeCovarianceOrderEntry] = []
+        # Axes repeat one (candidate, component) suffix sequence per spectrum,
+        # ordered by fitted centre, so first appearance gives the component
+        # index without relying on path-derived candidate ids.
+        component_rank: dict[tuple[str, str], int] = {}
+        for axis in order_records:
+            component_rank.setdefault((axis[4], axis[5]), len(component_rank))
 
-        for candidate_id, component_id, spot_id in sorted(grouped_axes):
+        for candidate_id, component_id, spot_id in sorted(
+            grouped_axes,
+            key=(
+                (lambda key: (component_rank[(key[0], key[1])], key[2]))
+                if location_free_order
+                else None
+            ),
+        ):
             axis_indices = np.asarray(
                 grouped_axes[(candidate_id, component_id, spot_id)], dtype=int
             )
@@ -650,8 +681,30 @@ def compute_correlated_slope_inference(
                 for left in maps
             ], dtype=float)
             if _usable_covariance(block, len(matrix_maps)):
-                covariance_blocks.append(block)
-                covariance_orders.extend(matrix_map_orders)
+                matrix_block = block
+        matrix_outputs.append((
+            _matrix_order_key(
+                order_records, component_rank, centers, matrix_covariance,
+                provenance.matrix_id,
+            ),
+            matrix_start,
+            len(spot_results),
+            matrix_block,
+            matrix_map_orders,
+        ))
+
+    # Matrices are independent, so placing whole blocks is an exact permutation.
+    ordered_results: list[SpotSlopeResult] = []
+    for _key, start, end, block, block_order in (
+        sorted(matrix_outputs, key=lambda item: item[0])
+        if location_free_order
+        else matrix_outputs
+    ):
+        ordered_results.extend(spot_results[start:end])
+        if block is not None:
+            covariance_blocks.append(block)
+            covariance_orders.extend(block_order)
+    spot_results = ordered_results
 
     slope_covariance: SlopeCovariance | None = None
     if covariance_blocks:
@@ -683,7 +736,46 @@ def compute_correlated_slope_inference(
             )
             basis_collector[item.identity]["basis_id"] = slope_basis_digest(basis_collector[item.identity])
     return spot_tuple, slope_covariance, aggregate_spot_slopes(
-        spot_tuple, slope_covariance
+        spot_tuple, slope_covariance, location_free_order=location_free_order
+    )
+
+
+def _matrix_order_key(
+    order_records: tuple[tuple[str, str, str, str, str, str], ...],
+    component_rank: dict[tuple[str, str], int],
+    centers: np.ndarray,
+    matrix_covariance: np.ndarray | None,
+    matrix_id: str,
+) -> tuple[tuple[str, ...], str, str]:
+    """Order a matrix block by its SPOT ids and fitted content.
+
+    Record, candidate and matrix ids hash folder paths.  The content digest
+    covers each axis's SPOT id, potential, component index, fitted centre and
+    centre variance as a sorted set, so file order inside the matrix does not
+    matter either.  Off-diagonal covariance is not hashed, so matrices that
+    agree on all of these fall back to matrix_id order.
+    """
+
+    size = len(order_records)
+    variances = (
+        np.diag(matrix_covariance)
+        if matrix_covariance is not None and matrix_covariance.shape == (size, size)
+        else np.full(size, np.nan)
+    )
+    content = sorted(
+        [
+            axis[1],
+            axis[2],
+            component_rank[(axis[4], axis[5])],
+            float(centers[index]).hex(),
+            float(variances[index]).hex(),
+        ]
+        for index, axis in enumerate(order_records)
+    )
+    return (
+        tuple(sorted({axis[1] for axis in order_records})),
+        canonical_sha256(content),
+        matrix_id,
     )
 
 

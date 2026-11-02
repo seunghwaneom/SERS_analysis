@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from copy import deepcopy
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import asdict, dataclass, is_dataclass, replace
+from hashlib import sha256
 import itertools
-from typing import Any, Callable, Mapping, Sequence
+import struct
+from typing import Any, Callable, Final, Mapping, Sequence
 
 import numpy as np
 
@@ -179,6 +181,112 @@ def _resample_residual(
     return values[positions]
 
 
+# Group ids carry absolute paths and record ids carry file names, so the order
+# in which groups and records reach the resampler is not lab metadata.  Every
+# draw therefore comes from its own stream keyed by the arrays it perturbs.
+BOOTSTRAP_SEED_DERIVATION: Final = "content_keyed_replicate_group_record/v1"
+
+
+def _seed_frame(tag: str, payload: bytes) -> bytes:
+    encoded = tag.encode("ascii")
+    return (
+        struct.pack("<H", len(encoded))
+        + encoded
+        + struct.pack("<Q", len(payload))
+        + payload
+    )
+
+
+def _non_negative_seed(seed: Any) -> int:
+    value = int(seed)
+    if value < 0:
+        raise ValueError("seed must be a non-negative integer")
+    return value
+
+
+def _record_content_key(
+    voltage: Any,
+    x: Any,
+    observed: Any,
+    native_indices: Any,
+) -> bytes:
+    """Digest one record's lab voltage and its measured input spectrum.
+
+    Fitted and residual arrays are left out: the joint fit's last digits move
+    with record order and with the machine, and keying on them would
+    re-randomize every draw in the group whenever those digits moved.
+    """
+    try:
+        voltage_bytes = struct.pack("<d", float(voltage))
+    except (TypeError, ValueError):
+        voltage_bytes = b""
+    digest = sha256(b"sers-potential-bootstrap-record/v1\0")
+    digest.update(_seed_frame("voltage", voltage_bytes))
+    for tag, values, dtype in (
+        ("x", x, "<f8"),
+        ("observed", observed, "<f8"),
+        ("native-indices", native_indices, "<i8"),
+    ):
+        array = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(-1))
+        digest.update(_seed_frame(tag, array.tobytes(order="C")))
+    return digest.digest()
+
+
+def _group_content_key(model_id: str, record_keys: Sequence[bytes]) -> bytes:
+    """Digest the selected model and its records as an unordered set."""
+    digest = sha256(b"sers-potential-bootstrap-group/v1\0")
+    digest.update(_seed_frame("model-id", str(model_id).encode("utf-8")))
+    for key in sorted(record_keys):
+        digest.update(_seed_frame("record", key))
+    return digest.digest()
+
+
+def _key_occurrences(keys: Sequence[bytes]) -> tuple[int, ...]:
+    """Number equal keys in input order.
+
+    Only byte-identical content shares a key, so the occurrence index keeps
+    duplicates on independent streams; which duplicate gets which stream can
+    swap with order, but their inputs are identical.
+    """
+    seen: dict[bytes, int] = {}
+    occurrences: list[int] = []
+    for key in keys:
+        occurrence = seen.get(key, 0)
+        occurrences.append(occurrence)
+        seen[key] = occurrence + 1
+    return tuple(occurrences)
+
+
+def _content_stream(
+    purpose: str,
+    seed: int,
+    replicate_index: int,
+    group_key: bytes,
+    *,
+    group_occurrence: int = 0,
+    record_key: bytes = b"",
+    record_occurrence: int = 0,
+    cell: Sequence[float] = (),
+) -> np.random.Generator:
+    """Return the stream for one purpose, seed, replicate, group and record."""
+    seed_bytes = b"sers-potential-bootstrap-seed/v1\0" + _seed_frame(
+        "purpose", purpose.encode("ascii")
+    )
+    for tag, payload in (
+        ("seed", str(int(seed)).encode("ascii")),
+        ("replicate", str(int(replicate_index)).encode("ascii")),
+        ("group", group_key),
+        ("group-occurrence", str(int(group_occurrence)).encode("ascii")),
+        ("record", record_key),
+        ("record-occurrence", str(int(record_occurrence)).encode("ascii")),
+        ("cell", ",".join(float(value).hex() for value in cell).encode("ascii")),
+    ):
+        seed_bytes += _seed_frame(tag, payload)
+    return np.random.default_rng(
+        int.from_bytes(sha256(seed_bytes).digest()[:8], "little")
+    )
+
+
 def _fit_group_callable() -> Callable[..., Mapping[str, Any]]:
     from .potential_response import fit_group
 
@@ -289,34 +397,85 @@ def _source_group(group: Mapping[str, Any], model: Mapping[str, Any]) -> dict[st
     return output
 
 
-def _perturbed_group(
-    group: Mapping[str, Any],
-    model: Mapping[str, Any],
-    rng: np.random.Generator,
-    block_size: int,
-    *,
-    shared_pattern: np.ndarray | None,
-) -> dict[str, Any]:
-    output = _source_group(group, model)
-    model_records = list(model.get("records", []))
-    for index, record in enumerate(output["records"]):
-        model_record = model_records[index]
+@dataclass(frozen=True)
+class _ResampledRecord:
+    fitted: np.ndarray
+    residual: np.ndarray
+    native_indices: np.ndarray
+    key: bytes
+    occurrence: int
+
+
+@dataclass(frozen=True)
+class _ResampledModel:
+    group_key: bytes
+    records: tuple[_ResampledRecord, ...]
+
+
+def _resampled_model(model: Mapping[str, Any], model_id: str) -> _ResampledModel:
+    """Validate the arrays a bootstrap perturbs and key them by content."""
+    arrays: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    keys: list[bytes] = []
+    for model_record in model.get("records", []):
         fitted = np.asarray(model_record.get("fitted", []), dtype=float)
         residual = np.asarray(model_record.get("residual", []), dtype=float)
-        native = np.asarray(
-            model_record.get("native_indices", record.get("native_indices", [])),
-            dtype=int,
-        )
+        native = np.asarray(model_record.get("native_indices", []), dtype=int)
         if fitted.shape != residual.shape or native.shape != residual.shape:
             raise ValueError(
                 "bootstrap requires fitted, residual, and native index arrays with equal shape"
             )
+        arrays.append((fitted, residual, native))
+        keys.append(
+            _record_content_key(
+                model_record.get("voltage"),
+                model_record.get("x", []),
+                model_record.get("y", []),
+                native,
+            )
+        )
+    return _ResampledModel(
+        group_key=_group_content_key(model_id, keys),
+        records=tuple(
+            _ResampledRecord(fitted, residual, native, key, occurrence)
+            for (fitted, residual, native), key, occurrence in zip(
+                arrays, keys, _key_occurrences(keys)
+            )
+        ),
+    )
+
+
+def _perturbed_group(
+    group: Mapping[str, Any],
+    model: Mapping[str, Any],
+    content: _ResampledModel,
+    block_size: int,
+    *,
+    seed: int,
+    replicate_index: int,
+    group_occurrence: int,
+    shared_pattern: np.ndarray | None,
+) -> dict[str, Any]:
+    output = _source_group(group, model)
+    for record, resampled in zip(output["records"], content.records):
+        # One stream per record: file-name order cannot move residual blocks
+        # between potentials, and group order cannot move them between SPOTs.
+        rng = _content_stream(
+            "record",
+            seed,
+            replicate_index,
+            content.group_key,
+            group_occurrence=group_occurrence,
+            record_key=resampled.key,
+            record_occurrence=resampled.occurrence,
+        )
+        native = resampled.native_indices
+        residual = resampled.residual
         pattern = shared_pattern
         if pattern is None:
             pattern = _block_start_pattern(native, block_size, rng)
         centered = residual - float(np.mean(residual)) if residual.size else residual
         record["y"] = (
-            fitted
+            resampled.fitted
             + _resample_residual(
                 centered,
                 block_size,
@@ -530,7 +689,7 @@ def moving_block_bootstrap(
         raise ValueError("n_replicates and block_size must be positive")
     if seed is None:
         seed = int(getattr(settings, "seed", 0))
-    rng = np.random.default_rng(int(seed))
+    seed = _non_negative_seed(seed)
     fit_group = fit_callable or _fit_group_callable()
     groups = payload.get("groups", []) if isinstance(payload, Mapping) else []
     replicates: list[dict[str, Any]] = []
@@ -542,8 +701,11 @@ def moving_block_bootstrap(
         replicate_rows: list[dict[str, Any]] = []
         status = "ok"
         errors: list[str] = []
-        # The same replicate seed/state is used for all voltages and for all
-        # derived quantities, preserving covariance within a replicate.
+        group_occurrences: dict[bytes, int] = {}
+        # One perturbed input per group and replicate feeds every voltage and
+        # every derived quantity, preserving covariance within a replicate.
+        # Draws are keyed by (seed, replicate, group content, record content),
+        # so payload order and path-derived ids never select them.
         for group in groups if isinstance(groups, list) else []:
             if not isinstance(group, Mapping):
                 continue
@@ -563,21 +725,37 @@ def moving_block_bootstrap(
                 source_records = source_model.get("records", [])
                 policy = _grid_policy(source_records, bool(shared_across_voltages))
                 grid_policies.append({"group_id": group.get("group_id"), **policy})
+                content = _resampled_model(source_model, selected_id)
+                group_occurrence = group_occurrences.get(content.group_key, 0)
+                group_occurrences[content.group_key] = group_occurrence + 1
                 first_native = (
-                    np.asarray(source_records[0].get("native_indices", []), dtype=int)
-                    if source_records
+                    content.records[0].native_indices
+                    if content.records
                     else np.empty(0, dtype=int)
                 )
                 shared_pattern = (
-                    _block_start_pattern(first_native, block_size, rng)
+                    _block_start_pattern(
+                        first_native,
+                        block_size,
+                        _content_stream(
+                            "shared_pattern",
+                            seed,
+                            replicate_index,
+                            content.group_key,
+                            group_occurrence=group_occurrence,
+                        ),
+                    )
                     if policy["effective_shared"] and first_native.size
                     else None
                 )
                 perturbed = _perturbed_group(
                     group,
                     source_model,
-                    rng,
+                    content,
                     block_size,
+                    seed=seed,
+                    replicate_index=replicate_index,
+                    group_occurrence=group_occurrence,
                     shared_pattern=shared_pattern,
                 )
                 fitted_group = fit_group(
@@ -642,6 +820,7 @@ def moving_block_bootstrap(
             else selected_model_ids
         ),
         "seed": int(seed),
+        "seed_derivation": BOOTSTRAP_SEED_DERIVATION,
         "block_size": int(block_size),
         "shared_across_voltages_requested": bool(shared_across_voltages),
         "shared_across_voltages": bool(
@@ -1182,6 +1361,17 @@ def _component_rows(record: Mapping[str, Any], n_roles: int) -> np.ndarray:
     raise ValueError("source fit does not retain target component curves")
 
 
+def _injection_record_arrays(
+    record: Mapping[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the native x, labels, fit and residual an injection trial reads."""
+    x = np.asarray(record.get("x", []), dtype=float)
+    native = np.asarray(record.get("native_indices", np.arange(x.size)), dtype=int)
+    fitted = np.asarray(record.get("fitted", []), dtype=float)
+    residual = np.asarray(record.get("residual", []), dtype=float)
+    return x, native, fitted, residual
+
+
 def _detection_curve(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     points = sorted(
         (cell for cell in cells if not bool(cell.get("control"))),
@@ -1321,18 +1511,23 @@ def injection_recovery(
     ):
         raise ValueError("injection recovery requires fitted native records")
     selected_settings = _settings_for_model(settings, selected_id)
-    rng = np.random.default_rng(
-        int(getattr(settings, "seed", 0) if seed is None else seed)
+    seed_value = _non_negative_seed(
+        getattr(settings, "seed", 0) if seed is None else seed
     )
     fit_group = fit_callable or _fit_group_callable()
     detector = candidate_detector or _production_candidate_detector
     cases: list[dict[str, Any]] = []
+    cell_occurrences: dict[tuple[float, float, float, float], int] = {}
     for center, width, asymmetry, area in itertools.product(
         center_grid, width_grid, asymmetry_grid, area_grid
     ):
         center_value, width_value, asymmetry_value, area_value = map(
             float, (center, width, asymmetry, area)
         )
+        # A repeated grid value is another trial, so it needs its own draws.
+        cell_values = (center_value, width_value, asymmetry_value, area_value)
+        cell_occurrence = cell_occurrences.get(cell_values, 0)
+        cell_occurrences[cell_values] = cell_occurrence + 1
         if area_value < 0.0:
             raise ValueError("area grid must be non-negative")
         for replicate in range(n_replicates):
@@ -1358,17 +1553,30 @@ def injection_recovery(
             }
             source_record_ids: list[str] = []
             try:
-                for source_record in source_records:
-                    x = np.asarray(source_record.get("x", []), dtype=float)
-                    native = np.asarray(
-                        source_record.get("native_indices", np.arange(x.size)),
-                        dtype=int,
+                source_arrays = [
+                    _injection_record_arrays(source_record)
+                    for source_record in source_records
+                ]
+                record_keys = [
+                    _record_content_key(
+                        source_record.get("voltage"),
+                        x,
+                        source_record.get("y", []),
+                        native,
                     )
+                    for source_record, (x, native, _fitted, _residual) in zip(
+                        source_records, source_arrays
+                    )
+                ]
+                group_key = _group_content_key(selected_id, record_keys)
+                for source_record, arrays, record_key, record_occurrence in zip(
+                    source_records,
+                    source_arrays,
+                    record_keys,
+                    _key_occurrences(record_keys),
+                ):
+                    x, native, fitted, residual = arrays
                     components = _component_rows(source_record, len(bands))
-                    fitted = np.asarray(source_record.get("fitted", []), dtype=float)
-                    residual = np.asarray(
-                        source_record.get("residual", []), dtype=float
-                    )
                     if fitted.shape != x.shape or residual.shape != x.shape:
                         raise ValueError(
                             "source fit fitted/residual arrays do not match native x"
@@ -1379,10 +1587,20 @@ def injection_recovery(
                         if residual.size
                         else residual
                     )
+                    # Fresh noise per (cell, replicate, record content), so
+                    # neither grid declaration order nor file names select it.
                     noise = _resample_residual(
                         centred_residual,
                         block_size,
-                        rng,
+                        _content_stream(
+                            "injection",
+                            seed_value,
+                            replicate,
+                            group_key,
+                            record_key=record_key,
+                            record_occurrence=record_occurrence,
+                            cell=(*cell_values, float(cell_occurrence)),
+                        ),
                         native_indices=native,
                     )
                     injected_y = (
@@ -1643,7 +1861,8 @@ def injection_recovery(
             "scientific_status": "conditional_unvalidated_not_paper_ready",
             "quantity_scope": "conditional_observed_profile_descriptive_not_mechanism_identification",
             "protocol": "unit_area_observed_profile_injection_same_production_candidate_detector",
-            "seed": int(getattr(settings, "seed", 0) if seed is None else seed),
+            "seed": seed_value,
+            "seed_derivation": BOOTSTRAP_SEED_DERIVATION,
             "n_replicates": int(n_replicates),
             "block_size": int(block_size),
             "metal_scope": "Ag",

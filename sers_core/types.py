@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from math import inf
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Protocol, Tuple, TypeAlias, get_args, runtime_checkable
 
@@ -388,6 +389,36 @@ class PeakCandidate:
     support_fraction: float
     observations: tuple[PeakObservation, ...]
     flags: tuple[CandidateFlag, ...] = ()
+
+
+PeakCandidateContentKey: TypeAlias = tuple[
+    float, float, float, tuple[tuple[float, int, float, float], ...]
+]
+
+
+def peak_candidate_content_key(candidate: PeakCandidate) -> PeakCandidateContentKey:
+    """Path-free candidate evidence that breaks ties before ``candidate_id``.
+
+    ``candidate_id`` hashes observation record ids, which are file paths, so on
+    an exact tie it would let a moved or renamed data folder decide order. This
+    key holds only measured evidence; record ids are deliberately left out. A
+    missing width sorts last, so every element stays comparable. It is never a
+    primary sort key: callers insert it immediately before ``candidate_id``.
+    """
+    return (
+        -candidate.prominence,
+        -candidate.support_fraction,
+        inf if candidate.width_cm1 is None else candidate.width_cm1,
+        tuple(sorted(
+            (
+                observation.center_cm1,
+                observation.sample_index,
+                observation.prominence,
+                inf if observation.width_cm1 is None else observation.width_cm1,
+            )
+            for observation in candidate.observations
+        )),
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -20,6 +20,9 @@ from sers_core.types import (
     BaselineChallengeSpec,
     BaselineResult,
     BaselineSpec,
+    CandidateSet,
+    PeakCandidate,
+    PeakObservation,
     ProducerAdmissionBinding,
     SPECTRAL_RECORD_CONTENT_SCHEMA,
     SpectralRecord,
@@ -1020,3 +1023,107 @@ def test_broad_voltage_shift_clusters_merge_without_merging_resolved_neighbors()
     separate = discover_peak_candidates(resolved, profile, ProjectBaselineProvider())
     assert [c.center_cm1 for c in separate.candidates] == pytest.approx([2223.0, 2229.0], abs=0.2)
     assert all(c.support_record_count == 3 for c in separate.candidates)
+
+
+def _tied_candidate(
+    candidate_id: str, root: str, width: float | None, offset: float
+) -> PeakCandidate:
+    """A candidate at the shared tie centre; ``root`` only reaches labels."""
+    return PeakCandidate(
+        candidate_id=candidate_id,
+        center_cm1=2240.0,
+        prominence=5.0,
+        width_cm1=width,
+        support_record_count=2,
+        total_record_count=2,
+        support_fraction=1.0,
+        observations=tuple(
+            PeakObservation(
+                f"{root}/record-{index}.asc", 400 + index, 2240.0 + offset * (index + 1),
+                5.0, width, 2230.0, 2250.0, None,
+            )
+            for index in range(2)
+        ),
+    )
+
+
+def test_peak_candidate_content_key_ignores_paths_and_handles_missing_widths() -> None:
+    from sers_core.types import peak_candidate_content_key
+
+    here = _tied_candidate("peak-1", "C:/data/run", 4.0, -0.2)
+    moved = _tied_candidate("peak-9", "E:/moved elsewhere/renamed run", 4.0, -0.2)
+    assert peak_candidate_content_key(here) == peak_candidate_content_key(moved)
+
+    unavailable = replace(
+        here,
+        width_cm1=None,
+        observations=tuple(replace(item, width_cm1=None) for item in here.observations),
+    )
+    keys = [
+        peak_candidate_content_key(item)
+        for item in (
+            here,
+            unavailable,
+            replace(here, observations=()),
+            replace(unavailable, observations=()),
+            _tied_candidate("peak-5", "C:/data/run", 8.0, 0.2),
+        )
+    ]
+    assert len(set(keys)) == len(keys)
+    assert sorted(keys) == sorted(reversed(keys))
+
+    def leaves(value: object) -> list[object]:
+        return [leaf for item in value for leaf in leaves(item)] if isinstance(value, tuple) else [value]
+
+    assert all(isinstance(leaf, (int, float)) for key in keys for leaf in leaves(key))
+
+
+def test_equal_centre_challenger_match_ignores_candidate_ids() -> None:
+    from sers_core.candidate_discovery import _apply_challenger_evidence
+
+    profile = _arpls_profile(
+        challengers=BaselineChallengeSpec(
+            enabled=True,
+            methods=("iarpls",),
+            center_drift_cm1=1.0,
+            width_relative_drift=0.25,
+            count_mismatch_is_sensitive=False,
+        ),
+    )
+    primary = (_tied_candidate("primary", "C:/data/run", 4.0, 0.0),)
+    outcomes = []
+    for matching_id, wide_id in (("challenger-1", "challenger-9"), ("challenger-9", "challenger-1")):
+        challenger = (
+            _tied_candidate(matching_id, "C:/data/run", 4.0, -0.2),
+            _tied_candidate(wide_id, "C:/data/run", 12.0, 0.2),
+        )
+        warnings: list[str] = []
+        flagged = _apply_challenger_evidence(primary, challenger, "iarpls", profile, warnings)
+        outcomes.append(([item.flags for item in flagged], warnings))
+    assert outcomes[0] == outcomes[1]
+
+
+def test_equal_centre_region_members_follow_content_not_candidate_ids() -> None:
+    from sers_core.config import group_candidates_for_regions
+    from sers_core.pipeline import _suggest_staged_regions
+
+    profile = built_in_acquisition_profile()
+    search_range = profile.region_search.search_range_cm1
+    orders = []
+    for root, narrow_id, broad_id in (
+        ("C:/data/run", "peak-1a", "peak-9b"),
+        ("E:/moved/run", "peak-9a", "peak-1b"),
+    ):
+        narrow = _tied_candidate(narrow_id, root, 4.0, -0.2)
+        broad = _tied_candidate(broad_id, root, 8.0, 0.2)
+        content = {narrow_id: "narrow", broad_id: "broad"}
+        groups = group_candidates_for_regions(profile, (broad, narrow), search_range)
+        regions = _suggest_staged_regions(
+            profile, CandidateSet(search_range, (broad, narrow), profile.discovery, ()),
+        )
+        orders.append((
+            [[content[item] for item in group] for group in groups],
+            [[content[item] for item in region.candidate_ids] for region in regions],
+        ))
+    assert orders[0] == orders[1]
+    assert orders[0][0] == orders[0][1] and len(orders[0][0]) == 1
