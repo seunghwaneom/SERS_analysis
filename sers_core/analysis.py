@@ -357,6 +357,60 @@ def aggregate_spot_slopes(
     )
 
 
+def fallback_center_axis_ids(
+    provenance: MatrixFitProvenance,
+    fit_results: Iterable[FitResult],
+    region_id: str,
+    *,
+    location_free_order: bool = True,
+) -> tuple[tuple[str, str, str, str, str, str], ...]:
+    """Center axes of a fitted matrix that has no center covariance.
+
+    The axes follow the fitter's objective rows, the order the covariance path
+    uses, so the potentials of one band line up the same way in every SPOT.
+    Fit order follows file names, which put "+0.0V" before "-0.2V"; the
+    ordered potentials enter the publication target id, so that order would
+    split one band's SPOTs into separate targets.  The frozen legacy policy
+    keeps its archived fit order.  A fitted row outside the objective rows is
+    an identity error, not a row to order by its path, so it raises.
+    """
+
+    fits = [
+        fit
+        for fit in fit_results
+        if fit.success
+        and fit.region_id == region_id
+        and fit.fit_strategy == "global_voltage_set"
+        and fit.global_fit_id == provenance.matrix_id
+        and fit.is_voltage_applied
+        and np.isfinite(fit.voltage)
+    ]
+    if location_free_order:
+        position = {
+            row_id[3]: index for index, row_id in enumerate(provenance.objective_row_ids)
+        }
+        missing = [fit.filepath for fit in fits if fit.filepath not in position]
+        if missing:
+            raise ValueError(
+                "A fitted matrix row is missing from its objective rows: "
+                + ", ".join(missing)
+            )
+        fits.sort(key=lambda fit: position[fit.filepath])
+    return tuple(
+        (
+            provenance.matrix_id,
+            (fit.spot_letter or fit.spot_folder).strip(),
+            float(np.float64(fit.voltage)).hex(),
+            fit.filepath,
+            component.candidate_id,
+            component.component_id,
+        )
+        for fit in fits
+        for component in fit.components
+        if component.candidate_id
+    )
+
+
 def compute_correlated_slope_inference(
     region_id: str,
     selected_choice_id: str,
@@ -418,30 +472,9 @@ def compute_correlated_slope_inference(
             order_records = tuple(entry.identity for entry in order)
 
         if not order_records:
-            fallback_rows: list[tuple[str, str, str, str, str, str]] = []
-            for fit in fits:
-                if (
-                    fit.success
-                    and fit.region_id == region_id
-                    and fit.fit_strategy == "global_voltage_set"
-                    and fit.global_fit_id == provenance.matrix_id
-                    and fit.is_voltage_applied
-                    and np.isfinite(fit.voltage)
-                ):
-                    spot_id = (fit.spot_letter or fit.spot_folder).strip()
-                    for component in fit.components:
-                        if component.candidate_id:
-                            fallback_rows.append(
-                                (
-                                    provenance.matrix_id,
-                                    spot_id,
-                                    float(np.float64(fit.voltage)).hex(),
-                                    fit.filepath,
-                                    component.candidate_id,
-                                    component.component_id,
-                                )
-                            )
-            order_records = tuple(fallback_rows)
+            order_records = fallback_center_axis_ids(
+                provenance, fits, region_id, location_free_order=location_free_order
+            )
 
         grouped_axes: dict[tuple[str, str, str], list[int]] = {}
         centers = np.full(len(order_records), np.nan, dtype=float)
