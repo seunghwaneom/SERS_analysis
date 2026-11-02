@@ -1377,6 +1377,21 @@ def _run_staged_final_fits(
     matrices_by_region: dict[str, tuple[VoltageSetMatrix, ...]] = {}
     provenance_by_region: dict[str, tuple[MatrixFitProvenance, ...]] = {}
     final_audit_regions: list[dict[str, object]] = []
+    completed_fits = 0
+    total_fits = sum(
+        len(region_inputs[region.region_id].record_ids)
+        for region in plan.selected_regions
+    )
+
+    def publish_fit_progress(completed: int, _total: int) -> None:
+        _emit_staged_progress(
+            progress_callback, "final_fit", completed_fits + completed,
+            total_fits, cancel_check,
+        )
+
+    _emit_staged_progress(
+        progress_callback, "final_fit", 0, total_fits, cancel_check,
+    )
     for region in plan.selected_regions:
         _check_staged_cancel(cancel_check)
         decision = decision_by_id[region.region_id]
@@ -1410,8 +1425,11 @@ def _run_staged_final_fits(
                 decision.choice,
                 record_by_id,
                 cancel_check=cancel_check,
+                **({"progress_callback": publish_fit_progress}
+                   if progress_callback is not None else {}),
             )
         ]
+        completed_fits += len(fitted_by_region[region.region_id])
         final_audit_regions.append(
             _final_optimization_audit(
                 region,
@@ -1435,8 +1453,8 @@ def _run_staged_final_fits(
     _emit_staged_progress(
         progress_callback,
         "final_fit",
-        len(plan.selected_regions),
-        len(plan.selected_regions),
+        completed_fits,
+        total_fits,
         cancel_check,
     )
 

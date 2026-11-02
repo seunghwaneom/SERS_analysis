@@ -68,9 +68,12 @@ def staged_result_rows(result: AnalysisResult) -> tuple[StagedResultRow, ...]:
                     if fit.covariance is not None and component.standard_errors else None
                 )
                 if quantity is not None and quantity.standard_errors is not None:
-                    errors = (*errors, ("area", quantity.standard_errors[3])) if errors else (
-                        ("area", quantity.standard_errors[3]),
+                    errors_by_name = dict(errors or ())
+                    errors_by_name.update(
+                        fwhm_cm1=quantity.standard_errors[1],
+                        area=quantity.standard_errors[3],
                     )
+                    errors = tuple(errors_by_name.items())
                 rows.append(StagedResultRow(
                     region_id=region.region.region_id,
                     region_label=region.region.region_id,

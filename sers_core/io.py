@@ -10,9 +10,12 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .sif_to_asc import Options as SIFOptions
 
 from .constants import DATE_DIR_RE as _DATE_DIR_RE, METAL_DIR_RE as _METAL_DIR_RE
 from .nir_publication_types import JsonObject
@@ -120,7 +123,7 @@ class AdmissionResult:
                 f"{entry.filepath}: {entry.reason}" for entry in self.skipped
             )
             raise InputAdmissionError(
-                f"{len(self.skipped)} of {len(self.discovered)} discovered .asc file(s) were excluded; "
+                f"{len(self.skipped)} of {len(self.discovered)} discovered source file(s) were excluded; "
                 "set acknowledged=True only after reviewing AdmissionResult.skipped.\n"
                 f"{details}"
             )
@@ -601,7 +604,7 @@ def partial_parse_warnings(records: Iterable[SpectralRecord]) -> tuple[str, ...]
     )
 
 
-def iter_asc_filepaths(base_dir: str) -> Iterable[str]:
+def _iter_spectral_filepaths(base_dir: str, suffixes: frozenset[str]) -> Iterable[str]:
     for root, dirnames, files in os.walk(base_dir):
         # Prune subdirectories that are prior run outputs; their contents are
         # never discovered, so they need no ledger entry.
@@ -610,8 +613,12 @@ def iter_asc_filepaths(base_dir: str) -> Iterable[str]:
             if not (Path(root) / d / P0_OUTPUT_MARKER).exists()
         ]
         for name in files:
-            if Path(name).suffix.lower() == ".asc":
+            if Path(name).suffix.lower() in suffixes:
                 yield os.path.join(root, name)
+
+
+def iter_asc_filepaths(base_dir: str) -> Iterable[str]:
+    yield from _iter_spectral_filepaths(base_dir, frozenset({".asc"}))
 
 
 def _load_spectral_record_result(
@@ -639,6 +646,7 @@ def load_spectral_data(
     max_workers: int = 1,
     *,
     cancel_check: CancelCheck | None = None,
+    sif_options: SIFOptions | None = None,
 ) -> AdmissionResult:
     if cancel_check is not None:
         cancel_check()
@@ -653,17 +661,52 @@ def load_spectral_data(
         if cancel_check is not None:
             cancel_check()
         filepaths.append(path)
+    mixed_intake = bool(filepaths)
     if not filepaths:
         # The GUI and workflow share this intake path.  Convert into a staged
         # cohort only when the selected tree has no ASC files at all.
         from .sif_auto import convert_missing_asc
 
-        convert_missing_asc(base_dir, cancel_check=cancel_check)
+        convert_missing_asc(base_dir, cancel_check=cancel_check, options=sif_options)
         filepaths.extend(iter_asc_filepaths(base_dir))
     filepaths.sort()
 
     loaded: list[AdmissionEntry] = []
     skipped: list[AdmissionEntry] = []
+
+    # An ASC and its same-directory, same-stem SIF represent one observation.
+    # Mixed trees still need a ledger entry for every SIF without that ASC;
+    # otherwise a partial cohort incorrectly reports complete admission.
+    asc_keys = {os.path.normcase(str(Path(path).with_suffix(""))) for path in filepaths}
+    pending_sources = []
+    for path in _iter_spectral_filepaths(base_dir, frozenset({".sif"})) if mixed_intake else ():
+        if cancel_check is not None:
+            cancel_check()
+        if os.path.normcase(str(Path(path).with_suffix(""))) in asc_keys:
+            continue
+        pending_sources.append(path)
+    represented: set[str] = set()
+    if pending_sources:
+        from .sif_auto import represented_sif_sources
+
+        represented = represented_sif_sources(
+            base_dir, pending_sources, filepaths, cancel_check=cancel_check,
+        )
+    for path in pending_sources:
+        if path in represented:
+            continue
+        candidate_resolved = Path(path).resolve()
+        reason = (
+            f"out_of_root_link:{candidate_resolved}"
+            if not candidate_resolved.is_relative_to(root_resolved)
+            else "sif_missing_asc: No paired ASC was found; this SIF has not been admitted. "
+            "Verify its calibration-axis unit (nm or Raman shift) and excitation wavelength, "
+            "convert it with sers_core.sif_to_asc into a separate output folder, then load "
+            "the complete ASC cohort. No calibration unit was inferred."
+        )
+        skipped.append(AdmissionEntry(filepath=path, reason=reason))
+
+    discovered = tuple(sorted((*filepaths, *(entry.filepath for entry in skipped))))
 
     # Separate files whose resolved path leaves the root; never open them.
     to_load: list[str] = []
@@ -692,7 +735,7 @@ def load_spectral_data(
                 skipped.append(AdmissionEntry(filepath=path, reason=str(error)))
             elif record is not None:
                 loaded.append(AdmissionEntry(filepath=path, record=record))
-        return AdmissionResult(tuple(filepaths), tuple(loaded), tuple(skipped))
+        return AdmissionResult(discovered, tuple(loaded), tuple(skipped))
 
     executor = ThreadPoolExecutor(max_workers=worker_count)
     futures = []
@@ -730,4 +773,4 @@ def load_spectral_data(
         raise
     else:
         executor.shutdown(wait=True)
-    return AdmissionResult(tuple(filepaths), tuple(loaded), tuple(skipped))
+    return AdmissionResult(discovered, tuple(loaded), tuple(skipped))

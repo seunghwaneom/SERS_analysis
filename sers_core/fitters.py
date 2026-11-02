@@ -2613,7 +2613,14 @@ class StagedRegionFitter:
         assessment_input_sha256: str | None = None,
         decision_status: DecisionStatus | None = None,
         cancel_check: CancelCheck | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> tuple[FitResult, ...]:
+        """Fit native observations, reporting completed records after each fit unit.
+
+        A joint voltage matrix is one indivisible optimization unit; its rows
+        count as completed only after the matrix and any row fallbacks return.
+        The count includes failed fit results and does not estimate elapsed time.
+        """
         if self.policy == STAGED_FIT_POLICY and decision_status in ("ambiguous", "no_eligible_model"):
             raise ValueError("Archived decision status is not valid under the v2 fit policy.")
         self.last_voltage_matrices = ()
@@ -2668,6 +2675,16 @@ class StagedRegionFitter:
                 ):
                     raise ValueError("assessment reuse mismatch: fitted bundle changed")
         by_index: dict[int, FitResult] = {}
+
+        def publish_progress() -> None:
+            if progress_callback is not None:
+                if cancel_check is not None:
+                    cancel_check()
+                progress_callback(len(by_index), len(inputs.record_ids))
+                if cancel_check is not None:
+                    cancel_check()
+
+        publish_progress()
         index_by_identity = {
             (record_id, _canonical_voltage_path(filepath)): index
             for index, (record_id, filepath) in enumerate(zip(inputs.record_ids, inputs.filepaths, strict=True))
@@ -2735,12 +2752,14 @@ class StagedRegionFitter:
                     ).result
                     record_audit_rows.append(dict(self._last_record_fit_audit))
                 by_index[index] = result
+                publish_progress()
         for index in range(len(inputs.record_ids)):
             if index not in by_index:
                 by_index[index] = self._fit_record(
                     inputs, index, choice, cancel_check=cancel_check
                 ).result
                 record_audit_rows.append(dict(self._last_record_fit_audit))
+                publish_progress()
         self.last_record_audit = tuple(record_audit_rows)
         self.last_voltage_matrices = matrices
         self.last_matrix_fit_provenance = tuple(completed_provenance)

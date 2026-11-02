@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._covariance_math import covariance_bilinear
 from .publication_provenance import (
     ProvenanceGraph, ProvenanceNode, analysis_node, byte_source, canonical_json_bytes,
 )
@@ -292,7 +293,8 @@ class _Builder:
                     matrix = left_basis['matrix_covariance_cm2']
                     if matrix is None or left_basis['full_slope_map'] is None or right_basis['full_slope_map'] is None:
                         raise ValueError('Joint slope covariance has no actual full center-map producer.')
-                    expected[i, j] = np.asarray(left_basis['full_slope_map']) @ np.asarray(matrix) @ np.asarray(right_basis['full_slope_map'])
+                    expected[i, j] = covariance_bilinear(
+                        left_basis['full_slope_map'], matrix, right_basis['full_slope_map'])
             if not np.allclose(covariance.values, expected, rtol=1e-10, atol=1e-14):
                 raise ValueError('Joint slope covariance differs from the full original center-map propagation.')
             self.add(ProvenanceNode('covariance', {'basis_kind': 'slope', 'ordered_member_ids': order,
@@ -353,7 +355,7 @@ class _Builder:
             if covariance.payload['values'] is None or row.standard_error is None:
                 raise ValueError('Native weighted estimate has no actual covariance interval.')
             local = np.asarray(covariance.payload['values'])[np.ix_(indices, indices)]
-            if not np.isclose(float(linear_map @ local @ linear_map), row.standard_error ** 2, rtol=1e-9, atol=1e-14):
+            if not np.isclose(covariance_bilinear(linear_map, local, linear_map), row.standard_error ** 2, rtol=1e-9, atol=1e-14):
                 raise ValueError('Native slope map covariance differs from the actual primary uncertainty.')
             estimate_id = native_estimate.estimate_id
         else:

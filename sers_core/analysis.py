@@ -5,6 +5,7 @@ from typing import Any, Iterable, Optional, Tuple
 
 import numpy as np
 
+from ._covariance_math import covariance_bilinear
 from .publication_aggregation import AggregateProvenance, covariance_identity
 from .publication_inference import (
     ARITHMETIC_AGGREGATE_PRODUCER,
@@ -598,7 +599,7 @@ def compute_correlated_slope_inference(
 
             coefficients = linear_map @ collapsed_centers
             slope_map = linear_map[1] @ transform
-            slope_variance = float(slope_map @ matrix_covariance @ slope_map.T)
+            slope_variance = covariance_bilinear(slope_map, matrix_covariance, slope_map)
             if not np.isfinite(slope_variance) or slope_variance < 0.0:
                 if diagnostic_collector is not None:
                     diagnostic_collector[slope_identity] = _center_trend_diagnostic(
@@ -644,7 +645,10 @@ def compute_correlated_slope_inference(
 
         if matrix_maps and matrix_covariance is not None:
             maps = np.asarray(matrix_maps, dtype=float)
-            block = maps @ matrix_covariance @ maps.T
+            block = np.asarray([
+                [covariance_bilinear(left, matrix_covariance, right) for right in maps]
+                for left in maps
+            ], dtype=float)
             if _usable_covariance(block, len(matrix_maps)):
                 covariance_blocks.append(block)
                 covariance_orders.extend(matrix_map_orders)

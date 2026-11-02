@@ -1977,7 +1977,12 @@ _A_FIT_ARRAY_FIELDS = frozenset({
     "y_corrected", "sigma", "fit_mask", "baseline",
 })
 _A_FULL_RANGE_PREPROCESSING_SCHEMA = "nir-full-range-preprocessing/v2"
-_A_DESPIKE_ALGORITHM = "guarded_modified_z_aggregate_edges/v2"
+# Both algorithms use the same closed settings schema. Preserve the recorded
+# version so historical v2 evidence is validated, never relabelled or replayed.
+_A_DESPIKE_ALGORITHMS = (
+    "guarded_modified_z_aggregate_edges/v2",
+    "guarded_modified_z_aggregate_edges/v3",
+)
 _A_ENDPOINT_ALGORITHM = "robust_edge_median_linear_tilt/v1"
 _A_PROCESSING_ORDER = (
     "sort_native_full_range",
@@ -2505,7 +2510,7 @@ def _a_preprocessing_payload(
             "algorithm", "enabled", "threshold", "max_passes", "max_width_cm1",
         }),
     )
-    if despike["algorithm"] != _A_DESPIKE_ALGORITHM:
+    if despike["algorithm"] not in _A_DESPIKE_ALGORITHMS:
         raise ValueError("preprocessing.despike.algorithm is unsupported.")
     if type(despike["enabled"]) is not bool:
         raise ValueError("preprocessing.despike.enabled must be boolean.")

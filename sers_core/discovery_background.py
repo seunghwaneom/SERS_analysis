@@ -20,7 +20,10 @@ from .candidate_discovery import (
 from .config import AnalysisConfig, acquisition_profile_sha256, validate_acquisition_profile
 from .preprocess import ProjectBaselineProvider
 from .spot_combination import _condition, spot_record_id
-from .spot_summary import SpotMean, SpotSummary, _UNVERIFIED_KEYS, _check_acquisition_metadata, _metadata_value
+from .spot_summary import (
+    SpotMean, SpotSummary, _UNVERIFIED_KEYS, _check_acquisition_metadata,
+    _metadata_value, _summary_condition,
+)
 from .types import (
     AcquisitionProfile, BaselineProvider, BaselineResult, CancelCheck, CandidateSet,
     RecordContentDigest, SpectralRecord,
@@ -339,7 +342,8 @@ def summarize_discovery_background(
         x = trace.x_context[trace.search_mask]
         corrected = trace.corrected_context[trace.search_mask]
         displayed = corrected.copy() if same else np.interp(grid, x, corrected)
-        groups.setdefault(trace.condition, {}).setdefault(trace.spot_id, []).append(displayed)
+        condition = _summary_condition(by_path[trace.record_id])
+        groups.setdefault(condition, {}).setdefault(trace.spot_id, []).append(displayed)
     curves = []
     for condition, group in sorted(groups.items()):
         if set(group) != set(selected):

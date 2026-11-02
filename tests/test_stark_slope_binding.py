@@ -5,6 +5,7 @@ import json
 import numpy as np
 import pytest
 
+from sers_core._covariance_math import covariance_bilinear
 from sers_core.analysis import aggregate_spot_slopes, compute_correlated_slope_inference
 from sers_core.publication_estimands import SlopeEstimateIdentity
 from sers_core.publication_metadata import ExperimentalMetadata
@@ -64,7 +65,9 @@ def test_repeated_potentials_keep_actual_two_stage_map_and_cross_spot_covariance
         assert estimate.estimator.alignment_state == "unresolved"
         assert row.inference.target_id == estimate.estimator.target.target_id
         full_maps.append(basis["full_slope_map"])
-    propagated = np.asarray(full_maps) @ next(iter(bases.values()))["matrix_covariance_cm2"] @ np.asarray(full_maps).T
+    covariance = next(iter(bases.values()))["matrix_covariance_cm2"]
+    propagated = np.asarray([[covariance_bilinear(left, covariance, right) for right in full_maps]
+                             for left in full_maps])
     assert np.array_equal(propagated, output[1].values)
     json.dumps(batch.bindings, allow_nan=False)
     groups = [aggregate_spot_slopes(group, output[1]) for group in batch.compatible_groups]
