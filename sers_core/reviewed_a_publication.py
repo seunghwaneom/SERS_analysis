@@ -46,6 +46,7 @@ from ._reviewed_package_io import (
     verify_inventory,
 )
 from .nir_publication_quantities import publication_quantities
+from .fit_status import FitQuantificationStatus, final_fit_status
 from .plotting import (
     COMPONENT_LINESTYLES, MATPLOTLIB_LOCK, _result_intensity_units, component_curve,
 )
@@ -351,13 +352,43 @@ def _parameter_error(component: PeakComponentFit, suffix: str) -> float | None:
     return None
 
 
+def _applied_potential(fit: FitResult) -> float | None:
+    """A finite storage placeholder is not an applied potential."""
+    return (
+        float(fit.voltage)
+        if fit.is_voltage_applied and fit.voltage is not None and math.isfinite(fit.voltage)
+        else None
+    )
+
+
+def _selected_center_quantification(
+    result: AnalysisResult, selection: AFigureSelection,
+) -> FitQuantificationStatus | None:
+    """Read selected assessment and final-fit warnings without reassessing."""
+    region = next(
+        (item for item in result.region_results
+         if item.region.region_id == selection.region_id), None,
+    )
+    if region is None:
+        return None
+    recommendation = region.recommendation
+    assessment = next(
+        (item for item in recommendation.assessments
+         if f"{item.choice.family}/{item.choice.component_count}" == selection.model_id),
+        None,
+    )
+    return final_fit_status(
+        _resolved_fits(result, selection), assessment, recommendation.recommendation,
+    )
+
+
 def _resolved_rows(
     result: AnalysisResult,
     selection: AFigureSelection,
 ) -> tuple[AFigureRow, ...]:
     rows: list[AFigureRow] = []
     for fit in _resolved_fits(result, selection):
-        voltage = float(fit.voltage) if fit.voltage is not None and math.isfinite(fit.voltage) else None
+        voltage = _applied_potential(fit)
         if selection.figure_id == "native_fit_residual":
             if fit.x_roi is None or fit.y_roi is None or fit.fitted_y is None:
                 raise ValueError("Reviewed A resolved fit arrays are unavailable.")
@@ -506,8 +537,14 @@ def _render_figure(
     spec: FixedPageSpec,
     *,
     intensity_units: str | None = None,
+    center_quantification: FitQuantificationStatus | None = None,
 ) -> Figure:
     unit_label = (intensity_units or "units unknown").replace(" ", "\n")
+    centers_withheld = (
+        selection.figure_id == "potential_position_intensity"
+        and center_quantification is not None
+        and center_quantification.center_quantification == "withheld"
+    )
     figure = Figure(figsize=spec.figsize, constrained_layout=True, facecolor="white")
     figure.get_layout_engine().set(rect=(0.0, 0.14, 1.0, 0.80))
     if selection.figure_id == "native_fit_residual":
@@ -607,7 +644,8 @@ def _render_figure(
                         color=color,
                         marker=marker,
                         markersize=4,
-                        linestyle=line_styles[component_index % len(line_styles)],
+                        linestyle=("None" if centers_withheld and series == "center_cm1"
+                                   else line_styles[component_index % len(line_styles)]),
                         gid=f"track:{component_index}:{track}",
                     )
                     uncertain = [
@@ -669,8 +707,14 @@ def _render_figure(
     title_artist = figure.suptitle(
         _wrap_to_width(title, 8, line_width, measure), fontsize=8,
     )
+    quantification_note = (
+        "Center quantification withheld; diagnostic points only, no center trajectory.\n"
+        + "Reasons: " + ", ".join(dict.fromkeys(center_quantification.reasons)) + ".\n"
+        if centers_withheld and center_quantification is not None else ""
+    )
     caption = _wrap_to_width(
-        "Conditional local errors (1 SE); unavailable uncertainty is not zero.\n"
+        quantification_note
+        + "Conditional local errors (1 SE); unavailable uncertainty is not zero.\n"
         "Descriptive fitted response, not a mechanism claim. Exact rows and status "
         "accompany this figure.",
         7, line_width, measure,
@@ -743,6 +787,16 @@ def prepare_a_figure(
             or previous.result_ref.sha256 != references.result_ref.sha256
             or previous.evidence_ref.sha256 != references.evidence_ref.sha256):
             raise ValueError("Previous prepared rows are not bound to this selection and result.")
+        potentials = {fit.filepath: _applied_potential(fit)
+                      for fit in _resolved_fits(result, selection)}
+        if (selection.figure_id != "native_fit_residual"
+                and any(value is None for value in potentials.values())):
+            raise ValueError("Potential-dependent figures require selected applied-potential records.")
+        if any(row.record_id not in potentials
+               or row.potential_v != potentials[row.record_id]
+               or (selection.figure_id != "native_fit_residual" and row.x != row.potential_v)
+               for row in previous.rows):
+            raise ValueError("Previous prepared rows have inconsistent applied-potential coordinates.")
         rows = previous.rows
     else:
         rows = _resolved_rows(result, selection)
@@ -751,6 +805,7 @@ def prepare_a_figure(
     with MATPLOTLIB_LOCK, publication_rc_context(PublicationStyle(font_size=8.0)):
         figure = _render_figure(
             selection, rows, spec, intensity_units=_result_intensity_units(result),
+            center_quantification=_selected_center_quantification(result, selection),
         )
         try:
             with tempfile.TemporaryDirectory(

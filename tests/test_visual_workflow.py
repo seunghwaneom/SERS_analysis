@@ -79,7 +79,7 @@ class VisualWorkflowTests(unittest.TestCase):
     def test_intensity_labels_use_recorded_normalization_in_priority_order(self) -> None:
         result = self._scientific_plot_result()
         for normalization, suffix in (
-            ("none", " (units unknown)"),
+            ("none", ""),
             ("minmax", " (normalized units)"),
             ("background_match", " (normalized units)"),
             ("unrecognized", ""),
@@ -95,7 +95,7 @@ class VisualWorkflowTests(unittest.TestCase):
         )
         mixed = replace(result, plan=self._intensity_plan(result, {"normalization": "none"}),
                         diagnostics={"normalization": "minmax"})
-        self.assertEqual(intensity_axis_label(mixed), "Intensity (units unknown)")
+        self.assertEqual(intensity_axis_label(mixed), "Intensity")
         drafted = replace(mixed, plan=None, draft=draft, region_results=())
         self.assertEqual(intensity_axis_label(drafted), "Intensity (normalized units)")
         unknown_plan = self._intensity_plan(result, {"normalization": "unrecognized"})
@@ -104,7 +104,7 @@ class VisualWorkflowTests(unittest.TestCase):
         self.assertEqual(intensity_axis_label(replace(mixed, plan=absent_plan)), "Intensity (normalized units)")
         self.assertEqual(intensity_axis_label(replace(mixed, plan=absent_plan, diagnostics={})), "Intensity")
         empty_draft = replace(draft, preprocessing_provenance={})
-        self.assertEqual(intensity_axis_label(replace(drafted, draft=empty_draft, diagnostics={"normalization": "none"})), "Intensity (units unknown)")
+        self.assertEqual(intensity_axis_label(replace(drafted, draft=empty_draft, diagnostics={"normalization": "none"})), "Intensity")
 
     def test_intensity_labels_preserve_overlay_voltage_and_gallery_numeric_data(self) -> None:
         base = self._scientific_plot_result()
@@ -113,7 +113,7 @@ class VisualWorkflowTests(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertIsNotNone(representative)
         snapshots = {}
-        for normalization, suffix in (("none", " (units unknown)"), ("minmax", " (normalized units)"),
+        for normalization, suffix in (("none", ""), ("minmax", " (normalized units)"),
                                       ("background_match", " (normalized units)"), ("unknown", "")):
             with self.subTest(normalization=normalization):
                 result = replace(base, plan=self._intensity_plan(base, {"normalization": normalization}))
@@ -132,7 +132,7 @@ class VisualWorkflowTests(unittest.TestCase):
                         np.testing.assert_array_equal(residual.lines[0].get_ydata(), fit.y_roi - fit.fitted_y)
                     for key, figure in summaries.items():
                         labels = {axis.get_ylabel() for axis in figure.axes}
-                        for quantity in ("Offset corrected intensity", "Height", "RMSE", "Fitted intensity"):
+                        for quantity in ("Offset corrected intensity", "Height", "Fitted intensity"):
                             self.assertIn(f"{quantity}{suffix}", labels)
                         arrays = [np.asarray(line.get_ydata()).copy() for axis in figure.axes for line in axis.lines]
                         arrays.extend(np.asarray(image.get_array()).copy() for axis in figure.axes for image in axis.images)
@@ -143,8 +143,9 @@ class VisualWorkflowTests(unittest.TestCase):
                         else:
                             snapshots[key] = arrays
                     fit_axis, residual_axis = gallery.figures[("region-one", "representative-fit-residual")].axes
-                    self.assertEqual(fit_axis.get_ylabel(), f"Intensity{suffix}")
-                    self.assertEqual(residual_axis.get_ylabel(), f"Residual{suffix}")
+                    fit_suffix = suffix or " (units unknown)"
+                    self.assertEqual(fit_axis.get_ylabel(), f"Intensity{fit_suffix}")
+                    self.assertEqual(residual_axis.get_ylabel(), f"Residual{fit_suffix}")
                     np.testing.assert_array_equal(fit_axis.lines[0].get_ydata(), representative.y_roi)
                     np.testing.assert_array_equal(residual_axis.lines[0].get_ydata(), representative.y_roi - representative.fitted_y)
                 finally:
@@ -152,7 +153,8 @@ class VisualWorkflowTests(unittest.TestCase):
                         plt.close(figure)
         standalone = build_representative_fit_residual_figure(region, representative)
         try:
-            self.assertEqual([axis.get_ylabel() for axis in standalone.axes], ["Intensity", "Residual"])
+            self.assertEqual([axis.get_ylabel() for axis in standalone.axes],
+                             ["Intensity (units unknown)", "Residual (units unknown)"])
         finally:
             plt.close(standalone)
 

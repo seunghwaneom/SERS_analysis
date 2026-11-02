@@ -52,6 +52,7 @@ from .types import (
     ResolvedAnalysisPlan,
     SpectralRecord,
     SpotSlopeResult,
+    canonical_json_bytes,
 )
 from .visuals import VisualStyle, get_visual_style
 from .workspace_ux import result_intensity_unit
@@ -186,7 +187,7 @@ def _result_intensity_units(result: AnalysisResult) -> str | None:
 
 
 def _with_intensity_units(quantity: str, units: str | None) -> str:
-    return quantity if units is None else f"{quantity} ({units})"
+    return quantity if units in (None, "units unknown", "단위 미상") else f"{quantity} ({units})"
 
 
 def intensity_axis_label(result: AnalysisResult, quantity: str = "Intensity") -> str:
@@ -951,6 +952,40 @@ def _errorbar_available(axis, x, y, standard_errors, *, color):
     return int(np.count_nonzero(available))
 
 
+def _plot_shift_trend(axis, voltages, shifts, *, color, label):
+    """Descriptive OLS of potential means, without clipping or a forced origin."""
+    finite = np.isfinite(voltages) & np.isfinite(shifts)
+    levels = np.unique(voltages[finite])
+    if levels.size < 2:
+        return
+    means = np.asarray([np.mean(shifts[finite & (voltages == level)]) for level in levels])
+    scores = _linear_fit_with_scores(levels, means, sigma_clip=np.inf)
+    if scores["rank"] < 2:
+        return
+    grid = np.asarray([levels[0], levels[-1]])
+    axis.plot(
+        grid, scores["intercept"] + scores["slope"] * grid,
+        color=color, lw=1.25, ls="-", gid="relative-shift-ols",
+        label=f"OLS {label}: {scores['slope']:.3g} {CM_INV}/V",
+    )
+
+
+def _fit_chi_square(fit: FitResult) -> float | None:
+    """Per-record native residual sum using the stored fit noise, not global dof."""
+    values = _fit_curve_xy(fit) if fit.success else None
+    if values is None or fit.sigma is None:
+        return None
+    _x, observed, fitted = values
+    sigma = np.asarray(fit.sigma, dtype=float)
+    if (sigma.shape != observed.shape or not np.all(np.isfinite(sigma))
+            or not np.all(sigma > 0)
+            or not np.all(np.isfinite(observed)) or not np.all(np.isfinite(fitted))):
+        return None
+    with np.errstate(over="ignore"):
+        chi_square = float(np.sum(((observed - fitted) / sigma) ** 2))
+    return chi_square if np.isfinite(chi_square) else None
+
+
 @_serialized_matplotlib
 def build_staged_voltage_set_summary_figures(
     result: AnalysisResult,
@@ -1070,7 +1105,12 @@ def build_staged_voltage_set_summary_figures(
                     if len(spot_series) > 1:
                         label += f" · {spot}"
                     shift_axis.plot(voltage_values[indices], shifts, marker="o", lw=1.2,
-                                    color=style["color"], ls=style["ls"], label=label)
+                                    color=style["color"], ls="none", label=label)
+                    trend_label = f"P{component_index + 1}"
+                    if len(spot_series) > 1:
+                        trend_label += f" · {spot}"
+                    _plot_shift_trend(shift_axis, voltage_values[indices], shifts,
+                                      color=style["color"], label=trend_label)
                     errors = [center_difference_standard_error(
                         covariance_index, ordered[i], ordered[i].components[component_index],
                         ordered[reference_index], ordered[reference_index].components[component_index],
@@ -1088,17 +1128,19 @@ def build_staged_voltage_set_summary_figures(
             height_axis.set_xlabel("Voltage (V)")
             height_axis.set_ylabel(intensity_axis_label(result, "Height"))
 
-            rmse_values = np.asarray(
-                [np.nan if fit.rmse is None else fit.rmse for fit in ordered],
-                dtype=float,
-            )
+            chi_square_values = np.asarray([_fit_chi_square(fit) for fit in ordered], dtype=float)
             for spot_index, (spot, indices) in enumerate(spot_series):
-                quality_axis.plot(voltage_values[indices], rmse_values[indices], marker="o",
+                quality_axis.plot(voltage_values[indices], chi_square_values[indices], marker="o",
                                   color=COMPONENT_COLORS[spot_index % len(COMPONENT_COLORS)],
-                                  lw=1.2, label=f"Spot {_compact_display_label(spot, 22)}")
+                                  lw=1.2, label=f"Spot {_compact_display_label(spot, 22)}",
+                                  gid="fit-chi-square")
             quality_axis.set_title("Fit quality")
             quality_axis.set_xlabel("Voltage (V)")
-            quality_axis.set_ylabel(intensity_axis_label(result, "RMSE"))
+            quality_axis.set_ylabel("χ²")
+            missing_chi_square = int(np.count_nonzero(~np.isfinite(chi_square_values)))
+            if missing_chi_square:
+                quality_axis.text(0.04, 0.95, f"χ² unavailable: {missing_chi_square}",
+                                  transform=quality_axis.transAxes, va="top", fontsize=7)
 
             separation_available = separation_total = 0
             if separation_axis is not None:
@@ -1195,6 +1237,8 @@ def build_staged_voltage_set_summary_figures(
                       + " · Error bars: local-linear ±1 SE, full center covariance")
             if unavailable:
                 footer += f" · SE unavailable: {unavailable}"
+            footer += "\nLines: descriptive OLS of potential means; no clipping; free intercept"
+            footer += " · χ² = Σ[(observed − fit)/σ]², stored fit σ; not reduced"
             current.text(0.08, 0.02, footer, fontsize=7, color="#475569", wrap=True)
             current.get_layout_engine().set(rect=(0.01, 0.07, 0.98, 0.91),
                                             h_pad=0.08, w_pad=0.08, hspace=0.08, wspace=0.06)
@@ -2005,7 +2049,10 @@ def build_spot_slope_small_multiples_figure(
             if axis.get_legend() is not None:
                 axis.get_legend().remove()
         if shared_legend:
-            figure.legend(shared_legend.values(), shared_legend.keys(), loc="outside lower center", ncol=min(4, len(shared_legend)), fontsize=8, frameon=False)
+            figure.legend(
+                shared_legend.values(), shared_legend.keys(), loc="outside lower center",
+                ncol=min(columns, len(shared_legend)), fontsize=8, frameon=False,
+            )
         figure.suptitle(
             "Peak center trends and spot slopes",
             fontsize=visual.title_size,
@@ -2027,14 +2074,22 @@ def peak_vs_potential_summary(
     Display only: SPOT lines are the per-SPOT trend diagnostics, the all-SPOT slope is the
     registered aggregate, and its line passes through the mean of every plotted point.
     """
-    from .fit_status import assessment_status
+    from .fit_status import final_fit_status
 
     decision = region_result.final_decision
     choice = decision.choice if decision is not None else None
     assessment = next((item for item in region_result.recommendation.assessments
                        if item.choice == choice), None)
-    status = (assessment_status(assessment, region_result.recommendation.recommendation)
-              if assessment is not None else None)
+    selected_fits = tuple(
+        fit for fit in region_result.fits
+        if fit.is_voltage_applied
+        and (fit.fit_strategy == "global_voltage_set" or not region_result.voltage_matrices)
+        and choice is not None and fit.model_family == choice.family
+        and (not fit.success or len(fit.components) == choice.component_count)
+    )
+    status = (final_fit_status(
+        selected_fits, assessment, region_result.recommendation.recommendation,
+    ) if assessment is not None or selected_fits else None)
     diagnostics = _region_center_trends(region_result)
     aggregates = {(item.candidate_id, item.component_id): item for item in region_result.aggregate_slopes}
     keys = sorted({(item.candidate_id, item.component_id) for item in region_result.spot_slopes},
@@ -3011,8 +3066,9 @@ def build_spot_mean_voltage_fit_figure(
         if not rows:
             stack_axis.set_axis_off()
             residual_axis.set_axis_off()
-            stack_axis.text(0.5, 0.5, "SPOT mean unavailable\n" + "\n".join(
-                f"{row['voltage']:g} V: {row['reason']}" for row in view["rows"]) or "no fitted voltage sets",
+            reason = "\n".join(f"{row['voltage']:g} V: {row['reason']}" for row in view["rows"])
+            stack_axis.text(0.5, 0.5, "Applied-potential SPOT mean unavailable\n" + (
+                reason or "No eligible applied-potential voltage sets; reference fits are shown separately."),
                 ha="center", va="center", transform=stack_axis.transAxes)
             return figure
         # Stop before viridis' pale yellow so the top potential and its label stay legible.
@@ -3040,7 +3096,7 @@ def build_spot_mean_voltage_fit_figure(
             Line2D([], [], color="#334155", lw=1.1, label="mean observed"),
             Line2D([], [], color=visual.text, lw=1.0, ls="--", label="mean of per-record fits (no refit)"),
             Patch(color="#334155", alpha=0.18, label="SPOT-to-SPOT ±1 SD (not SE, CI or fit uncertainty)"),
-        ), fontsize=7.5, loc="upper left")
+        ), fontsize=7.5, loc="lower left", bbox_to_anchor=(0.0, 1.12), borderaxespad=0.0)
         figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
                         label="Potential (V)")
         stack_axis.set_ylabel("Relative intensity (÷ SPOT mean fitted peak) + offset")
@@ -3056,8 +3112,8 @@ def build_spot_mean_voltage_fit_figure(
         notes = [
             f"SPOT equal-weight mean · common SPOTs {len(view['common_spots'])}/{len(view['observed_spots'])}"
             f" · records {used}/{view['records_total']} · native grid, no interpolation",
-            "each SPOT ÷ its own mean fitted peak over potentials (laser power differs between SPOTs;"
-            " compare changes within a SPOT, not absolute intensity)",
+            "each SPOT ÷ its own mean fitted peak over potentials (display normalization;"
+            " relative changes within a SPOT, not absolute intensity)",
             f"model: {_model_label(_region_result(result, region_id))} · display only; registered aggregates unchanged",
         ]
         if view["excluded_spots"]:
@@ -3169,26 +3225,45 @@ def build_residual_atlas_figure(
 ) -> Figure:
     visual = _scientific_style(style)
     region_result = _region_result(result, region_id)
-    fits = sorted((fit for fit in (region_result.fits if region_result is not None else ())
-                   if fit.fit_strategy == "global_voltage_set" and fit.is_voltage_applied),
-                  key=lambda fit: (_fit_spot_identity(fit), float(fit.voltage), fit.filepath))
-    figure, axis = _subplots(figsize=(10.0, max(4.0, 0.16 * len(fits) + 1.8)), constrained_layout=True)
+    from .reference_records import reference_label
+
+    fits = sorted(region_result.fits if region_result is not None else (),
+                  key=lambda fit: (_fit_spot_identity(fit), not fit.is_voltage_applied,
+                                   float(fit.voltage) if fit.is_voltage_applied else 0.0,
+                                   fit.filepath))
+    filenames = [Path(fit.filepath).name for fit in fits]
+    shared_prefix = os.path.commonprefix(filenames)
+    # Move repeated acquisition metadata into an exact source key. Keep the
+    # variable filename portion on its row rather than dropping or eliding it.
+    shared_prefix = shared_prefix[:shared_prefix.rfind(" ") + 1]
+    if len(shared_prefix) < 20:
+        shared_prefix = ""
+    labels = []
+    for fit, filename in zip(fits, filenames):
+        condition = f"{fit.voltage:+.2f} V" if fit.is_voltage_applied else reference_label(fit)
+        label = f"{_fit_spot_identity(fit)} · {condition} · {filename[len(shared_prefix):]}"
+        labels.append(fill(label, width=46, break_on_hyphens=False,
+                           replace_whitespace=False, drop_whitespace=False))
+    row_lines = max((label.count("\n") + 1 for label in labels), default=1)
+    figure, axis = _subplots(
+        figsize=(10.0, max(4.0, max(0.16, 0.12 * row_lines) * len(fits) + 2.0)),
+        constrained_layout=True,
+    )
     try:
         if not fits:
             axis.set_axis_off()
-            axis.text(0.5, 0.5, "No fitted records", ha="center", va="center", transform=axis.transAxes)
+            axis.text(0.5, 0.5, "No retained fits for this region",
+                      ha="center", va="center", transform=axis.transAxes)
             return figure
         cmap = plt.get_cmap("RdBu_r").copy()
         norm = Normalize(-3.0, 3.0)
-        labels, extreme, over, unavailable = [], 0.0, 0, []
+        extreme, over, unavailable = 0.0, 0, []
         mesh = None
         for row, fit in enumerate(fits):
-            spot = _fit_spot_identity(fit)
-            labels.append(f"{spot} · {fit.voltage:+.2f} V")
             values = _fit_curve_xy(fit) if fit.success else None
             sigma = None if fit.sigma is None else np.asarray(fit.sigma, dtype=float)
             if values is None or sigma is None or sigma.shape != values[2].shape or not np.all(sigma > 0):
-                unavailable.append(labels[-1])
+                unavailable.append(labels[row])
                 axis.text(0.5, row, "unavailable", transform=axis.get_yaxis_transform(), ha="center",
                           va="center", fontsize=6.5, color=visual.error)
                 continue
@@ -3209,13 +3284,22 @@ def build_residual_atlas_figure(
         axis.set_xlabel(f"Raman shift ({CM_INV})")
         if mesh is not None:
             figure.colorbar(mesh, ax=axis, fraction=0.03, pad=0.01,
-                            label="(observed − fit) / noise σ  (display scale ±3, saturated)")
+                            label="z = (observed − fit) / noise σ")
         axis.set_title(
             f"max |z| {extreme:.2f} · cells |z|>3: {over} · unavailable rows: {len(unavailable)}"
-            " · display scale, not a test or exclusion rule", fontsize=visual.subtitle_size)
+            "\nDisplay saturated at ±3; not a test or exclusion rule", fontsize=visual.subtitle_size)
         figure.suptitle("Residual map · every record", fontsize=visual.title_size, color=visual.text,
                         weight="semibold")
+        if shared_prefix:
+            source_key = 'Filename = shared prefix + row filename suffix. Shared prefix: '
+            figure.supxlabel(fill(source_key + repr(shared_prefix), width=112,
+                                  break_on_hyphens=False, replace_whitespace=False,
+                                  drop_whitespace=False),
+                             fontsize=7, color=visual.text)
         _style_scientific_figure(figure, visual)
+        # The common style applies larger tick fonts; atlas rows deliberately
+        # use a compact font whose line height determines the canvas height.
+        axis.tick_params(axis="y", labelsize=6.5)
         return figure
     except BaseException:
         plt.close(figure)
@@ -3223,35 +3307,44 @@ def build_residual_atlas_figure(
 
 
 def final_status_rows(result: AnalysisResult) -> list[dict[str, Any]]:
-    """Per-region counts for the results status strip; display only."""
-    from .fit_status import assessment_status
+    """Applied fit counts, cohort baseline QC and reference counts; display only."""
+    from .fit_status import final_fit_status
+    from .fitters import _baseline_provenance_is_nonconverged
+    from .reference_records import is_reference_fit
 
     rows = []
     for region in result.region_results:
-        fits = [fit for fit in region.fits if fit.fit_strategy == "global_voltage_set" or not region.voltage_matrices]
+        fits = [fit for fit in region.fits if fit.is_voltage_applied
+                and (fit.fit_strategy == "global_voltage_set" or not region.voltage_matrices)]
+        references = [fit for fit in region.fits if is_reference_fit(fit)]
         keys = [(_fit_spot_identity(fit), float(fit.voltage)) for fit in fits]
         duplicates = sum(count - 1 for count in (keys.count(key) for key in set(keys)) if count > 1)
-        baseline_unmet = 0
         provenance = next((fit.baseline_provenance for fit in fits if fit.baseline_provenance), None)
-        records_value = dict(provenance).get("records") if provenance else None
+        records_value = json.loads(canonical_json_bytes(provenance)).get("records") if provenance else None
         records = list(records_value) if isinstance(records_value, (list, tuple)) else []
-        for item in records:
-            entry: dict[str, Any] = dict(cast(Any, item))
-            stability = dict(cast(Any, entry.get("diagnostics") or {})).get("output_stability")
-            stable = isinstance(stability, Mapping) and stability.get("passed") is True
-            if entry.get("termination") not in {"converged", None} and not stable:
-                baseline_unmet += 1
+        baseline_unmet = sum(_baseline_provenance_is_nonconverged({"records": [entry]})
+                             for entry in records)
         decision = region.final_decision
         recommendation = region.recommendation
         selected = decision.choice if decision is not None else None
         assessment = next((item for item in recommendation.assessments if item.choice == selected), None)
-        status = assessment_status(assessment, recommendation.recommendation) if assessment is not None else None
+        selected_fits = tuple(
+            fit for fit in fits
+            if selected is not None and fit.model_family == selected.family
+            and (not fit.success or len(fit.components) == selected.component_count)
+        )
+        status = (final_fit_status(selected_fits, assessment, recommendation.recommendation)
+                  if assessment is not None or selected_fits else None)
         failed = sum(1 for fit in fits if not fit.success)
         rows.append({
             "region_id": region.region.region_id,
             "observed": len({fit.filepath for fit in fits}),
             "fitted": sum(1 for fit in fits if fit.success),
             "failed": failed,
+            "qc_applicable": bool(fits),
+            "reference_observed": len({fit.filepath for fit in references}),
+            "reference_fitted": sum(1 for fit in references if fit.success),
+            "reference_failed": sum(1 for fit in references if not fit.success),
             "duplicates": duplicates,
             "baseline_criterion_unmet": baseline_unmet,
             "baseline_records": len(records),
@@ -3262,7 +3355,7 @@ def final_status_rows(result: AnalysisResult) -> list[dict[str, Any]]:
             "model_comparison": status.model_comparison if status else "unavailable",
             "center_quantification": status.center_quantification if status else "unavailable",
             "quantification_reasons": status.reasons if status else (),
-            "qc_fully_normal": failed == 0 and duplicates == 0 and baseline_unmet == 0
+            "qc_fully_normal": bool(fits) and failed == 0 and duplicates == 0 and baseline_unmet == 0
                                and (status is not None and status.center_quantification == "allowed"),
         })
     return rows
@@ -3690,16 +3783,30 @@ def build_representative_fit_residual_figure(
                               lw=1.15, **component_style(component_index))
             rmse = float(np.sqrt(np.mean(residual ** 2)))
             errors = [_center_standard_error(component) for component in fit.components]
+            from .fit_status import final_fit_status
             uncertainty = ("center SE available" if all(value is not None for value in errors)
                            else "center SE unavailable for one or more peaks")
+            status = final_fit_status((fit,))
+            if status.center_quantification == "withheld":
+                fit_status_label = "Center quantification withheld"
+                uncertainty = "conditional local " + uncertainty
+            elif status.optimization == "repeat_convergence_not_confirmed":
+                fit_status_label = "Repeat convergence not confirmed"
+            else:
+                fit_status_label = "Converged"
+            from .reference_records import reference_label
+
+            condition = f"{fit.voltage:g} V" if fit.is_voltage_applied else reference_label(fit)
             fit_axis.set_title(
-                f"Spot {_fit_spot_identity(fit)} · {fit.voltage:g} V · RMSE {rmse:.3g}\n"
-                f"Converged · {uncertainty}", fontsize=9, loc="left",
+                f"Spot {_fit_spot_identity(fit)} · {condition} · RMSE {rmse:.3g}\n"
+                f"{fit_status_label} · {uncertainty}", fontsize=9, loc="left",
             )
             residual_axis.plot(x_values, residual, color=visual.accent_alt, lw=1.1, marker=".", markevery=max(1, len(x_values) // 30), label="residual")
             residual_axis.axhline(0.0, color=visual.text, linestyle="--", lw=0.9, label="zero residual")
-            fit_axis.set_ylabel(_with_intensity_units("Intensity", intensity_units))
-            residual_axis.set_ylabel(_with_intensity_units("Residual", intensity_units))
+            units = ("units unknown" if intensity_units in (None, "단위 미상")
+                     else intensity_units)
+            fit_axis.set_ylabel(f"Intensity ({units})")
+            residual_axis.set_ylabel(f"Residual ({units})")
             residual_axis.set_xlabel(f"Raman shift ({CM_INV})")
             for axis in (fit_axis, residual_axis):
                 axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
@@ -3711,8 +3818,18 @@ def build_representative_fit_residual_figure(
                                f"FWHM {component.fwhm_cm1:.2f} {CM_INV}")
             detail_lines = ["   |   ".join(details[index:index + 2])
                             for index in range(0, len(details), 2)]
+            if status.center_quantification == "withheld":
+                detail_lines.extend(fill(
+                    "Center quantification withheld: " + "; ".join(status.reasons),
+                    width=110, break_long_words=False, break_on_hyphens=False,
+                ).splitlines())
+                detail_lines.append(
+                    "Fitted centers and local SE remain diagnostic; available SE does not resolve peak identity."
+                )
             if fit.fit_strategy == "global_voltage_set":
                 detail_lines.append("Shared shape across voltage; centers fitted independently; trends use GLS when eligible.")
+            elif not fit.is_voltage_applied:
+                detail_lines.append("Individual reference fit; no applied-potential coordinate or voltage trend.")
             detail_lines.append("Peak height is not area. SE is a local-linear approximation; unavailable SE is not zero.")
             if fit.model_family == "asymmetric_pseudo_voigt":
                 detail_lines.append("Asymmetric pseudo-Voigt is an empirical shape model.")
@@ -3989,7 +4106,7 @@ def build_joint_component_overlay_figure(
 def build_joint_center_voltage_figure(
     result: AnalysisResult, *, spot_id: str | None = None, style: VisualStyle | None = None,
 ) -> Figure:
-    """Compare absolute native centers with available SE; replicate points stay unjoined."""
+    """Compare native centers on regional scales; replicate points stay unjoined."""
     indices = _joint_component_indices(result)
     series: dict[tuple[str, str], list[tuple[float, float, float | None]]] = defaultdict(list)
     for region_id, fits in _joint_eligible_fits(result).items():
@@ -4002,21 +4119,44 @@ def build_joint_center_voltage_figure(
                 if np.isfinite(component.center_cm1):
                     series[(region_id, component.component_id)].append(
                         (fit.voltage, component.center_cm1, _center_standard_error(component)))
-    figure, axis = _subplots(figsize=(9.0, 5.0))
+    regions = [
+        (index, region) for index, region in enumerate(_gallery_region_results(result), 1)
+        if any(key[0] == region.region.region_id for key in series)
+    ]
+    rows = max(1, len(regions))
+    figure, axes = _subplots(rows, 1, figsize=(9.0, max(4.0, 3.2 * rows)),
+                             squeeze=False, sharex=True)
     visual = _scientific_style(style)
-    for key, observations in sorted(series.items()):
-        voltages, centers, errors = zip(*observations)
-        color = COMPONENT_COLORS[indices[key] % len(COMPONENT_COLORS)]
-        identity = "/".join(key)
-        axis.plot(voltages, centers, marker="o", linestyle="None", color=color,
-                  label=identity, gid=identity)
-        _errorbar_available(axis, np.asarray(voltages), np.asarray(centers), errors, color=color)
-    axis.set(xlabel="Voltage (V)", ylabel=f"Peak center ({CM_INV})")
+    for axis, (index, region) in zip(axes[:, 0], regions):
+        region_id = region.region.region_id
+        components = {
+            component.component_id: component
+            for fit in region.fits for component in fit.components
+        }
+        for key, observations in sorted(series.items()):
+            if key[0] != region_id:
+                continue
+            voltages, centers, errors = zip(*observations)
+            color = COMPONENT_COLORS[indices[key] % len(COMPONENT_COLORS)]
+            component = components[key[1]]
+            label = _slope_peak_label(region, component.candidate_id, key[1])
+            axis.plot(voltages, centers, marker="o", linestyle="None", color=color,
+                      label=label, gid="/".join(key))
+            _errorbar_available(axis, np.asarray(voltages), np.asarray(centers), errors, color=color)
+        lower, upper = region.region.bounds_cm1
+        axis.set(ylabel=f"Peak center ({CM_INV})",
+                 title=f"Region {index} · {lower:g}–{upper:g} {CM_INV}")
+        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        axis.legend(fontsize=visual.legend_fontsize, loc="upper left", bbox_to_anchor=(1.02, 1.0))
+    axes[-1, 0].set_xlabel("Voltage (V)")
     if not series:
+        axis = axes[0, 0]
+        axis.set_ylabel(f"Peak center ({CM_INV})")
         figure.set_gid("unavailable:no_eligible_centers")
         axis.text(0.5, 0.5, "No eligible applied-voltage centers", ha="center",
                   transform=axis.transAxes, color=visual.text)
-    _legend_unique(axis, fontsize=visual.legend_fontsize)
+    elif len(regions) > 1:
+        figure.suptitle("Regional peak centers · independent y-axis scales", color=visual.text)
     _style_scientific_figure(figure, visual)
     figure.tight_layout()
     return figure
