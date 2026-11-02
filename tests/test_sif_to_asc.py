@@ -240,3 +240,66 @@ def test_frame_suffix_preserves_existing_voltage_parsing():
     from sers_core.io import extract_voltage_info
     original = extract_voltage_info('sample -0_50V.asc')
     assert extract_voltage_info('sample -0_50V_frame0001.asc') == original
+
+
+@pytest.mark.parametrize("unit", ["nm", "raman"])
+def test_unlabelled_axis_is_resolved_by_paired_solis_asc(tmp_path, monkeypatch, unit):
+    source_root = tmp_path / "source"
+    src = make_source(source_root, "SPOT A1/sample -0_50V.sif")
+    x = np.array([700.0, 710.0, 720.0]) if unit == "nm" else np.array([2100., 2200., 2300.])
+    y = np.array([11., 31., 21.])
+    info = {"test_axis": x, "FrameAxis": b"Raman shift"}
+    if unit == "nm":
+        info["RamanExWavelength"] = 633.26
+    install_parser(monkeypatch, {src.name: (y.reshape(1, 1, -1), info)})
+    refs = tmp_path / "solis"
+    reference = refs / "SPOT A1" / "sample -0_50V.asc"
+    reference.parent.mkdir(parents=True)
+    shifts = 1e7 * (1 / 633.26 - 1 / x) if unit == "nm" else x
+    np.savetxt(reference, np.column_stack((shifts, y)), fmt="%.3f")
+
+    entry = convert_one(src, source_root, tmp_path / "out", Options(reference_dir=refs))
+
+    assert entry["sif_axis_unit"] == unit
+    assert entry["axis_unit_decision"] == "paired_solis_ASC_unique_match"
+    assert entry["axis_unit_evidence"]["reference_path"] == str(reference)
+    assert len(entry["axis_unit_evidence"]["reference_sha256"]) == 64
+    assert entry["axis_unit_evidence"]["max_abs_raman_cm1"] <= 0.005
+
+
+@pytest.mark.parametrize("mismatch", ["intensity", "axis", "length"])
+def test_wrong_reference_does_not_establish_a_unit(tmp_path, monkeypatch, mismatch):
+    src = make_source(tmp_path / "source", "sample.sif")
+    info = {"test_axis": np.array([700., 710., 720.]), "RamanExWavelength": 633.26}
+    y = np.array([10., 20., 30.])
+    install_parser(monkeypatch, {src.name: (y.reshape(1, 1, -1), info)})
+    refs = tmp_path / "refs"
+    refs.mkdir()
+    x = 1e7 * (1 / 633.26 - 1 / info["test_axis"])
+    if mismatch == "intensity":
+        y = y + 10
+    elif mismatch == "axis":
+        x = x + 1
+    else:
+        x, y = x[:-1], y[:-1]
+    np.savetxt(refs / "sample.asc", np.column_stack((x, y)))
+    with pytest.raises(ConversionError):
+        convert_one(src, src.parent, tmp_path / "out", Options(reference_dir=refs))
+    assert not list((tmp_path / "out").rglob("*.asc"))
+
+
+def test_reference_inference_does_not_propagate_unit_to_other_files(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    a = make_source(source, "a.sif")
+    b = make_source(source, "b.sif")
+    x = np.array([700., 710., 720.])
+    y = np.array([10., 20., 30.])
+    info = {"test_axis": x, "RamanExWavelength": 633.26}
+    install_parser(monkeypatch, {p.name: (y.reshape(1, 1, -1), info) for p in (a, b)})
+    refs = tmp_path / "refs"
+    refs.mkdir()
+    np.savetxt(refs / "a.asc", np.column_stack((1e7 * (1 / 633.26 - 1 / x), y)))
+    result = convert_tree(source, tmp_path / "out", Options(reference_dir=refs), progress=lambda _: None)
+    assert result["summary"]["errors"] == 1
+    assert result["files"][0]["axis_unit_decision"] == "paired_solis_ASC_unique_match"
+    assert result["files"][1]["status"] == "error"

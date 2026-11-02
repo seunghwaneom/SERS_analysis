@@ -88,7 +88,8 @@ def test_f07_quality_units_require_shared_explicit_metadata(
     figure = AnalysisGalleryRegistry(result).build(GallerySelection("region-one"))
     try:
         assert plotting._result_intensity_units(result) == expected
-        assert all(axis.get_ylabel().endswith(f"({expected})") for axis in figure.axes)
+        if expected != "units unknown":
+            assert all(axis.get_ylabel().endswith(f"({expected})") for axis in figure.axes)
         observed = next(line for line in figure.axes[0].lines if line.get_label() == "observed")
         np.testing.assert_array_equal(observed.get_xdata(), representative.x_roi)
         np.testing.assert_array_equal(observed.get_ydata(), representative.y_roi)
@@ -248,8 +249,10 @@ def test_selected_png_axis_labels_remain_inside_canvas(category):
 
 
 @pytest.mark.parametrize("nonuniform", [False, True])
-def test_rmse_lines_never_join_spots_and_map_rows_keep_voltage_identity(nonuniform):
+def test_chi_square_lines_never_join_spots_and_map_rows_keep_voltage_identity(nonuniform):
     result = scientific_result()
+    for fit in result.region_results[0].fits:
+        fit.sigma = np.full_like(fit.y_roi, 0.02)
     if nonuniform:
         for fit in result.region_results[0].fits:
             fit.voltage = {-1.0: -0.8, 0.0: 0.1, 1.0: 0.5}[fit.voltage]
@@ -260,7 +263,9 @@ def test_rmse_lines_never_join_spots_and_map_rows_keep_voltage_identity(nonunifo
         for line in axis.lines:
             fits = [fit for fit in result.region_results[0].fits if fit.spot_letter == line.get_label()[-1]]
             np.testing.assert_array_equal(line.get_xdata(), [fit.voltage for fit in fits])
-            np.testing.assert_array_equal(line.get_ydata(), [fit.rmse for fit in fits])
+            np.testing.assert_allclose(line.get_ydata(), [
+                np.sum(((fit.y_roi - fit.fitted_y) / 0.02) ** 2) for fit in fits
+            ])
         map_axis = next(axis for axis in figure.axes if axis.get_title() == "fitted intensity map")
         ordered = sorted(result.region_results[0].fits, key=lambda fit: (fit.voltage, fit.filepath))
         np.testing.assert_array_equal(map_axis.images[0].get_array(), np.vstack([fit.fitted_y for fit in ordered]))

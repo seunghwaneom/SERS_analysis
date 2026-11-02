@@ -1309,6 +1309,30 @@ def test_candidate_plot_shows_candidates_and_follows_the_selection(session):
     assert section._plot_key[5]
 
 
+def test_candidate_plot_renders_korean_labels_without_missing_glyphs(session):
+    import warnings
+
+    from matplotlib import font_manager
+    from sers_core import ui_text
+
+    installed = {font.name for font in font_manager.fontManager.ttflist}
+    if not installed.intersection({"Malgun Gothic", "NanumGothic", "Noto Sans CJK KR",
+                                   "Noto Sans KR", "Apple SD Gothic Neo", "AppleGothic"}):
+        pytest.skip("No Korean font installed.")
+    section = _discovered_two_peak_section(session)
+    previous = ui_text.language()
+    try:
+        ui_text.set_language("ko")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            section.render()
+        assert section.candidate_plot.object.startswith("<img")
+        assert not [warning for warning in caught
+                    if "missing from font" in str(warning.message)]
+    finally:
+        ui_text.set_language(previous)
+
+
 def test_all_candidates_button_asks_once_before_replacing_regions(session, tmp_path):
     section = _f09_candidate_section(session, tmp_path)
     assert section.all_button.disabled is False
