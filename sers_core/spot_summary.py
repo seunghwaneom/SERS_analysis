@@ -281,6 +281,20 @@ class SpotSummary:
         object.__setattr__(self, "curves", tuple(self.curves))
 
 
+def _summary_condition(record: SpectralRecord) -> tuple[str, bool, float]:
+    """Retain an explicit unknown label when deriving a display condition.
+
+    Intake uses ``none`` with label ``unknown`` when no potential token exists;
+    this is different from a declared non-applied condition. Native metadata and
+    conditions used by fitting/combination are not changed by this projection.
+    """
+    kind, applied, voltage = _condition(record)
+    label = str(record.metadata.get("voltage_label", "")).strip().casefold()
+    if not applied and label in {"unknown", "ambiguous"}:
+        kind = "unknown"
+    return kind, applied, voltage
+
+
 def summarize_spots(
     records: Sequence[SpectralRecord],
     spot_ids: Collection[str] | None = None,
@@ -336,7 +350,7 @@ def summarize_spots(
             "resolved_filepath": str(path),
             "spot_id": spot_record_id(record),
             "selection": "selected" if spot_record_id(record) in selected else "excluded",
-            "condition": list(_condition(record)),
+            "condition": list(_summary_condition(record)),
             "native_order": native_order,
             "native_sample_count": int(x_values.size),
             "native_bounds_cm1": [float(x_values[0]), float(x_values[-1])],
@@ -398,7 +412,7 @@ def summarize_spots(
                 record_label=record.filepath,
             )
         displayed = displayed_native.copy() if equal else np.interp(grid, x_values, displayed_native)
-        condition = _condition(record)
+        condition = _summary_condition(record)
         groups.setdefault(condition, {}).setdefault(spot_record_id(record), []).append(displayed)
         audit = audit_by_path[str(Path(record.filepath).resolve()).casefold()]
         audit["processing"] = processing

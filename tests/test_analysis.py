@@ -2,6 +2,7 @@ import unittest
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
@@ -1522,9 +1523,22 @@ class StagedAnalysisPipelineTests(unittest.TestCase):
         )
         self.assertEqual(len(result.region_results), 1)
         self.assertEqual(
-            [stage for stage, _completed, _total in progress],
+            [stage for stage, _events in groupby(progress, key=lambda event: event[0])],
             ["prepare", "assess", "final_fit", "finalize"],
         )
+        final_progress = [
+            (completed, total)
+            for stage, completed, total in progress if stage == "final_fit"
+        ]
+        expected_total = len(records) * len(result.plan.selected_regions)
+        self.assertEqual(final_progress[0], (0, expected_total))
+        self.assertEqual(final_progress[-1], (expected_total, expected_total))
+        self.assertTrue(all(
+            total == expected_total and 0 <= completed <= total
+            for completed, total in final_progress
+        ))
+        completed_counts = [completed for completed, _total in final_progress]
+        self.assertEqual(completed_counts, sorted(completed_counts))
 
     def test_staged_assessment_only_stops_before_decisions_and_final_fits(self) -> None:
         from sers_core import pipeline

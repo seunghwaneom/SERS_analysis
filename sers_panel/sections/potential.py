@@ -2325,7 +2325,7 @@ class PotentialResponseSection:
             return
         from sers_core.plotting import MATPLOTLIB_LOCK, _result_intensity_units
         from sers_core.reviewed_a_publication import (
-            AFigureSelection, _render_figure, _resolved_rows,
+            AFigureSelection, _render_figure, _resolved_rows, _selected_center_quantification,
         )
         from sers_core.visuals import PublicationStyle, publication_rc_context
 
@@ -2338,10 +2338,12 @@ class PotentialResponseSection:
             tuple(range(rows[0].component_count)),
         )
         try:
+            quantification = _selected_center_quantification(result, selection)
             with MATPLOTLIB_LOCK, publication_rc_context(PublicationStyle(font_size=8.0)):
                 figure = _render_figure(
                     selection, _resolved_rows(result, selection), FixedPageSpec(180, 180),
                     intensity_units=_result_intensity_units(result),
+                    center_quantification=quantification,
                 )
                 buffer = io.BytesIO()
                 figure.savefig(buffer, format="png", dpi=120)
@@ -2366,8 +2368,23 @@ class PotentialResponseSection:
             f"{region_label} · {model_label(rows[0].model_family, rows[0].component_count)}"
             " · 그림 제목은 저장된 ID를 표시합니다",
         )
+        quantification_note = ""
+        if (family == "potential_position_intensity" and quantification is not None
+                and quantification.center_quantification == "withheld"):
+            reasons = ", ".join(dict.fromkeys(quantification.reasons))
+            quantification_note = (
+                '<div class="sers-warning" role="status" '
+                'data-center-quantification="withheld">'
+                + escape(tr(
+                    "Center quantification withheld. Diagnostic points and local errors "
+                    "remain visible; center trajectories are not connected. Reasons: ",
+                    "중심 정량 보류. 진단용 점과 local SE를 표시하며 중심 궤적은 연결하지 "
+                    "않습니다. 사유: ",
+                )) + escape(reasons) + '</div>'
+            )
         self.summary_plot.object = (
-            f'<p class="sers-muted-note">{escape(caption)}</p>'
+            quantification_note
+            + f'<p class="sers-muted-note">{escape(caption)}</p>'
             f'<img alt="{escape(tr("Confirmed A result by potential", "A 확정 결과 전위별 그림"))}" '
             # A 180 mm square page: capped so the table below stays in reach.
             'style="width:100%;max-width:720px;height:auto;" '

@@ -19,6 +19,8 @@ GALLERY_CATEGORIES = (("quality", "Fit quality"), ("voltage", "Voltage changes")
 INTERACTIVE_ONLY_FIGURE_NAMES = (
     "spot-mean-slope", "residual-atlas", "spot-mean-voltage-fit", "protocol-observables", "shape-summary",
     "spot-mean-selection", "peak-vs-potential", "peak-vs-potential-exclude-outlier",
+    "voltage-set-mean",
+    "reference-fit-residual",
 )
 _CATEGORY_CHOICES = {
     "quality": (("representative-fit-residual", "Observed, fit & residual"),
@@ -26,6 +28,7 @@ _CATEGORY_CHOICES = {
     "voltage": (("spot-mean-voltage-fit", "Fits by potential · SPOT mean"),
                 ("spot-mean-selection", "Checked SPOTs vs all SPOTs · mean"),
                 ("global-fit-voltage-set", "Voltage overview"),
+                ("voltage-set-mean", "Fits by potential · overall mean"),
                 ("peak-vs-potential", "Peak centre vs potential"),
                 ("peak-vs-potential-exclude-outlier", "Peak centre vs potential · outlier SPOT excluded"),
                 ("spot-slope-small-multiples", "Spot center trends"),
@@ -66,6 +69,7 @@ class AnalysisGalleryRegistry:
     def __init__(self, result: AnalysisResult, *, publication_context=None):
         self.result = result
         self._publication_context = publication_context
+        self._publication_unavailable_reason: str | None = None
         self._captions: dict[GallerySelection, str] = {}
         self._regions = {region.region.region_id: region
                          for region in plotting._gallery_region_results(result)}
@@ -82,6 +86,14 @@ class AnalysisGalleryRegistry:
             self.region_labels["all-regions"] = "All regions"
         self._representative_rows = {key: plotting._display_representative_rows(region)
                                      for key, region in self._regions.items()}
+        from .reference_records import is_reference_fit
+
+        self._reference_fits = {
+            key: tuple(sorted((fit for fit in region.fits if is_reference_fit(fit)
+                               and fit.success and plotting._fit_curve_xy(fit) is not None),
+                              key=lambda fit: (plotting._fit_spot_identity(fit), fit.filepath)))
+            for key, region in self._regions.items()
+        }
         self._voltage_groups = plotting.group_voltage_fits(result, global_only=True)
         self.ordered_manifest = tuple(
             GalleryManifestEntry(region_id, figure_name,
@@ -107,8 +119,17 @@ class AnalysisGalleryRegistry:
                        ("M1", "M1 · Spectra and selected region"),
                        ("M2", "M2 · Fits and residuals"),
                        ("M2-shape", "M2 · Shape across voltage"))
-            inference = stark_inference_panel_choices(
-                self.publication_context, region_id=region_id)
+            # Inference provenance is an optional gallery lane. A rejected
+            # binding must not prevent the retained fit/residual views (or the
+            # primary publication fit panels) from being selected.
+            if self._publication_unavailable_reason is not None:
+                return primary
+            try:
+                inference = stark_inference_panel_choices(
+                    self.publication_context, region_id=region_id)
+            except ValueError as error:
+                self._publication_unavailable_reason = str(error)
+                return primary
             selected = [item for item in inference if item["panel_id"] in {"M3", "M4"}]
             labels = [item["label"] for item in selected]
             return primary + tuple(
@@ -116,10 +137,28 @@ class AnalysisGalleryRegistry:
                  else f"{item['label']} · {index + 1}")
                 for index, item in enumerate(selected)
             )
-        return _CATEGORY_CHOICES[category]
+        choices = _CATEGORY_CHOICES[category]
+        region = self._regions.get(region_id)
+        if region is None:
+            return choices
+        if category == "quality" and self._reference_fits[region_id]:
+            if not self._representative_rows[region_id]:
+                choices = tuple(choice for choice in choices if choice[0] != "representative-fit-residual")
+            choices = (("reference-fit-residual", "Individual reference: observed, fit & residual"),) + choices
+        if category == "voltage" and not any(
+                fit.is_voltage_applied for fit in region.fits):
+            choices = tuple(choice for choice in choices if choice[0] == "protocol-observables")
+        return choices
+
+    @property
+    def publication_unavailable_reason(self) -> str | None:
+        """Validation failure for inference choices; never evidence approval."""
+        return self._publication_unavailable_reason
 
     @property
     def publication_context(self):
+        if self._publication_unavailable_reason is not None:
+            raise ValueError(self._publication_unavailable_reason)
         if self._publication_context is None:
             from .stark_publication_run import build_stark_publication_context
 
@@ -144,7 +183,9 @@ class AnalysisGalleryRegistry:
                                  for fits in plotting._joint_eligible_fits(self.result).values()
                                  for fit in fits}))
         return tuple(sorted({plotting._fit_spot_identity(row[-1])
-                             for row in self._representative_rows.get(region_id, ())}))
+                             for row in self._representative_rows.get(region_id, ())}
+                            | {plotting._fit_spot_identity(fit)
+                               for fit in self._reference_fits.get(region_id, ())}))
 
     def voltages(self, region_id: str, spot_id: str | None = None) -> tuple[float, ...]:
         if region_id == "all-regions":
@@ -197,6 +238,15 @@ class AnalysisGalleryRegistry:
             return plotting._build_empty_gallery_status_figure(name)
         if region.recommendation.status in {"fit_failed", "no_eligible_model"}:
             return plotting._build_fit_status_figure(region.recommendation.status)
+        if name == "reference-fit-residual":
+            fits = tuple(fit for fit in self._reference_fits[selection.region_id]
+                         if selection.spot_id is None or plotting._fit_spot_identity(fit) == selection.spot_id)
+            if selection.representative == "worst_residual" and fits:
+                fit = max(fits, key=lambda item: item.rmse if item.rmse is not None else float("-inf"))
+            else:
+                fit = next(iter(fits), None)
+            return plotting.build_representative_fit_residual_figure(
+                region, fit, intensity_units=plotting._result_intensity_units(self.result))
         if name == "representative-fit-residual":
             fit = plotting._select_representative_rows(
                 self._representative_rows[selection.region_id], spot_id=selection.spot_id,
@@ -214,13 +264,15 @@ class AnalysisGalleryRegistry:
             return plotting.build_spot_mean_voltage_fit_figure(self.result, selection.region_id)
         if name == "spot-mean-selection":
             return plotting.build_spot_mean_selection_figure(self.result, selection.region_id, selection.spot_ids)
+        if name == "voltage-set-mean":
+            from .voltage_mean_plotting import build_voltage_mean_summary
+
+            return build_voltage_mean_summary(self.result, selection.region_id)
         if name == "global-fit-voltage-set" and selection.spot_id is None and sum(
                 key[0] == selection.region_id for key in self._voltage_groups) > 1:
-            figure, axis = plotting._subplots(figsize=(8.0, 3.0))
-            axis.set_axis_off()
-            axis.text(0.5, 0.5, "Several SPOT groups: choose a SPOT, or open 'Fits by potential · SPOT mean'.",
-                      ha="center", va="center", transform=axis.transAxes)
-            return figure
+            from .voltage_mean_plotting import build_voltage_mean_summary
+
+            return build_voltage_mean_summary(self.result, selection.region_id)
         if name == "global-fit-voltage-set":
             groups = {key: tuple(fit for fit in fits if selection.spot_id is None
                                 or plotting._fit_spot_identity(fit) == selection.spot_id)

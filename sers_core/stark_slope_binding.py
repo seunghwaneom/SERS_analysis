@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from ._covariance_math import covariance_bilinear
 from .publication_estimands import (
     ProjectionDesign, SlopeEstimateIdentity, SlopeEstimator, SlopeTarget, WeightDefinition,
 )
@@ -269,7 +270,7 @@ def bind_slope_results(
                 raise ValueError("Effective native precision does not reproduce the actual slope map.")
             covariance = np.asarray(full_covariance)[np.ix_(indices, indices)]
             slope = float(local_map @ original_y)
-            standard_error = float(np.sqrt(local_map @ covariance @ local_map))
+            standard_error = float(np.sqrt(covariance_bilinear(full_map, full_covariance, full_map)))
             if not np.isclose(slope, row.slope, atol=1e-8, rtol=1e-9) or not np.isclose(standard_error, row.standard_error, atol=1e-12, rtol=1e-10):
                 raise ValueError("Collected map and covariance do not reproduce the reported slope and SE.")
             weight = WeightDefinition("native_estimated", _WEIGHT_RULE, records,

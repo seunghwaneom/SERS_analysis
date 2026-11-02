@@ -40,10 +40,13 @@ from sers_core.workspace_ux import (
 #: registered report. Each entry is a (registry category, figure name) pair.
 RESULT_TAB_FIGURES: dict[str, tuple[tuple[str, str], ...]] = {
     "overview": (("voltage", "spot-mean-voltage-fit"), ("voltage", "spot-mean-selection"),
-                 ("voltage", "joint-center-voltage")),
+                 ("voltage", "voltage-set-mean"),
+                 ("voltage", "joint-center-voltage"), ("quality", "reference-fit-residual")),
     "fits": (("quality", "residual-atlas"), ("quality", "representative-fit-residual"),
+             ("quality", "reference-fit-residual"),
              ("voltage", "spot-mean-voltage-fit"), ("voltage", "spot-mean-selection"),
              ("voltage", "global-fit-voltage-set"),
+             ("voltage", "voltage-set-mean"),
              ("quality", "joint-component-overlay")),
     "dependence": (("voltage", "peak-vs-potential"), ("voltage", "peak-vs-potential-exclude-outlier"),
                    ("voltage", "protocol-observables"),
@@ -268,6 +271,7 @@ class ResultSection:
 
         self.preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.status_strip = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.publication_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self._status_rows: list[dict[str, Any]] = []
 
         self.export_path = pn.widgets.TextInput(
@@ -1146,20 +1150,36 @@ class ResultSection:
                  + (f" ({', '.join(dict.fromkeys(row['quantification_reasons']))})"
                     if row["quantification_reasons"] else ""))
         parts = [
+            tr("Applied-potential fit counts", "인가 전위 피팅 집계"),
             tr(f"observed {row['observed']}", f"관측 {row['observed']}"),
             tr(f"fitted {row['fitted']}/{row['observed']}", f"피팅 {row['fitted']}/{row['observed']}"),
             tr(f"failed {row['failed']}", f"실패 {row['failed']}"),
             tr(f"duplicates {row['duplicates']}", f"중복 {row['duplicates']}"),
-            tr(f"baseline criterion unmet {row['baseline_criterion_unmet']}/{row['baseline_records']}",
-               f"baseline 종료 기준 미충족 {row['baseline_criterion_unmet']}/{row['baseline_records']}"),
+            tr(f"cohort baseline criterion unmet {row['baseline_criterion_unmet']}/{row['baseline_records']}",
+               f"코호트 baseline 종료 기준 미충족 {row['baseline_criterion_unmet']}/{row['baseline_records']}"),
             quant,
             tr(f"selected model {row['selected_model']}", f"선택 모델 {row['selected_model']}"),
             tr(f"lowest AICc {row['lowest_aicc_model']}", f"AICc 최저 {row['lowest_aicc_model']}"),
         ]
-        folded = (tr(" · QC figure folded: everything normal", " · 모두 정상이라 QC 그림을 접었습니다")
+        if not row["qc_applicable"]:
+            parts = [tr("Applied-potential fit QC not applicable: no applied-potential fits",
+                        "인가 전위 피팅 QC 해당 없음: 인가 전위 피팅이 없습니다"),
+                     tr(f"selected model {row['selected_model']}", f"선택 모델 {row['selected_model']}")]
+        if row["reference_observed"]:
+            parts.append(tr(
+                f"individual references {row['reference_observed']} · fitted {row['reference_fitted']}"
+                f" · failed {row['reference_failed']} (outside applied-potential fit counts)",
+                f"개별 참조 기록 {row['reference_observed']} · 피팅 {row['reference_fitted']}"
+                f" · 실패 {row['reference_failed']} (인가 전위 피팅 집계 대상 아님)",
+            ))
+        folded = (tr(" · Displayed QC checks clear: QC figure folded",
+                     " · 표시된 QC 확인 항목 충족: QC 그림을 접었습니다")
                   if row["qc_fully_normal"] else "")
         self.status_strip.object = (
-            '<p class="sers-evidence" data-status-strip="1">' + escape(" · ".join(parts) + folded) + "</p>")
+            '<p class="sers-evidence" data-status-strip="1" '
+            f'data-qc-applicable="{str(row["qc_applicable"]).lower()}" '
+            f'data-reference-observed="{row["reference_observed"]}">'
+            + escape(" · ".join(parts) + folded) + "</p>")
 
     def _sync_gallery_options(self) -> None:
         from sers_core.plotting import final_status_rows
@@ -1173,6 +1193,7 @@ class ResultSection:
                 widget.value = None
             self._status_rows = []
             self.status_strip.object = ""
+            self.publication_status.object = ""
             self.render_preview()
             return
         result = self.state.workflow.result
@@ -1203,6 +1224,15 @@ class ResultSection:
             if self.category_select.value not in categories.values():
                 self.category_select.value = next(iter(categories.values()), None)
         self._render_status_strip(region)
+        publication_error = registry.publication_unavailable_reason
+        self.publication_status.object = (
+            '<div class="sers-gate-note" data-publication-unavailable="1" role="status">'
+            + escape(tr(
+                "Publication inference figures are unavailable. Fit and residual figures remain available.",
+                "출판 추론 그림을 사용할 수 없습니다. 피팅·잔차 그림은 확인할 수 있습니다.",
+            )) + '<pre>' + escape(publication_error) + '</pre></div>'
+            if publication_error is not None else ""
+        )
 
         if region:
             figure_names = {
@@ -1212,7 +1242,10 @@ class ResultSection:
                                           "선택 SPOT 평균 vs 전체 SPOT 평균"),
                 "representative-fit-residual": tr("Selected record: observed · fit · residual",
                                                   "선택 기록: 관측·피팅·잔차"),
+                "reference-fit-residual": tr("Individual reference: observed · fit · residual",
+                                              "개별 참조 기록: 관측·피팅·잔차"),
                 "global-fit-voltage-set": tr("Fits by potential", "전위별 피팅"),
+                "voltage-set-mean": tr("Fits by potential · overall mean", "전위별 피팅 · 전체 평균"),
                 "peak-vs-potential": tr("Peak centre vs potential · all SPOTs",
                                         "피크 중심 vs 전위 · 전체 SPOT"),
                 "peak-vs-potential-exclude-outlier": tr("Peak centre vs potential · outlier SPOT excluded",
@@ -1304,6 +1337,7 @@ class ResultSection:
         from sers_core.gallery_rendering import GallerySelection
         from sers_core.preview_views import gallery_preview
 
+        self.download_pdf.visible = self.download_svg.visible = False
         if self.state.workflow.busy:
             self.preview.object = (
                 '<p class="sers-muted-note">' + tr(
@@ -1320,7 +1354,8 @@ class ResultSection:
             self.preview.object = ""
             self.download_pdf.visible = self.download_svg.visible = False
             return
-        if category == "publication" and registry.diagnostics_not_run(self.region_select.value, name):
+        if (category == "publication" and registry.publication_unavailable_reason is None
+                and registry.diagnostics_not_run(self.region_select.value, name)):
             self.preview.object = (
                 '<div class="sers-gate-note" data-status-card="m4" role="status">' + escape(tr(
                     "M4 · diagnostics not run. This is not a zero sensitivity: the variant, "
@@ -1346,6 +1381,7 @@ class ResultSection:
             )
             if key == self._preview_key:
                 self.preview.object = self._preview_html
+                self.download_pdf.visible = self.download_svg.visible = True
                 return
             png, caption = gallery_preview(registry, selection)
         except (ValueError, RuntimeError) as error:
@@ -1384,6 +1420,7 @@ class ResultSection:
             self.final_reason,
             self.summary,
             self.status_strip,
+            self.publication_status,
             self.reference_results,
             theme.responsive_row(self.region_select, self.category_select, stylesheets=css),
             theme.responsive_row(self.figure_select, self.spot_select, self.voltage_select,

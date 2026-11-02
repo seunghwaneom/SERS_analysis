@@ -30,6 +30,10 @@ class ConversionError(ValueError):
     """A spectrum cannot be exported without risking misinterpretation."""
 
 
+class UnknownAxisUnitError(ConversionError):
+    """Calibration exists but its physical unit needs additional evidence."""
+
+
 @dataclass(frozen=True)
 class Options:
     laser_nm: float | None = None    # None: use SIF RamanExWavelength
@@ -116,16 +120,81 @@ def axis_unit(
     if requested != "auto":
         raise ConversionError(f"Unknown SIF axis setting: {requested}")
     # Only keys explicitly documenting the calibration polynomial qualify.
-    label = str(info.get("CalibrationUnits", "")).strip().lower()
+    label = str(safe_json(info.get("CalibrationUnits", ""))).strip().lower()
     if label in ("nm", "nanometer", "nanometers", "nanometre", "nanometres"):
         return "nm", "metadata:CalibrationUnits"
     if label in ("cm-1", "cm^-1", "cm⁻¹", "raman shift"):
         return "raman", "metadata:CalibrationUnits"
-    raise ConversionError(
-        "Raw SIF calibration unit is unknown. Check the raw calibration in "
-        "Solis, then specify --sif-axis nm or --sif-axis raman; a display-axis "
+    raise UnknownAxisUnitError(
+        "Raw SIF calibration unit is not labelled. Select the verified unit "
+        "with --sif-axis nm/raman, or supply the corresponding original Solis "
+        "ASC with --reference-dir for automatic comparison. A display-axis "
         "label or numeric range alone does not establish the calibration unit."
     )
+
+
+def _axis_from_reference(
+    calibrated: np.ndarray,
+    signals: np.ndarray,
+    info: dict[str, Any],
+    options: Options,
+    relative_source: Path,
+) -> tuple[str, str, dict[str, Any]]:
+    """Resolve an unlabelled unit by a unique match to a paired Solis ASC.
+
+    Match all native coordinates AND intensities, not just peak locations or
+    numerical ranges. No wavelength/axis fitting or interpolation is allowed.
+    The evidence applies to this one source, never to an entire folder.
+    """
+    if options.reference_dir is None:
+        raise UnknownAxisUnitError("A paired Solis reference ASC is required")
+    if signals.shape[0] != 1:
+        raise UnknownAxisUnitError(
+            "Reference-based unit detection currently requires a single-frame "
+            "SIF; specify the verified unit for multi-frame inputs."
+        )
+    reference = options.reference_dir / relative_source.with_suffix(".asc")
+    if not reference.is_file():
+        reference = options.reference_dir / relative_source.parent / (relative_source.stem + "_sig.asc")
+    if not reference.is_file():
+        raise UnknownAxisUnitError(f"Paired Solis reference ASC not found: {reference}")
+    from sers_core.io import load_spectral_record
+
+    record = load_spectral_record(str(reference))
+    rx, ry = _sorted_xy(record.wavenumbers, record.intensities)
+    if rx.size != signals.shape[1]:
+        raise UnknownAxisUnitError("Solis reference and SIF have different point counts")
+    candidates = {"raman": calibrated[0]}
+    try:
+        laser, _, _ = excitation_nm(info, options.laser_nm)
+        candidates["nm"] = raman_shift(calibrated[0], "nm", laser)
+    except ConversionError:
+        # Already-calibrated Raman coordinates need no excitation wavelength.
+        pass
+    matches: dict[str, dict[str, Any]] = {}
+    for unit, candidate in candidates.items():
+        x, y = _sorted_xy(candidate, signals[0])
+        dx = float(np.max(np.abs(rx - x)))
+        dy = float(np.max(np.abs(ry - y)))
+        if dx <= 0.005 and np.allclose(ry, y, rtol=1e-6, atol=1e-6):
+            matches[unit] = {"max_abs_raman_cm1": dx, "max_abs_counts": dy}
+    if len(matches) != 1:
+        raise UnknownAxisUnitError(
+            "Solis reference does not uniquely establish the raw calibration "
+            f"unit ({len(matches)} matching interpretations). Check the paired "
+            "file, excitation wavelength and calibration; no ASC was generated."
+        )
+    unit = next(iter(matches))
+    evidence = {
+        "reference_path": str(reference),
+        "reference_sha256": _digest(reference),
+        "points": int(rx.size),
+        "axis_tolerance_cm1": 0.005,
+        "intensity_rtol": 1e-6,
+        "intensity_atol": 1e-6,
+        **matches[unit],
+    }
+    return unit, "paired_solis_ASC_unique_match", evidence
 
 
 def raman_shift(raw_x: np.ndarray, unit: str, laser_nm: float | None) -> np.ndarray:
@@ -362,7 +431,15 @@ def convert_one(
     signal = _collapse_vertical(np.asarray(data), options.vertical)
     nframe, width = signal.shape
     calibrated = _extract_x_for_frames(info, nframe, width, sif_parser)
-    raw_unit, origin = axis_unit(calibrated, info, options.sif_axis)
+    axis_evidence = None
+    try:
+        raw_unit, origin = axis_unit(calibrated, info, options.sif_axis)
+    except UnknownAxisUnitError:
+        if options.reference_dir is None:
+            raise
+        raw_unit, origin, axis_evidence = _axis_from_reference(
+            calibrated, signal, info, options, rel,
+        )
     if raw_unit == "nm":
         laser, notes, laser_source = excitation_nm(info, options.laser_nm)
     else:
@@ -376,6 +453,7 @@ def convert_one(
         "number_of_frames": nframe,
         "sif_axis_unit": raw_unit,
         "axis_unit_decision": origin,
+        "axis_unit_evidence": axis_evidence,
         "laser_nm_used": laser,
         "laser_nm_source": laser_source,
         "sif_laser_nm": _finite_positive(info.get("RamanExWavelength")),
@@ -423,6 +501,7 @@ def convert_one(
                     raise ConversionError(f"ASC round-trip validation failed: {out}")
                 item["status"] = "written"
                 item["validation"] = "existing_ASC_loader_roundtrip_passed"
+                item["output_sha256"] = _digest(out)
             entry["outputs"].append(item)
     except BaseException:
         for out in created:
@@ -656,7 +735,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frames", choices=["separate", "first", "mean", "sum"], default="separate")
     parser.add_argument("--vertical", choices=["error", "sum", "mean"], default="error",
                         help="handling of non-FVB 2D images (default: reject)")
-    parser.add_argument("--reference-dir", type=Path, help="optional existing Solis ASC folder for QC")
+    parser.add_argument("--reference-dir", type=Path,
+                        help="original Solis ASC folder for per-file auto unit detection and QC")
     parser.add_argument("--no-recursive", action="store_true", help="do not scan subfolders")
     parser.add_argument("--dry-run", action="store_true", help="parse and report, but do not write")
     parser.add_argument("--no-date-header", action="store_true", help="do not write SIF acquisition time")
