@@ -6,8 +6,10 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
+from matplotlib import font_manager
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.text import Text
 
 from .gallery_rendering import AnalysisGalleryRegistry, GallerySelection
 from .plotting import MATPLOTLIB_LOCK
@@ -32,6 +34,16 @@ PREVIEW_DPI = 200
 
 
 def _png(figure: Figure) -> bytes:
+    # Preview labels and source filenames may contain Hangul. Preserve each
+    # artist's configured font, adding installed glyph fallbacks locally.
+    installed = {font.name for font in font_manager.fontManager.ttflist}
+    fallback = [name for name in (
+        "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans KR",
+        "Apple SD Gothic Neo", "AppleGothic",
+    ) if name in installed]
+    for text in figure.findobj(match=Text):
+        families = text.get_fontfamily()
+        text.set_fontfamily(families + [name for name in fallback if name not in families])
     stream = BytesIO()
     FigureCanvasAgg(figure)
     figure.savefig(stream, format="png", dpi=PREVIEW_DPI)
@@ -164,7 +176,8 @@ def candidate_decision_preview(
         axis.set_xlim(*search_range_cm1)
         axis.grid(alpha=.16, color=BORDER)
         if axis.get_legend_handles_labels()[0]:
-            axis.legend(fontsize=8, loc="upper right")
+            figure.legend(*axis.get_legend_handles_labels(), fontsize=8,
+                          loc="outside lower center", ncol=2, frameon=False)
         return _png(figure)
 
 

@@ -423,7 +423,12 @@ class ModelSection:
             item.region_id for item in draft.partial_decisions}
         left = sum(1 for region in regions if region.region_id not in decided)
         result = self.state.workflow.result
-        if not regions:
+        if self.state.busy:
+            code, text = "busy", tr(
+                "Analysis task in progress · wait for completion before reviewing "
+                "final-analysis readiness.",
+                "분석 작업 진행 중 · 작업 완료 후 최종 분석 준비 상태를 확인하세요.")
+        elif not regions:
             code, text = "no_regions", tr(
                 "Final analysis: needs fitting regions from step 3.",
                 "최종 분석: 3단계의 피팅 영역이 필요합니다.")
@@ -730,12 +735,14 @@ class ModelSection:
                 stylesheets=css),
             pn.pane.HTML(
                 '<p class="sers-muted-note">' + escape(tr(
-                    "Recommendation: the lowest AICc with a clear margin and an agreeing "
-                    "BIC. Reduced χ² only describes how well a model fits; it does not "
+                    "Recommendation: the lowest finite AICc among fitted models. A near "
+                    "tie in AICc or a different BIC winner is shown as a warning and does "
+                    "not remove the recommendation. Reduced χ² describes fit quality; it does not "
                     "choose the model. Confirming records the chosen model together with "
                     "the explicit analyst decision.",
-                    "권장 기준: AICc가 가장 작고 차이가 충분하며 BIC가 같은 모델입니다. 축소 "
-                    "χ²는 적합도를 설명할 뿐 모델 선택 기준이 아닙니다. 모델 확정 시 선택한 "
+                    "권장 기준: 피팅된 모델 중 유한한 AICc가 가장 작은 모델입니다. AICc가 "
+                    "비슷하거나 BIC가 다른 모델을 지지하면 경고를 표시하며, 권장은 유지됩니다. "
+                    "축소 χ²는 적합도를 설명할 뿐 모델 선택 기준이 아닙니다. 모델 확정 시 선택한 "
                     "모델과 명시적 사용자 선택 기록이 함께 저장됩니다.",
                 )) + "</p>", stylesheets=css),
             self.covariance_conditioning_select,

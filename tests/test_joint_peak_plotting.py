@@ -110,9 +110,8 @@ def test_joint_centers_preserve_each_region_component_and_uncertainty() -> None:
     # When: all spots are displayed as absolute centers.
     figure = plotting.build_joint_center_voltage_figure(result)
     # Then: each center/SE is retained, without replicate connections or zero imputation.
-    assert len(figure.axes) == 1
-    axis = figure.axes[0]
-    lines = {line.get_gid(): line for line in axis.lines if line.get_gid()}
+    assert len(figure.axes) == len(result.region_results)
+    lines = {line.get_gid(): line for axis in figure.axes for line in axis.lines if line.get_gid()}
     expected_keys = {f"{r.region.region_id}/component-{i}" for r in result.region_results for i in (1, 2)}
     assert set(lines) == expected_keys
     for region in result.region_results:
@@ -123,13 +122,13 @@ def test_joint_centers_preserve_each_region_component_and_uncertainty() -> None:
             assert line.get_color() == colors[key]
             np.testing.assert_array_equal(line.get_xdata(), [0, 1, 0, 1])
             np.testing.assert_array_equal(line.get_ydata(), [f.components[index].center_cm1 for f in region.fits[:4]])
-    segments = [s for collection in axis.collections for s in collection.get_segments()]
+    segments = [s for axis in figure.axes for collection in axis.collections for s in collection.get_segments()]
     expected = [(f.voltage, c.center_cm1, c.standard_errors[0].standard_error)
                 for r in result.region_results for f in r.fits[:4] for c in f.components if c.standard_errors]
     assert len(segments) == len(expected)
     actual = sorted((s[0, 0], (s[0, 1]+s[1, 1])/2, (s[1, 1]-s[0, 1])/2) for s in segments)
     np.testing.assert_allclose(actual, sorted(expected))
-    assert len(axis.get_legend().get_texts()) == 4
+    assert sum(len(axis.get_legend().get_texts()) for axis in figure.axes) == 4
     FigureCanvasAgg(figure).draw()
 
 
