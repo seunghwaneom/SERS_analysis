@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import hashlib
+import itertools
 import json
 import os
 import struct
@@ -28,6 +29,9 @@ from sers_core.fitters import (
     _fit_content_seed,
     _global_voltage_center_covariance_values,
     _global_voltage_record_covariances,
+    _order_free_sum,
+    _pooled_global_assessment,
+    assess_model_eligibility,
     build_voltage_matrices,
     estimated_noise_information_criteria,
 )
@@ -36,6 +40,7 @@ from sers_core.types import (
     VoltageMatrixExclusion,
     ModelChoice,
     PeakCandidate,
+    PeakObservation,
     SelectedRegion,
     SpectralRecord,
     freeze_json_mapping,
@@ -716,6 +721,263 @@ def test_legacy_policy_keeps_archived_path_keyed_seeds() -> None:
     payload = "\0".join(("7", region.region_id, inputs.filepaths[0], "pseudo_voigt", "2"))
     expected = int.from_bytes(hashlib.sha256(payload.encode("utf-8")).digest()[:8], "little")
     assert fitter._record_seed(inputs, 0, ModelChoice("pseudo_voigt", 2)) == expected
+
+
+def _equal_centre_tie_input(
+    narrow_id: str,
+    broad_id: str,
+) -> tuple[SelectedRegion, RegionModelInput, dict[str, SpectralRecord]]:
+    """Two region candidates whose centre, prominence and support tie exactly."""
+    region, inputs, records_by_id = _global_voltage_input()
+    voltages = (-0.4, 0.0, 0.4)
+    x = inputs.x_values[0]
+
+    def candidate(candidate_id: str, width: float, offset: float) -> PeakCandidate:
+        return PeakCandidate(
+            candidate_id=candidate_id,
+            center_cm1=2230.0,
+            prominence=30.0,
+            width_cm1=width,
+            support_record_count=3,
+            total_record_count=3,
+            support_fraction=1.0,
+            observations=tuple(
+                PeakObservation(
+                    record_id, 300 + index, 2230.0 + 0.9 * voltage + offset,
+                    30.0, width, None, None, None,
+                )
+                for index, (record_id, voltage) in enumerate(
+                    zip(inputs.record_ids, voltages, strict=True)
+                )
+            ),
+        )
+
+    return (
+        replace(region, candidate_ids=(narrow_id, broad_id)),
+        replace(
+            inputs,
+            corrected_y_values=tuple(
+                pseudo_voigt(x, 30.0 + 2.0 * voltage, 2230.0 + 0.9 * voltage, 2.6, 0.5)
+                + 0.02 * np.sin(x / 3.0)
+                for voltage in voltages
+            ),
+            selected_candidates=(
+                candidate(narrow_id, 4.0, -0.3),
+                candidate(broad_id, 8.0, 0.3),
+            ),
+        ),
+        records_by_id,
+    )
+
+
+def test_equal_centre_candidates_fit_identically_when_candidate_ids_swap() -> None:
+    """Path-bearing candidate ids only break ties after candidate content does."""
+    choice = ModelChoice("pseudo_voigt", 1)
+    runs = []
+    for narrow_id, broad_id in (("peak-1a", "peak-9b"), ("peak-9a", "peak-1b")):
+        region, inputs, records = _equal_centre_tie_input(narrow_id, broad_id)
+        content = {narrow_id: "narrow", broad_id: "broad"}
+        fitter = StagedRegionFitter(
+            region,
+            built_in_acquisition_profile(),
+            fit_attempts=3,
+            fit_maxfev=20000,
+            random_seed=7,
+        )
+        selected = [content[item.candidate_id] for item in fitter._selected_candidates(inputs)]
+        starts = [
+            fitter._seed_components(
+                inputs, index, choice, inputs.x_values[index], inputs.corrected_y_values[index]
+            )
+            for index in range(len(inputs.record_ids))
+        ]
+        associated = [
+            content.get(item)
+            for item in fitter._associate_candidates((2230.0,), inputs)
+        ]
+        record_fits, _details = fitter._fit_choice(inputs, choice, cancel_check=None)
+        voltage_fits = fitter.fit_voltage_sets(inputs, choice, records)
+        fits = [
+            (
+                [
+                    (content.get(component.candidate_id), component.center_cm1, component.fwhm_cm1)
+                    for component in fit.components
+                ],
+                fit.aicc,
+                fit.fitted_y,
+            )
+            for fit in (*record_fits, *voltage_fits)
+        ]
+        runs.append((selected, starts, associated, fits))
+
+    (selected_a, starts_a, associated_a, fits_a), (selected_b, starts_b, associated_b, fits_b) = runs
+    assert selected_a == selected_b
+    assert starts_a == starts_b
+    assert associated_a == associated_b
+    for left, right in zip(fits_a, fits_b, strict=True):
+        assert left[0] == right[0]
+        assert left[1] == right[1]
+        np.testing.assert_array_equal(left[2], right[2])
+
+
+def _single_voltage_input(
+    scales: tuple[float, ...],
+) -> tuple[SelectedRegion, RegionModelInput]:
+    """Independent records of very different intensity scales at one voltage."""
+    region, inputs, _records_by_id = _global_voltage_input()
+    paths = tuple(f"C:/single-voltage/record-{index}.asc" for index in range(len(scales)))
+
+    def take(values: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
+        return tuple(values[index % len(values)] for index in range(len(scales)))
+
+    return region, replace(
+        inputs,
+        record_ids=paths,
+        filepaths=paths,
+        x_values=take(inputs.x_values),
+        corrected_y_values=tuple(
+            scale * y + np.random.default_rng(index).normal(0.0, 0.05 * scale, y.size)
+            for index, (scale, y) in enumerate(zip(scales, take(inputs.corrected_y_values), strict=True))
+        ),
+        fit_masks=take(inputs.fit_masks),
+        sigma_values=tuple(
+            scale * sigma for scale, sigma in zip(scales, take(inputs.sigma_values), strict=True)
+        ),
+        baseline_values=take(inputs.baseline_values),
+    )
+
+
+def _reordered(
+    inputs: RegionModelInput,
+    details: tuple[object, ...],
+    order: tuple[int, ...],
+) -> tuple[RegionModelInput, tuple[object, ...]]:
+    def pick(values: tuple[object, ...]) -> tuple[object, ...]:
+        return tuple(values[index] for index in order)
+
+    return replace(
+        inputs,
+        **{
+            name: pick(getattr(inputs, name))
+            for name in (
+                "record_ids", "filepaths", "x_values", "corrected_y_values",
+                "fit_masks", "sigma_values", "baseline_values",
+            )
+        },
+    ), pick(details)
+
+
+def test_staged_record_evidence_sums_do_not_depend_on_record_order() -> None:
+    """Record order follows paths; staged pooled evidence must not."""
+    region, inputs = _single_voltage_input((1.0, 2.0, 3.0, 4.0, 5.0))
+    profile = built_in_acquisition_profile()
+    choice = ModelChoice("pseudo_voigt", 2)
+    fitter = StagedRegionFitter(region, profile, fit_attempts=1)
+    _results, details = fitter._fit_choice(inputs, choice, cancel_check=None)
+
+    def numbers(model_input: RegionModelInput, model_details: tuple[object, ...]) -> tuple[object, ...]:
+        evidence = _alternative_evidence(model_input, choice, model_details)
+        assessment = assess_model_eligibility(evidence, region, profile)
+        return (
+            evidence.neg2_log_likelihood, evidence.chi2,
+            assessment.aicc, assessment.bic, assessment.reduced_chi2,
+        )
+
+    expected = numbers(inputs, tuple(details))
+    assert all(value is not None and np.isfinite(value) for value in expected)
+    for order in itertools.permutations(range(len(inputs.record_ids))):
+        assert numbers(*_reordered(inputs, tuple(details), order)) == expected, order
+
+    # A compensated running sum still depends on order for adversarial
+    # magnitudes; the exactly rounded staged sum does not.
+    terms = (4.0, -12.0, -5.0 * 2.0**54, -7.0 * 2.0**-53)
+    four, four_details = _reordered(inputs, tuple(details), (0, 1, 2, 3))
+    adversarial = tuple(
+        replace(item, result=replace(item.result, neg2_log_likelihood=term))
+        for item, term in zip(four_details, terms, strict=True)
+    )
+    reversed_four, reversed_adversarial = _reordered(four, adversarial, (3, 2, 1, 0))
+    forward = _alternative_evidence(four, choice, adversarial)
+    backward = _alternative_evidence(reversed_four, choice, reversed_adversarial)
+    assert forward.neg2_log_likelihood == backward.neg2_log_likelihood
+
+    legacy = _alternative_evidence(inputs, choice, tuple(details), policy=LEGACY_FIT_POLICY)
+    assert legacy.neg2_log_likelihood == sum(
+        float(item.result.neg2_log_likelihood) for item in details
+    )
+    pooled = 0.0
+    for item in details:
+        pooled += float(np.sum(((item.result.y_roi - item.result.fitted_y) / item.result.sigma) ** 2))
+    assert legacy.chi2 == pooled
+
+
+def test_order_free_sum_keeps_ieee_outcomes_instead_of_raising() -> None:
+    assert _order_free_sum([]) == 0.0
+    assert _order_free_sum([1e308, 1e308]) == float("inf")
+    assert _order_free_sum([-1e308, -1e308]) == float("-inf")
+    assert _order_free_sum([1e308, 1e308, -1e308]) == _order_free_sum([1e308, -1e308, 1e308]) == 1e308
+    assert np.isnan(_order_free_sum([float("inf"), float("-inf")]))
+
+
+def test_staged_pooled_matrix_assessment_does_not_depend_on_matrix_order() -> None:
+    """Matrices follow parent-folder order; staged pooled numbers must not."""
+    region, inputs, originals = _global_voltage_input()
+    record_ids: list[str] = []
+    records: dict[str, SpectralRecord] = {}
+    y_values: list[np.ndarray] = []
+    sigma_values: list[np.ndarray] = []
+    for spot, scale in (("A", 1.0), ("B", 2.0)):
+        for (record_id, record), y, sigma in zip(
+            originals.items(), inputs.corrected_y_values, inputs.sigma_values, strict=True
+        ):
+            copied_id = record_id.replace("global-voltage/", f"global-voltage/{spot}/")
+            record_ids.append(copied_id)
+            records[copied_id] = replace(
+                record, filepath=copied_id, spot_folder=spot, spot_letter=spot,
+                intensities=scale * record.intensities,
+            )
+            y_values.append(scale * y)
+            sigma_values.append(scale * sigma)
+    inputs = replace(
+        inputs,
+        record_ids=tuple(record_ids),
+        filepaths=tuple(record_ids),
+        x_values=inputs.x_values * 2,
+        corrected_y_values=tuple(y_values),
+        fit_masks=inputs.fit_masks * 2,
+        sigma_values=tuple(sigma_values),
+        baseline_values=inputs.baseline_values * 2,
+    )
+    profile = built_in_acquisition_profile()
+    choice = ModelChoice("pseudo_voigt", 2)
+    fitter = StagedRegionFitter(region, profile, fit_attempts=1)
+    matrices = build_voltage_matrices(region, inputs, records)
+    assert len(matrices) == 2
+    runs = []
+    for matrix in matrices:
+        results, provenance = fitter.fit_voltage_matrix(
+            matrix, inputs, choice, assessment_matrices=matrices
+        )
+        runs.append((matrix, results, provenance, dict(fitter._last_voltage_fit_diagnostics)))
+
+    def numbers(matrix_runs: tuple[object, ...], policy: str | None = None) -> tuple[float | None, ...]:
+        assessment, _near_crossing = _pooled_global_assessment(
+            inputs, region, profile, choice, matrix_runs,
+            **({} if policy is None else {"policy": policy}),
+        )
+        return assessment.neg2_log_likelihood, assessment.chi2, assessment.aicc, assessment.bic
+
+    forward = numbers(tuple(runs))
+    assert all(value is not None and np.isfinite(value) for value in forward)
+    assert numbers(tuple(reversed(runs))) == forward
+
+    observed = np.concatenate([result.y_roi for _, results, _, _ in runs for result in results])
+    prediction = np.concatenate([result.fitted_y for _, results, _, _ in runs for result in results])
+    sigma = np.concatenate([result.sigma for _, results, _, _ in runs for result in results])
+    standardized = (observed - prediction) / sigma
+    legacy_neg2, legacy_chi2, _aicc, _bic = numbers(tuple(runs), LEGACY_FIT_POLICY)
+    assert legacy_chi2 == float(standardized @ standardized)
+    assert legacy_neg2 == float(np.sum(standardized**2 + 2.0 * np.log(sigma) + np.log(2.0 * np.pi)))
 
 
 def _matrix_fixture(

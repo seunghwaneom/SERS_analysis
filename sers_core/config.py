@@ -29,6 +29,7 @@ from .types import (
     SelectedRegion,
     canonical_sha256,
     freeze_json_mapping,
+    peak_candidate_content_key,
     _canonical_json_value,
     _FrozenJsonArray,
     _is_frozen_json_mapping,
@@ -1230,7 +1231,15 @@ def group_candidates_for_regions(
     enforces). A group of N candidates is assessed at 1..N components.
     """
     groups: list[list[PeakCandidate]] = []
-    for candidate in sorted(candidates, key=lambda item: (item.center_cm1, item.candidate_id)):
+    # Ids carry record paths, so candidate content breaks exact centre ties.
+    for candidate in sorted(
+        candidates,
+        key=lambda item: (
+            item.center_cm1,
+            peak_candidate_content_key(item),
+            item.candidate_id,
+        ),
+    ):
         groups.append([candidate])
         while len(groups) > 1:
             low, high = candidate_region_bounds(profile, tuple(groups[-1]), search_range_cm1)

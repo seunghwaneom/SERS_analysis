@@ -275,16 +275,20 @@ def bind_publication_result(result: AnalysisResult, *, run_id: str, raw_hashes: 
     from .stark_hierarchy import HierarchySlopeInput, summarize_hierarchy
 
     regions, bindings, trends, hierarchies = [], [], [], []
+    # Schema-1 plans run the frozen legacy policy, which keeps archived id order.
+    location_free_order = result.plan is None or result.plan.schema_version != 1
     for region in result.region_results:
         bases = {}
         choice = region.final_decision.choice
         slopes, covariance, _ = compute_correlated_slope_inference(
             region.region.region_id, f'{choice.family}_{choice.component_count}',
-            region.fits, region.final_fit_provenance, basis_collector=bases)
+            region.fits, region.final_fit_provenance, basis_collector=bases,
+            location_free_order=location_free_order)
         batch = bind_slope_results(slopes, bases, run_id=run_id,
                                    raw_sha256_by_record=raw_hashes, metadata_by_record=metadata)
         aggregates = tuple(row for group in batch.compatible_groups
-                           for row in aggregate_spot_slopes(group, covariance))
+                           for row in aggregate_spot_slopes(
+                               group, covariance, location_free_order=location_free_order))
         regions.append(replace(region, spot_slopes=batch.spot_slopes,
                                slope_covariance=covariance, aggregate_slopes=aggregates))
         bindings.extend(batch.bindings)
