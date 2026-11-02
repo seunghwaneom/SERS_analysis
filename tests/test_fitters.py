@@ -18,12 +18,14 @@ from scipy.sparse import csr_matrix
 
 from sers_core.config import acquisition_profile_sha256, built_in_acquisition_profile
 from sers_core.fitters import (
+    LEGACY_FIT_POLICY,
     RegionModelInput,
     StagedRegionFitter,
     _alternative_evidence,
     _component_fwhm_cm1,
     _compute_fit_metrics,
     _count_unresolved_residual_peaks,
+    _fit_content_seed,
     _global_voltage_center_covariance_values,
     _global_voltage_record_covariances,
     build_voltage_matrices,
@@ -592,6 +594,130 @@ def test_model_assessment_fit_remains_recordwise() -> None:
     assert evidence.n_parameters == 24
 
 
+def _relocated(
+    region: SelectedRegion,
+    inputs: RegionModelInput,
+    records_by_id: dict[str, SpectralRecord],
+    *,
+    old_root: str,
+    new_root: str,
+    region_id: str,
+) -> tuple[SelectedRegion, RegionModelInput, dict[str, SpectralRecord]]:
+    def move(path: str) -> str:
+        assert path.startswith(old_root)
+        return new_root + path[len(old_root):]
+
+    return (
+        replace(region, region_id=region_id),
+        replace(
+            inputs,
+            record_ids=tuple(move(item) for item in inputs.record_ids),
+            filepaths=tuple(move(item) for item in inputs.filepaths),
+        ),
+        {
+            move(key): replace(record, filepath=move(record.filepath))
+            for key, record in records_by_id.items()
+        },
+    )
+
+
+def test_fit_starts_ignore_record_paths_and_region_ordinal() -> None:
+    """Byte-identical spectra copied to another folder and region number fit identically."""
+    region, inputs, records_by_id = _global_voltage_input()
+    moved = _relocated(
+        region,
+        inputs,
+        records_by_id,
+        old_root="C:/synthetic/",
+        new_root="E:/copied elsewhere/synthetic/",
+        region_id="region-5",
+    )
+    choice = ModelChoice("pseudo_voigt", 2)
+    runs = []
+    for selected, model_input, records in ((region, inputs, records_by_id), moved):
+        fitter = StagedRegionFitter(
+            selected,
+            built_in_acquisition_profile(),
+            fit_attempts=3,
+            fit_maxfev=20000,
+            random_seed=7,
+        )
+        record_seeds = [
+            fitter._record_seed(model_input, index, choice)
+            for index in range(len(model_input.record_ids))
+        ]
+        record_fits, _details = fitter._fit_choice(model_input, choice, cancel_check=None)
+        assert fitter._last_record_fit_audit["rng"]["seed"] in record_seeds
+        voltage_fits = fitter.fit_voltage_sets(model_input, choice, records)
+        voltage_seed = fitter._last_voltage_fit_diagnostics["optimization_audit"]["rng"]["seed"]
+        runs.append((record_seeds, list(record_fits) + list(voltage_fits), voltage_seed))
+
+    (seeds_a, fits_a, voltage_seed_a), (seeds_b, fits_b, voltage_seed_b) = runs
+    assert seeds_a == seeds_b
+    assert voltage_seed_a == voltage_seed_b
+    for left, right in zip(fits_a, fits_b, strict=True):
+        assert left.filepath != right.filepath
+        assert [component.center_cm1 for component in left.components] == [
+            component.center_cm1 for component in right.components
+        ]
+        np.testing.assert_array_equal(left.covariance, right.covariance)
+        np.testing.assert_array_equal(left.fitted_y, right.fitted_y)
+        assert left.aicc == right.aicc
+
+
+def test_fit_seed_follows_fitted_content_and_settings_only() -> None:
+    region, inputs, _records_by_id = _global_voltage_input()
+    choice = ModelChoice("pseudo_voigt", 2)
+
+    def seed(
+        selected: SelectedRegion = region,
+        model_input: RegionModelInput = inputs,
+        random_seed: int = 7,
+        model: ModelChoice = choice,
+    ) -> int:
+        fitter = StagedRegionFitter(selected, built_in_acquisition_profile(), random_seed=random_seed)
+        return fitter._record_seed(model_input, 0, model)
+
+    base = seed()
+    nudged = list(inputs.corrected_y_values)
+    nudged[0] = nudged[0] + 1e-9
+    assert seed(model_input=replace(inputs, corrected_y_values=tuple(nudged))) != base
+    assert seed(random_seed=8) != base
+    assert seed(selected=replace(region, bounds_cm1=(2200.0, 2264.0))) != base
+    assert seed(model=ModelChoice("asymmetric_pseudo_voigt", 2)) != base
+    assert seed(selected=replace(region, region_id="region-9")) == base
+
+    masks = list(inputs.fit_masks)
+    masks[0] = masks[0].copy()
+    masks[0][:10] = False
+    masked = replace(inputs, fit_masks=tuple(masks))
+    outside = list(masked.corrected_y_values)
+    outside[0] = outside[0].copy()
+    outside[0][:10] += 5.0
+    assert seed(model_input=replace(masked, corrected_y_values=tuple(outside))) == seed(model_input=masked)
+    assert seed(model_input=masked) != base
+
+    def voltage_seed(model_input: RegionModelInput, indices: tuple[int, ...] = (0, 1, 2)) -> int:
+        return _fit_content_seed(
+            7, region.bounds_cm1, "pseudo_voigt", 2, model_input, indices, scope="voltage_set"
+        )
+
+    nudged_last = list(inputs.corrected_y_values)
+    nudged_last[2] = nudged_last[2] + 1e-9
+    assert voltage_seed(replace(inputs, corrected_y_values=tuple(nudged_last))) != voltage_seed(inputs)
+    assert voltage_seed(inputs, (0,)) != base
+
+
+def test_legacy_policy_keeps_archived_path_keyed_seeds() -> None:
+    region, inputs, _records_by_id = _global_voltage_input()
+    fitter = StagedRegionFitter(
+        region, built_in_acquisition_profile(), random_seed=7, policy=LEGACY_FIT_POLICY
+    )
+    payload = "\0".join(("7", region.region_id, inputs.filepaths[0], "pseudo_voigt", "2"))
+    expected = int.from_bytes(hashlib.sha256(payload.encode("utf-8")).digest()[:8], "little")
+    assert fitter._record_seed(inputs, 0, ModelChoice("pseudo_voigt", 2)) == expected
+
+
 def _matrix_fixture(
     rows: tuple[tuple[str, str, float, str | None, bool, int], ...] = (
         ("r-neg", "C:/fixture/common/A_-0.0V.asc", -0.0, "A", True, 5),
@@ -706,6 +832,7 @@ def _independent_assessment_digest(
             "candidate_pool_start_policy": "bounded_lexicographic_subsets_then_jitter/v1",
             "common_basin_delta_chi2_hex": float(1.0).hex(),
             "seed": fitter.random_seed,
+            "seed_derivation": "fitted_content_region_bounds/v1",
             "attempt_count": fitter.fit_attempts,
             "ftol_hex": float(np.float64(fitter.fit_tolerance)).hex(),
             "xtol_hex": float(np.float64(fitter.fit_tolerance)).hex(),

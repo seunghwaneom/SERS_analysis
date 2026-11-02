@@ -289,6 +289,48 @@ def _voltage_matrix_input_digest(
     return sha256(input_bytes).hexdigest()
 
 
+FIT_SEED_DERIVATION: Final = "fitted_content_region_bounds/v1"
+
+
+def _fit_content_seed(
+    random_seed: int,
+    bounds_cm1: Iterable[float],
+    family: str,
+    component_count: int,
+    inputs: RegionModelInput,
+    indices: Iterable[int],
+    *,
+    scope: str,
+) -> int:
+    """Seed multistart draws from the fitted arrays and settings only.
+
+    Record paths, record ids, region ordinals and matrix ids are labels, so
+    byte-identical spectra fitted from another folder or under another region
+    number must draw the same starts.
+    """
+    seed_bytes = b"sers-fit-seed/v1\0" + _binary_frame("scope", scope.encode("ascii"))
+    seed_bytes += _binary_frame("random-seed", str(int(random_seed)).encode("ascii"))
+    seed_bytes += _binary_frame(
+        "region-bounds",
+        np.asarray(tuple(bounds_cm1), dtype="<f8").tobytes(order="C"),
+    )
+    seed_bytes += _binary_frame("family", family.encode("utf-8"))
+    seed_bytes += _binary_frame("component-count", str(int(component_count)).encode("ascii"))
+    for index in indices:
+        mask = np.asarray(inputs.fit_masks[index], dtype=bool)
+        seed_bytes += _binary_frame("active-mask", mask.astype(np.uint8).tobytes(order="C"))
+        for tag, values in (
+            ("x-active", inputs.x_values[index]),
+            ("y-active", inputs.corrected_y_values[index]),
+            ("sigma-active", inputs.sigma_values[index]),
+        ):
+            seed_bytes += _binary_frame(
+                tag,
+                np.asarray(values, dtype="<f8")[mask].tobytes(order="C"),
+            )
+    return int.from_bytes(sha256(seed_bytes).digest()[:8], "little")
+
+
 def _assessment_json_value(value: object) -> object:
     if isinstance(value, Mapping):
         return {
@@ -421,6 +463,8 @@ def _region_assessment_input_digest(
             "final_grid": "all_active_native_points",
         },
     }
+    if policy != LEGACY_FIT_POLICY:
+        payload["optimizer"]["seed_derivation"] = FIT_SEED_DERIVATION
     if voltage_solver != DEFAULT_VOLTAGE_SOLVER:
         payload["optimizer"]["voltage_solver"] = voltage_solver
     if covariance_conditioning != DEFAULT_COVARIANCE_CONDITIONING:
@@ -3398,19 +3442,37 @@ class StagedRegionFitter:
                 upper.append(0.85)
         return np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
 
+    def _record_seed(
+        self,
+        inputs: RegionModelInput,
+        index: int,
+        choice: ModelChoice,
+    ) -> int:
+        if self.policy == LEGACY_FIT_POLICY:
+            # The frozen legacy policy keeps its archived path-keyed starts.
+            payload = (
+                f"{self.random_seed}\0{self.region.region_id}\0"
+                f"{inputs.filepaths[index]}\0{choice.family}\0"
+                f"{choice.component_count}"
+            ).encode("utf-8")
+            return int.from_bytes(sha256(payload).digest()[:8], "little")
+        return _fit_content_seed(
+            self.random_seed,
+            self.region.bounds_cm1,
+            choice.family,
+            choice.component_count,
+            inputs,
+            (index,),
+            scope="independent_record",
+        )
+
     def _rng(
         self,
         inputs: RegionModelInput,
         index: int,
         choice: ModelChoice,
     ) -> np.random.Generator:
-        payload = (
-            f"{self.random_seed}\0{self.region.region_id}\0"
-            f"{inputs.filepaths[index]}\0{choice.family}\0"
-            f"{choice.component_count}"
-        ).encode("utf-8")
-        seed = int.from_bytes(sha256(payload).digest()[:8], "little")
-        return np.random.default_rng(seed)
+        return np.random.default_rng(self._record_seed(inputs, index, choice))
 
     @staticmethod
     def _sort_components(
@@ -3663,17 +3725,22 @@ class StagedRegionFitter:
                 + "\0".join(inputs.record_ids[index] for index in indices)
             ).encode("utf-8")
         ).hexdigest()[:16]
-        if state.rng is None:
-            state.audit_rng_seed = int.from_bytes(
-                bytes.fromhex(global_fit_id),
-                "little",
-            )
-            state.rng = np.random.default_rng(state.audit_rng_seed)
+        if state.audit_rng_seed is None and self.policy == LEGACY_FIT_POLICY:
+            # The frozen legacy policy keeps its archived path-keyed starts.
+            state.audit_rng_seed = int.from_bytes(bytes.fromhex(global_fit_id), "little")
         elif state.audit_rng_seed is None:
-            state.audit_rng_seed = int.from_bytes(
-                bytes.fromhex(global_fit_id),
-                "little",
+            # global_fit_id stays a label; the draws come from fitted content only.
+            state.audit_rng_seed = _fit_content_seed(
+                self.random_seed,
+                self.region.bounds_cm1,
+                choice.family,
+                choice.component_count,
+                inputs,
+                indices,
+                scope="voltage_set",
             )
+        if state.rng is None:
+            state.rng = np.random.default_rng(state.audit_rng_seed)
         rng = state.rng
         evaluation_budget = self.fit_maxfev * state.round_number
         round_audit: dict[str, object] = {
@@ -4603,12 +4670,7 @@ class StagedRegionFitter:
             choice.family,
             choice.component_count,
         )
-        seed_payload = (
-            f"{self.random_seed}\0{self.region.region_id}\0"
-            f"{inputs.filepaths[index]}\0{choice.family}\0"
-            f"{choice.component_count}"
-        ).encode("utf-8")
-        record_seed = int.from_bytes(sha256(seed_payload).digest()[:8], "little")
+        record_seed = self._record_seed(inputs, index, choice)
         record_audit: dict[str, object] = {
             "schema": "sers-a-optimization-audit/v1" if self.policy == LEGACY_FIT_POLICY else "sers-a-optimization-audit/v2",
             "scope": "independent_record",
@@ -4664,7 +4726,7 @@ class StagedRegionFitter:
             initial = _clip_to_bounds(
                 _sigma_to_fwhm_parameters(initial, choice, width_indices), lower, upper,
             )
-        rng = self._rng(inputs, index, choice)
+        rng = np.random.default_rng(record_seed)
 
         retained: _ConvergedAttempt | None = None
 
