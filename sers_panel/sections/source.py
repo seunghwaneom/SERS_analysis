@@ -12,6 +12,7 @@ import panel as pn
 
 from sers_core import workspace_ux as ux
 from sers_core.spot_combination import spot_record_id
+from sers_core.spot_summary import summary_cohort_id
 from sers_core.ui_text import count_noun, is_korean, tr
 
 from .. import theme, workspace_root
@@ -200,6 +201,23 @@ class SourceSection:
                     stylesheets=css,
                 ),
                 "browse": self.browser,
+                "sif_axis": pn.widgets.Select(
+                    label=tr("SIF calibration axis", "SIF 보정축 단위"),
+                    options={
+                        tr("Automatic (metadata or paired ASC)", "자동 (메타데이터 또는 대응 ASC)"): "auto",
+                        tr("Wavelength (nm)", "파장 (nm)"): "nm",
+                        tr("Raman shift (cm⁻¹)", "Raman shift (cm⁻¹)"): "raman",
+                    },
+                    value="auto", stylesheets=css,
+                ),
+                "sif_laser_nm": pn.widgets.TextInput(
+                    label=tr("Excitation wavelength (nm; auto = SIF)", "여기 파장 (nm; auto = SIF 기록값)"),
+                    value="auto", stylesheets=css,
+                ),
+                "sif_reference_dir": pn.widgets.TextInput(
+                    label=tr("Original Solis ASC folder (optional)", "원본 Solis ASC 폴더 (선택사항)"),
+                    value="", sizing_mode="stretch_width", stylesheets=css,
+                ),
                 "low": pn.widgets.FloatInput(
                     label=tr("Search start (cm⁻¹)", "탐색 시작 (cm⁻¹)"),
                     value=2200.0, stylesheets=css,
@@ -229,6 +247,10 @@ class SourceSection:
                     ),
                     value=False,
                     stylesheets=css,
+                ),
+                "relative_prominence_percent": pn.widgets.FloatInput(
+                    label=tr("Minimum relative prominence (%)", "최소 상대 prominence (%)"),
+                    value=5.0, start=0.0, end=100.0, step=1.0, stylesheets=css,
                 ),
                 "assessment_fit_attempts": pn.widgets.IntInput(
                     label=tr("Screening starts", "선별 시작점 수"),
@@ -361,11 +383,15 @@ class SourceSection:
             ),
         )
         self.discover_button.on_click(self._on_discover)
+        self.discovery_settings = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css
+        )
         self.discover_reason = pn.pane.HTML(
             sizing_mode="stretch_width", stylesheets=css
         )
 
         self._cohort_options: dict[str, str] = {}
+        self._cohort_members: dict[str, tuple[str, tuple[str, ...]]] = {}
         self._ledger_rows: tuple[dict[str, Any], ...] = ()
         self._spot_rows: tuple[dict[str, Any], ...] = ()
         self._rendered_admission: Any = None
@@ -416,6 +442,7 @@ class SourceSection:
             "high": values["high"],
             "baseline": values["baseline"],
             "endpoint_leveling": values["endpoint_leveling"],
+            "minimum_relative_prominence": values["relative_prominence_percent"] / 100.0,
             "assessment_fit_attempts": values["assessment_fit_attempts"],
             "assessment_fit_maxfev": values["assessment_fit_maxfev"],
         }
@@ -425,9 +452,21 @@ class SourceSection:
         def action() -> None:
             if selection["error"] is not None:
                 raise ValueError(selection["error"])
+            axis = values.get("sif_axis", "auto")
+            laser_text = values.get("sif_laser_nm", "auto").strip().lower()
+            reference = values.get("sif_reference_dir", "").strip()
+            conversion = {}
+            if axis != "auto" or laser_text not in ("auto", "") or reference:
+                from sers_core.sif_to_asc import Options
+
+                conversion["sif_options"] = Options(
+                    sif_axis=axis,
+                    laser_nm=None if laser_text in ("auto", "") else float(laser_text),
+                    reference_dir=Path(reference) if reference else None,
+                )
             workflow = self.state.workflow
             workflow.configure(**settings)
-            workflow.load_native_records()
+            workflow.load_native_records(**conversion)
             if self.fixed_cohort_id is not None:
                 workflow.select_native_cohort(
                     self.fixed_cohort_id, member_paths=self.member_paths,
@@ -438,18 +477,21 @@ class SourceSection:
         self.state.execute(action, _load_label())
 
     def _on_cohort(self, _event: Any) -> None:
-        cohort = self.cohort_select.value
-        if not cohort:
+        selection = self.cohort_select.value
+        if not selection:
             return
+        cohort, members = self._cohort_members.get(
+            selection, (selection, self.member_paths),
+        )
         if not self.state.confirm_discard(
-            ("cohort", cohort), self.cohort_discard_notice
+            ("cohort", selection), self.cohort_discard_notice
         ):
             return
         self.state.execute(
             lambda: self.state.workflow.select_native_cohort(
                 cohort,
                 acknowledge_exclusions=bool(self.exclusion_acknowledgement.value),
-                **({"member_paths": self.member_paths} if self.member_paths is not None else {}),
+                **({"member_paths": members} if members is not None else {}),
             ),
             tr("Cohort selection", "코호트 선택"),
             background=False,
@@ -538,9 +580,10 @@ class SourceSection:
             return tr(
                 f"The selected cohort has no shared observed range ({shared}). "
                 f"The requested range {requested} cannot be searched. Choose "
-                "another cohort.",
+                "one measured range from the cohort selector and apply it.",
                 f"선택 코호트에 공통 관측 범위가 없습니다 ({shared}). "
-                f"요청 범위 {requested}에서 탐색할 수 없습니다. 다른 코호트를 선택하세요.",
+                f"요청 범위 {requested}에서 탐색할 수 없습니다. 코호트 선택에서 "
+                "측정 범위 하나를 골라 적용하세요.",
             )
         if status.code == "manual_outside_coverage":
             return tr(
@@ -570,15 +613,16 @@ class SourceSection:
             else ""
         )
         return (
-            f'<div class="sers-error" role="alert" data-voltage-category="unknown" '
+            f'<div class="sers-attention" role="status" data-voltage-category="unknown" '
             f'data-count="{len(ids)}">'
             + escape(tr(
                 f"{len(ids)} records with an unknown or ambiguous potential: "
-                f"{', '.join(names)}. These records are included, but they do "
-                "not establish a numerical potential for interpreting a "
-                "potential series.",
-                f"전위 미상·모호 {len(ids)}개: {', '.join(names)}. 이 기록은 "
-                "포함되지만 전위 계열 해석의 수치 전위를 입증하지 않습니다.",
+                f"{', '.join(names)}. Spectral analysis is available. "
+                "These records cannot establish a numerical potential series; "
+                "no applied potential is inferred.",
+                f"전위 미상·모호 {len(ids)}개: {', '.join(names)}. 스펙트럼 분석은 "
+                "가능합니다. 이 기록으로 수치 전위 계열을 해석할 수 없으며, "
+                "인가 전압을 임의로 채우지 않습니다.",
             ))
             + f"</div>{detail}"
         )
@@ -691,6 +735,26 @@ class SourceSection:
             f"{escape(tr('complete admission', '완전 admission'))} "
             f"{escape(complete)}</p></details>"
         )
+        pending_sif = sum(
+            str(entry.reason).startswith("sif_missing_asc:")
+            for entry in admission.skipped
+        ) if admission is not None else 0
+        if pending_sif:
+            recovery = tr(
+                f"{pending_sif} SIF files without a paired ASC are excluded. Verify their "
+                "calibration-axis units and excitation wavelengths, convert them into a "
+                "separate output folder, then load the complete ASC cohort. Same-name "
+                "ASC/SIF pairs count once. Continuing after acknowledgement analyzes "
+                "only the admitted ASC subset.",
+                f"대응하는 ASC가 없는 SIF {pending_sif}개를 제외했습니다. 보정축 단위와 "
+                "여기 파장을 확인하고 별도 출력 폴더에 변환한 뒤, 전체 ASC 코호트를 "
+                "불러오세요. 같은 이름의 ASC/SIF 쌍은 한 번만 집계합니다. 제외를 인정하고 "
+                "계속하면 불러온 ASC 부분집합만 분석합니다.",
+            )
+            self.intake_evidence.object += (
+                f'<p class="sers-error" role="alert" data-pending-sif="{pending_sif}">'
+                f'{escape(recovery)}</p>'
+            )
         # Acknowledging exclusions only means something when there are any.
         self.exclusion_acknowledgement.visible = bool(counts["excluded"])
 
@@ -718,6 +782,11 @@ class SourceSection:
                             tr("Excluded: a link that points outside the allowed folder.",
                                "허용 폴더 밖을 가리키는 링크라 제외했습니다.")
                             if str(row["reason"]).startswith("out_of_root_link:")
+                            else tr(
+                                "SIF not converted: verify calibration and create its paired ASC.",
+                                "SIF 미변환: 보정 정보를 확인하고 대응 ASC를 생성하세요.",
+                            )
+                            if str(row["reason"]).startswith("sif_missing_asc:")
                             else tr(
                                 "Excluded: the file could not be read. The original "
                                 "error is in the details.",
@@ -817,18 +886,44 @@ class SourceSection:
             if cohort in set(available)
         }
         labels = labels or {cohort: cohort for cohort in available}
+        self._cohort_members = {}
+        if admission is not None and self.fixed_cohort_id is None:
+            for label, cohort in tuple(labels.items()):
+                groups: dict[tuple[float, float], list[str]] = {}
+                for record in admission.records:
+                    if summary_cohort_id(record) == cohort:
+                        bounds = (float(min(record.wavenumbers)), float(max(record.wavenumbers)))
+                        groups.setdefault(bounds, []).append(record.filepath)
+                if len(groups) < 2:
+                    continue
+                labels.pop(label)
+                labels[tr("All ranges · ", "전체 범위 · ") + label] = cohort
+                for index, ((low, high), paths) in enumerate(sorted(groups.items()), start=1):
+                    key = f"{cohort}|range:{low!r}:{high!r}"
+                    self._cohort_members[key] = (cohort, tuple(paths))
+                    labels[tr(
+                        f"Range {index}: {low:g}–{high:g} cm⁻¹ · {len(paths)} records · {cohort}",
+                        f"범위 {index}: {low:g}–{high:g} cm⁻¹ · 기록 {len(paths)}개 · {cohort}",
+                    )] = key
         if labels != self._cohort_options:
             self._cohort_options = labels
             self.cohort_select.options = labels
             current = workflow.native_cohort_id
-            if current in labels.values():
+            selected_paths = {record.filepath for record in workflow.records}
+            selected_range = next((
+                key for key, (cohort, paths) in self._cohort_members.items()
+                if cohort == current and set(paths) == selected_paths
+            ), None)
+            if selected_range is not None:
+                self.cohort_select.value = selected_range
+            elif current in labels.values():
                 self.cohort_select.value = current
-            elif len(labels) == 1:
-                self.cohort_select.value = next(iter(labels.values()))
+            elif len(available) == 1:
+                self.cohort_select.value = available[0]
             else:
                 self.cohort_select.value = None
 
-        mixed = len(labels) > 1 and workflow.native_cohort_id is None
+        mixed = len(available) > 1 and workflow.native_cohort_id is None
         # Two folders in one load is an expected state that blocks until a choice:
         # announced as an alert, but styled as attention rather than as an error.
         self.cohort_notice.object = (
@@ -843,6 +938,18 @@ class SourceSection:
             if mixed
             else ""
         )
+        if self._cohort_members:
+            self.cohort_notice.object += (
+                '<p class="sers-attention">'
+                + escape(tr(
+                    "Different measured ranges are present. Choose one range above to "
+                    "analyze its full coverage. 'All ranges' uses only shared coverage, "
+                    "after confirmation. The full input ledger is retained.",
+                    "서로 다른 측정 범위가 있습니다. 위에서 범위 하나를 선택하면 해당 "
+                    "범위 전체를 분석합니다. '전체 범위'는 확인 후 겹치는 구간만 사용합니다. "
+                    "전체 입력 기록은 유지됩니다.",
+                )) + "</p>"
+            )
 
         records = workflow.records
         spot_rows = ux.spot_rows(records, spot_record_id)
@@ -999,6 +1106,19 @@ class SourceSection:
         # Back to the filled next action when no candidates exist (first load, reset,
         # failed search), but never while a run is going: see ``_on_discover``.
         draft = self.state.workflow.draft
+        if draft is None:
+            self.discovery_settings.object = ""
+        else:
+            percent = 100 * draft.acquisition_profile.discovery.minimum_relative_prominence
+            self.discovery_settings.object = (
+                '<p class="sers-muted-note">'
+                + escape(tr(
+                    f"Applied minimum relative prominence: {percent:g}%. "
+                    "Change it in step 1 advanced settings, then apply settings again.",
+                    f"적용된 최소 상대 prominence: {percent:g}%. "
+                    "1단계 고급 설정에서 변경한 뒤 설정을 다시 적용하세요.",
+                )) + '</p>'
+            )
         if (not self.state.busy
                 and (draft is None or getattr(draft, "candidates", None) is None)):
             self.discover_button.color = "primary"
@@ -1139,6 +1259,21 @@ class SourceSection:
         return pn.Column(
             widgets["source_mode"],
             widgets["source"],
+            pn.Card(
+                pn.pane.Markdown(tr(
+                    "Used only when the selected folder has no ASC. Choose the verified "
+                    "calibration unit, or supply matching original Solis ASC files for auto detection. "
+                    "An existing ASC export can establish the unit without a new instrument measurement.",
+                    "선택 폴더에 ASC가 없을 때만 적용합니다. 확인된 보정축 단위를 선택하거나 "
+                    "같은 파일의 원본 Solis ASC 폴더를 지정하면 자동 대조합니다. "
+                    "기존 ASC로 단위를 확인할 수 있으면 장비에서 다시 확인할 필요가 없습니다.",
+                )),
+                widgets["sif_axis"],
+                widgets["sif_laser_nm"],
+                widgets["sif_reference_dir"],
+                title=tr("SIF conversion settings (folders without ASC)", "SIF 변환 설정 (ASC 없는 폴더)"),
+                collapsed=True, stylesheets=css, sizing_mode="stretch_width",
+            ),
             # A collapsed Card rather than an Accordion: the Accordion's own
             # cards take no stylesheet, so they could not shrink on a phone.
             pn.Card(
@@ -1197,6 +1332,7 @@ class SourceSection:
                 f'<h3 class="sers-heading">{escape(tr("Candidate search", "후보 탐색"))}</h3>',
                 stylesheets=css,
             ),
+            self.discovery_settings,
             self.discover_button,
             self.discover_reason,
             self.discover_discard_notice,
