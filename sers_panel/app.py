@@ -72,6 +72,38 @@ def _session_text(workflow: Any) -> str:
     return tr("No data loaded", "불러온 자료 없음")
 
 
+def _error_summary(message: str) -> str:
+    """Keep the failure reason visible, ahead of multiline recovery hints.
+
+    Workers publish ``ExceptionType: message``; refused actions publish the
+    message alone. For a traceback, use the exception after the final stack
+    rather than a frame, an earlier chained exception, or a trailing note.
+    The complete message remains available in the details below the summary.
+    """
+    lines = str(message).splitlines()
+    traceback_starts = [
+        index for index, line in enumerate(lines)
+        if line.strip() == "Traceback (most recent call last):"
+    ]
+    start = traceback_starts[-1] + 1 if traceback_starts else 0
+    reason_index = next(
+        (index for index in range(start, len(lines))
+         if lines[index].strip() and (not traceback_starts or not lines[index][0].isspace())),
+        None,
+    )
+    if reason_index is None:
+        return ""
+    reason = re.sub(r"^[\w.]*(?:Error|Exception):\s*", "", lines[reason_index].strip())
+    if reason == "SIF 자동 변환이 중단되어 분석하지 않았습니다.":
+        # The SIF adapter puts its context wrapper before per-file causes.
+        # Keep the first cause visible; the full path and other failures remain
+        # in Details, without repeating a long acquisition filename here.
+        cause = next((line.strip() for line in lines[reason_index + 1:] if line.strip()), "")
+        if cause:
+            return re.sub(r"^.+?\.sif:\s*", "", cause, flags=re.IGNORECASE)
+    return reason
+
+
 class ConsoleShell:
     """Header band: title, session line, status, Cancel and Reset."""
 
@@ -183,11 +215,8 @@ class ConsoleShell:
         self.error.visible = any(message for message, _label in messages)
         self.error.object = "".join(
             '<div class="sers-error" role="alert">' + escape(label)
-            # The last line is usually the readable reason; keep it in view.
             + '<p class="sers-error__reason">'
-            + escape(re.sub(r"^[\w.]*(?:Error|Exception): ", "", next(
-                (line.strip() for line in reversed(str(message).splitlines()) if line.strip()), "",
-            ))) + "</p>"
+            + escape(_error_summary(str(message))) + "</p>"
             + f'<details><summary>{escape(tr("Details", "상세"))}</summary>'
             '<pre class="sers-evidence">'
             + escape(str(message)) + '</pre></details></div>'
@@ -1297,6 +1326,12 @@ def build_app(state: SessionState | None = None) -> pn.Column:
 
     owner["step"] = "source"
     stage_source = pn.Column(
+        advanced_row(source_widgets["relative_prominence_percent"],
+                     tr("Lower values admit weaker peak candidates. Applied with Apply settings; "
+                        "noise, width and repeat-detection requirements still apply.",
+                        "낮추면 약한 피크 후보를 더 허용합니다. 설정 적용 시 반영되며 "
+                        "잡음·폭·반복 검출 조건은 유지됩니다."),
+                     5.0, "%"),
         advanced_row(source_widgets["endpoint_leveling"],
                      tr("Removes the straight endpoint slope; does not normalize intensity.",
                         "끝점 직선 기울기를 제거하며 강도 정규화는 하지 않습니다."),

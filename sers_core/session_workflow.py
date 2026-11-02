@@ -21,6 +21,9 @@ from queue import Empty, Queue
 from threading import Event, Thread, current_thread, local
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
+if TYPE_CHECKING:
+    from .sif_to_asc import Options as SIFOptions
+
 import numpy as np
 
 from .candidate_discovery import common_record_domain, record_content_digests
@@ -1341,7 +1344,8 @@ class SessionWorkflow:
 
     def configure(self, source: str, low: float, high: float, baseline: str = "arpls",
                   endpoint_leveling: bool = False, *, assessment_fit_attempts: int = 2,
-                  assessment_fit_maxfev: int = 1200, auto_range: bool = False) -> None:
+                  assessment_fit_maxfev: int = 1200, auto_range: bool = False,
+                  minimum_relative_prominence: float | None = None) -> None:
         self._guard()
         self._mark_worker_task("staged")
         for name, value in (("assessment_fit_attempts", assessment_fit_attempts),
@@ -1360,7 +1364,10 @@ class SessionWorkflow:
         if not isinstance(auto_range, bool):
             raise ValueError("auto_range must be boolean.")
         profile = built_in_acquisition_profile()
-        selected_baseline = profile.discovery.baseline
+        discovery = profile.discovery
+        if minimum_relative_prominence is not None:
+            discovery = replace(discovery, minimum_relative_prominence=minimum_relative_prominence)
+        selected_baseline = discovery.baseline
         if baseline == "endpoint":
             selected_baseline = BaselineSpec(
                 method="endpoint", parameters=freeze_json_mapping({}),
@@ -1372,7 +1379,7 @@ class SessionWorkflow:
             profile,
             region_search=replace(profile.region_search, search_range_cm1=(float(low), float(high)),
                                   fallback_region_cm1=(float(low), float(high))),
-            discovery=replace(profile.discovery, baseline=selected_baseline),
+            discovery=replace(discovery, baseline=selected_baseline),
         )
         controller = StagedExplorerController(
             mode="advanced", acquisition_profile=profile, profile_source_kind="ui_override",
@@ -3641,7 +3648,7 @@ class SessionWorkflow:
             preprocessing_provenance=provenance,
         )
 
-    def load_native_records(self) -> AdmissionResult:
+    def load_native_records(self, *, sif_options: SIFOptions | None = None) -> AdmissionResult:
         """Load a complete native admission ledger without candidate discovery."""
         controller = self._require_controller()
         self._check_cancel()
@@ -3651,8 +3658,9 @@ class SessionWorkflow:
             entry = AdmissionEntry(self._state.source, record=record)
             admission = AdmissionResult((self._state.source,), (entry,), ())
         else:
+            conversion = {} if sif_options is None else {"sif_options": sif_options}
             admission = load_spectral_data(
-                self._state.source, cancel_check=self._check_cancel
+                self._state.source, cancel_check=self._check_cancel, **conversion
             )
         try:
             self._state.a_source_admission = self._capture_admitted_scope(
