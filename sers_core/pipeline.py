@@ -1417,7 +1417,10 @@ def _run_staged_final_fits(
                 covariance_conditioning=covariance_conditioning,
                 width_parametrization=width_parametrization,
             ):
-                raise ValueError("assessment reuse mismatch: screening inputs changed")
+                raise ValueError(
+                    "assessment reuse mismatch: screening inputs changed "
+                    "(spectra, settings or the fit seed derivation); reassess the plan"
+                )
         fitted_by_region[region.region_id] = [
             _with_staged_record_metadata(result, record_by_id[result.filepath])
             for result in fitter.fit_voltage_sets(
