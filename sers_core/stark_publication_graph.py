@@ -221,13 +221,15 @@ class _Builder:
                 raise ValueError('Rows from one fitted matrix disagree on their complete center basis.')
             producer_axes = tuple(producer.center_covariance_axis_ids)
             if not producer_axes and producer.center_covariance is None:
-                producer_axes = tuple(
-                    (producer.matrix_id, (fit.spot_letter or fit.spot_folder).strip(),
-                     float(np.float64(fit.voltage)).hex(), fit.filepath, component.candidate_id, component.component_id)
-                    for fit in region.fits
-                    if fit.success and fit.region_id == region_id and fit.fit_strategy == 'global_voltage_set'
-                    and fit.global_fit_id == producer.matrix_id and fit.is_voltage_applied and np.isfinite(fit.voltage)
-                    for component in fit.components if component.candidate_id)
+                from .analysis import fallback_center_axis_ids
+                # The order bind_publication_result used: objective rows, or fit
+                # order for schema-1 plans under the frozen legacy policy.
+                producer_axes = fallback_center_axis_ids(
+                    producer, region.fits, region_id,
+                    location_free_order=(
+                        self.result.plan is None or self.result.plan.schema_version != 1
+                    ),
+                )
             if producer_axes != axes:
                 raise ValueError('Bound center axes differ from the actual final fit producer.')
             if (basis['matrix_input_sha256'] != producer.matrix_input_sha256 or
