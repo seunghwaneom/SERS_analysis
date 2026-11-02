@@ -394,6 +394,164 @@ def test_partial_membership_summary_is_not_presented_as_full_group_summary():
     assert not [row for row in asset.source_rows if row['row_kind'] == 'summary']
 
 
+def covariance_subset_context():
+    """Three SPOTs of one band; spot-b has no slope covariance, so the group falls back."""
+    spots = ('spot-a', 'spot-b', 'spot-c')
+    axes = [['matrix', spot, float(u).hex(), f'{spot}-{i}', 'candidate', 'component']
+            for spot in spots for i, u in enumerate((-1, 0, 1))]
+    covariance = (np.eye(9) + np.ones((9, 9)) * .2).tolist()
+    centers = [99., 100., 101., 97., 100., 103., 98., 100., 102.]
+    bindings, slopes = [], []
+    for index, (spot, value) in enumerate(zip(spots, (1., 3., 2.))):
+        identity = ['region', 'matrix', 'choice', 'candidate', 'component', spot]
+        bindings.append({'row_identity': identity, 'full_center_covariance_id': 'covariance',
+            'target': {'reference_potential_v': None}, 'estimate': {'estimate_id': 'estimate-' + spot},
+            'basis': {'center_axis_order': axes, 'member_axis_indices': [3 * index, 3 * index + 1, 3 * index + 2],
+                'original_centers_cm1': centers, 'identity_valid_mask': [True] * 9,
+                'matrix_covariance_cm2': covariance, 'matrix_covariance_usable': True}})
+        row = dict(zip(('region_id', 'matrix_id', 'selected_choice_id', 'candidate_id', 'component_id', 'spot_id'), identity),
+            slope=value, standard_error=.2, interval_95=[value - .392, value + .392],
+            voltage_count=3, status='slope_included', method='correlated_gls', uncertainty_unavailable_reason=None,
+            inference={'target_id': 'target', 'confidence_level': .95, 'interval_status': 'available',
+                'uncertainty_kind': 'conditional_fit_covariance', 'alignment_state': 'unresolved'})
+        if spot == 'spot-b':  # descriptive slope only: its fit had no usable center covariance
+            row.update(standard_error=None, interval_95=None, status='slope_ci_unavailable', method='descriptive_ols',
+                       uncertainty_unavailable_reason='correlated_center_covariance_unavailable',
+                       inference={'target_id': 'target', 'confidence_level': None, 'interval_status': 'unavailable',
+                                  'uncertainty_kind': 'none', 'alignment_state': 'unresolved'})
+        slopes.append(row)
+    members = [row['row_identity'] for row in bindings]
+    fallback = dict(mean=2., interval=None, confidence_level=None, weights=[1 / 3] * 3,
+        aggregate_kind='equal_observed_fallback', aggregate_target='observed_spot_slopes', interval_status='unavailable')
+    equal = dict(fallback, aggregate_kind='equal_observed_spot')
+    population = {'mean': None, 'interval': None, 'diagnostic_interval': None,
+        'interval_status': 'unsupported', 'target_scope': 'electrode_population', 'independent_electrode_count': None}
+    subset = {'scope': 'covariance_bearing_spots', 'ordered_member_ids': [members[0], members[2]],
+        'input': {'ordered_member_ids': [members[0], members[2]], 'target_ids': ['target'] * 2,
+                  'slopes': [1., 2.], 'covariance_id': 'subset-covariance'},
+        'omitted_member_ids': [members[1]], 'omitted_reasons': ['correlated_center_covariance_unavailable'],
+        'covariance_id': 'subset-covariance', 'native_observed': dict(mean=1.4, interval=[1., 1.8],
+            confidence_level=.95, weights=[.6, .4], aggregate_kind='native_weight_gls',
+            aggregate_target='covariance_bearing_observed_spot_slopes', interval_status='conditional_plugin')}
+    hierarchy = {'region_id': 'region', 'covariance_subset': subset, 'summary': {'ordered_member_ids': members,
+        'target_ids': ['target'] * 3, 'covariance_id': None,
+        'native_observed': fallback, 'equal_observed': equal, 'population': population}}
+    return {'analysis_result': {'region_results': [{'region': {'region_id': 'region'}, 'spot_slopes': slopes}]},
+        'slope_bindings': bindings, 'trend_diagnostics': [], 'hierarchy_summaries': [hierarchy],
+        'measured_diagnostics': {'status': 'not_run'}, 'coverage_evidence': [], 'parsed_native_basis': {}}
+
+
+def test_m3_shows_covariance_spot_gls_beside_the_group_fallback():
+    context = covariance_subset_context()
+    asset = build_stark_inference_figures(context, panel_ids=('M3',))[0]
+    summaries = [row for row in asset.source_rows if row['row_kind'] == 'summary']
+    # The subset row follows both whole-group rows so it is not read as the group's interval.
+    assert [row['label'] for row in summaries] == ['Equal fallback\n(group covariance incomplete)', 'Equal observed',
+        'Population target', 'GLS, covariance-available\nSPOTs only (2 of 3)']
+    group, subset = summaries[0], summaries[3]
+    assert group['interval'] is None and group['observed_spot_count'] == 3 and len(group['target_ids']) == 3
+    assert subset['interval'] == [1., 1.8] and subset['marker'] == 'D'
+    assert subset['interval_label'] == '95% conditional plug-in, subset only'
+    assert subset['observed_spot_count'] == 2 and subset['covariance_id'] == 'subset-covariance'
+    assert [row[-1] for row in subset['ordered_member_ids']] == ['spot-a', 'spot-c']
+    assert len(subset['target_ids']) == 2
+    assert [row[-1] for row in subset['omitted_member_ids']] == ['spot-b']
+    assert subset['omitted_reasons'] == ['correlated_center_covariance_unavailable']
+    assert subset['target_kind'] == 'covariance_bearing_observed_spot_slopes'
+    # The publication graph needs a receipt, members and value/interval on every summary row.
+    assert all(isinstance(row['source'], dict) and row['ordered_member_ids'] and {'value', 'interval'} <= set(row)
+               for row in summaries)
+    weights = [(row['summary_kind'], row['member_id'][-1], row['weight'])
+               for row in asset.source_rows if row['row_kind'] == 'aggregate_weight']
+    assert {row['covariance_id'] for row in asset.source_rows if row['row_kind'] == 'aggregate_weight'
+            and row['summary_kind'] == 'native_weight_gls_covariance_subset'} == {'subset-covariance'}
+    assert {row['covariance_id'] for row in asset.source_rows if row['row_kind'] == 'aggregate_weight'
+            and row['summary_kind'] != 'native_weight_gls_covariance_subset'} == {None}
+    assert [item for item in weights if item[0] == 'native_weight_gls_covariance_subset'] == [
+        ('native_weight_gls_covariance_subset', 'spot-a', .6), ('native_weight_gls_covariance_subset', 'spot-c', .4)]
+    legend = [text.get_text() for text in asset.figure.legends[0].get_texts()]
+    assert 'GLS weights, covariance-available SPOTs only' in legend
+    assert 'pools 2 of 3 SPOTs and leaves out spot-b (spot-b: no usable center covariance' in asset.caption
+    assert 'fit outcome' in asset.caption and 'does not account for how it was selected' in asset.caption
+    assert 'not an interval for the whole group' in asset.caption
+    FigureCanvasAgg(asset.figure).draw()
+
+    del context['hierarchy_summaries'][0]['covariance_subset']
+    plain = build_stark_inference_figures(context, panel_ids=('M3',))[0]
+    assert [row['label'] for row in plain.source_rows if row['row_kind'] == 'summary'] == [
+        'Equal fallback (covariance absent)', 'Equal observed', 'Population target']
+    assert 'covariance-available' not in plain.caption
+
+
+@pytest.mark.parametrize('mutation, message', [
+    ('no_omitted', 'split its group'), ('overlap', 'split its group'), ('single_covered', 'split its group'),
+    ('foreign_member', 'split its group'), ('no_interval', 'native GLS interval'),
+    ('fallback_kind', 'native GLS interval'), ('wrong_scope', 'declared scope'),
+    ('missing_scope', 'declared scope'), ('missing_reasons', 'reason for each omitted'),
+    ('empty_reason', 'reason for each omitted'), ('input_mismatch', 'input must match'),
+    ('beside_full_gls', 'only accompanies a group without slope covariance'),
+    ('beside_group_covariance', 'only accompanies a group without slope covariance'),
+    ('duplicate_covered', 'split its group'), ('duplicate_omitted', 'split its group'),
+    ('target_count', 'input must match'), ('target_mismatch', 'input must match'),
+    ('covariance_id_mismatch', 'input must match'), ('reason_count', 'reason for each omitted'),
+    ('slope_mismatch', 'covered SPOT slopes'), ('covered_without_interval', 'covered SPOT slopes'),
+    ('reason_vs_row', 'agree with the omitted SPOT row'), ('weights_missing', 'interval and weights'),
+])
+def test_covariance_spot_summary_must_match_its_group_and_carry_an_interval(mutation, message):
+    context = covariance_subset_context()
+    subset = context['hierarchy_summaries'][0]['covariance_subset']
+    summary = context['hierarchy_summaries'][0]['summary']
+    members = summary['ordered_member_ids']
+    if mutation == 'no_omitted':
+        subset['ordered_member_ids'], subset['omitted_member_ids'] = members, []
+    elif mutation == 'overlap':
+        subset['omitted_member_ids'] = [members[1], members[2]]
+    elif mutation == 'single_covered':
+        subset['ordered_member_ids'], subset['omitted_member_ids'] = [members[0]], members[1:]
+    elif mutation == 'foreign_member':
+        subset['omitted_member_ids'] = [members[1][:5] + ['spot-z']]
+    elif mutation == 'no_interval':
+        subset['native_observed']['interval'] = None
+    elif mutation == 'fallback_kind':
+        subset['native_observed']['aggregate_kind'] = 'equal_observed_fallback'
+    elif mutation == 'wrong_scope':
+        subset['scope'] = 'something_else'
+    elif mutation == 'missing_scope':
+        del subset['scope']
+    elif mutation == 'missing_reasons':
+        del subset['omitted_reasons']
+    elif mutation == 'empty_reason':
+        subset['omitted_reasons'] = ['']
+    elif mutation == 'input_mismatch':
+        subset['input']['ordered_member_ids'] = [members[2], members[0]]
+    elif mutation == 'duplicate_covered':
+        subset['ordered_member_ids'] = subset['input']['ordered_member_ids'] = [members[0], members[0], members[2]]
+    elif mutation == 'duplicate_omitted':
+        subset['omitted_member_ids'] = [members[1], members[1]]
+    elif mutation == 'target_count':
+        subset['input']['target_ids'] = ['target'] * 3
+    elif mutation == 'target_mismatch':
+        subset['input']['target_ids'] = ['target', 'other-target']
+    elif mutation == 'covariance_id_mismatch':
+        subset['input']['covariance_id'] = 'another-covariance'
+    elif mutation == 'reason_count':
+        subset['omitted_reasons'] = ['correlated_center_covariance_unavailable'] * 2
+    elif mutation == 'slope_mismatch':
+        subset['input']['slopes'] = [1., 2.5]
+    elif mutation == 'covered_without_interval':
+        context['analysis_result']['region_results'][0]['spot_slopes'][2]['interval_95'] = None
+    elif mutation == 'reason_vs_row':
+        subset['omitted_reasons'] = ['joint_slope_covariance_unusable']
+    elif mutation == 'weights_missing':
+        subset['native_observed']['weights'] = []
+    elif mutation == 'beside_full_gls':
+        summary['native_observed'] = dict(summary['native_observed'], aggregate_kind='native_weight_gls')
+    else:
+        summary['covariance_id'] = 'group-covariance'
+    with pytest.raises(ValueError, match=message):
+        build_stark_inference_figures(context, panel_ids=('M3',))
+
+
 def test_coverage_receipt_region_binding_and_global_scope_are_explicit():
     context = inference_context()
     context['analysis_result']['region_results'].append({'region': {'region_id': 'second'}, 'spot_slopes': []})
