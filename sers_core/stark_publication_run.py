@@ -343,9 +343,68 @@ def bind_publication_result(result: AnalysisResult, *, run_id: str, raw_hashes: 
                                        tuple(row.inference.target_id if row.inference else None for row in included),
                                        None if cov is None else covariance.source,
                                        None if cov is None else 'correlated_spot_covariance_gls/v1')
-            hierarchies.append({'region_id': region.region.region_id, 'input': data.to_dict(),
-                                'summary': summarize_hierarchy(data, assumptions=sampling_assumptions)})
+            entry = {'region_id': region.region.region_id, 'input': data.to_dict(),
+                     'summary': summarize_hierarchy(data, assumptions=sampling_assumptions)}
+            # The frozen legacy policy keeps its archived hierarchy receipts.
+            subset = None if cov is not None or not location_free_order else covariance_subset_summary(
+                included, covariance, declarations, constituent_hashes)
+            if subset is not None:
+                entry['covariance_subset'] = subset
+            hierarchies.append(entry)
     return replace(result, region_results=tuple(regions)), bindings, trends, hierarchies
+
+
+def covariance_subset_summary(included, covariance, declarations, constituent_hashes) -> dict | None:
+    """Native GLS over the SPOTs that carry slope covariance, beside a group that lacks it.
+
+    A multi-basin fit can leave some SPOTs of one band without a usable center
+    covariance, or a matrix's joint slope block can be unusable.  The group
+    summary then falls back to an equal-weight mean with no interval.  The
+    SPOTs that do carry slope covariance still support their own conditional
+    GLS interval, so it is kept as a separate, labelled receipt that names each
+    omitted SPOT and why it was left out.  Which SPOTs carry covariance is a fit
+    outcome, so the interval is conditional on that selection and is never an
+    interval for the whole group.  Nothing is returned when fewer than two SPOTs
+    carry covariance or when their GLS cannot be formed; this receipt is
+    optional and never stops the publication run.
+    """
+    from .stark_hierarchy import HierarchySlopeInput, _observed_summary
+
+    if covariance is None:
+        return None
+    position = {entry.identity: index for index, entry in enumerate(covariance.order)}
+    covered = [index for index, row in enumerate(included) if row.identity in position]
+    if len(covered) < 2 or len(covered) == len(included):
+        return None
+    selected = [position[included[index].identity] for index in covered]
+    try:
+        data = HierarchySlopeInput(
+            tuple(included[index].identity for index in covered),
+            tuple(included[index].slope for index in covered),
+            np.asarray(covariance.values)[np.ix_(selected, selected)],
+            tuple(declarations[index] for index in covered),
+            tuple(constituent_hashes[index] for index in covered),
+            tuple(included[index].inference.target_id if included[index].inference else None
+                  for index in covered),
+            covariance.source, 'correlated_spot_covariance_gls/v1')
+    except ValueError:
+        return None
+    summary = _observed_summary(np.asarray(data.slopes), np.asarray(data.covariance), 'native_weight_gls')
+    if summary['aggregate_kind'] != 'native_weight_gls':
+        return None
+    omitted = [row for index, row in enumerate(included) if index not in covered]
+    # A row with its own interval sits outside the slope covariance only when
+    # its matrix's joint slope block was unusable; the others have no usable
+    # center covariance for their slope (absent or numerically unusable).
+    reasons = ['joint_slope_covariance_unusable' if row.status == 'slope_included'
+               else row.uncertainty_unavailable_reason or 'slope_covariance_unavailable'
+               for row in omitted]
+    return {'scope': 'covariance_bearing_spots', 'input': data.to_dict(),
+            'ordered_member_ids': [list(row) for row in data.ordered_member_ids],
+            'omitted_member_ids': [list(row.identity) for row in omitted], 'omitted_reasons': reasons,
+            'covariance_id': data.covariance_id,
+            'native_observed': {**summary, 'aggregate_target': 'covariance_bearing_observed_spot_slopes',
+                                'conditioning': 'supplied_slope_covariance_block_of_covariance_available_spots'}}
 
 
 def _validation_evidence(protocol: FrozenPublicationRun, context: dict, mode: str) -> list[dict]:

@@ -22,6 +22,8 @@ _PACKAGE_FILES = {'analysis_result': 'analysis-result.json', 'slope_bindings': '
     'measured_diagnostics': 'measured-diagnostics.json', 'coverage_evidence': 'coverage-evidence.json',
     'parsed_native_basis': 'parsed-native-basis.json'}
 _COLORS = ('#1B6CA8', '#C34A36', '#21856B', '#804C97', '#B17613', '#4F5968')
+_WEIGHT_STYLES = {'native_weight_gls': ('Native GLS weights', _COLORS[0]),
+    'native_weight_gls_covariance_subset': ('GLS weights, covariance-available SPOTs only', _COLORS[3])}
 
 
 def _json(value):
@@ -291,7 +293,7 @@ def _forest(ax, rows, profile):
                 raise ValueError('Figure interval requires a finite point estimate.')
             ax.plot(interval, [i, i], color=row.get('color', _COLORS[0]), lw=1.1, gid=f'interval:{i}')
         if _finite(value):
-            ax.plot(value, i, 'o', color=row.get('color', _COLORS[0]), ms=3.5, gid=f'estimate:{i}')
+            ax.plot(value, i, row.get('marker', 'o'), color=row.get('color', _COLORS[0]), ms=3.5, gid=f'estimate:{i}')
         if interval is None:
             ax.text(.99, i, row.get('interval_label', 'interval unavailable'), transform=ax.get_yaxis_transform(),
                 ha='right', va='center', fontsize=profile.font_size - 1, color='#666666')
@@ -314,6 +316,64 @@ def _reference(binding, supplied):
     matches = [basis['center_axis_order'][i][3] for i in basis['member_axis_indices']
         if float.fromhex(basis['center_axis_order'][i][2]) == potential]
     return matches[0] if len(matches) == 1 else None
+
+
+def _covariance_subset(item, members, spot_rows):
+    """The group's covariance-SPOT GLS receipt, checked against its group, or None.
+
+    The receipt only stands beside a group summary that fell back for lack of
+    slope covariance, must split that group into covered and omitted SPOTs,
+    and must agree with each SPOT's own panel B row.
+    """
+    receipt = item.get('covariance_subset')
+    if receipt is None:
+        return None
+    summary = item.get('summary') or {}
+    if (summary.get('covariance_id') is not None
+            or (summary.get('native_observed') or {}).get('aggregate_kind') != 'equal_observed_fallback'):
+        raise ValueError('A covariance-SPOT summary only accompanies a group without slope covariance.')
+    if receipt.get('scope') != 'covariance_bearing_spots':
+        raise ValueError('A covariance-SPOT summary requires its declared scope.')
+    covered = [tuple(row) for row in receipt.get('ordered_member_ids', [])]
+    omitted = [tuple(row) for row in receipt.get('omitted_member_ids', [])]
+    if (len(covered) < 2 or not omitted or len(set(covered)) != len(covered) or len(set(omitted)) != len(omitted)
+            or set(covered) & set(omitted) or set(covered) | set(omitted) != members):
+        raise ValueError('A covariance-SPOT summary must split its group into covered and omitted SPOTs.')
+    receipt_input = receipt.get('input') or {}
+    group_targets = dict(zip((tuple(row) for row in summary.get('ordered_member_ids', [])),
+                             summary.get('target_ids') or []))
+    if ([tuple(row) for row in receipt_input.get('ordered_member_ids', [])] != covered
+            or list(receipt_input.get('target_ids', [])) != [group_targets.get(member) for member in covered]
+            or receipt_input.get('covariance_id') is None
+            or receipt.get('covariance_id') != receipt_input.get('covariance_id')):
+        raise ValueError('A covariance-SPOT summary input must match its covered SPOTs.')
+    reasons = receipt.get('omitted_reasons')
+    if (not isinstance(reasons, list) or len(reasons) != len(omitted)
+            or not all(isinstance(reason, str) and reason for reason in reasons)):
+        raise ValueError('A covariance-SPOT summary must give a reason for each omitted SPOT.')
+    rows = {_identity(row): row for row in spot_rows}
+    slopes = receipt_input.get('slopes') or []
+    if len(slopes) != len(covered) or any(rows[member].get('interval_95') is None or rows[member].get('slope') != slope
+                                          for member, slope in zip(covered, slopes)):
+        raise ValueError('A covariance-SPOT summary must match the covered SPOT slopes and intervals.')
+    for member, reason in zip(omitted, reasons):
+        row = rows[member]
+        own_interval = row.get('interval_95') is not None
+        expected = ('joint_slope_covariance_unusable' if own_interval
+                    else row.get('uncertainty_unavailable_reason') or 'slope_covariance_unavailable')
+        if reason != expected:
+            raise ValueError('A covariance-SPOT summary reason must agree with the omitted SPOT row.')
+    source = receipt.get('native_observed') or {}
+    if (source.get('aggregate_kind') != 'native_weight_gls' or source.get('interval') is None
+            or len(source.get('weights') or []) != len(covered)):
+        raise ValueError('A covariance-SPOT summary requires its own native GLS interval and weights.')
+    return receipt
+
+
+_OMISSION_TEXT = {
+    'correlated_center_covariance_unavailable': 'no usable center covariance for its slope (absent or numerically unusable)',
+    'joint_slope_covariance_unusable': "its matrix's joint slope-covariance block was unusable, though its own interval remains in panel B",
+}
 
 
 def _m3(package, choice, profile, references):
@@ -383,8 +443,14 @@ def _m3(package, choice, profile, references):
         members = {tuple(row) for row in summary.get('ordered_member_ids', [])}
         if item.get('region_id') != rid or not members or members != identities:
             continue
-        for kind in ('native_observed', 'equal_observed', 'population'):
-            source = summary[kind]
+        receipt = _covariance_subset(item, members, slopes)
+        group_entry = (summary['ordered_member_ids'], summary.get('covariance_id'), summary.get('target_ids'))
+        entries = [(kind, summary[kind], *group_entry) for kind in ('native_observed', 'equal_observed', 'population')]
+        if receipt is not None:
+            # Last, after every whole-group row, so it is not read as the group's interval.
+            entries.append(('covariance_subset', receipt['native_observed'], receipt['ordered_member_ids'],
+                            receipt.get('covariance_id'), receipt['input']['target_ids']))
+        for kind, source, member_ids, covariance_id, target_ids in entries:
             population = kind == 'population'
             interval = source.get('interval')
             if interval is not None and population and source.get('interval_status') != 'available_for_declared_hierarchy_model':
@@ -394,27 +460,36 @@ def _m3(package, choice, profile, references):
             level = source.get('confidence_level') or (source.get('bootstrap') or {}).get('confidence_level')
             if interval is not None and (not _finite(level) or not 0 < level < 1):
                 raise ValueError('Supplied hierarchy intervals require their actual confidence level.')
-            label = {'native_observed': 'Native GLS', 'equal_observed': 'Equal observed', 'population': 'Population target'}[kind]
+            member_count = len({tuple(row) for row in member_ids})
+            label = {'native_observed': 'Native GLS', 'equal_observed': 'Equal observed', 'population': 'Population target',
+                     'covariance_subset': f'GLS, covariance-available\nSPOTs only ({member_count} of {len(members)})'}[kind]
             actual_kind = source.get('aggregate_kind')
             if kind == 'native_observed' and actual_kind == 'equal_observed_fallback':
-                label = 'Equal fallback (covariance absent)'
+                label = ('Equal fallback (covariance absent)' if receipt is None
+                         else 'Equal fallback\n(group covariance incomplete)')
             interval_label = (f'{100 * level:g}% ' + ('population interval' if population else 'conditional plug-in interval')) if interval is not None else ('unsupported' if population else 'interval unavailable')
+            if kind == 'covariance_subset':
+                interval_label = f'{100 * level:g}% conditional plug-in, subset only'
             summary_row = {'row_kind': 'summary', 'label': label, 'value': source.get('mean'), 'interval': interval,
                 'interval_label': interval_label, 'interval_level': level if interval is not None else None,
                 'interval_status': source.get('interval_status'),
                 'target_kind': source.get('target_scope') if population else source.get('aggregate_target'),
-                'aggregate_kind': actual_kind, 'source': source, 'ordered_member_ids': summary['ordered_member_ids'],
-                'covariance_id': summary.get('covariance_id'), 'target_ids': summary.get('target_ids'),
-                'observed_spot_count': len(members), 'independent_electrode_count': source.get('independent_electrode_count') if population else None,
-                'color': '#A04A50' if population else _COLORS[0 if kind == 'native_observed' else 2]}
+                'aggregate_kind': actual_kind, 'source': source, 'ordered_member_ids': member_ids,
+                'covariance_id': covariance_id, 'target_ids': target_ids,
+                'observed_spot_count': member_count, 'independent_electrode_count': source.get('independent_electrode_count') if population else None,
+                'color': '#A04A50' if population else _COLORS[{'native_observed': 0, 'covariance_subset': 3}.get(kind, 2)]}
+            if kind == 'covariance_subset':
+                summary_row.update(summary_scope=receipt['scope'], omitted_member_ids=receipt['omitted_member_ids'],
+                                   omitted_reasons=receipt['omitted_reasons'], marker='D')
             summary_rows.append(summary_row)
             weights = source.get('weights', [])
-            if weights and len(weights) != len(summary['ordered_member_ids']):
+            if weights and len(weights) != len(member_ids):
                 raise ValueError('Aggregate weights require their complete ordered member basis.')
-            for member, weight in zip(summary['ordered_member_ids'], weights):
-                weight_rows.append({'row_kind': 'aggregate_weight', 'summary_kind': actual_kind, 'member_id': member,
+            weight_kind = 'native_weight_gls_covariance_subset' if kind == 'covariance_subset' else actual_kind
+            for member, weight in zip(member_ids, weights):
+                weight_rows.append({'row_kind': 'aggregate_weight', 'summary_kind': weight_kind, 'member_id': member,
                     'weight': weight, 'interpretation': 'signed_estimator_coefficient_not_sampling_fraction',
-                    'covariance_id': summary.get('covariance_id')})
+                    'covariance_id': covariance_id})
     if summary_rows:
         _forest(summary_ax, summary_rows, profile)
         for j, row in enumerate(summary_rows):
@@ -428,10 +503,10 @@ def _m3(package, choice, profile, references):
         kinds = list(dict.fromkeys(row['summary_kind'] for row in weight_rows))
         labels = list(dict.fromkeys(tuple(row['member_id']) for row in weight_rows))
         for j, kind in enumerate(kinds):
-            subset = [row for row in weight_rows if row['summary_kind'] == kind]
-            native = kind == 'native_weight_gls'
-            weight_ax.plot([row['weight'] for row in subset], [labels.index(tuple(row['member_id'])) + .12 * j for row in subset],
-                'o', ms=4, color=_COLORS[0 if native else 2], label='Native GLS weights' if native else 'Equal observed weights')
+            kind_rows = [row for row in weight_rows if row['summary_kind'] == kind]
+            label, color = _WEIGHT_STYLES.get(kind, ('Equal observed weights', _COLORS[2]))
+            weight_ax.plot([row['weight'] for row in kind_rows], [labels.index(tuple(row['member_id'])) + .12 * j for row in kind_rows],
+                'D' if kind == 'native_weight_gls_covariance_subset' else 'o', ms=4, color=color, label=label)
         weight_ax.axvline(0, color='#777777', ls=':', lw=.7)
         weight_ax.set_yticks(range(len(labels)), [_short(row[-1]) for row in labels])
         weight_ax.set_ylim(len(labels) - .5, -.5)
@@ -447,6 +522,20 @@ def _m3(package, choice, profile, references):
         'Native estimated-weight target alignment remains as declared in each inference record. Observed native and equal summaries are distinct; '
         'signed weights are estimator coefficients and may be negative. Population intervals appear only when supplied as available by the hierarchy producer. '
         'Spot counts do not establish independent electrode counts; unknown reference electrodes and calibration remain unresolved.')
+    for row in summary_rows:
+        if row.get('summary_scope') != 'covariance_bearing_spots':
+            continue
+        by_reason = {}
+        for member, reason in zip(row['omitted_member_ids'], row['omitted_reasons']):
+            by_reason.setdefault(reason, []).append(_short(member[-1]))
+        omitted = ', '.join(name for names in by_reason.values() for name in names)
+        why = '; '.join(f'{", ".join(names)}: {_OMISSION_TEXT.get(reason, reason.replace("_", " "))}'
+                        for reason, names in by_reason.items())
+        total = row['observed_spot_count'] + len(row['omitted_member_ids'])
+        caption += (f' The covariance-available GLS row pools {row["observed_spot_count"]} of {total} SPOTs and leaves out {omitted} ({why}). '
+            'The interval treats this covariance-available set as fixed; that set is itself a fit outcome, so the interval does not '
+            'account for how it was selected and is not an interval for the whole group. '
+            'It differs from the group rows in both membership and weighting; the omitted SPOTs keep their slopes in panel B.')
     _finish(fig, profile)
     return StarkFigureAsset('M3', rid, fig, tuple(rows), caption,
         {'choice': choice, 'center_transformations': center_tables, 'center_error_bars': '1 SE conditional plug-in',
