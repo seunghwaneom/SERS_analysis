@@ -40,6 +40,83 @@ _CENTER_QUANTIFICATION_WARNINGS = frozenset({
     "active_parameter_bound",
 })
 
+_DESCRIPTIVE_BLOCKERS = frozenset({
+    "fit_failed",
+    "matrix_fit_failed",
+    "nonfinite_fit_output",
+    "nonfinite_solver_output",
+    "nonfinite_parameters",
+    "input_integrity_error",
+    "matrix_input_integrity_error",
+    "input_integrity_mismatch",
+    "matrix_input_integrity_mismatch",
+    "assessment_input_integrity_mismatch",
+    "component_identity_ambiguous",
+})
+
+
+def descriptive_assessment_status(
+    assessment: ModelAssessment, recommendation: ModelChoice | None,
+) -> FitQuantificationStatus:
+    """Permit descriptive centers while retaining fit, input and identity gates.
+
+    This policy is separate from the historical reviewed-publication policy.
+    Numerical warnings still classify optimization and remain on the assessment.
+    """
+    historical = assessment_status(assessment, recommendation)
+    reasons = tuple(dict.fromkeys(
+        code for code in (
+            *assessment.warning_codes, *assessment.rejection_reasons,
+            *(("fit_failed",) if assessment.fit_status == "fit_failed" else ()),
+            *(("matrix_fit_failed",) if any(
+                item.fit_status == "fit_failed"
+                for item in assessment.matrix_fit_provenance
+            ) else ()),
+        ) if code in _DESCRIPTIVE_BLOCKERS
+    ))
+    return FitQuantificationStatus(
+        historical.model_comparison, historical.optimization,
+        "withheld" if reasons else "allowed", reasons,
+    )
+
+
+def descriptive_final_fit_status(
+    fits: Iterable[FitResult],
+    assessment: ModelAssessment | None = None,
+    recommendation: ModelChoice | None = None,
+) -> FitQuantificationStatus:
+    """Classify selected final fits without promoting numerical quality gates."""
+    selected = tuple(fits)
+    historical = final_fit_status(selected, assessment, recommendation)
+    assessed = (
+        descriptive_assessment_status(assessment, recommendation)
+        if assessment is not None else None
+    )
+    reasons = list(assessed.reasons if assessed is not None else ())
+    for fit in selected:
+        reasons.extend(code for code in fit.warnings if code in _DESCRIPTIVE_BLOCKERS)
+        if not fit.success or not fit.components:
+            reasons.append("fit_failed")
+        for component in fit.components:
+            if not component.component_id or not component.candidate_id:
+                reasons.append("component_identity_ambiguous")
+            values = (
+                component.center_cm1, component.height, component.sigma_cm1,
+                component.eta, component.fwhm_cm1,
+                *((component.asymmetry,) if component.asymmetry is not None else ()),
+            )
+            if any(not isfinite(value) for value in values):
+                reasons.append("nonfinite_fit_output")
+        if fit.fitted_y is not None and any(
+            not isfinite(value) for value in fit.fitted_y.flat
+        ):
+            reasons.append("nonfinite_fit_output")
+    unique_reasons = tuple(dict.fromkeys(reasons))
+    return FitQuantificationStatus(
+        historical.model_comparison, historical.optimization,
+        "withheld" if unique_reasons else "allowed", unique_reasons,
+    )
+
 
 def assessment_status(
     assessment: ModelAssessment, recommendation: ModelChoice | None,

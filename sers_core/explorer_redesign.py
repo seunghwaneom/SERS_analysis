@@ -81,7 +81,7 @@ from .config import (
     validate_resolved_analysis_plan,
 )
 from .candidate_discovery import BaselineMethodEvidence, decode_baseline_execution
-from .fit_status import assessment_status
+from .fit_status import descriptive_assessment_status
 from .scenarios import ExplorerWorkspaceState, load_workspace_state
 from .rejection_catalog import RejectionCategory, category_label, describe_rejection
 from .ui_text import tr
@@ -1259,7 +1259,7 @@ def build_staged_assessment_table_html(
         rows: list[str] = []
         for assessment in sorted(card.assessments, key=rank_key):
             recommended = assessment.choice == card.recommendation
-            quantification = assessment_status(assessment, card.recommendation)
+            quantification = descriptive_assessment_status(assessment, card.recommendation)
             if quantification.center_quantification == "withheld":
                 reason_labels = ", ".join(
                     describe_rejection(code).label for code in quantification.reasons
@@ -1269,7 +1269,10 @@ def build_staged_assessment_table_html(
                     f"중심 정량: 보류 (사유: {reason_labels})",
                 )
             else:
-                center_status = tr("Centers: allowed", "중심 정량: 허용")
+                center_status = tr(
+                    "Centers: allowed (descriptive; linearity not assessed)",
+                    "중심 사용: 허용 (진단용 · 선형성 미평가)",
+                )
             optimization_status = (
                 tr("repeat convergence not confirmed", "반복 수렴 미확인")
                 if quantification.optimization == "repeat_convergence_not_confirmed"
@@ -1301,6 +1304,7 @@ def build_staged_assessment_table_html(
                 + html.escape(_model_choice_label(assessment.choice)) + '</span>'
                 + '<div class="sers-assessment__quantification" '
                 + f'data-center-quantification="{quantification.center_quantification}" '
+                + 'data-linearity="not_assessed" '
                 + f'data-optimization="{quantification.optimization}">'
                 + html.escape(f"{center_status} · {optimization_status}") + '</div>'
                 + ('<span class="sers-assessment__badge">'

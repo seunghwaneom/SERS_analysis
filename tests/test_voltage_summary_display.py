@@ -1,13 +1,14 @@
 from dataclasses import replace
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import BoundaryNorm
 from matplotlib.container import ErrorbarContainer
 import numpy as np
 import pytest
 
 from sers_core import plotting
 from sers_core.gallery_rendering import AnalysisGalleryRegistry, GallerySelection
-from sers_core.voltage_mean_plotting import component_mean_groups
+from sers_core.voltage_mean_plotting import component_center_series, component_mean_groups
 from test_plot_quality_rendering import scientific_result
 
 
@@ -89,13 +90,14 @@ def test_voltage_quality_plots_chi_square_instead_of_rmse():
         plt.close(figure)
 
 
-def test_overall_mean_weights_spots_equally_and_sd_is_of_relative_shifts():
+def test_overall_mean_weights_spots_equally_and_relative_bars_use_original_center_sd():
     result = scientific_result(correlated=False)
     region = result.region_results[0]
-    # SPOT A slope 1; SPOT B slope 3. A has unequal repeat counts.
+    # SPOT A slope 1; SPOT B slope 3 and baseline offset 4. Unequal repeats.
     for fit in region.fits:
         slope = 1.0 if fit.spot_letter == "A" else 3.0
-        fit.components = tuple(replace(c, center_cm1=2215 + 7 * i + slope * fit.voltage)
+        baseline = 0.0 if fit.spot_letter == "A" else 4.0
+        fit.components = tuple(replace(c, center_cm1=2215 + baseline + 7 * i + slope * fit.voltage)
                                for i, c in enumerate(fit.components))
         fit.sigma = np.ones_like(fit.y_roi)
     repeated = next(fit for fit in region.fits if fit.spot_letter == "A" and fit.voltage == 1.0)
@@ -106,34 +108,58 @@ def test_overall_mean_weights_spots_equally_and_sd_is_of_relative_shifts():
         "region-one", "voltage", "voltage-set-mean",
     ))
     try:
-        shift = figure.axes[1]
-        lines = [line for line in shift.lines if line.get_gid() == "mean-relative-shift"]
+        shift = figure.axes[2]
+        lines = [line for axis in figure.axes[2:4] for line in axis.lines
+                 if line.get_gid() == "mean-relative-shift"]
         assert len(lines) == 2
         np.testing.assert_allclose(lines[0].get_ydata(), [-2.0, 0.0, 2.0])
+        np.testing.assert_allclose(lines[1].get_ydata(), [-2.0, 0.0, 2.0])
         errorbars = next(c for c in shift.containers if isinstance(c, ErrorbarContainer))
         errors = [(segment[1, 1] - segment[0, 1]) / 2
                   for segment in errorbars.lines[2][0].get_segments()]
-        np.testing.assert_allclose(errors, [np.sqrt(2), 0.0, np.sqrt(2)])
+        np.testing.assert_allclose(errors, np.array([2, 4, 6]) / np.sqrt(2))
         for fit, observed in zip(region.fits, original):
             np.testing.assert_array_equal(fit.y_roi, observed)
     finally:
         plt.close(figure)
 
 
-def test_overall_mean_chi_square_preserves_missing_noise_instead_of_dropping_spot():
-    result = scientific_result()
+@pytest.mark.parametrize("peak_count", [1, 2])
+def test_overall_mean_separates_peak_relative_panels_and_aligns_their_zeros(peak_count):
+    result = scientific_result(correlated=False)
     for fit in result.region_results[0].fits:
-        fit.sigma = np.ones_like(fit.y_roi)
-    result.region_results[0].fits[0].sigma = None
+        slopes = (1.0, 2.0) if fit.spot_letter == "A" else (3.0, -1.0)
+        fit.components = tuple(replace(c, center_cm1=2215 + 7 * i + slopes[i] * fit.voltage)
+                               for i, c in enumerate(fit.components[:peak_count]))
 
     figure = AnalysisGalleryRegistry(result).build(GallerySelection(
         "region-one", "voltage", "voltage-set-mean",
     ))
     try:
-        line = next(line for axis in figure.axes for line in axis.lines
-                    if line.get_gid() == "mean-chi-square")
-        assert np.isnan(line.get_ydata()[0])
-        assert np.all(np.isfinite(line.get_ydata()[1:]))
+        assert len(figure.axes) == 4 + peak_count + (peak_count % 2 == 0)
+        absolute = figure.axes[1]
+        relative_axes = figure.axes[2:2 + peak_count]
+        lines = [line for line in absolute.lines if line.get_gid() == "mean-absolute-center"]
+        expected_absolute = ([2213, 2215, 2217], [2221.5, 2222, 2222.5])[:peak_count]
+        for line, expected in zip(lines, expected_absolute, strict=True):
+            np.testing.assert_allclose(line.get_ydata(), expected)
+        for axis, expected in zip(relative_axes, ([-2, 0, 2], [-0.5, 0, 0.5])[:peak_count], strict=True):
+            lines = [line for line in axis.lines if line.get_gid() == "mean-relative-shift"]
+            assert len(lines) == 1
+            np.testing.assert_allclose(lines[0].get_ydata(), expected)
+            references = [line for line in axis.lines if line.get_gid() == "reference-relative-shift"]
+            assert len(references) == 1
+            np.testing.assert_allclose(references[0].get_xdata(), [0])
+            np.testing.assert_allclose(references[0].get_ydata(), [0])
+            assert references[0].get_markerfacecolor() == references[0].get_color()
+        if peak_count == 2:
+            figure.canvas.draw()
+            np.testing.assert_allclose(relative_axes[0].get_ylim(), relative_axes[1].get_ylim())
+            assert relative_axes[0].transData.transform((0, 0))[1] == pytest.approx(
+                relative_axes[1].transData.transform((0, 0))[1])
+        removed = {"spot-ols-slope", "paired-spot-slope", "mean-spot-slope",
+                   "spot-relative-shift", "mean-relative-height", "spot-relative-height"}
+        assert not any(line.get_gid() in removed for axis in figure.axes for line in axis.lines)
     finally:
         plt.close(figure)
 
@@ -208,20 +234,17 @@ def test_overall_mean_matches_shared_components_and_separates_other_candidates()
         "region-one", "voltage", "voltage-set-mean",
     ))
     try:
-        lines = [line for line in figure.axes[1].lines
+        lines = [line for axis in figure.axes[2:5] for line in axis.lines
                  if line.get_gid() == "mean-relative-shift"]
         assert len(lines) == 3
         for line, expected in zip(lines, ([-2, 0, 2], [-2, 0, 2], [-6, 0, 6])):
             np.testing.assert_allclose(line.get_ydata(), expected)
-        assert len([c for c in figure.axes[1].containers
+        assert len([c for c in figure.axes[2].containers
                     if isinstance(c, ErrorbarContainer)]) == 1
-        heights = [line for line in figure.axes[2].lines
-                   if line.get_gid() == "mean-relative-height"]
-        scales = plotting.spot_mean_voltage_view(result, "region-one")["spot_scales"]
-        for line, group in zip(heights, groups):
-            expected = np.mean(group["heights"] / np.asarray(
-                [scales[spot] for spot in group["spots"]])[:, None], axis=0)
-            np.testing.assert_allclose(line.get_ydata(), expected)
+        absolute = [line for line in figure.axes[1].lines
+                    if line.get_gid() == "mean-absolute-center"]
+        for line, group in zip(absolute, groups, strict=True):
+            np.testing.assert_allclose(line.get_ydata(), group["centers"].mean(axis=0))
         assert any(line.get_gid() == "mean-observed" for line in figure.axes[0].lines)
         assert tuple(fit.components for fit in region.fits) == original
     finally:
@@ -255,7 +278,7 @@ def test_component_membership_is_fixed_across_potentials_and_repeats(mismatch):
     assert groups[0]["centers"].shape == (1, 3)
 
 
-def test_unassigned_components_do_not_hide_spectra_or_quality():
+def test_unassigned_components_preserve_spectra_without_fabricating_centers():
     result = scientific_result()
     for fit in result.region_results[0].fits:
         fit.components = tuple(replace(c, candidate_id=None) for c in fit.components)
@@ -265,8 +288,8 @@ def test_unassigned_components_do_not_hide_spectra_or_quality():
     ))
     try:
         assert any(line.get_gid() == "mean-observed" for line in figure.axes[0].lines)
-        assert any(line.get_gid() == "mean-chi-square" for line in figure.axes[3].lines)
-        assert not any(line.get_gid() == "mean-relative-shift" for line in figure.axes[1].lines)
+        assert not any(line.get_gid() == "mean-absolute-center" for line in figure.axes[1].lines)
+        assert not any(line.get_gid() == "mean-relative-shift" for line in figure.axes[2].lines)
     finally:
         plt.close(figure)
 
@@ -280,9 +303,156 @@ def test_single_spot_mean_keeps_curve_without_inventing_sd():
         "region-one", "voltage", "voltage-set-mean",
     ))
     try:
-        shift = figure.axes[1]
+        shift = figure.axes[2]
         assert any(line.get_gid() == "mean-relative-shift" for line in shift.lines)
         assert not any(isinstance(c, ErrorbarContainer) for c in shift.containers)
+        assert not any(isinstance(c, ErrorbarContainer) for axis in figure.axes[1:4]
+                       for c in axis.containers)
         assert not figure.axes[0].collections
+    finally:
+        plt.close(figure)
+
+
+@pytest.mark.parametrize("voltages", [(-0.2, 0.0, 0.5), (0.0,)])
+def test_spectra_keep_native_means_with_discrete_voltage_colors_and_no_grid(voltages):
+    result = scientific_result(correlated=False)
+    region = result.region_results[0]
+    if len(voltages) == 1:
+        region.fits = tuple(fit for fit in region.fits if fit.voltage == 0.0)
+    else:
+        for fit in region.fits:
+            fit.voltage = dict(zip((-1.0, 0.0, 1.0), voltages))[fit.voltage]
+    view = plotting.spot_mean_voltage_view(result, "region-one")
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection(
+        "region-one", "voltage", "voltage-set-mean",
+    ))
+    try:
+        stack = figure.axes[0]
+        assert not stack.collections
+        assert not stack.texts
+        assert not stack.yaxis.get_visible()
+        for axis in figure.axes[:-1]:
+            assert not any(line.get_visible() for line in (*axis.get_xgridlines(), *axis.get_ygridlines()))
+        observed = [line for line in stack.lines if line.get_gid() == "mean-observed"]
+        fitted = [line for line in stack.lines if line.get_gid() == "mean-fitted"]
+        offset = max(np.ptp(row["mean_observed"]) for row in view["rows"]) * 0.35
+        for i, (line, model, row) in enumerate(zip(observed, fitted, view["rows"], strict=True)):
+            np.testing.assert_array_equal(line.get_xdata(), row["x"])
+            np.testing.assert_allclose(line.get_ydata(), row["mean_observed"] + i * offset)
+            np.testing.assert_allclose(model.get_ydata(), row["mean_fitted"] + i * offset)
+        colorbar = figure.axes[-1]._colorbar
+        assert isinstance(colorbar.norm, BoundaryNorm)
+        assert colorbar.cmap.N == len(voltages)
+        assert colorbar.spacing == "uniform"
+        np.testing.assert_array_equal(colorbar.get_ticks(), voltages)
+        for voltage, line in zip(voltages, observed, strict=True):
+            np.testing.assert_allclose(line.get_color(), colorbar.cmap(colorbar.norm(voltage)))
+    finally:
+        plt.close(figure)
+
+
+def test_each_peak_uses_its_own_reference_and_keeps_its_spot_membership():
+    voltages = np.array([-1.0, 0.0, 1.0])
+    groups = [
+        {"spots": ("A", "B", "C"), "centers": np.array([[10, 12, 16], [20, 23, 28], [30, 34, 40]])},
+        {"spots": ("B", "A", "D"), "centers": np.array([[50, 51, 52], [60, 62, 66], [70, 80, 90]])},
+    ]
+    series = component_center_series(groups, voltages)
+    np.testing.assert_array_equal(series[0]["relative_centers"], [[-2, 0, 4], [-3, 0, 5], [-4, 0, 6]])
+    assert series[1]["relative_spots"] == ("B", "A", "D")
+    np.testing.assert_array_equal(series[1]["relative_centers"], [[-1, 0, 1], [-2, 0, 4], [-10, 0, 10]])
+    for item, group in zip(series, groups, strict=True):
+        np.testing.assert_array_equal(item["centers"], group["centers"])
+        assert item["spots"] == group["spots"]
+    for item in component_center_series(groups, np.array([0.2, 0.4, 0.6])):
+        assert item["relative_spots"] == ()
+        assert item["relative_centers"].shape == (0, 3)
+
+
+def test_missing_zero_preserves_absolute_centers_without_substituting_a_reference():
+    result = scientific_result(correlated=False)
+    for fit in result.region_results[0].fits:
+        fit.voltage = (fit.voltage + 2) * 0.2
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection(
+        "region-one", "voltage", "voltage-set-mean",
+    ))
+    try:
+        assert len([line for line in figure.axes[1].lines
+                    if line.get_gid() == "mean-absolute-center"]) == 2
+        assert not figure.axes[2].has_data()
+        assert not figure.axes[3].has_data()
+        assert not any(line.get_gid() == "zero-anchored-ols"
+                       for axis in figure.axes for line in axis.lines)
+    finally:
+        plt.close(figure)
+
+
+def test_overall_mean_regression_passes_through_observed_zero_reference():
+    result = scientific_result(correlated=False)
+    for fit in result.region_results[0].fits:
+        fit.components = tuple(
+            replace(c, center_cm1=2215 + 7 * i + {-1.0: -2, 0.0: 0, 1.0: 4}[fit.voltage])
+            for i, c in enumerate(fit.components)
+        )
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection(
+        "region-one", "voltage", "voltage-set-mean",
+    ))
+    try:
+        absolute = [line for line in figure.axes[1].lines
+                    if line.get_gid() == "zero-anchored-ols"]
+        assert len(absolute) == 2
+        for i, line in enumerate(absolute):
+            np.testing.assert_allclose(line.get_xdata(), [-1, 0, 1])
+            np.testing.assert_allclose(line.get_ydata(), np.array([2212, 2215, 2218]) + 7 * i)
+        for axis in figure.axes[2:4]:
+            line = next(line for line in axis.lines if line.get_gid() == "zero-anchored-ols")
+            np.testing.assert_allclose(line.get_ydata(), [-3, 0, 3])
+    finally:
+        plt.close(figure)
+
+
+def test_voltage_sd_panel_shows_sample_spread_without_refitting():
+    result = scientific_result(correlated=False)
+    for fit in result.region_results[0].fits:
+        spread = {-1.0: 1, 0.0: 2, 1.0: 4}[fit.voltage]
+        fit.components = tuple(
+            replace(c, center_cm1=2215 + 7 * i + (spread if fit.spot_letter == "B" else 0))
+            for i, c in enumerate(fit.components)
+        )
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection(
+        "region-one", "voltage", "voltage-set-mean",
+    ))
+    try:
+        lines = [line for axis in figure.axes for line in axis.lines
+                 if line.get_gid() == "absolute-center-sd"]
+        assert len(lines) == 2
+        for line in lines:
+            np.testing.assert_allclose(line.get_xdata(), [-1, 0, 1])
+            np.testing.assert_allclose(line.get_ydata(), np.array([1, 2, 4]) / np.sqrt(2))
+    finally:
+        plt.close(figure)
+
+
+def test_overall_mean_retains_descriptive_centers_despite_numerical_warnings():
+    result = scientific_result()
+    region = result.region_results[0]
+    assessment = next(item for item in region.recommendation.assessments
+                      if item.choice == region.final_decision.choice)
+    region.recommendation = replace(region.recommendation, assessments=tuple(
+        replace(item, warning_codes=(*item.warning_codes, "multi_start_no_common_basin"))
+        if item is assessment else item for item in region.recommendation.assessments))
+    region.fits[0].warnings = (*region.fits[0].warnings, "active_parameter_bound")
+    figure = AnalysisGalleryRegistry(result).build(GallerySelection(
+        "region-one", "voltage", "voltage-set-mean",
+    ))
+    try:
+        status = next(text for text in figure.texts if text.get_gid() == "center-quantification-status")
+        assert "Descriptive display only" in status.get_text()
+        assert "repeat convergence not confirmed" in status.get_text()
+        selected = next(item for item in region.recommendation.assessments
+                        if item.choice == region.final_decision.choice)
+        assert "multi_start_no_common_basin" in selected.warning_codes
+        assert "active_parameter_bound" in region.fits[0].warnings
+        assert any(line.get_gid() == "mean-observed" for line in figure.axes[0].lines)
     finally:
         plt.close(figure)

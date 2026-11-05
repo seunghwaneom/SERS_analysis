@@ -199,7 +199,21 @@ class AnalysisGalleryRegistry:
 
     def build(self, selection: GallerySelection):
         with MATPLOTLIB_LOCK, plotting.headless_figures():
-            return self._build_selection(selection)
+            figure = self._build_selection(selection)
+            if selection.category == "voltage":
+                from .center_permissions import region_center_permissions
+                from .center_permission_plotting import annotate_center_permissions
+
+                regions = (
+                    tuple(self._regions.values()) if selection.region_id == "all-regions"
+                    else tuple(region for region_id, region in self._regions.items()
+                               if region_id == selection.region_id)
+                )
+                permissions = tuple(
+                    item for region in regions for item in region_center_permissions(region)
+                )
+                annotate_center_permissions(figure, permissions)
+            return figure
 
     def _build_selection(self, selection: GallerySelection):
         choices = dict(self.choices(selection.category, selection.region_id))

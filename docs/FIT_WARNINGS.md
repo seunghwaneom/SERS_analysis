@@ -18,10 +18,83 @@ profile has a minimum prominence ratio of 3, minimum separation of 5 cm-1,
 minimum width of 0.5 cm-1, and maximum width of 40 cm-1. Those defaults are
 examples, not universal thresholds.
 
-## Model status in Step 4
+## Interactive center permission
 
-Step 4 derives three status values for every model. It shows center
-quantification and repeat-convergence status beneath each model name. The
+The staged fitter already uses global voltage-matrix fitting for eligible
+inputs, sharing shape parameters while fitting centers per spectrum. It does
+not impose a linear center-versus-potential relation.
+
+Step 4 now permits descriptive centers despite numerical quality warnings.
+Warnings and repeat-convergence status remain visible. Failed/nonfinite fits,
+input-integrity errors, and ambiguous component identity still withhold center
+use. Assessment alone does not approve a voltage trend.
+
+Final results evaluate each component separately within its SPOT and sweep,
+without pooling cohorts or repeated sweeps. The operational criterion approved
+on November 4, 2026 requires at least five distinct applied potentials and
+usable full fitted-center covariance:
+
+```text
+severe linear inadequacy = residual RMSE > 1.0 cm-1 AND residual p < 0.001
+```
+
+The regression uses a free intercept, all declared applied-potential centers,
+and their full covariance. It does not clip points, search voltage ranges, or
+force the line through 0 V. OCV/non-applied references are not regression data.
+The p-value is the conditional residual Q diagnostic with n-2 degrees of
+freedom; it is not a calibrated global validation probability.
+
+Severe inadequacy withholds quantitative trend use for that component/sweep
+while retaining its diagnostic center values. Missing covariance or fewer
+than five distinct potentials produces `not_assessed`, never a passing
+linearity result. Those centers remain descriptive unless a hard blocker
+applies; missing uncertainties are not replaced with zero.
+
+These thresholds are approved operating choices, not universal SERS limits.
+No severe departure detected does not establish physical linearity or validate
+a chemical assignment. A poor linear fit can arise from an excursion as well
+as curvature.
+
+## Optional random-start retry
+
+The final result view offers **Retry random starts** for withheld units in
+integrity-valid global voltage matrices. One confirmed click runs one batch
+with the existing start count and per-start budget, using a new recorded seed.
+The button states the matrix count, start count and seed before execution.
+If an unsaved result exists, press again after reading the replacement notice.
+
+The confirmed model, observations, preprocessing, noise weights, bounds and
+solver remain fixed. Every affected coupled matrix is fitted as a whole;
+components from different solutions are never combined. The first start is
+also randomized instead of repeating the original deterministic start.
+
+Selection minimizes the original native weighted residual sum of squares,
+including the existing comparable solution. Ties and worse or failed retries
+retain the original. Permission is assessed only after selection, using the
+same thresholds; the result can remain withheld, and another component in the
+same matrix can become withheld. This is not a loop that stops when permission
+passes.
+
+The screen records old and new losses, the selected solution, and per-unit
+permission changes. Download the JSON retry record for the seed, starts and
+optimizer evidence. The previous result is retained in the session. An adopted
+improvement retires dependent review/export approvals and needs a new review.
+Cancelled or stale work cannot replace the current result.
+
+Missing covariance or too few potentials alone does not request a retry:
+`not_assessed` is distinct from `withheld`. Input/source integrity errors require
+repair, not a new initialization. Historical results without current final-fit
+audit evidence cannot be retried through this control. Screening identity
+blockers remain attached to the confirmed plan; final random starts do not
+silently erase them.
+
+## Historical reviewed-publication status
+
+Reviewed publication/export acceptance retains the historical policy below.
+Interactive descriptive permission does not change an immutable package or
+override its quantitative approval.
+
+The historical policy derives three status values for every model. The
 recommended model's badge reads **Lowest AICc (not an approval)**.
 
 - `model_comparison`: `lowest_finite_aicc`, `not_lowest`, or

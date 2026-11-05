@@ -493,7 +493,15 @@ def test_spot_mean_slope_highlights_low_r2_without_changing_the_mean():
     spots = tuple(replace(template, spot_id=spot, slope=value) for spot, value in slopes.items())
     r2 = {"A": 0.95, "B": 0.93, "C": 0.96, "D": 0.94, "E": 0.40}
     region = replace(region, spot_slopes=spots)
-    trends = {item.identity: {"r2": r2[item.spot_id]} for item in spots}
+    voltages = np.array([-1.0, 0.0, 1.0])
+    trends = {}
+    for item in spots:
+        noise = np.sqrt((1.0 / r2[item.spot_id] - 1.0) / 3.0)
+        centers = 2000.0 + voltages + noise * np.array([1.0, -2.0, 1.0])
+        trends[item.identity] = {
+            "voltages": voltages, "centers": centers,
+            "residuals": centers - (2000.0 + voltages),
+        }
     with patch.object(plotting, "_region_center_trends", return_value=trends):
         plain = plotting.build_spot_mean_slope_figure(region)
         highlighted = plotting.build_spot_mean_slope_figure(region, highlight_low_r2_spots=True)
@@ -530,9 +538,43 @@ def test_spot_mean_slope_merges_candidates_sharing_a_component():
             patch.object(plotting, "_component_position", return_value=1):
         figure = plotting.build_spot_mean_slope_figure(region)
     try:
-        assert len(figure.axes) == 2
+        assert len(figure.axes) == 3
         assert _mean_marker_x(figure) == pytest.approx(2.5)
         assert "2 candidates, assignments kept" in figure.axes[0].get_title()
+    finally:
+        close_figure(figure)
+
+
+@pytest.mark.parametrize(("centers", "expected_r2", "expected_ratio"), [
+    ([10.0, 11.0, 13.0], 27.0 / 28.0, 9.0 / 7.0),
+    ([10.0, 10.0, 10.0], None, None),
+    ([2214.8] * 7, None, None),
+    ([10.0, 12.0, 10.0], 0.0, 39.0 / 4.0),
+    ([10.0, 11.0], 1.0, 4.0),
+])
+def test_spot_mean_slope_separates_ols_r2_from_existing_trend_error(
+        centers, expected_r2, expected_ratio):
+    region = scientific_result(correlated=False).region_results[0]
+    template = next(item for item in region.spot_slopes if item.slope is not None)
+    spot = replace(template, spot_id="A", slope=3.0)
+    region = replace(region, spot_slopes=(spot,))
+    centers = np.asarray(centers)
+    voltages = np.arange(len(centers), dtype=float) - 1.0
+    trends = {spot.identity: {
+        "voltages": voltages, "centers": centers,
+        "residuals": centers - (12.0 + 3.0 * voltages),
+    }}
+    with patch.object(plotting, "_region_center_trends", return_value=trends):
+        figure = plotting.build_spot_mean_slope_figure(region)
+    try:
+        assert len(figure.axes) == 3
+        assert _mean_marker_x(figure) == 3.0
+        for axis, expected in zip(figure.axes[1:], (expected_r2, expected_ratio)):
+            if expected is None:
+                assert any("undefined" in text.get_text() for text in axis.texts)
+            else:
+                assert axis.patches[0].get_width() == pytest.approx(expected, abs=1e-12)
+                assert axis.get_xlim()[1] > expected
     finally:
         close_figure(figure)
 
@@ -614,7 +656,13 @@ def test_final_status_rows_count_fits_and_quantification():
     assert row["center_quantification"] in {"allowed", "withheld", "unavailable"}
     assert row["qc_fully_normal"] == (row["failed"] == 0 and row["duplicates"] == 0
                                       and row["baseline_criterion_unmet"] == 0
-                                      and row["center_quantification"] == "allowed")
+                                      and row["center_quantification"] == "allowed"
+                                      and bool(row["trend_permissions"])
+                                      and all(item.trend_quantification == "allowed"
+                                              for item in row["trend_permissions"])
+                                      and not any(fit.warnings for fit in region.fits)
+                                      and not any(item.warning_codes for item in region.recommendation.assessments
+                                                  if item.choice == region.final_decision.choice))
 
 
 def test_protocol_observables_and_shape_summary_build_without_touching_results():
@@ -674,7 +722,7 @@ def test_peak_vs_potential_uses_the_registered_slope_and_marks_withheld_centres(
         close_figure(figure)
     choice = region.final_decision.choice
     withheld = replace(region, recommendation=replace(region.recommendation, assessments=tuple(
-        replace(item, warning_codes=(*item.warning_codes, "ill_conditioned_covariance"))
+        replace(item, warning_codes=(*item.warning_codes, "component_identity_ambiguous"))
         if item.choice == choice else item for item in region.recommendation.assessments)))
     assert plotting.peak_vs_potential_summary(withheld)["center_quantification"] == "withheld"
     figure = plotting.build_peak_vs_potential_figure(withheld)

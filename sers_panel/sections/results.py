@@ -26,6 +26,8 @@ from ..display import (
     substeps_html,
 )
 from ..widgets import AccessibleCheckbox
+from ..permission_display import center_permission_html
+from ..random_refit import RandomRefitControls
 from sers_core import workspace_ux as ux
 from sers_core.ui_text import count_noun, tr
 from sers_core.reference_records import reference_peak_repeat_summary, reference_peak_rows
@@ -146,6 +148,7 @@ class ResultSection:
             tr("Final fit · slope analysis", "최종 피팅 · 기울기 분석")))
         #: Why the final analysis cannot run yet, or what it will cover.
         self.final_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.random_refit = RandomRefitControls(state)
 
         self.summary = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         titles = _column_titles()
@@ -922,6 +925,7 @@ class ResultSection:
         self.final_reason.object = (
             f'<p class="sers-gate-note" role="status">{escape(self.final_gate_text())}</p>'
         )
+        self.random_refit.render()
 
         self._refresh_registry()
         blocked = self._export_blocked()
@@ -1144,7 +1148,7 @@ class ResultSection:
         if row is None:
             self.status_strip.object = ""
             return
-        quant = (tr("centre quantification allowed", "중심 정량 허용")
+        quant = (tr("descriptive centre use allowed", "진단용 중심 사용 허용")
                  if row["center_quantification"] == "allowed"
                  else tr("centre quantification withheld", "중심 정량 보류")
                  + (f" ({', '.join(dict.fromkeys(row['quantification_reasons']))})"
@@ -1179,7 +1183,8 @@ class ResultSection:
             '<p class="sers-evidence" data-status-strip="1" '
             f'data-qc-applicable="{str(row["qc_applicable"]).lower()}" '
             f'data-reference-observed="{row["reference_observed"]}">'
-            + escape(" · ".join(parts) + folded) + "</p>")
+            + escape(" · ".join(parts) + folded) + "</p>"
+            + center_permission_html(row["trend_permissions"]))
 
     def _sync_gallery_options(self) -> None:
         from sers_core.plotting import final_status_rows
@@ -1420,6 +1425,7 @@ class ResultSection:
             self.final_reason,
             self.summary,
             self.status_strip,
+            self.random_refit.layout,
             self.publication_status,
             self.reference_results,
             theme.responsive_row(self.region_select, self.category_select, stylesheets=css),

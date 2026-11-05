@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread, current_thread, local
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 if TYPE_CHECKING:
@@ -379,6 +380,8 @@ class _WorkflowState:
     })
     extra_search_prior: AnalysisPlanDraft | None = None
     extra_search_comparison: dict[str, object] | None = None
+    random_refit_prior: AnalysisResult | None = None
+    random_refit_receipt: dict[str, object] | None = None
     records: list[SpectralRecord] = field(default_factory=list)
     native_admission: AdmissionResult | None = None
     native_exclusions_acknowledged: bool = False
@@ -505,6 +508,62 @@ class SessionWorkflow:
     @property
     def extra_search_comparison(self) -> dict[str, object] | None:
         return deepcopy(self._state.extra_search_comparison)
+
+    @property
+    def random_refit_prior(self) -> AnalysisResult | None:
+        return self._state.random_refit_prior
+
+    @property
+    def random_refit_receipt(self) -> Mapping[str, object] | None:
+        receipt = self._state.random_refit_receipt
+        return None if receipt is None else MappingProxyType(deepcopy(receipt))
+
+    @property
+    def random_refit_status(self) -> Mapping[str, object]:
+        from .random_refit import RetryUnavailable, retry_targets
+
+        config = self.config
+        prior = self._state.random_refit_receipt
+        status = {
+            "eligible": False, "reason": "no_final_result", "target_count": 0,
+            "seed": (
+                None if config is None else int(prior["seed"] if prior is not None else config.random_seed) + 1
+            ),
+            "fit_attempts": None if config is None else config.fit_attempts,
+        }
+        if self.busy and not hasattr(self._local, "state"):
+            status["reason"] = "busy"
+        elif self.result is not None and self.result.plan is not None and config is not None:
+            try:
+                targets = retry_targets(self.result)
+            except RetryUnavailable as error:
+                status["reason"] = error.reason
+            except (KeyError, TypeError, ValueError):
+                status["reason"] = "input_integrity_error"
+            else:
+                try:
+                    from .pipeline import _admission_ledger_snapshot
+
+                    # Rendering eligibility reads published bindings only.
+                    # The worker and attachment gate rehash the actual files.
+                    ledger = self.result.input_admission
+                    if self._state.a_source_admission is None or ledger is None:
+                        raise ValueError("Source admission binding is unavailable.")
+                    if ledger != _admission_ledger_snapshot(
+                        self.native_admission, tuple(self.records),
+                    ):
+                        raise ValueError("Source admission selection changed.")
+                    sources = tuple(self.result.source_records or self.result.raw_records)
+                    bindings = {entry.record_id: entry.binding for entry in ledger.admitted}
+                    if tuple(record.filepath for record in sources) != ledger.selected_record_ids or any(
+                        record.admission_binding != bindings.get(record.filepath) for record in sources
+                    ):
+                        raise ValueError("Source admission bindings changed.")
+                except (TypeError, ValueError):
+                    status["reason"] = "source_binding_error"
+                else:
+                    status.update(eligible=True, reason="eligible", target_count=len(targets))
+        return MappingProxyType(status)
 
     @property
     def records(self):
@@ -4029,6 +4088,8 @@ class SessionWorkflow:
     def _invalidate_result(self) -> None:
         self._retire_joint()
         self._state.result = None
+        self._state.random_refit_prior = None
+        self._state.random_refit_receipt = None
         self._state.publication_package = None
         self._state.last_export = None
         self._retire_a_result_review()
@@ -4363,6 +4424,43 @@ class SessionWorkflow:
         self._changed("Final analysis complete; results and publication figures are ready.")
         return result
 
+    def retry_withheld(self) -> AnalysisResult:
+        """Run one bounded retry on a worker; only owner ``poll`` may attach it."""
+        from .random_refit import retry_withheld_matrices
+
+        controller = self._require_controller()
+        if not hasattr(self._local, "state"):
+            raise ValueError("Start the retry through SessionWorkflow.start and publish through poll.")
+        status = self.random_refit_status
+        if not status["eligible"]:
+            raise ValueError(f"Randomized retry unavailable: {status['reason']}.")
+        original = self._verify_a_result_sources(self._state)
+        assert original is not None and self.config is not None
+        result, receipt = retry_withheld_matrices(
+            original, self.config, seed=int(status["seed"]),
+            cancel_check=self._check_cancel, progress_callback=self._progress,
+        )
+        self._check_cancel()
+        self._verify_a_result_sources(self._state)
+        if receipt["adopted"]:
+            # These retirements belong to the proposed snapshot. Cancellation
+            # or stale completion must retain the original reviews and caches.
+            invalidated = self._local.potential_evidence_invalidated
+            cpa_invalidated = self._local.cpa_batch_invalidated
+            self._invalidate_result()
+            self._invalidate_cpa_batch()
+            self._local.potential_evidence_invalidated = invalidated
+            self._local.cpa_batch_invalidated = cpa_invalidated
+            controller.result = self._state.result = result
+        self._state.random_refit_prior = original
+        self._state.random_refit_receipt = receipt
+        self._changed(
+            "Randomized retry selected a lower native loss; permissions reassessed."
+            if receipt["adopted"] else
+            "Randomized retry found no lower native loss; original result retained."
+        )
+        return result
+
     def export_result(self, destination: str):
         from .reporting import write_report_manifest
 
@@ -4622,6 +4720,10 @@ class SessionWorkflow:
                 else:
                     potential_attach_error: OSError | ValueError | None = None
                     a_attach_error: OSError | ValueError | None = None
+                    retry_attachment = (
+                        state is not None and state.random_refit_receipt is not None
+                        and state.random_refit_receipt is not self._published.random_refit_receipt
+                    )
                     if state is not None:
                         try:
                             if state.potential_review is not None:
@@ -4635,6 +4737,10 @@ class SessionWorkflow:
                         except (OSError, TypeError, ValueError) as caught_error:
                             potential_attach_error = caught_error
                         try:
+                            if retry_attachment:
+                                if self._published.result is not state.random_refit_prior:
+                                    raise ValueError("Retry parent result changed before attachment.")
+                                self._verify_a_result_sources(state)
                             if state.a_result_ref is not None:
                                 current_a = self._verify_a_result_current_state(
                                     state
@@ -4674,7 +4780,12 @@ class SessionWorkflow:
                                 candidate
                             )
                         if a_invalidated or a_attach_error is not None:
+                            retained_result = candidate.result
                             candidate = self._without_a_evidence(candidate)
+                            if retry_attachment and not a_invalidated:
+                                # Keep the prior numerical result for comparison;
+                                # source-stale reviewed authority is still retired.
+                                candidate = replace(candidate, result=retained_result)
                         self._published = candidate
 
                     attach_error = potential_attach_error or a_attach_error

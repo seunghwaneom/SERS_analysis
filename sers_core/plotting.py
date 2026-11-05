@@ -1973,6 +1973,9 @@ def build_spot_slope_small_multiples_figure(
         for axis, residual_axis, stats_axis, slope in zip(axes[::3].flat, axes[1::3].flat, axes[2::3].flat, slopes):
             points = _globally_fitted_center_points(region_result, slope)
             diagnostic = diagnostics.get(slope.identity)
+            display_slope = None
+            diagnostic_text = ""
+            voltage_count = 0
             residual_axis.set_axis_off()
             stats_axis.set_axis_off()
             if points:
@@ -1981,6 +1984,7 @@ def build_spot_slope_small_multiples_figure(
                     if len(points) > len(diagnostic["voltages"]):
                         axis.scatter(voltage, center, s=16, alpha=0.35, color=visual.muted_text, label="individual fitted centers")
                     voltage, center = diagnostic["voltages"], diagnostic["centers"]
+                voltage_count = len(np.unique(voltage))
                 axis.plot(
                     voltage,
                     center,
@@ -1995,39 +1999,39 @@ def build_spot_slope_small_multiples_figure(
                     errors = diagnostic["center_standard_errors"]
                     if errors is not None:
                         axis.errorbar(voltage, center, yerr=errors, fmt="none", color=visual.accent, capsize=3, label="center uncertainty (±1 SE)")
-                    grid = np.linspace(float(np.min(voltage)), float(np.max(voltage)), 100)
-                    axis.plot(grid, diagnostic["intercept"] + diagnostic["slope"] * grid, linestyle="--", color=visual.accent_alt, label="GLS trend" if diagnostic["method"] == "correlated_gls" else "descriptive OLS trend")
+                zero = np.flatnonzero(voltage == 0.0)
+                if zero.size == 1 and np.any(voltage != 0.0):
+                    reference = float(center[zero[0]])
+                    display_slope = float(np.dot(voltage, center - reference) / np.dot(voltage, voltage))
+                    residuals = center - (reference + display_slope * voltage)
+                    grid = np.unique(np.append(np.linspace(float(np.min(voltage)), float(np.max(voltage)), 100), 0.0))
+                    axis.plot(grid, reference + display_slope * grid, linestyle="-", color=visual.accent_alt, label="0 V-fixed OLS (display-only)")
                     residual_axis.set_axis_on()
                     residual_axis.axhline(0.0, color=visual.muted_text, lw=0.8)
-                    residual_axis.plot(voltage, diagnostic["residuals"], marker="o", linestyle="None", color=visual.accent)
+                    residual_axis.plot(voltage, residuals, marker="o", linestyle="None", color=visual.accent)
                     residual_axis.set_xlabel("Voltage (V)")
                     residual_axis.set_ylabel(f"Center residual ({CM_INV})", fontsize=8)
                     residual_axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+                    total_variation = float(np.sum((center - np.mean(center)) ** 2))
+                    r2 = 1.0 - float(residuals @ residuals) / total_variation if total_variation > 0.0 else None
+                    diagnostic_text = f"\ncenter residual RMSE: {np.sqrt(np.mean(residuals ** 2)):.3g} {CM_INV}"
+                    diagnostic_text += "\nunweighted R²: " + ("undefined" if r2 is None else f"{r2:.3f}")
+                    diagnostic_text += " (descriptive)"
             else:
                 axis.text(0.5, 0.55, "No matched globally fitted centers", ha="center", va="center", transform=axis.transAxes)
-            axis.axvline(0.0, color=visual.text, linestyle="--", lw=0.9, label="0 V reference")
             axis.set_xlabel("Voltage (V)")
             axis.set_ylabel(f"Raman center ({CM_INV})")
             peak_label = _slope_peak_label(region_result, slope.candidate_id, slope.component_id)
             axis.set_title(f"Spot {slope.spot_id}\n{peak_label}", fontsize=visual.subtitle_size)
             axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-            slope_text = "unavailable" if slope.slope is None else f"{slope.slope:.4g} {CM_INV}/V"
-            if slope.standard_error is not None:
-                uncertainty = f"±1 SE: {slope.standard_error:.4g} {CM_INV}/V (local-linear covariance)"
-            else:
-                uncertainty = f"uncertainty unavailable: {slope.uncertainty_unavailable_reason}"
-            diagnostic_text = ""
-            if diagnostic is not None:
-                r2 = diagnostic["r2"]
-                diagnostic_text = f"\ncenter residual RMSE: {diagnostic['rmse']:.3g} {CM_INV}"
-                diagnostic_text += "\nunweighted R²: " + ("undefined" if r2 is None else f"{r2:.3f}")
-                if diagnostic["trend_q_per_dof"] is not None:
-                    diagnostic_text += f" · trend Q/dof: {diagnostic['trend_q_per_dof']:.3g}"
-                diagnostic_text += " (descriptive)"
+            slope_text = "unavailable" if display_slope is None else f"{display_slope:.4g} {CM_INV}/V"
+            uncertainty = "slope uncertainty: not estimated (display-only)"
+            if display_slope is None:
+                diagnostic_text = "\nrequires one exact 0 V center and a nonzero voltage"
             stats_axis.text(
                 0.02,
                 0.98,
-                f"slope: {slope_text}\nvalid voltages: {slope.voltage_count} · method: {slope.method}\n{uncertainty}{diagnostic_text}",
+                f"slope: {slope_text}\nvalid voltages: {voltage_count} · method: 0 V-fixed OLS\n{uncertainty}{diagnostic_text}",
                 transform=stats_axis.transAxes,
                 va="top",
                 fontsize=7.2,
@@ -2037,6 +2041,17 @@ def build_spot_slope_small_multiples_figure(
             axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
             axis.margins(y=0.08)
             _legend_unique(axis, fontsize=visual.legend_fontsize)
+        for family in (axes[::3], axes[1::3]):
+            populated_axes = [axis for axis in family.flat if axis.has_data()]
+            if populated_axes:
+                limits = [axis.get_ylim() for axis in populated_axes]
+                shared_limits = (
+                    min(lower for lower, _upper in limits),
+                    max(upper for _lower, upper in limits),
+                )
+                padding = 0.05 * (shared_limits[1] - shared_limits[0])
+                for axis in populated_axes:
+                    axis.set_ylim(shared_limits[0] - padding, shared_limits[1] + padding)
         for axis, residual_axis, stats_axis in list(zip(axes[::3].flat, axes[1::3].flat, axes[2::3].flat))[len(slopes) :]:
             axis.set_axis_off()
             residual_axis.set_axis_off()
@@ -2074,7 +2089,7 @@ def peak_vs_potential_summary(
     Display only: SPOT lines are the per-SPOT trend diagnostics, the all-SPOT slope is the
     registered aggregate, and its line passes through the mean of every plotted point.
     """
-    from .fit_status import final_fit_status
+    from .fit_status import descriptive_final_fit_status
 
     decision = region_result.final_decision
     choice = decision.choice if decision is not None else None
@@ -2087,7 +2102,7 @@ def peak_vs_potential_summary(
         and choice is not None and fit.model_family == choice.family
         and (not fit.success or len(fit.components) == choice.component_count)
     )
-    status = (final_fit_status(
+    status = (descriptive_final_fit_status(
         selected_fits, assessment, region_result.recommendation.recommendation,
     ) if assessment is not None or selected_fits else None)
     diagnostics = _region_center_trends(region_result)
@@ -2834,10 +2849,10 @@ def build_spot_mean_slope_figure(
     keys = sorted(groups)
     figure, axes = _subplots(
         max(1, len(keys)),
-        2,
-        figsize=(12.0, 4.6 * max(1, len(keys))),
+        3,
+        figsize=(16.0, 4.6 * max(1, len(keys))),
         squeeze=False,
-        gridspec_kw={"width_ratios": [1.6, 1.0]},
+        gridspec_kw={"width_ratios": [1.8, 1.0, 1.0]},
         constrained_layout=True,
     )
     try:
@@ -2846,9 +2861,28 @@ def build_spot_mean_slope_figure(
                 axis.set_axis_off()
             axes[0, 0].text(0.5, 0.5, "No spot-slope results available", ha="center", va="center",
                             transform=axes[0, 0].transAxes)
-        for (slope_axis, r2_axis), key in zip(axes, keys):
+        for (slope_axis, r2_axis, error_axis), key in zip(axes, keys):
             spots = sorted((item for item in groups[key] if item.slope is not None), key=lambda item: item.spot_id)
-            r2 = {item.spot_id: (diagnostics.get(item.identity) or {}).get("r2") for item in spots}
+            r2: dict[str, float | None] = {}
+            error_ratios: dict[str, float | None] = {}
+            for item in spots:
+                r2[item.spot_id] = None
+                error_ratios[item.spot_id] = None
+                trend = diagnostics.get(item.identity)
+                if trend is None:
+                    continue
+                if np.ptp(trend["centers"]) == 0.0:
+                    continue
+                centers = trend["centers"] - np.mean(trend["centers"])
+                voltages = trend["voltages"] - np.mean(trend["voltages"])
+                sst = float(centers @ centers)
+                sxx = float(voltages @ voltages)
+                if sst > 0.0:
+                    residuals = trend["residuals"]
+                    error_ratios[item.spot_id] = float(residuals @ residuals) / sst
+                    if np.ptp(trend["voltages"]) > 0.0 and sxx > 0.0:
+                        # Free-intercept simple OLS R-squared equals squared Pearson correlation.
+                        r2[item.spot_id] = float(centers @ voltages) ** 2 / (sst * sxx)
             flags = flag_low_r2_spots(r2, mad_multiplier=r2_mad_multiplier)
             flagged = set(flags["excluded"]) if highlight_low_r2_spots else set()
             markers = ("o", "s", "^", "D", "v", "P", "X")
@@ -2925,7 +2959,7 @@ def build_spot_mean_slope_figure(
                         + ([flags["threshold"]] if highlight_low_r2_spots and flags["threshold"] is not None
                            else []))
             r2_axis.set_xlim(lower - 0.05 if lower < 0.0 else 0.0, 1.05)
-            r2_axis.set_xlabel("Unweighted R² of center vs potential")
+            r2_axis.set_xlabel("OLS R² · free intercept")
             r2_axis.set_title("Center-trend R² by spot", fontsize=visual.subtitle_size)
             r2_axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
             _legend_unique(r2_axis, fontsize=visual.legend_fontsize)
@@ -2933,6 +2967,27 @@ def build_spot_mean_slope_figure(
             if r2_legend is not None:
                 r2_legend.set_loc("upper center")
                 r2_legend.set_bbox_to_anchor((0.5, -0.16))
+
+            ratios = [error_ratios[name] for name in names]
+            error_axis.barh(
+                y_positions, [0.0 if value is None else value for value in ratios],
+                color=colors, edgecolor=visual.text, height=0.6,
+            )
+            for y_value, ratio in zip(y_positions, ratios):
+                error_axis.text(
+                    0.0 if ratio is None else ratio, y_value,
+                    " undefined" if ratio is None else f" {ratio:.3f}",
+                    va="center", fontsize=7.4, color=visual.text,
+                )
+            error_axis.axvline(1.0, color=visual.muted_text, linestyle=":", lw=1.0,
+                               label="mean-only prediction error")
+            error_axis.set_xlim(0.0, 1.18 * max([1.0] + [value for value in ratios if value is not None]))
+            error_axis.set_yticks(y_positions, [f"spot {name}" for name in names])
+            error_axis.set_xlabel("SSE / SST · GLS (OLS fallback)")
+            error_axis.set_title("Existing-trend error by spot", fontsize=visual.subtitle_size)
+            error_axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+            error_axis.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16),
+                              fontsize=visual.legend_fontsize)
         figure.suptitle(
             "All SPOT slopes · candidate assignment kept" + (" · low-R² highlighted" if highlight_low_r2_spots else ""),
             fontsize=visual.title_size, color=visual.text, weight="semibold",
@@ -3308,7 +3363,8 @@ def build_residual_atlas_figure(
 
 def final_status_rows(result: AnalysisResult) -> list[dict[str, Any]]:
     """Applied fit counts, cohort baseline QC and reference counts; display only."""
-    from .fit_status import final_fit_status
+    from .center_permissions import region_center_permissions
+    from .fit_status import descriptive_final_fit_status
     from .fitters import _baseline_provenance_is_nonconverged
     from .reference_records import is_reference_fit
 
@@ -3333,8 +3389,9 @@ def final_status_rows(result: AnalysisResult) -> list[dict[str, Any]]:
             if selected is not None and fit.model_family == selected.family
             and (not fit.success or len(fit.components) == selected.component_count)
         )
-        status = (final_fit_status(selected_fits, assessment, recommendation.recommendation)
+        status = (descriptive_final_fit_status(selected_fits, assessment, recommendation.recommendation)
                   if assessment is not None or selected_fits else None)
+        permissions = region_center_permissions(region)
         failed = sum(1 for fit in fits if not fit.success)
         rows.append({
             "region_id": region.region.region_id,
@@ -3355,8 +3412,13 @@ def final_status_rows(result: AnalysisResult) -> list[dict[str, Any]]:
             "model_comparison": status.model_comparison if status else "unavailable",
             "center_quantification": status.center_quantification if status else "unavailable",
             "quantification_reasons": status.reasons if status else (),
+            "trend_permissions": permissions,
             "qc_fully_normal": bool(fits) and failed == 0 and duplicates == 0 and baseline_unmet == 0
-                               and (status is not None and status.center_quantification == "allowed"),
+                               and (status is not None and status.center_quantification == "allowed")
+                               and not any(fit.warnings for fit in selected_fits)
+                               and not (assessment is not None and assessment.warning_codes)
+                               and bool(permissions)
+                               and all(item.trend_quantification == "allowed" for item in permissions),
         })
     return rows
 

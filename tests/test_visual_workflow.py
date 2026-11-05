@@ -1047,7 +1047,7 @@ class VisualWorkflowTests(unittest.TestCase):
             for figure in figures.values():
                 plt.close(figure)
 
-    def test_spot_small_multiples_show_correlated_local_linear_interval_or_explicit_unavailable(self) -> None:
+    def test_spot_small_multiples_label_display_only_uncertainty(self) -> None:
         result = self._scientific_plot_result()
         figures = build_region_scientific_figures(result.region_results[0])
         try:
@@ -1062,12 +1062,11 @@ class VisualWorkflowTests(unittest.TestCase):
             )
             self.assertIn("Voltage (V)", visible)
             self.assertIn("Raman center (cm⁻¹)", visible)
-            self.assertIn("±1 SE:", visible)
-            self.assertIn("local-linear covariance", visible)
-            self.assertIn("rank_deficient_center_covariance", visible)
+            self.assertIn("slope uncertainty: not estimated (display-only)", visible)
+            self.assertIn("0 V-fixed OLS", visible)
             self.assertIn("valid voltages: 3", visible)
-            self.assertIn("0 V reference", visible)
-            self.assertGreaterEqual(sum(line.get_label() == "0 V reference" for axis in figure.axes for line in axis.lines), 3)
+            self.assertNotIn("0 V reference", visible)
+            self.assertFalse(any(line.get_label() == "0 V reference" for axis in figure.axes for line in axis.lines))
             globally_fitted = next(
                 line
                 for line in figure.axes[0].lines
@@ -1080,7 +1079,7 @@ class VisualWorkflowTests(unittest.TestCase):
             for figure in figures.values():
                 plt.close(figure)
 
-    def test_scientific_spot_plots_show_exact_gls_line_uncertainty_and_center_residuals(self) -> None:
+    def test_scientific_spot_plots_anchor_ols_and_preserve_center_uncertainty(self) -> None:
         result, diagnostics = self._correlated_scientific_plot_result()
         region = result.region_results[0]
         figures = build_region_scientific_figures(region)
@@ -1104,6 +1103,8 @@ class VisualWorkflowTests(unittest.TestCase):
             self.assertEqual(len(center_axes), len(slopes))
             self.assertEqual(len(residual_axes), len(slopes))
             self.assertEqual(len(statistics_axes), len(slopes))
+            for family in (center_axes, residual_axes):
+                self.assertEqual(len({axis.get_ylim() for axis in family}), 1)
             for statistics_axis in statistics_axes:
                 self.assertNotIn(statistics_axis, (*center_axes, *residual_axes))
                 for annotation in statistics_axis.texts:
@@ -1123,11 +1124,18 @@ class VisualWorkflowTests(unittest.TestCase):
                 self.assertEqual(measured.get_linestyle(), "None")
                 np.testing.assert_allclose(measured.get_xdata(), diagnostic["voltages"])
                 np.testing.assert_allclose(measured.get_ydata(), diagnostic["centers"])
-                trend = next(line for line in axis.lines if line.get_label() == "GLS trend")
+                trend = next(line for line in axis.lines if line.get_label() == "0 V-fixed OLS (display-only)")
+                self.assertEqual(trend.get_linestyle(), "-")
+                reference = diagnostic["centers"][diagnostic["voltages"] == 0.0].item()
+                expected_slope = np.linalg.lstsq(
+                    diagnostic["voltages"][:, None],
+                    diagnostic["centers"] - reference, rcond=None,
+                )[0].item()
                 np.testing.assert_allclose(
-                    trend.get_ydata(), diagnostic["intercept"] + diagnostic["slope"] * np.asarray(trend.get_xdata()),
+                    trend.get_ydata(), reference + expected_slope * np.asarray(trend.get_xdata()),
                     rtol=1e-12, atol=1e-10,
                 )
+                self.assertEqual(trend.get_ydata()[trend.get_xdata() == 0.0].item(), reference)
                 errorbar = next(
                     container for container in axis.containers
                     if isinstance(container, ErrorbarContainer) and container.get_label() == "center uncertainty (±1 SE)"
@@ -1144,10 +1152,16 @@ class VisualWorkflowTests(unittest.TestCase):
                     and len(line.get_xdata()) == len(diagnostic["voltages"])
                 )
                 np.testing.assert_allclose(residual_points.get_xdata(), diagnostic["voltages"])
-                np.testing.assert_allclose(residual_points.get_ydata(), diagnostic["residuals"], atol=1e-10)
+                expected_residuals = diagnostic["centers"] - (reference + expected_slope * diagnostic["voltages"])
+                np.testing.assert_allclose(residual_points.get_ydata(), expected_residuals, atol=1e-10)
+                self.assertEqual(residual_points.get_ydata()[diagnostic["voltages"] == 0.0].item(), 0.0)
+                stats = statistics_axes[center_axes.index(axis)].texts[0].get_text()
+                self.assertIn(f"slope: {expected_slope:.4g}", stats)
+                self.assertIn(f"RMSE: {np.sqrt(np.mean(expected_residuals ** 2)):.3g}", stats)
             visible = "\n".join(text.get_text() for axis in figure.axes for text in axis.texts)
-            for token in ("RMSE", "trend Q/dof", "descriptive"):
+            for token in ("RMSE", "0 V-fixed OLS", "descriptive"):
                 self.assertIn(token, visible)
+            self.assertNotIn("trend Q/dof", visible)
             self._save_task5_figure(figure, "diagnostic-spot-slopes.png")
         finally:
             for figure in figures.values():
@@ -1225,14 +1239,37 @@ class VisualWorkflowTests(unittest.TestCase):
             self.assertEqual(len(axes), len(slopes))
             for axis, slope in zip(axes, slopes):
                 diagnostic = diagnostics[slope.identity]
-                scientific_line = next(line for line in axis.lines if line.get_label() == "GLS trend")
+                scientific_line = next(
+                    line for line in axis.lines
+                    if line.get_label() == "0 V-fixed OLS (display-only)"
+                )
+                reference = diagnostic["centers"][diagnostic["voltages"] == 0.0].item()
+                expected_slope = np.linalg.lstsq(
+                    diagnostic["voltages"][:, None],
+                    diagnostic["centers"] - reference, rcond=None,
+                )[0].item()
+                np.testing.assert_allclose(
+                    scientific_line.get_ydata(),
+                    reference + expected_slope * np.asarray(scientific_line.get_xdata()),
+                    rtol=1e-12, atol=1e-10,
+                )
+                errorbar = next(
+                    container for container in axis.containers
+                    if isinstance(container, ErrorbarContainer)
+                    and container.get_label() == "center uncertainty (±1 SE)"
+                )
+                segments = errorbar.lines[2][0].get_segments()
+                np.testing.assert_allclose(
+                    [(segment[1, 1] - segment[0, 1]) / 2 for segment in segments],
+                    diagnostic["center_standard_errors"], rtol=1e-12, atol=1e-10,
+                )
                 legacy_axis = legacy_figures[(slope.region_id, slope.component_id)].axes[0]
                 legacy_line = next(line for line in legacy_axis.lines if line.get_label() == f"GLS trend — {slope.spot_id}")
-                for line in (scientific_line, legacy_line):
-                    np.testing.assert_allclose(
-                        line.get_ydata(), diagnostic["intercept"] + diagnostic["slope"] * np.asarray(line.get_xdata()),
-                        rtol=1e-12, atol=1e-10,
-                    )
+                np.testing.assert_allclose(
+                    legacy_line.get_ydata(),
+                    diagnostic["intercept"] + diagnostic["slope"] * np.asarray(legacy_line.get_xdata()),
+                    rtol=1e-12, atol=1e-10,
+                )
             self.assertIs(region.recommendation, screening_before)
         finally:
             for figure in (*gallery.figures.values(), *legacy_figures.values()):

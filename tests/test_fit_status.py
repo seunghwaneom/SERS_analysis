@@ -200,7 +200,7 @@ def test_table_exposes_status_separately_from_recommended_row(
     )
     recommended = replace(
         _assessment(),
-        warning_codes=("multi_start_no_common_basin", "active_parameter_bound"),
+        warning_codes=("multi_start_no_common_basin", "component_identity_ambiguous"),
     )
     alternate = replace(
         _assessment(), choice=ModelChoice("asymmetric_pseudo_voigt", 1), aicc=25.0,

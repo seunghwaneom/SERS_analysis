@@ -120,21 +120,26 @@ def test_final_warning_reaches_live_panel_summary():
         workflow.close()
 
 
-def test_final_warning_reaches_region_summaries_without_changing_values_or_se():
+@pytest.mark.parametrize(("warning", "expected"), [
+    ("multi_start_no_common_basin", "allowed"),
+    ("component_identity_ambiguous", "withheld"),
+])
+def test_final_warning_reaches_region_summaries_without_changing_values_or_se(warning, expected):
     result = scientific_result(correlated=False)
     region = result.region_results[0]
     before = plotting.peak_vs_potential_summary(region)
     components = tuple(fit.components for fit in region.fits)
     covariance = tuple(None if fit.covariance is None else fit.covariance.copy() for fit in region.fits)
-    region.fits[0].warnings = ("multi_start_no_common_basin",)
+    region.fits[0].warnings = (warning,)
     after = plotting.peak_vs_potential_summary(region)
-    assert after["center_quantification"] == "withheld"
-    assert "multi_start_no_common_basin" in after["withheld_reasons"]
+    assert after["center_quantification"] == expected
+    assert (warning in after["withheld_reasons"]) is (expected == "withheld")
     np.testing.assert_equal(after["components"], before["components"])
     row, = plotting.final_status_rows(result)
-    assert row["center_quantification"] == "withheld"
+    assert row["center_quantification"] == expected
     assert row["qc_fully_normal"] is False
-    assert "multi_start_no_common_basin" in row["quantification_reasons"]
+    assert (warning in row["quantification_reasons"]) is (expected == "withheld")
+    assert region.fits[0].warnings == (warning,)
     assert tuple(fit.components for fit in region.fits) == components
     for fit, original in zip(region.fits, covariance):
         np.testing.assert_equal(fit.covariance, original)

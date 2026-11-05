@@ -2595,6 +2595,7 @@ class StagedRegionFitter:
         covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
         width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
         residual_background: str = DEFAULT_RESIDUAL_BACKGROUND,
+        randomize_initial_start: bool = False,
     ) -> None:
         if policy not in (STAGED_FIT_POLICY, LEGACY_FIT_POLICY):
             raise ValueError("Unknown staged fit policy.")
@@ -2611,6 +2612,7 @@ class StagedRegionFitter:
         self.covariance_conditioning = covariance_conditioning
         self.width_parametrization = width_parametrization
         self.residual_background = residual_background
+        self.randomize_initial_start = randomize_initial_start
         if fit_attempts <= 0 or fit_maxfev <= 0:
             raise ValueError("fit_attempts and fit_maxfev must be positive.")
         if not np.isfinite(fit_tolerance) or fit_tolerance <= 0.0:
@@ -4016,7 +4018,7 @@ class StagedRegionFitter:
                                 float(candidate[shape_offset + 2])
                                 if choice.family == "asymmetric_pseudo_voigt" else None,
                             )
-            if previous is None and attempt_index:
+            if previous is None and (attempt_index or self.randomize_initial_start):
                 local_boundary = len(indices) * local_size
                 candidate[:local_boundary:2] *= 1.0 + rng.normal(
                     0.0,
