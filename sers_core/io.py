@@ -735,6 +735,7 @@ def load_spectral_data(
                 skipped.append(AdmissionEntry(filepath=path, reason=str(error)))
             elif record is not None:
                 loaded.append(AdmissionEntry(filepath=path, record=record))
+        skipped.sort(key=lambda entry: entry.filepath)
         return AdmissionResult(discovered, tuple(loaded), tuple(skipped))
 
     executor = ThreadPoolExecutor(max_workers=worker_count)
@@ -773,4 +774,5 @@ def load_spectral_data(
         raise
     else:
         executor.shutdown(wait=True)
+    skipped.sort(key=lambda entry: entry.filepath)
     return AdmissionResult(discovered, tuple(loaded), tuple(skipped))
