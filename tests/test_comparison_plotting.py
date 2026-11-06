@@ -135,6 +135,54 @@ def test_side_by_side_has_cohort_columns_and_four_quantity_rows():
     assert {"slope", "potential", "wavenumber"} <= {s["axes_role"] for s in series}
 
 
+def test_side_by_side_aligns_quantity_scales_without_clipping_or_rounding():
+    comparison = _comparison()
+    first = comparison.cohorts["cohort-Au"]
+    region = first.regions[0]
+    spot = region.spots[0]
+    changed_spot = replace(
+        spot, c_slope_ols=-24.12345, c_slope_ols_se=8.0, c_slope_reason=None,
+        centre_slopes=tuple(replace(c, slope_cm1_per_v=-8 * c.slope_cm1_per_v)
+                            for c in spot.centre_slopes),
+        observables=tuple(replace(o, a_rel=5 * o.a_rel if o.a_rel is not None else None)
+                          for o in spot.observables),
+        shape_y=tuple(3 * value for value in spot.shape_y),
+    )
+    second = replace(first, cohort_id="contrast",
+                     regions=(replace(region, spots=(changed_spot,)),))
+    entry = replace(comparison.request.cohorts[1], cohort_id="contrast",
+                    member_paths=("contrast-record",))
+    empty = replace(entry, cohort_id="empty", member_paths=("empty-record",))
+    comparison = replace(
+        comparison,
+        request=replace(comparison.request, cohorts=comparison.request.cohorts + (entry, empty),
+                        references=()),
+        references={},
+        cohorts={**comparison.cohorts, second.cohort_id: second},
+        statuses=comparison.statuses + (
+            ItemStatus("contrast", "cohort", "resolved"),
+            ItemStatus("empty", "cohort", "failed", ("missing_data",)),
+        ),
+    )
+    fig, series = build_side_by_side_figure(comparison, "BN EG", "Au")
+    FigureCanvasAgg(fig).draw()
+    for row in range(4):
+        axes = [ax for ax in fig.axes if ax.get_subplotspec().rowspan.start == row]
+        populated = [ax for ax in axes if ax.has_data()]
+        assert len(populated) == 2
+        assert populated[0].get_xlim() == populated[1].get_xlim()
+        if row >= 2:
+            assert populated[0].get_ylim() == populated[1].get_ylim()
+        assert not axes[-1].get_xticks().size
+    slope_axes = [ax for ax in fig.axes if ax.get_subplotspec().rowspan.start == 0]
+    lo, hi = slope_axes[0].get_xlim()
+    assert lo < -32.12345 < 4.0 < hi
+    q1 = next(s for s in series if s["kind"] == "spot" and s["cohort"] == "contrast"
+              and s["axes_role"] == "slope" and s["component_rank"] is None)
+    assert q1["x"] == [-24.12345]
+    assert q1["se"] == 8.0
+
+
 @pytest.mark.parametrize("quantity", ["Q1", "Q2", "side"])
 def test_forest_annotations_fit_inside_png_canvas(quantity):
     comparison = _comparison()

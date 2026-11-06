@@ -29,7 +29,7 @@ from .multicohort_types import (
     SpotQuantities,
     metal_group,
 )
-from .plotting import MATPLOTLIB_LOCK, SPOT_MARKERS
+from .plotting import CM_INV, MATPLOTLIB_LOCK, SPOT_MARKERS
 
 Series = dict[str, Any]
 Quantity = Literal["Q1", "Q2", "Q3", "Q4"]
@@ -281,7 +281,7 @@ def _forest(
                     label = ((f"R{region_index + 1} K{rank}" if len(regions) > 1 else f"K{rank}")
                              if compact else label + f" | component {rank}")
                     if centres:
-                        label += f"\n~{np.median(centres):.1f} cm-1" if compact else f" (~{np.median(centres):.1f} cm-1)"
+                        label += f"\n~{np.median(centres):.1f} {CM_INV}" if compact else f" (~{np.median(centres):.1f} {CM_INV})"
                 labels.append(label if compact else _wrap_label(label, 52))
                 values = []
                 reasons = []
@@ -331,7 +331,7 @@ def _forest(
     else:
         # No slope at all: no dummy 0-1 scale, zero line or grid beside the n/a notes.
         ax.set_xticks([])
-    ax.set_xlabel("Slope (cm-1/V)")
+    ax.set_xlabel(f"Slope ({CM_INV} V⁻¹)")
     title = "Q1 region-window C: OLS +/-1 SE" if quantity == "Q1" else "Q2 model centre: GLS +/-1 SE"
     if compact:
         ax.set_title(title)
@@ -386,7 +386,7 @@ def build_slope_figure(
                         ax.text(0.05, i, "n/a", transform=ax.get_yaxis_transform(), fontsize=8)
                     _reference_series(rows, owner, row, "reference", [] if row.c_cm1 is None else [row.c_cm1], [i])
                 ax.set_yticks(range(len(labels)), labels, fontsize=7)
-                ax.set_xlabel("Absolute C (cm-1)", fontsize=8)
+                ax.set_xlabel(f"Absolute C ({CM_INV})", fontsize=8)
                 ax.tick_params(axis="x", labelsize=7)
                 ax.xaxis.set_major_locator(MaxNLocator(nbins=2))
                 ax.ticklabel_format(axis="x", style="plain", useOffset=False)
@@ -546,10 +546,10 @@ def _curve_cell(
     elif quantity == "Q3":
         ax.axhline(1, color="#777777", lw=0.6)
         ax.set_xlabel("Applied potential (V)")
-        ax.set_ylabel("region-window A / SPOT mean")
+        ax.set_ylabel("A / SPOT mean (1)")
     else:
-        ax.set_xlabel("Wavenumber (cm-1)")
-        ax.set_ylabel("Observed / within-SPOT scale")
+        ax.set_xlabel(f"Wavenumber ({CM_INV})")
+        ax.set_ylabel("Observed / SPOT scale (1)")
         windows = [r.window_cm1 for e in entries for r in _regions(comparison, e)]
         windows += [(r.native_x_cm1[0], r.native_x_cm1[-1])
                     for _, r in _references(comparison, metal, molecule) if len(r.native_x_cm1) > 1]
@@ -582,15 +582,39 @@ def build_side_by_side_figure(
         grid = fig.add_gridspec(4, max(1, len(entries)), left=0.16, right=0.91, top=0.91,
                                bottom=0.1, hspace=0.8, wspace=0.6)
         rows: list[Series] = []
+        axes_by_quantity: list[list[Axes]] = [[], [], [], []]
         colours = {e.cohort_id: PALETTE[i % len(PALETTE)] for i, e in enumerate(comparison.request.cohorts)}
         for col, entry in enumerate(entries):
             for index, q in enumerate(("Q1", "Q2")):
                 ax = fig.add_subplot(grid[index, col])
+                axes_by_quantity[index].append(ax)
                 _forest(ax, comparison, [entry], q, rows, colours, compact=True)
                 if index == 0:
                     ax.set_title(f"{entry.date}\n{ax.get_title()}", fontsize=9)
             for index, q in enumerate(("Q3", "Q4"), start=2):
-                _curve_cell(fig.add_subplot(grid[index, col]), comparison, metal, molecule, [entry], q, rows)
+                ax = fig.add_subplot(grid[index, col])
+                axes_by_quantity[index].append(ax)
+                _curve_cell(ax, comparison, metal, molecule, [entry], q, rows)
+        # Autoscale first so all observations and error bars contribute, then
+        # compare each quantity on the same numeric range across experiments.
+        # Forest y positions are categories; unavailable cells stay tick-free.
+        for index, axes in enumerate(axes_by_quantity):
+            populated = [ax for ax in axes if ax.has_data()]
+            if not populated:
+                continue
+            x_limits = (
+                min(ax.get_xlim()[0] for ax in populated),
+                max(ax.get_xlim()[1] for ax in populated),
+            )
+            for ax in populated:
+                ax.set_xlim(x_limits)
+            if index >= 2:
+                y_limits = (
+                    min(ax.get_ylim()[0] for ax in populated),
+                    max(ax.get_ylim()[1] for ax in populated),
+                )
+                for ax in populated:
+                    ax.set_ylim(y_limits)
         if handles := _spot_handles(comparison, entries) + _open_marker_handles(rows):
             fig.legend(handles=handles, loc="center", bbox_to_anchor=(0.5, 0.047),
                        ncol=min(len(handles), 8), fontsize=8, frameon=False)
