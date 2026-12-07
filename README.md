@@ -1,5 +1,7 @@
 # SERS analysis
 
+> **Language / 언어:** **English** | [한국어 (README.ko.md)](README.ko.md)
+
 Research software for staged Raman/SERS peak analysis, potential-dependent
 spectral comparisons, and an isolated UV/Vis workflow. The project reads raw
 acquisition folders, keeps source and quality-control metadata attached to each
@@ -17,7 +19,7 @@ The optional observed-potential-response and calibrated-CC analyses have their
 own input, calibration, and interpretation contracts.
 
 This README describes the source reviewed at
-[`d880ad95`](https://github.com/seunghwaneom/SERS_analysis/tree/d880ad9509d7379c2f3bab4fdfe957d5c335e802)
+[`01946d54`](https://github.com/seunghwaneom/SERS_analysis/tree/01946d54b884950331934b3348aaa8b7e6d1187c)
 (2026-12-07). Dependency versions below are repository pins, not a list of the
 latest upstream releases. Detailed protocols and historical design decisions
 are linked where relevant.
@@ -563,6 +565,7 @@ changes, and plotting-only changes distinguishable.
 | [GUI_TROUBLESHOOTING.md](GUI_TROUBLESHOOTING.md) | Desktop application troubleshooting. |
 | [FRONTEND_TECH_SURVEY.md](docs/FRONTEND_TECH_SURVEY.md) | Dated survey of spectroscopy packages, frontends, skills, and MCP tooling; consideration is not adoption. |
 | [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) | Retained third-party license notice. |
+| [README.ko.md](README.ko.md) | Korean edition of this project overview, architecture, contracts, and references. |
 
 This project supports quantitative screening, model comparison, and explicit
 scientific review. A successful optimization, a favorable information criterion,
