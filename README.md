@@ -17,8 +17,8 @@ The optional observed-potential-response and calibrated-CC analyses have their
 own input, calibration, and interpretation contracts.
 
 This README describes the source reviewed at
-[`946adb6`](https://github.com/seunghwaneom/SERS_analysis/tree/946adb60ce739b48f0eb1760ef3d98d3f8ac24d8)
-(2026-10-20). Dependency versions below are repository pins, not a list of the
+[`d880ad95`](https://github.com/seunghwaneom/SERS_analysis/tree/d880ad9509d7379c2f3bab4fdfe957d5c335e802)
+(2026-12-07). Dependency versions below are repository pins, not a list of the
 latest upstream releases. Detailed protocols and historical design decisions
 are linked where relevant.
 
@@ -43,22 +43,28 @@ See [USER_WORKFLOW.md](docs/USER_WORKFLOW.md) for the actual controls and
 
 | Stage | Main work | Result to inspect |
 | --- | --- | --- |
-| 1. Source and cohort | Select files/folders, apply source and preprocessing settings, review admitted/excluded records, and select the experimental cohort. | Source identities, metadata conflicts, exclusion reasons, and observed spectral coverage. |
+| 1. Source and cohort | Select files/folders (including server-local browsing, `Default folder` preferences, or opt-in `.sif` conversion when no `.asc` exists; [SIF_TO_ASC.md](docs/SIF_TO_ASC.md)), apply source and preprocessing settings, review admitted/excluded records (including sub-10 mV underscore-decimal potentials and `OCV` ancestor-folder markers), and select a cohort or load saved archives (`Replot / compare saved data`). | Source identities, metadata conflicts, exclusion reasons, and observed spectral coverage. |
 | 2. Background and SPOT summary | Inspect corrected records and descriptive SPOT means. Repeats are averaged within a SPOT/condition, then SPOT means receive equal weight. | Baseline behavior, contributing SPOTs, and between-SPOT sample SD. Display means do not replace fitting records. |
-| 3. Candidates and regions | Discover supported candidates, select peaks, and create candidate-based or manual fitting regions. | Candidate support, region bounds, overlap, and the model alternatives to compare. |
-| 4. Model assessment and final fit | Compare finite solutions and diagnostics, optionally increase the search budget, explicitly confirm models, and run final analysis. | Native-grid fits, minimum-chi-square solutions, AICc recommendations, residuals, parameter boundaries, covariance, and warnings. |
+| 3. Candidates and regions | Discover supported candidates, select peaks, and create candidate-based or manual bounds-only (`Add a manual range (no candidates)`) fitting regions. | Candidate support, region bounds, overlap, and the model alternatives to compare. |
+| 4. Model assessment and final fit | Compare finite solutions across four line-profile families (`pseudo_voigt`, `asymmetric_pseudo_voigt`, `generalized_gaussian`, `uniform_lorentzian`) in parallel, optionally increase the search budget or retry random starts (`Retry random starts`), name component slots (`Apply peak names`), explicitly confirm models, and run final analysis; optionally export a standalone plot archive (`Save fitted data`). | Native-grid fits, minimum-chi-square solutions, AICc recommendations, residuals, parameter boundaries, center-permission diagnostics, descriptive REML/GLS multi-SPOT summaries, covariance, and warnings. |
 | 5. Potential-dependent results | Review fitted positions and other spectral quantities; use the separately reviewed joint potential-response route when needed. | The declared estimator, potential range, uncertainty status, and sensitivity of the result to model assumptions. |
 | 6. Review and save | Prepare and review figures/data, then save the applicable report or approved export package. | Result identity, settings, source provenance, manifests, and the exact exported quantities. |
 
 In **Multiple datasets** mode, the comparison output is saved during stage 4
-and viewed in stage 5; that workflow does not use stage 6.
+and viewed in stage 5; that workflow does not use stage 6. The Panel shell also
+supports independent parallel sessions (**New analysis window**) and
+non-destructive UI/plot hot-reload (**Update / refresh** via
+[live_update.py](sers_panel/live_update.py)) that retains loaded cohorts,
+results, and analyst review state without refitting.
 
-**Current model policy.** `best_finite_native_chi2_aicc/v2` keeps finite fits
-available for review, recommends among comparable finite AICc values, and
-retains optimization, residual, baseline, and identifiability warnings. A
-recommendation is not scientific acceptance. The CLI's automatic-confirm route
-has additional warning gates; explicit analyst decisions remain part of the
-workflow.
+**Current model policy.** `best_finite_native_chi2_aicc/v2` evaluates all four
+line-profile families across `K = 1…N` on the same native observations, masks,
+and noise estimates ([ADAPTIVE_PEAK_SEARCH.md](docs/ADAPTIVE_PEAK_SEARCH.md)),
+keeps finite fits available for review, recommends among comparable finite AICc
+values, and retains optimization, residual, baseline, and identifiability
+warnings. A recommendation is not scientific acceptance. The CLI's
+automatic-confirm route has additional warning gates; explicit analyst
+decisions remain part of the workflow.
 
 **Extra search.** Panel **Search further**, or CLI `--extra-search FACTOR`
 with `FACTOR >= 2`, is available before any model decisions have been made. It
@@ -73,7 +79,9 @@ Additional analysis paths are intentionally distinct:
 
 | Path | Purpose and boundary | Implementation / guide |
 | --- | --- | --- |
-| Multiple datasets | Run each cohort independently, establish molecule-specific common windows, and compare saved quantities with OCV/non-electrochemical references kept separate. | [multicohort.py](sers_core/multicohort.py), [MULTICOHORT.md](docs/MULTICOHORT.md). |
+| Multiple datasets | Run each cohort independently, establish molecule-specific common windows, mix/replay saved single-fit archives ([fitted_result_store.py](sers_core/fitted_result_store.py)) and comparison stores ([multicohort_store.py](sers_core/multicohort_store.py)), explicitly map Region/peak correspondence and optional shared Au 0 mV spectral baselines (without inferring electrode references), and view DFT-scaled CN local wavenumber or response summaries ([cn_local_correction.py](sers_core/cn_local_correction.py)) with OCV/non-electrochemical references kept separate. | [multicohort.py](sers_core/multicohort.py), [MULTICOHORT.md](docs/MULTICOHORT.md). |
+| Andor SIF conversion | Opt-in conversion from `.sif` to two-column `.asc` (`sers-sif-to-asc` or automatic fallback when a folder tree has no `.asc`), preserving SHA-256 provenance and verifying calibration-axis units (`nm` vs. `raman`). | [sif_to_asc.py](sers_core/sif_to_asc.py), [SIF_TO_ASC.md](docs/SIF_TO_ASC.md). |
+| Exploratory adaptive peak search | Separate exploratory API for broad/multi-component line-shape search, block-bootstrap stability, and residual-background sensitivity without modifying staged decisions. | [adaptive_peak_search.py](sers_core/adaptive_peak_search.py), [ADAPTIVE_PEAK_SEARCH.md](docs/ADAPTIVE_PEAK_SEARCH.md). |
 | Independent CPA band analysis | Fit empirical components independently for each native record, with background and sensitivity evidence. Post-fit branch tracking is not a shared-shape global fit. | [cpa_band.py](sers_core/cpa_band.py), [CPA_BAND_COMPARISON.md](docs/CPA_BAND_COMPARISON.md). |
 | Calibrated CC comparison | Compare the declared CC pair using S-free, E-ratio, and F-dark models with an independently supplied positive instrumental Gaussian width. | [cc_mechanism.py](sers_core/cc_mechanism.py), [CC_MECHANISM_COMPARISON.md](docs/CC_MECHANISM_COMPARISON.md). |
 | Observed potential response | Jointly compare redistribution, center response, and width response in reviewed original spectra, including an explicitly reviewed 2176 role. Unknown instrument calibration remains unknown. | [potential_response_workflow.py](sers_core/potential_response_workflow.py), [POTENTIAL_RESPONSE.md](docs/POTENTIAL_RESPONSE.md). |
@@ -116,6 +124,14 @@ exported scientific values. A browser folder picker selects paths on the
 machine running the Panel server. Details are in [PANEL.md](docs/PANEL.md).
 Headless CLI runs only require [requirements-lock.txt](requirements-lock.txt);
 the frozen legacy Tk GUI (`--gui --legacy-tk`) additionally requires Tcl/Tk support.
+Andor `.sif` reading (`sers-sif-to-asc` or automatic `.sif` fallback in folders
+without `.asc`) requires the optional `sif` extra:
+
+```powershell
+.\.venv-panel\Scripts\python.exe -m pip install "sif_parser>=0.3.6,<0.4"
+# or, for an editable package install:
+python -m pip install -e ".[sif]"
+```
 
 ### Packaged application with uv
 
@@ -145,7 +161,7 @@ run for this documentation update.
 | [requirements-lock.txt](requirements-lock.txt) | Exact pins for the eight listed base dependencies. pip still resolves their transitive dependencies. |
 | [requirements-panel.txt](requirements-panel.txt) | Includes the base requirements and adds Panel and HoloViews. |
 | [requirements-panel-lock.txt](requirements-panel-lock.txt) | Includes the base pins, adds exact Panel/HoloViews pins, and also pins Bokeh and Param. It is not a full transitive lock. |
-| [pyproject.toml](pyproject.toml) | Packaged application metadata, Python requirement, base/Panel/pandas dependencies, `sers-panel` entry point, Hatchling build backend, and pytest development group. |
+| [pyproject.toml](pyproject.toml) | Packaged application metadata, Python requirement, base/Panel/pandas dependencies, optional `[sif]` extra, `sers-panel` and `sers-sif-to-asc` entry points, Hatchling build backend, and pytest development group. |
 | [uv.lock](uv.lock) | Resolved dependency graph for the packaged project. This is a different level of locking from the pip requirements pin lists. |
 
 ### CLI and Python API
@@ -155,16 +171,20 @@ supports explicit sources, discovery, saved plans, model decisions, and reports.
 For example, to discover candidates and save a plan for review:
 
 ```powershell
-.\.venv\Scripts\python.exe "SERS data analysis local.py" `
+.\.venv-panel\Scripts\python.exe "SERS data analysis local.py" `
   --base-dir "D:\SERS\acquisition" `
   --analysis-type nir `
   --discover-only `
   --write-analysis-plan "D:\SERS\plans\discovery.json"
 ```
 
+(Use `.\.venv\Scripts\python.exe` instead if you installed only headless CLI
+dependencies from [requirements-lock.txt](requirements-lock.txt).)
+
 Relevant options include `--data-root`, `--acquisition-profile` (default:
 `nir-cn-iarpls-v3`; legacy `nir-cn-stable-v2` and `nir-cn-v1` remain available),
 `--analysis-plan`, `--report-output`, `--frozen-protocol`, `--normalization`,
+`--minimum-relative-prominence`, `--baseline-method {iarpls,arpls,endpoint}`,
 `--extra-search`, `--voltage-solver` (default: `dense-exact`),
 `--covariance-conditioning` (default: `column-scaled`), `--noise-model`
 (default: `roi-first-diff-mad`), and `--width-parametrization`. Extra search
@@ -193,7 +213,7 @@ it requires explicitly reviewed settings as described in
 | [sers_core/](sers_core/) | Data contracts, preprocessing, numerical analysis, workflows, evidence, plots, and exports. Some notebook/UI compatibility helpers also remain here. |
 | [sers_local_gui/](sers_local_gui/) | Tk controller/state, frames, task-specific review, and desktop figure handling. |
 | [sers_panel/](sers_panel/) | Panel application shell, session state, six-stage sections, display text, and theme. |
-| [config/acquisition_profiles/](config/acquisition_profiles/) | Versioned acquisition/analysis profile settings. |
+| [config/acquisition_profiles/](config/acquisition_profiles/) | Versioned acquisition/analysis profile settings (`nir-cn-iarpls-v3.json`, `nir-cn-stable-v2.json`). |
 | [scripts/](scripts/) | Explicit validation, comparison, solver, and band-descriptor research runners. |
 | [tests/](tests/) | Unit, contract, regression, UI-state, numerical, and export tests, plus bounded fixtures. |
 | [docs/](docs/) | User guides, scientific contracts, design decisions, historical reviews, and frozen research protocols. |
@@ -204,11 +224,11 @@ it requires explicitly reviewed settings as described in
 | Modules | Main objects / entry points | Responsibility |
 | --- | --- | --- |
 | [types.py](sers_core/types.py), [config.py](sers_core/config.py), [run_spec.py](sers_core/run_spec.py), [scenarios.py](sers_core/scenarios.py) | `SpectralRecord`, `AnalysisConfig`, `AnalysisPlanDraft`, `ResolvedAnalysisPlan`, result types, run specifications | Represent spectra and settings; validate and serialize record identities, candidate/region decisions, model choices, and reproducible run plans. |
-| [io.py](sers_core/io.py), [reference_records.py](sers_core/reference_records.py) | `load_spectral_record`, `load_spectral_data`, admission results | Read acquired samples and filename/footer metadata, retain source identity and exclusion reasons, and distinguish applied potentials from reference records. |
+| [io.py](sers_core/io.py), [reference_records.py](sers_core/reference_records.py), [sif_to_asc.py](sers_core/sif_to_asc.py), [sif_auto.py](sers_core/sif_auto.py), [folder_defaults.py](sers_core/folder_defaults.py) | `load_spectral_record`, `load_spectral_data`, admission results, `sers-sif-to-asc` | Read acquired samples and filename/footer metadata (including sub-10 mV underscore decimals and `OCV` ancestor markers), convert `.sif` files with axis provenance, manage saved folder defaults, retain exclusion reasons, and distinguish applied potentials from reference records. |
 | [preprocess.py](sers_core/preprocess.py), [discovery_background.py](sers_core/discovery_background.py) | `despike_spectrum`, `ProjectBaselineProvider`, `als_baseline`, `arpls_baseline` | Audited despiking, endpoint leveling, baseline estimation, normalization, and noise estimates; keep requested/effective settings and provider provenance. |
 | [candidate_discovery.py](sers_core/candidate_discovery.py), [fit_window_review.py](sers_core/fit_window_review.py) | Candidate discovery and region-support evidence | Find candidate bands, retain support information, and review regions before fitting. Discovery decisions are separate from final fit acceptance. |
 | [pipeline.py](sers_core/pipeline.py) | `run_analysis`, `run_analysis_on_records` | Prepare recorded inputs, discover/assess alternatives, apply explicit plan decisions, and assemble final native-grid results. |
-| [models.py](sers_core/models.py), [fitters.py](sers_core/fitters.py) | `StagedRegionFitter`, `build_voltage_matrices`, `assess_region_models` | Evaluate line profiles, optimize bounded multistart fits, share shape within a voltage matrix, compare models, and retain covariance/diagnostic evidence. |
+| [models.py](sers_core/models.py), [fitters.py](sers_core/fitters.py), [assessment_parallel.py](sers_core/assessment_parallel.py), [random_refit.py](sers_core/random_refit.py), [center_permissions.py](sers_core/center_permissions.py) | `StagedRegionFitter`, `build_voltage_matrices`, `assess_region_models` | Evaluate all four line-profile families (`pseudo_voigt`, `asymmetric_pseudo_voigt`, `generalized_gaussian`, `uniform_lorentzian`), run parallel bounded multistart fits and random-start retries, share shape within a voltage matrix, compare models, and retain center-permission and covariance/diagnostic evidence. |
 | [background_projection.py](sers_core/background_projection.py), [spectral_projection.py](sers_core/spectral_projection.py) | Linear projection primitives | Separate suitable linear background/amplitude terms from nonlinear spectral parameters, with the constraints defined by the calling analysis. |
 | [analysis.py](sers_core/analysis.py) | `compute_correlated_slope_inference` | Estimate potential slopes after peak fitting, using center covariance when it is available and suitable. |
 | [extra_search.py](sers_core/extra_search.py) | Fixed-plan reassessment support | Increase optimization budgets and compare old/new per-model evidence without changing the scientific input plan. |
@@ -223,7 +243,8 @@ it requires explicitly reviewed settings as described in
 | [cc_mechanism.py](sers_core/cc_mechanism.py), [cc_mechanism_reporting.py](sers_core/cc_mechanism_reporting.py) | Conditional S-free/E-ratio/F-dark comparison for one declared CC pair, with instrument-calibrated Voigt profiles and explicit nuisance components. |
 | [potential_response_inputs.py](sers_core/potential_response_inputs.py), [potential_response_workflow.py](sers_core/potential_response_workflow.py), [potential_response.py](sers_core/potential_response.py), [potential_response_types.py](sers_core/potential_response_types.py) | Raw-input review, role/settings confirmation, joint observed-profile model fitting, and state/result contracts. R, S, RS, R_W, RS_W, and E3 compare redistribution, shifts, and width behavior under different assumptions. |
 | [potential_response_observables.py](sers_core/potential_response_observables.py), [potential_response_uncertainty.py](sers_core/potential_response_uncertainty.py), [potential_response_validation.py](sers_core/potential_response_validation.py) | Finite-window observables, registration, model-conditional decompositions, uncertainty/resampling, and explicit synthetic/recovery validation. |
-| [multicohort.py](sers_core/multicohort.py), [multicohort_types.py](sers_core/multicohort_types.py), [multicohort_workflow.py](sers_core/multicohort_workflow.py), [multicohort_summary.py](sers_core/multicohort_summary.py), [multicohort_store.py](sers_core/multicohort_store.py), [comparison_plotting.py](sers_core/comparison_plotting.py) | Independent cohort execution, common-window audit by molecule, descriptor reprojection, stored-result replay, and comparison figures. These modules do not pool cohorts into a common fit. |
+| [multicohort.py](sers_core/multicohort.py), [multicohort_types.py](sers_core/multicohort_types.py), [multicohort_workflow.py](sers_core/multicohort_workflow.py), [multicohort_summary.py](sers_core/multicohort_summary.py), [multicohort_store.py](sers_core/multicohort_store.py), [fitted_result_store.py](sers_core/fitted_result_store.py), [comparison_plotting.py](sers_core/comparison_plotting.py), [comparison_response_plotting.py](sers_core/comparison_response_plotting.py), [cn_local_correction.py](sers_core/cn_local_correction.py), [region_alignment.py](sers_core/region_alignment.py), [named_peak_shift_plotting.py](sers_core/named_peak_shift_plotting.py), [component_trajectory_plotting.py](sers_core/component_trajectory_plotting.py) | Independent cohort execution, common-window audit by molecule, descriptor reprojection, stored single-fit/comparison replay, DFT-scaled CN local wavenumber estimates, named-peak shift/trajectory plots, and comparison figures. These modules do not pool cohorts into a common fit. |
+| [adaptive_peak_search.py](sers_core/adaptive_peak_search.py), [adaptive_peak_workflow.py](sers_core/adaptive_peak_workflow.py), [adaptive_peak_stability.py](sers_core/adaptive_peak_stability.py) | Exploratory broad/multi-component peak search, block-bootstrap stability, and residual-background sensitivity (`none` / `constant` / `linear`) kept separate from staged model acceptance. |
 | [band_observables.py](sers_core/band_observables.py), [band_observables_cli.py](sers_core/band_observables_cli.py) | Native-grid area, finite-window and threshold-defined centroids, second moments, local-apex estimates, and their declared uncertainty calculations. |
 | [background_sensitivity.py](sers_core/background_sensitivity.py), [shape_sensitivity.py](sers_core/shape_sensitivity.py), [shape_identifiability.py](sers_core/shape_identifiability.py), associated CLI/reporting modules | Frozen-input background/shape trials and injection-recovery tests of center/shape identifiability. Research protocols do not silently become universal automatic corrections. |
 | [publication_estimands.py](sers_core/publication_estimands.py), [publication_inference.py](sers_core/publication_inference.py), [publication_aggregation.py](sers_core/publication_aggregation.py), [publication_metadata.py](sers_core/publication_metadata.py) | Keep the target quantity, estimator, weighting, units, intervals, and aggregation scope explicit. |
@@ -237,12 +258,12 @@ it requires explicitly reviewed settings as described in
 | Layer | Important files | Relationship to the analysis |
 | --- | --- | --- |
 | CLI | [SERS data analysis local.py](SERS%20data%20analysis%20local.py) | `build_parser`, `resolve_staged_nir_request`, and `run_from_args` dispatch validated task settings and plans to the relevant core route; `--gui` launches Panel by default (`--legacy-tk` opts into frozen Tk). |
-| Panel (Active UI) | [sers_panel/app.py](sers_panel/app.py), [state.py](sers_panel/state.py), [sections/](sers_panel/sections/), [display.py](sers_panel/display.py), [theme.py](sers_panel/theme.py) | `SessionState` wraps [SessionWorkflow](sers_core/session_workflow.py). Sole active interactive UI presenting source, summary, candidates, models, results, potential response, and multiple-dataset controls. Worker completion is published through owner-thread state handling. |
+| Panel (Active UI) | [sers_panel/app.py](sers_panel/app.py), [state.py](sers_panel/state.py), [sections/](sers_panel/sections/), [display.py](sers_panel/display.py), [theme.py](sers_panel/theme.py), [live_update.py](sers_panel/live_update.py), [plot_cache.py](sers_panel/plot_cache.py), [saved_fit_state.py](sers_panel/saved_fit_state.py), [spot_selection.py](sers_panel/spot_selection.py), [folder_preferences.py](sers_panel/folder_preferences.py) | `SessionState` wraps [SessionWorkflow](sers_core/session_workflow.py). Sole active interactive UI presenting source, summary, candidates, models, results, folder gallery, saved-fit comparison/replay, potential response, live UI refresh, and multiple-dataset controls. Worker completion is published through owner-thread state handling. |
 | Tk (Frozen Legacy) | [sers_local_gui/app.py](sers_local_gui/app.py), [state.py](sers_local_gui/state.py), [frames.py](sers_local_gui/frames.py), `analysis_*`, `publication_review*` | Frozen legacy desktop UI retained for `--gui --legacy-tk` backward compatibility. |
 | Notebook compatibility (Frozen Legacy) | [explorer_redesign.py](sers_core/explorer_redesign.py), [staged_views.py](sers_core/staged_views.py), [gui.py](sers_core/gui.py) | Widget-free staged view/controller helpers live in `staged_views.py`; `explorer_redesign.py` is frozen legacy compatibility for notebooks. |
-| Reports and figures | [reporting.py](sers_core/reporting.py), [plotting.py](sers_core/plotting.py), [gallery_rendering.py](sers_core/gallery_rendering.py), task-specific reporting/plotting modules | Render results, residuals, comparisons, tables, and manifests from the relevant result objects. |
+| Reports and figures | [reporting.py](sers_core/reporting.py), [plotting.py](sers_core/plotting.py), [chart_theme.py](sers_core/chart_theme.py), [gallery_rendering.py](sers_core/gallery_rendering.py), task-specific reporting/plotting modules | Render results, residuals, comparisons, tables, and manifests from the relevant result objects. |
 | Reviewed export | [reviewed_a_publication.py](sers_core/reviewed_a_publication.py), [frozen_export.py](sers_core/frozen_export.py), [publication_provenance.py](sers_core/publication_provenance.py), [potential_response_reporting.py](sers_core/potential_response_reporting.py) | Bind evidence, preparation, and approvals to specific result identities. General reports and reviewed A/potential packages have distinct validation and publication rules. |
-| Recording and replay | [recording.py](sers_core/recording.py), [multicohort_store.py](sers_core/multicohort_store.py) | Record sessions/notebooks and persist comparison evidence. Saved comparison-store replay can use retained arrays without reopening original ASC files. |
+| Recording and replay | [recording.py](sers_core/recording.py), [multicohort_store.py](sers_core/multicohort_store.py), [fitted_result_store.py](sers_core/fitted_result_store.py) | Record sessions/notebooks and persist single-fit or comparison evidence. Saved archive replay uses retained arrays without reopening original ASC files. |
 
 A useful reading order for the staged path is `types.py` / `config.py`, then
 `pipeline.py`, `preprocess.py`, `models.py` / `fitters.py`, `analysis.py`, and the
@@ -292,8 +313,11 @@ Stark tuning rate or a local bond-force-constant derivative.
 | --- | --- |
 | `models.pseudo_voigt` | A height-scaled Gaussian/Lorentzian mixture. Its numeric `sigma` is used as Gaussian sigma and Lorentzian gamma; it is not a common component FWHM. |
 | `models.asymmetric_pseudo_voigt` | The staged model's project-defined asymmetric profile. Its location parameter must not be silently replaced by a whole-envelope apex or centroid. |
+| `models.generalized_gaussian` | Height-normalized symmetric super-Gaussian parameterized by exact `fwhm_cm1` and `power` in `[2, 8]` (`power = 2` is Gaussian; larger `power` flattens the apex). `center_cm1` is the symmetric model maximum, not a chemical assignment. |
+| `models.uniform_lorentzian` | Height-normalized uniform–Lorentzian convolution parameterized by exact `fwhm_cm1` and `ratio` = uniform half-width / Lorentzian HWHM in `[0, 10]` (`ratio = 0` is Lorentzian). Infinite-support mean is undefined because Lorentzian tails remain. |
 | `models.observed_pseudo_voigt_unit_area` | A separately named profile with common FWHM and unit full-axis area, including normalized split-width behavior. Its coefficient represents component area. |
 | Calibrated CC Voigt profile | Gaussian instrumental broadening and Lorentzian width have explicit meanings; calibrated CC requires the appropriate instrumental width. |
+| `cn_local_correction` (DFT-scaled CN local estimates) | Constant molecule-specific DFT scaling factors applied to explicitly chosen stored peaks (`PhCCCN`, `PhCN`, `CCPhCN`). Presented as DFT-derived estimates, not direct observed bands, and scaling-factor/model uncertainty is excluded from descriptive between-SPOT or repeat SD. |
 | Finite-window centroid / area | Defined by the exact window, background, and integration/threshold rule. A centroid is not the fitted center, registration shift, or global maximum. |
 | Empirical component / 2176 role | A model or review label. It does not establish a molecular species, adsorption site, cyanide assignment, or Fermi-resonance mechanism. |
 
@@ -435,6 +459,7 @@ upstream projects or their official documentation.
 | [Bokeh](https://bokeh.org/) | Panel lock and `pyproject.toml`: `3.9.2` | Panel's browser stack and direct `CheckboxGroup` use in [widgets.py](sers_panel/widgets.py). |
 | [Param](https://param.holoviz.org/) | Panel lock and `pyproject.toml`: `2.4.2` | Parameters/events in the Panel shell and comparison intake. |
 | [pandas](https://pandas.pydata.org/) | `pyproject.toml`: `>=2.2`; `uv.lock`: `3.0.6` | `DataFrame` tables in Panel source, candidate, summary, results, and potential-response sections. It is not an explicit line in the requirements pin files. |
+| [sif_parser](https://github.com/fujiisoup/sif_parser) | `pyproject.toml` optional `[sif]` extra: `>=0.3.6,<0.4` | Optional Andor `.sif` spectral reading and calibration/metadata extraction in [sif_to_asc.py](sers_core/sif_to_asc.py). |
 | [pytest](https://docs.pytest.org/) | `pyproject.toml` dev group / `uv.lock`: `9.1.1` | Test runner, separate from runtime analysis. |
 | [Hatchling](https://hatch.pypa.io/latest/) | `pyproject.toml` build backend; no version pin there | Builds the packaged application; not a spectral-analysis algorithm. |
 
@@ -523,6 +548,8 @@ changes, and plotting-only changes distinguishable.
 | [USER_WORKFLOW.md](docs/USER_WORKFLOW.md) | Current six-stage Panel workflow, single/multiple datasets, guided review, and saving. |
 | [PANEL.md](docs/PANEL.md) | Browser setup, entry points, language, and UI contracts. |
 | [FIT_WARNINGS.md](docs/FIT_WARNINGS.md) | Current staged-v2 warnings, extra search, covariance conditioning, width parametrization, and automatic-confirm gates. |
+| [ADAPTIVE_PEAK_SEARCH.md](docs/ADAPTIVE_PEAK_SEARCH.md) | Four-family peak model comparison (`pseudo_voigt`, `asymmetric_pseudo_voigt`, `generalized_gaussian`, `uniform_lorentzian`) and exploratory adaptive search. |
+| [SIF_TO_ASC.md](docs/SIF_TO_ASC.md) | Andor `.sif` → `.asc` conversion, calibration-axis verification, and automatic fallback rules. |
 | [SCIENTIFIC_SPOT_REVIEW.md](docs/SCIENTIFIC_SPOT_REVIEW.md) | SPOT weighting, display processing, and the staged analysis contract. |
 | [MULTICOHORT.md](docs/MULTICOHORT.md) | Independent cohort comparison, common-window evidence, references, and replay. |
 | [CC_WORKFLOW_UI.md](docs/CC_WORKFLOW_UI.md), [CC_MECHANISM_COMPARISON.md](docs/CC_MECHANISM_COMPARISON.md) | Calibrated CC input, model comparison, review, and export. |
