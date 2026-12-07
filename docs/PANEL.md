@@ -1,7 +1,7 @@
 # SERS Panel 콘솔
 
-SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에서 native ASC 자료를
-검토하고 저장하는 브라우저 표면이다. 분석 상태와 수치 규칙은
+SERS Panel은 현재 이 프로젝트의 유일한 활성 대화형 UI이며, 여섯 단계를 한 번에 하나씩 보여 주는 페이지에서 native ASC 자료를
+검토하고 저장하는 브라우저 표면이다. (`sers_local_gui` Tk 앱 및 `explorer_redesign.py` 노트북 위젯은 하위 호환용 동결 레거시로 유지된다.) 분석 상태와 수치 규칙은
 `sers_core.session_workflow.SessionWorkflow`가 소유하며, Panel은 공개된 상태를
 표시하고 모든 동작을 그 워크플로에 위임한다.
 
@@ -9,7 +9,7 @@ SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에�
 
 ## 실행
 
-저장소 루트에서 다음을 실행한다.
+저장소 루트에서 다음 중 하나를 실행한다(`"SERS data analysis local.py" --gui`도 기본적으로 Panel을 실행한다).
 
 ```powershell
 .\.venv-panel\Scripts\python.exe "SERS data analysis panel.py"
@@ -17,6 +17,62 @@ SERS Panel은 여섯 단계를 한 번에 하나씩 보여 주는 페이지에�
 
 또는 `SERS panel.cmd`를 사용한다. 기본 주소는 `http://127.0.0.1:5006`이다.
 포트는 `--port 5010`처럼 지정할 수 있다.
+
+### 여러 창에서 병렬 분석
+
+상단 **New analysis window / 새 분석 창**을 누르면 독립된 분석 세션을 연다.
+브라우저 설정에 따라 새 탭 또는 창으로 열리며, 탭을 밖으로 끌어 별도 창으로
+나란히 놓을 수도 있다. 같은 주소를 다른 창에서 열거나 `SERS panel.cmd`를
+다시 실행해도 새 세션을 연다. 실행 중인 서버와 기존 분석은 계속 유지된다.
+
+각 창은 입력 자료, 설정, 모델 검토, 결과와 취소 상태를 따로 보관한다.
+단일 자료 분석과 여러 자료 비교 모두 창마다 독립적으로 실행할 수 있다.
+분석 작업은 동시에 진행하며, 그림 생성은 Matplotlib 잠금에 따라 순서를 기다릴
+수 있다. 저장할 때는 분석마다 서로 다른 새 출력 폴더를 지정한다.
+
+브라우저의 새로고침(F5)은 새 세션을 만들므로, 결과를 보존하려면 먼저 저장한다. 창을 닫은 뒤
+서버가 해당 세션을 정리하면 그 창의 작업만 취소하고 자원을 해제한다.
+
+### 단일 피팅 저장 후 여러 저장 데이터 비교
+
+4단계에서 피팅을 끝내고 **피팅 데이터 저장 / Save fitted data**를 누른다.
+새 폴더에 모델 결정, 피크 이름, 곡선, 파라미터와 불확도, 전위·SPOT 정보,
+경고를 저장한다. 기존 폴더에는 덮어쓰지 않는다. 그림·보고서 승인과 별개의
+플롯용 저장이며, 기본 위치는 데이터 기본 폴더의 `output/fitted-results`이다.
+
+나중에 새 분석 창의 1단계 **저장 데이터로 다시 그리기·비교**에서 저장
+폴더를 한 줄에 하나씩 넣고 **저장 데이터 비교 / Compare saved data**를
+누르면 여러 데이터셋 모드의 5단계 비교 플롯이 열린다. 하나만 불러와 다시
+그리거나, 단일 피팅 저장본과 여러 데이터셋이 들어 있는 기존 비교 저장본을
+함께 불러올 수 있다. `comparison.json`이 들어 있는 폴더 또는 그 파일 경로를
+사용한다. 표시할 데이터셋과 참조를 선택해 비교한다. 원본 ASC 파일이나 재피팅 없이 영역·피크·전위·SPOT·그림을
+선택하고 기존 비교 그림 다운로드를 사용한다. 각 저장 폴더 전체를 보관한다.
+
+저장본별 참조 연결, 실패·미완료 상태, 원래 공통 창 기록을 유지한다. 전체 피팅
+곡선이 없는 이전 비교 저장본도 저장된 요약으로 비교할 수 있지만, 개별 피팅
+갤러리는 해당 저장본에 곡선이 남아 있어야 볼 수 있다.
+
+현재 단일 분석과 검토 상태는 유지된다. 피팅 영역이 다른 결과에는 기존 C/A
+비교 제한을 적용하며, 자동 영역 정렬이나 재계산은 하지 않는다. 같은 원본
+스펙트럼이 중복된 저장본은 독립 데이터 비교로 넣을 수 없다.
+
+### 분석을 유지하며 화면 업데이트
+
+상단 **Update / refresh / 업데이트 · 새로고침**은 디스크에 반영된 화면·그래프
+코드를 읽어 현재 창을 다시 그린다. 단일 분석과 여러 자료 비교의 결과, 저장 전
+결과, 확정한 검토 상태를 그대로 유지하며 피팅·저장·초기화를 실행하지 않는다.
+현재 단계와 유효한 입력·그래프 선택도 복원한다. 다른 분석 창은 각각 버튼을
+누르기 전까지 현재 화면을 유지한다.
+
+자료 읽기·분석·저장 중에는 버튼이 비활성화된다. 적용이 끝나면 완료 시각과 결과
+유지 안내가 나타난다. 새 코드의 문법 오류나 화면 생성 오류가 있으면 이유를
+표시하고 기존 화면을 유지하므로, 패치를 고친 뒤 다시 누를 수 있다.
+
+지원 범위는 `sers_panel/live_update.py`의 화면·그림 모듈 목록이다. 분석 엔진,
+자료 불러오기·코호트 검토 컨트롤러, 저장 규칙, 의존성 변경은 서버를 다시 실행해야
+한다. 버튼이 없는 구버전 서버에도 최초 한 번은 새 버전 실행이 필요하다.
+기존 분석을 유지하려면 종료하지 말고 `--port 5010` 등 다른 포트에서 실행한다.
+이 버튼은 로컬 패치를 반영하며 원격 저장소에서 코드를 내려받지는 않는다.
 
 ### 화면 언어
 
@@ -47,8 +103,8 @@ uv tool install dist\sers_analysis-0.1.0-py3-none-any.whl
 sers-panel                   # 설치본 실행
 ```
 
-체크아웃에서 실행하면 기본 자료 폴더와 저장 폴더는 저장소의 `Data`와
-`output`이다. 설치본은 실행한 현재 폴더 아래의 `Data`와 `output`을 쓴다.
+기본 자료 폴더는 `G:\내 드라이브\KAIST\_CCM\SERS\NIR`이며,
+결과 저장 폴더는 이 기본 폴더 아래의 `output`을 쓴다.
 자료 위치는 `SERS_DATA_ROOT`로 바꿀 수 있다. `uv sync`는 lock에 없는 패키지를
 지우므로 기존 `.venv`를 그대로 두려면 `UV_PROJECT_ENVIRONMENT`로 다른 폴더를
 지정한다.
@@ -63,7 +119,7 @@ or unavailable saved folder falls back to the configured source path.
 ## 화면 구성과 단계 전환
 
 - **머리 띠**: 제목, 적용된 코호트와 기록 수를 알려 주는 한 줄, 상태 표시
-  (`Nothing running`/`Busy`/`Error` 단어와 점), `Cancel`, `Reset…`이 항상 보인다. 계산
+  (`Nothing running`/`Busy`/`Error` 단어와 점), `Update / refresh`, `Cancel`, `Reset…`이 항상 보인다. 계산
   오류와 거부된 동작은 머리 띠 바로 아래에 상세와 함께 표시된다.
 - **왼쪽 단계 목록**: 여섯 단계를 완료(✓), 현재(주황 테두리), 열림, 잠김
   ("Locked · after step N")으로 표시하고, 위의 `N of 6 steps done`이 마친 단계
@@ -141,21 +197,48 @@ files or fit.
 
 Step 5 reads top to bottom: a summary (independent analysis per cohort, no pooled
 estimate; counts of cohorts with results shown, without results, and reference
-rows), the view controls, the five figure tabs, the cohort table (label with raw
+rows), the comparison overview and its display controls, folded detail figures, the cohort table (label with raw
 ID on hover, literal molecule, date, unconfirmed metal-folder label, member/SPOT
 counts, plan source, state and reason), the reference rows (`No reference data`
 when there are none), a per-molecule common-window summary (applied window,
 participating items, exclusions with reasons, C/A-unavailable reasons), and two
 folded cards: the per-item window detail and the full record. **Metal folder
-group**, above the tabs, picks the group for every figure and never changes
+group**, above the detail tabs, picks the group for those detailed figures and never changes
 cohorts or common windows. The tabs are **C slopes (region-window C)**,
-**Model-centre slopes (fitted centres)**, **Relative A(V)**, **Mean shape** and
+**Model-centre slopes (fitted centres)**, **Mean shape** and
 **Side by side · one molecule**; only the last one has the literal-molecule select
-(inside its tab), and the other four draw every molecule of the group. Reference
+(inside its tab), and the other three draw every molecule of the group. Reference
 rows stay separate from applied potential. A new comparison store's window audit
 shows the actual common bounds and participating or excluded items. A legacy store without an audit retains
 its cohort-selected-region policy; it is not represented as a new intersection
 result.
+
+The overview has Position, Shift and Shape cards and a matching composed PNG
+download. Open **Region / peak correspondence and Au baseline** and explicitly
+select a local Region/candidate/component for each member, within a metal or
+across Au/Ag. Names and the range of saved record centres at 0 mV aid reading;
+the full local IDs remain in the options. No chemical correspondence is inferred.
+An unselected or stale member has an explicit unavailable reason.
+
+Choose **Shared Au 0 mV spectral baseline** separately, including its cohort,
+Region and full peak identity. Repeats at exact applied 0.0 V are averaged within
+each Au SPOT, then SPOT means receive equal weights. That one scalar is subtracted
+from all selected members. Hiding Au never changes it. Missing or ambiguous
+baselines withhold shifts; OCV is never substituted. SD is descriptive
+between-SPOT spread conditional on the fixed baseline, without propagated
+baseline uncertainty. This spectral reference does not establish an electrode
+reference; electrode-reference metadata remains unconfirmed.
+
+Shape uses separate native-grid selected-Region facets with actual y limits
+0..1. Observed solid and fitted dashed curves each use their own min-max
+transform. Observed SD uses the same affine scale and is clipped to 0..1 only
+when drawn; unavailable or constant curves remain explicit. The colour domain
+comes from every loaded comparison result before visibility filtering and is
+also passed to compared single-folder observed/fitted spectra. Equal voltages
+therefore retain their colours across folders. Labels use mV and one-decimal
+wavenumbers; stored values retain full precision in V and cm-1. Display choices
+and widgets persist across ordinary refreshes. The overview has no Area card
+or Area download, and the separate Relative A(V) detail tab is removed.
 
 The Run action fits each requested cohort once, independently. After
 selected-region bounds are known, descriptor-only reprojection recalculates

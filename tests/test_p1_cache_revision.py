@@ -41,7 +41,7 @@ _CN_SYMBOLS = {
     "spot_combination": (
         "SpotCombinationSpec", "combine_spot_records", "build_spot_combination_spec",
     ),
-    "explorer_redesign": ("_analysis_config", "_runtime_provenance"),
+    "staged_views": ("_analysis_config", "_runtime_provenance"),
     "session_workflow": ("SessionWorkflow._run_pipeline",),
     "scenarios": (
         "_staged_plain", "analysis_plan_to_dict", "_required", "_mapping",

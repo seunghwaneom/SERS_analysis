@@ -16,9 +16,10 @@ from sers_core.config import RegionSelectionConflict
 from sers_core.session_workflow import SessionWorkflow
 from sers_core.ui_text import is_korean, tr
 
-#: DESIGN.md section 6 requires redraws only after main-thread state
-#: publication.  One second matches the notebook surface this replaces.
+#: Idle poll cadence matching the notebook surface; busy cadence tightens
+#: updates during background runs without starving the UI thread.
 POLL_PERIOD_MS = 1000
+BUSY_POLL_PERIOD_MS = 200
 
 #: How long a deferred owner-thread action waits after publishing its busy
 #: state, so the browser receives that state before the action blocks.
@@ -66,6 +67,8 @@ class SessionState:
         periodic callback is what lets the whole contract be tested without a
         browser or a server.
         """
+        if self._closed:
+            return False
         changed = bool(self.workflow.poll())
         draft = self.workflow.draft
         if draft is not self._last_draft:
@@ -240,6 +243,8 @@ class SessionState:
         page shows that work is under way instead of looking unresponsive.
         Without a served document the action runs at once.
         """
+        if self._closed:
+            return
         if self.pending_label:
             self.notice = tr(
                 f"Try again after {self.pending_label} has finished.",
@@ -277,8 +282,13 @@ class SessionState:
             self.last_conflict = error if isinstance(error, RegionSelectionConflict) else None
             self._conflict_draft = self.workflow.draft if self.last_conflict is not None else None
         self.refresh(force=True)
+        self._sync_poll_period()
 
     # -- lifecycle -----------------------------------------------------
+
+    def _sync_poll_period(self) -> None:
+        if self._periodic is not None:
+            self._periodic.period = BUSY_POLL_PERIOD_MS if self.busy else POLL_PERIOD_MS
 
     def start_polling(self) -> Any:
         """Attach the tick to a live Panel document, if there is one.
@@ -289,11 +299,14 @@ class SessionState:
         """
         import panel as pn
 
-        if self._periodic is not None or pn.state.curdoc is None:
+        document = pn.state.curdoc
+        if (self._closed or self._periodic is not None or document is None
+                or document.session_context is None):
             return self._periodic
         self._periodic = pn.state.add_periodic_callback(
-            self._tick, period=POLL_PERIOD_MS
+            self._tick, period=BUSY_POLL_PERIOD_MS if self.busy else POLL_PERIOD_MS
         )
+        pn.state.on_session_destroyed(lambda _context: self.close())
         return self._periodic
 
     def _tick(self) -> None:
@@ -302,6 +315,7 @@ class SessionState:
         # One websocket message per tick rather than one per widget touched.
         with pn.io.hold():
             self.refresh()
+        self._sync_poll_period()
 
     def stop_polling(self) -> None:
         if self._periodic is not None:
@@ -314,6 +328,7 @@ class SessionState:
         self._closed = True
         atexit.unregister(self.close)
         self.stop_polling()
+        self.pending_label = ""
         if self._owns_workflow:
             try:
                 self.workflow.close()

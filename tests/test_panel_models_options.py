@@ -43,18 +43,30 @@ def test_fit_selectors_exist_above_assess_and_keep_default_values(session):
     selects = layout.select(pn.widgets.Select)
     assert section.covariance_conditioning_select in selects
     assert section.width_parametrization_select in selects
-    assert section.covariance_conditioning_select.value == "raw"
+    assert section.voltage_solver_select in selects
+    assert section.noise_model_select in selects
+    assert section.covariance_conditioning_select.value == "column_scaled"
     assert section.width_parametrization_select.value == "sigma"
+    assert section.voltage_solver_select.value == "dense_exact"
+    assert section.noise_model_select.value == "roi_first_diff_mad"
     assert set(section.covariance_conditioning_select.options.values()) == {
         "raw", "column_scaled",
     }
     assert set(section.width_parametrization_select.options.values()) == {"sigma", "fwhm"}
+    assert set(section.voltage_solver_select.options.values()) == {"lsmr", "dense_exact"}
+    assert set(section.noise_model_select.options.values()) == {
+        "roi_first_diff_mad", "flank_ar1_profile",
+    }
     objects = layout.objects
     actions = next(item for item in objects if isinstance(item, pn.FlexBox))
     assert objects.index(section.covariance_conditioning_select) < objects.index(actions)
     assert objects.index(section.width_parametrization_select) < objects.index(actions)
+    assert objects.index(section.voltage_solver_select) < objects.index(actions)
+    assert objects.index(section.noise_model_select) < objects.index(actions)
     assert section.covariance_conditioning_select.disabled
     assert section.width_parametrization_select.disabled
+    assert section.voltage_solver_select.disabled
+    assert section.noise_model_select.disabled
     assert not section.extra_search_button.visible
 
 
@@ -119,7 +131,10 @@ def test_assess_submits_selected_options_before_assessment(
         assert not worker.is_alive()
     session.refresh(force=True)
     selected = {
-        "covariance_conditioning": "column_scaled", "width_parametrization": "fwhm",
+        "covariance_conditioning": "column_scaled",
+        "width_parametrization": "fwhm",
+        "voltage_solver": "dense_exact",
+        "noise_model": "roi_first_diff_mad",
     }
     assert events == [("options", selected), ("assess", selected)]
     assert workflow.fit_options == selected
@@ -131,19 +146,22 @@ def test_assess_keeps_clicked_values_if_render_happens_before_action(
     session, tmp_path, monkeypatch,
 ):
     section = _selected_section(session, tmp_path)
-    section.covariance_conditioning_select.value = "column_scaled"
+    section.covariance_conditioning_select.value = "raw"
     section.width_parametrization_select.value = "fwhm"
     pending = []
     execute = session.execute
     monkeypatch.setattr(session, "execute", lambda action, label: pending.append((action, label)))
     section._on_assess(None)
     section.render()
-    assert section.covariance_conditioning_select.value == "column_scaled"
+    assert section.covariance_conditioning_select.value == "raw"
     assert section.width_parametrization_select.value == "fwhm"
     action, label = pending.pop()
     execute(action, label, background=False)
     assert session.workflow.fit_options == {
-        "covariance_conditioning": "column_scaled", "width_parametrization": "fwhm",
+        "covariance_conditioning": "raw",
+        "width_parametrization": "fwhm",
+        "voltage_solver": "dense_exact",
+        "noise_model": "roi_first_diff_mad",
     }
     assert not session.notice
 
@@ -328,7 +346,9 @@ def test_step_four_summary_scope_and_folded_decision_follow_published_state(sess
     assert not section.width_parametrization_select.visible
     assert section.fit_options_summary.visible
     summary = section.fit_options_summary.object
-    assert (_data(summary, "covariance"), _data(summary, "width")) == ("raw", "sigma")
+    assert (_data(summary, "covariance"), _data(summary, "width")) == ("column_scaled", "sigma")
+    assert section.edit_fit_options_button.visible
+    assert not section.edit_fit_options_button.disabled
     first, second = section.decisions.objects
     for card in (first, second):
         lines = card.objects[1].object
@@ -389,3 +409,47 @@ def test_a_comparison_cohort_section_leads_with_its_summary_without_single_readi
     # Before any assessment the fit options stay as their (disabled) inputs.
     assert section.covariance_conditioning_select.visible
     assert not section.fit_options_summary.visible
+
+
+def test_busy_render_preserves_pending_fit_options_while_awaiting_assessment(
+    session, tmp_path, monkeypatch,
+):
+    section = _selected_section(session, tmp_path)
+    section.covariance_conditioning_select.value = "raw"
+    section.width_parametrization_select.value = "fwhm"
+    section.voltage_solver_select.value = "lsmr"
+    section.noise_model_select.value = "flank_ar1_profile"
+    monkeypatch.setattr(session.workflow, "busy", True)
+    section.render()
+    assert section.covariance_conditioning_select.disabled
+    assert section.covariance_conditioning_select.value == "raw"
+    assert section.width_parametrization_select.value == "fwhm"
+    assert section.voltage_solver_select.value == "lsmr"
+    assert section.noise_model_select.value == "flank_ar1_profile"
+
+
+def test_step_four_edit_and_reassess_fit_options_before_decisions(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path)
+    assert section.fit_options_summary.visible
+    assert section.edit_fit_options_button.visible
+    assert not section.reassess_options_button.visible
+
+    section.edit_fit_options_button.clicks += 1
+    assert not section.fit_options_summary.visible
+    assert section.covariance_conditioning_select.visible
+    assert not section.covariance_conditioning_select.disabled
+    assert section.reassess_options_button.visible
+    assert not section.reassess_options_button.disabled
+
+    section.width_parametrization_select.value = "fwhm"
+    section.noise_model_select.value = "flank_ar1_profile"
+    section.reassess_options_button.clicks += 1
+    worker = session.workflow._worker
+    if worker is not None:
+        worker.join(timeout=20)
+        assert not worker.is_alive()
+    session.refresh(force=True)
+    assert session.workflow.fit_options["width_parametrization"] == "fwhm"
+    assert session.workflow.fit_options["noise_model"] == "flank_ar1_profile"
+    assert section.fit_options_summary.visible
+    assert not section.reassess_options_button.visible

@@ -7,6 +7,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Callable, assert_never
 
+from sers_core.folder_defaults import default_data_root
+
 from sers_core.general_sers_export import complete_publication_coverage
 from sers_core.general_sers_publication_types import (
     GeneralSersPublicationEvidence,
@@ -196,6 +198,7 @@ class PublicationReviewWindow:
         destination = filedialog.asksaveasfilename(
             parent=self.window,
             title="Choose a new publication export folder",
+            initialdir=str(default_data_root()),
             initialfile=f"publication-{scope.cohort_id}-{scope.region_id}",
         )
         if destination:
@@ -216,6 +219,7 @@ class PublicationReviewWindow:
         destination = filedialog.asksaveasfilename(
             parent=self.window,
             title="Choose a new complete publication batch folder",
+            initialdir=str(default_data_root()),
             initialfile="general-sers-publication-batch",
         )
         if destination:

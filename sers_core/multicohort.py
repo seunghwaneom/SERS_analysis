@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, RLock, Thread
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 from .config import AnalysisConfig, acquisition_profile_sha256, build_analysis_plan_draft, built_in_acquisition_profile
+from .comparison_plot_evidence import encode_comparison_plot_result
 from .io import AdmissionEntry, AdmissionResult, iter_asc_filepaths, load_spectral_record, parse_metadata
 from .multicohort_store import (
     COMPARISON_WINDOW_POLICY, COMPARISON_WINDOW_VERSION, ComparisonStore, StoredComparison,
@@ -19,15 +21,35 @@ from .multicohort_store import (
 )
 from .multicohort_summary import ProjectionInputs, capture_projection_inputs, project_comparison_inputs, summarize_cohort
 from .multicohort_types import CohortEntry, CohortProjection, ComparisonRequest, ItemStatus, ReferenceEntry, ReferenceRow
-from .pipeline import _staged_preprocessing_provenance, auto_confirm_blocking_codes, run_analysis, run_analysis_on_records
+from .pipeline import _staged_preprocessing_provenance, auto_confirm_blocking_codes, run_analysis_on_records
 from .reference_records import reference_coverage, reference_rows
 from .scenarios import analysis_plan_to_dict, load_analysis_plan
 from .spot_summary import navigational_folder
 from .types import AnalysisPlanDraft, AnalysisResult, ResolvedAnalysisPlan, canonical_json_bytes
 
 
+def comparison_worker_count(cohort_count: int, requested: int = 0) -> int:
+    """Resolve 0 (automatic) or an explicit limit to useful cohort processes."""
+    if type(cohort_count) is not int or cohort_count < 1:
+        raise ValueError("cohort_count must be a positive integer")
+    if type(requested) is not int or requested < 0:
+        raise ValueError("requested workers must be a non-negative integer")
+    limit = requested or min(4, os.process_cpu_count() or 1)
+    return min(cohort_count, limit)
+
+
 class ComparisonCancelled(RuntimeError):
     """Cooperative cancellation, checked by intake and the existing fitter."""
+
+
+@dataclass(frozen=True, slots=True)
+class ComparisonProgress:
+    """Completed work units in one stage, independent of scientific results."""
+
+    item_id: str
+    stage: str
+    completed: int
+    total: int
 
 
 class MembershipMismatch(ValueError):
@@ -73,6 +95,7 @@ class ItemOutcome:
     result: AnalysisResult | None = field(default=None, repr=False, compare=False)
     descriptor_inputs: ProjectionInputs | None = field(default=None, repr=False, compare=False)
     comparison_window: Mapping[str, Any] | None = None
+    gallery_evidence: bytes | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,7 +158,10 @@ def default_config(request: ComparisonRequest) -> AnalysisConfig:
     )
 
 
-def _admit(entry: CohortEntry | ReferenceEntry, cancel_check: Callable[[], None]) -> AdmissionResult:
+def _admit(
+    entry: CohortEntry | ReferenceEntry, cancel_check: Callable[[], None],
+    progress_callback: Callable[[str, int, int], None] | None = None,
+) -> AdmissionResult:
     # Inspect filenames first: sibling literal compounds are outside this item,
     # and so is a nested folder such as ``OCV/`` that intake made its own item.
     # New files in the item's own folders, sibling SPOT folders included, are not.
@@ -151,6 +177,8 @@ def _admit(entry: CohortEntry | ReferenceEntry, cancel_check: Callable[[], None]
             f"unexpected={sorted(set(discovered) - set(entry.member_paths))}"
         )
     loaded = []
+    if progress_callback is not None:
+        progress_callback("load", 0, len(discovered))
     for path in discovered:
         cancel_check()
         if not Path(path).resolve().is_relative_to(Path(entry.source_dir).resolve()):
@@ -162,6 +190,8 @@ def _admit(entry: CohortEntry | ReferenceEntry, cancel_check: Callable[[], None]
         ):
             raise MembershipMismatch(f"date/metal folder differs from request: {path}")
         loaded.append(AdmissionEntry(path, record))
+        if progress_callback is not None:
+            progress_callback("load", len(loaded), len(discovered))
     return AdmissionResult(discovered, tuple(loaded), ())
 
 
@@ -178,9 +208,12 @@ def _ledger(admission: AdmissionResult) -> dict[str, Any]:
 
 def _automatic(
     admission: AdmissionResult, config: AnalysisConfig, cancel_check: Callable[[], None],
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> AnalysisResult:
+    progress_options = {} if progress_callback is None else {"progress_callback": progress_callback}
     result = run_analysis_on_records(
         list(admission.records), config, input_admission=admission, cancel_check=cancel_check,
+        **progress_options,
     )
     draft = result.draft
     if (
@@ -196,6 +229,7 @@ def _automatic(
         )
         result = run_analysis_on_records(
             list(admission.records), config, selected, input_admission=admission, cancel_check=cancel_check,
+            **progress_options,
         )
     return result
 
@@ -203,6 +237,7 @@ def _automatic(
 def run_item(
     entry: CohortEntry | ReferenceEntry, request: ComparisonRequest, template: AnalysisConfig,
     cancel_check: Callable[[], None] = lambda: None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> ItemOutcome:
     """Run one item, retaining a final result only after ordinary resolution."""
     item_id = entry.cohort_id if isinstance(entry, CohortEntry) else entry.reference_id
@@ -210,7 +245,8 @@ def run_item(
     ledger: dict[str, Any] = {}
     try:
         cancel_check()
-        admission = _admit(entry, cancel_check)
+        admission = _admit(entry, cancel_check, progress_callback)
+        progress_options = {} if progress_callback is None else {"progress_callback": progress_callback}
         if isinstance(entry, CohortEntry):
             expected_kinds = {
                 path: kind for reference in request.references if reference.in_cohort_id == entry.cohort_id
@@ -250,15 +286,14 @@ def run_item(
                 and config.acquisition_profile.profile_id != request.profile_id
             ):
                 raise ValueError("Decided plan profile differs from the comparison request.")
-            # Preserve the ordinary directory entry whenever its scope is exact.
-            if set(iter_asc_filepaths(entry.source_dir)) == set(entry.member_paths):
-                result = run_analysis(config, plan, cancel_check=cancel_check)
-            else:
-                result = run_analysis_on_records(
-                    list(admission.records), config, plan, input_admission=admission, cancel_check=cancel_check,
-                )
+            # _admit already revalidated the item's explicit ASC membership.
+            # A directory reload would widen that reviewed scope to unpaired SIFs.
+            result = run_analysis_on_records(
+                list(admission.records), config, plan, input_admission=admission, cancel_check=cancel_check,
+                **progress_options,
+            )
         elif request.auto_policy == "cli_auto_unambiguous":
-            result = _automatic(admission, config, cancel_check)
+            result = _automatic(admission, config, cancel_check, progress_callback)
         else:
             draft = build_analysis_plan_draft(
                 lifecycle="needs_discovery", acquisition_profile=config.acquisition_profile,
@@ -312,16 +347,44 @@ def _capture_outcome(outcome: ItemOutcome) -> ItemOutcome:
     return replace(
         outcome, descriptor_inputs=inputs,
         plan=outcome.plan if outcome.plan is not None else analysis_plan_to_dict(outcome.result.plan),
+        gallery_evidence=(
+            encode_comparison_plot_result(outcome.result) if outcome.projection is not None else None
+        ),
     )
 
 
-def _process_item(entry: CohortEntry, request: ComparisonRequest, config: AnalysisConfig, cancelled: Any) -> ItemOutcome:
+def _run_captured_item(
+    entry: CohortEntry | ReferenceEntry, request: ComparisonRequest, config: AnalysisConfig,
+    check: Callable[[], None], progress_callback: Callable[[ComparisonProgress], None] | None = None,
+) -> ItemOutcome:
+    item_id = entry.cohort_id if isinstance(entry, CohortEntry) else entry.reference_id
+
+    def report(stage: str, completed: int, total: int) -> None:
+        if progress_callback is not None:
+            progress_callback(ComparisonProgress(item_id, stage, completed, total))
+
+    options = () if progress_callback is None else (report,)
+    outcome = run_item(entry, request, config, check, *options)
+    if progress_callback is not None and outcome.status.state != "cancelled":
+        report("comparison_capture", 0, 1)
+    captured = _capture_outcome(outcome)
+    if progress_callback is not None and outcome.status.state != "cancelled":
+        report("comparison_capture", 1, 1)
+    return captured
+
+
+def _process_item(
+    entry: CohortEntry, request: ComparisonRequest, config: AnalysisConfig, cancelled: Any,
+    progress_queue: Any = None,
+) -> ItemOutcome:
     def check() -> None:
         if cancelled.is_set():
             raise ComparisonCancelled()
-    # Capture native corrected observations before dropping the live result.
-    # The owner reprojects this small capsule, never rereads sources or refits.
-    return replace(_capture_outcome(run_item(entry, request, config, check)), result=None)
+    # Capture descriptors and closed gallery bytes before dropping the live
+    # result; MappingProxyType/figure objects must not cross the process boundary.
+    return replace(_run_captured_item(
+        entry, request, config, check, None if progress_queue is None else progress_queue.put,
+    ), result=None)
 
 
 def _persist(store: ComparisonStore, outcome: ItemOutcome) -> ItemOutcome:
@@ -331,6 +394,7 @@ def _persist(store: ComparisonStore, outcome: ItemOutcome) -> ItemOutcome:
             outcome.projection, plan=outcome.plan, admission=outcome.admission,
             comparison_window=outcome.comparison_window, references=outcome.references,
             source_bindings=outcome.descriptor_inputs.source_bindings if outcome.descriptor_inputs else None,
+            gallery_evidence=outcome.gallery_evidence,
         )
     else:
         assets = {"admission.json": canonical_json_bytes(outcome.admission)}
@@ -419,6 +483,7 @@ def run_comparison(
     config: AnalysisConfig | None = None, progress: Callable[[ItemStatus], None] | None = None,
     compatibility: Callable[[WindowCompatibility], None] | None = None,
     cancel: CancellationToken | None = None,
+    progress_callback: Callable[[ComparisonProgress], None] | None = None,
 ) -> ComparisonRun:
     """Fit independently once, freeze molecule windows, then publish new items."""
     from multiprocessing import Manager
@@ -435,21 +500,44 @@ def run_comparison(
 
     if request.workers == 1:
         for cohort in request.cohorts:
-            outcomes.append(_capture_outcome(run_item(cohort, request, template, check)))
+            outcomes.append(_run_captured_item(cohort, request, template, check, progress_callback))
     else:
         with Manager() as manager:
             shared_cancel = manager.Event()
             unsubscribe = cancelled.subscribe(shared_cancel.set)
-            with ProcessPoolExecutor(max_workers=request.workers) as executor:
-                futures = [executor.submit(_process_item, c, request, template, shared_cancel) for c in request.cohorts]
-                try:
+            progress_queue = manager.Queue() if progress_callback is not None else None
+            relay_errors: list[Exception] = []
+
+            def relay() -> None:
+                assert progress_queue is not None and progress_callback is not None
+                while (event := progress_queue.get()) is not None:
+                    try:
+                        progress_callback(event)
+                    except Exception as exc:
+                        # Keep draining so workers and shutdown cannot deadlock.
+                        if not relay_errors:
+                            relay_errors.append(exc)
+
+            relay_thread = Thread(target=relay, name="comparison-progress", daemon=True) if progress_queue else None
+            if relay_thread is not None:
+                relay_thread.start()
+            try:
+                with ProcessPoolExecutor(max_workers=request.workers) as executor:
+                    options = () if progress_queue is None else (progress_queue,)
+                    futures = [executor.submit(_process_item, c, request, template, shared_cancel, *options)
+                               for c in request.cohorts]
                     for future in futures:
                         outcomes.append(future.result())
-                finally:
-                    unsubscribe()
+            finally:
+                unsubscribe()
+                if relay_thread is not None:
+                    progress_queue.put(None)
+                    relay_thread.join()
+            if relay_errors:
+                raise relay_errors[0]
     for reference in request.references:
         if reference.in_cohort_id is None:
-            outcomes.append(_capture_outcome(run_item(reference, request, template, check)))
+            outcomes.append(_run_captured_item(reference, request, template, check, progress_callback))
     if not cancelled.is_set() and not any(outcome.status.state == "cancelled" for outcome in outcomes):
         outcomes = _freeze_windows(request, outcomes)
     if cancelled.is_set() or any(outcome.status.state == "cancelled" for outcome in outcomes):
@@ -478,11 +566,19 @@ def run_comparison(
         by_id[reference.reference_id] = outcome
     order = [entry.cohort_id for entry in request.cohorts] + [entry.reference_id for entry in request.references]
     published = []
+    if progress_callback is not None:
+        progress_callback(ComparisonProgress("", "comparison_save", 0, len(order)))
     for item_id in order:
         published.append(_persist(store, by_id[item_id]))
+        if progress_callback is not None:
+            progress_callback(ComparisonProgress("", "comparison_save", len(published), len(order)))
         if progress is not None:
             progress(published[-1].status)
+    if progress_callback is not None:
+        progress_callback(ComparisonProgress("", "comparison_validate", 0, 1))
     result = ComparisonRun(load_comparison(output_root), tuple(published))
+    if progress_callback is not None:
+        progress_callback(ComparisonProgress("", "comparison_validate", 1, 1))
     if compatibility is not None:
         compatibility(result.compatibility)
     return result

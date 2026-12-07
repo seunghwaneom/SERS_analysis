@@ -138,6 +138,8 @@ def _fit_projection(result, context: FitProjectionContext) -> JsonObject:
                 "fwhm_cm1": component.fwhm_cm1,
                 "eta": component.eta,
                 "asymmetry": component.asymmetry,
+                **({"power": component.power} if component.power is not None else {}),
+                **({"ratio": component.ratio} if component.ratio is not None else {}),
                 "standard_errors": [
                     {"name": item.name, "standard_error": item.standard_error}
                     for item in component.standard_errors
@@ -201,7 +203,14 @@ def diagnose_original_cohort(
             f"diagnostic-{candidate.candidate_id}", bounds, (candidate.candidate_id,),
             "automatic", "Current ORIGINAL-method diagnostic candidate.",
         )
-        inputs = _build_staged_region_input(working, region, plan, provider, cancel_check=cancel_check)
+        inputs = _build_staged_region_input(
+            working,
+            region,
+            plan,
+            provider,
+            cancel_check=cancel_check,
+            use_shared_baseline_context=False,
+        )
         recommendation = assess_region_models(
             inputs,
             region,

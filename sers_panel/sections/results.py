@@ -8,6 +8,7 @@ superseded by a later edit and must not be written out.
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from html import escape
 import io
 import re
@@ -19,7 +20,8 @@ from typing import Any
 import pandas as pd
 import panel as pn
 
-from .. import theme, workspace_root
+from .. import theme
+from ..folder_preferences import default_folder
 from ..state import SessionState, SubmitForm
 from ..display import (
     model_label, potential_sort_value, progress_items, region_names, short_record_names,
@@ -43,7 +45,8 @@ from sers_core.workspace_ux import (
 RESULT_TAB_FIGURES: dict[str, tuple[tuple[str, str], ...]] = {
     "overview": (("voltage", "spot-mean-voltage-fit"), ("voltage", "spot-mean-selection"),
                  ("voltage", "voltage-set-mean"),
-                 ("voltage", "joint-center-voltage"), ("quality", "reference-fit-residual")),
+                 ("voltage", "joint-center-voltage"), ("quality", "reference-fit-residual"),
+                 ("voltage", "component-trajectories")),
     "fits": (("quality", "residual-atlas"), ("quality", "representative-fit-residual"),
              ("quality", "reference-fit-residual"),
              ("voltage", "spot-mean-voltage-fit"), ("voltage", "spot-mean-selection"),
@@ -51,6 +54,8 @@ RESULT_TAB_FIGURES: dict[str, tuple[tuple[str, str], ...]] = {
              ("voltage", "voltage-set-mean"),
              ("quality", "joint-component-overlay")),
     "dependence": (("voltage", "peak-vs-potential"), ("voltage", "peak-vs-potential-exclude-outlier"),
+                   ("voltage", "component-trajectories"),
+                   ("voltage", "named-peak-relative-shift"),
                    ("voltage", "protocol-observables"),
                    ("voltage", "spot-slope-small-multiples"),
                    ("voltage", "spot-mean-slope")),
@@ -81,7 +86,7 @@ def _csv_rows(data: bytes | None) -> int | None:
 
 
 def default_export_dir() -> str:
-    return str(workspace_root() / "output" / "panel-result")
+    return str(Path(default_folder()) / "output" / "panel-result")
 
 
 #: Stable column keys of the per-record result table; display titles follow
@@ -250,7 +255,7 @@ class ResultSection:
             value=False, visible=False, stylesheets=css)
         # SPOTs averaged in the "checked vs all" view; display only.
         self.spot_checks = pn.widgets.CheckBoxGroup(
-            name=tr("SPOTs in the checked mean", "평균에 넣을 SPOT"), options=[], value=[],
+            label=tr("SPOTs in the checked mean", "평균에 넣을 SPOT"), options=[], value=[],
             inline=True, visible=False, stylesheets=css)
         self.spot_checks_label = pn.pane.HTML(
             '<p class="sers-muted-note">' + tr(
@@ -1003,12 +1008,15 @@ class ResultSection:
         self.reference_results.visible = bool(rows)
         names = short_record_names([row.record_id for row in rows])
         regions = region_names(row.region_id for row in rows)
+        decisions = {item.region.region_id: item.final_decision
+                     for item in (getattr(result, "region_results", ()) if resolved else ())}
         component_labels = {}
         for region_id in dict.fromkeys(row.region_id for row in rows):
             ids = dict.fromkeys(row.component_id for row in rows if row.region_id == region_id)
             for index, component_id in enumerate(ids, start=1):
                 component_labels[region_id, component_id] = (
-                    tr(f"Component {index}", f"성분 {index}") if component_id is not None
+                    (decisions[region_id].peak_name(component_id)
+                     or tr(f"Component {index}", f"성분 {index}")) if component_id is not None
                     else tr("Unavailable", "산출 불가")
                 )
         self.reference_peaks.value = pd.DataFrame(({
@@ -1052,7 +1060,6 @@ class ResultSection:
             result_intensity_unit(records, (row.filepath for row in rows)))
         area_unit = f"{intensity_unit}·cm⁻¹"
         none_label = tr("none", "없음")
-        no_uncertainty = format_number_ko(None, "uncertainty")
         details_label = escape(tr("Details", "상세"))
 
         def warning_labels(codes: tuple[str, ...]) -> str:
@@ -1083,6 +1090,8 @@ class ResultSection:
             item.region.region_id
             for item in (getattr(result, "region_results", ()) if resolved else ()))
         counts: dict[tuple[str, str], int] = {}
+        decisions = {item.region.region_id: item.final_decision
+                     for item in (getattr(result, "region_results", ()) if resolved else ())}
         displayed_rows = []
         for row in rows:
             key = (row.region_id, row.filepath)
@@ -1090,9 +1099,13 @@ class ResultSection:
             errors = dict(row.standard_errors or ())
             component_key = f"component_{counts[key] - 1}"
 
-            def uncertainty(name: str, unit: str) -> str:
-                value = format_number_ko(errors.get(name), "uncertainty")
-                return value if value == no_uncertainty else f"{value} {unit}"
+            center, center_error = ux.format_measurement_ko(
+                row.center_cm1, errors.get(f"{component_key}.center_cm1"), "cm⁻¹")
+            height, height_error = ux.format_measurement_ko(
+                row.height, errors.get(f"{component_key}.height"), intensity_unit)
+            area, area_error = ux.format_measurement_ko(row.area, errors.get("area"), area_unit)
+            width, width_error = ux.format_measurement_ko(
+                row.fwhm_cm1, errors.get("fwhm_cm1"), "cm⁻¹")
 
             displayed_rows.append({
                 "region": regions.get(row.region_id, row.region_label),
@@ -1100,17 +1113,20 @@ class ResultSection:
                 "spot": row.spot,
                 "potential_v": format_number_ko(row.potential_v, "voltage"),
                 "model": model_label(row.model_family, row.component_count),
-                "component": tr(f"Component {counts[key]}", f"성분 {counts[key]}"),
-                "center_cm1": format_number_ko(row.center_cm1, "cm1"),
-                "height": format_number_ko(row.height, "counts", intensity_unit=intensity_unit),
-                "area": format_number_ko(row.area, "area", intensity_unit=intensity_unit),
-                "fwhm_cm1": format_number_ko(row.fwhm_cm1, "cm1"),
+                "component": (
+                    decisions[row.region_id].peak_name(row.component_id)
+                    if row.region_id in decisions else ""
+                ) or tr(f"Component {counts[key]}", f"성분 {counts[key]}"),
+                "center_cm1": center,
+                "height": height,
+                "area": area,
+                "fwhm_cm1": width,
                 "reduced_chi2": format_number_ko(row.reduced_chi2, "chi2"),
                 "warnings": warning_labels(row.warnings) if row.warnings else none_label,
-                "center_uncertainty": uncertainty(f"{component_key}.center_cm1", "cm⁻¹"),
-                "height_uncertainty": uncertainty(f"{component_key}.height", intensity_unit),
-                "area_uncertainty": uncertainty("area", area_unit),
-                "fwhm_uncertainty": uncertainty("fwhm_cm1", "cm⁻¹"),
+                "center_uncertainty": center_error,
+                "height_uncertainty": height_error,
+                "area_uncertainty": area_error,
+                "fwhm_uncertainty": width_error,
                 "details": detail(row),
             })
         self.per_record_table.value = pd.DataFrame(
@@ -1143,10 +1159,93 @@ class ResultSection:
                 tabs[key] = chosen
         return tabs
 
+    def _reml_slope_summary_html(self, region: str | None) -> str:
+        from sers_core.analysis import summarize_spot_slopes_reml
+
+        result = getattr(self.state.workflow, "result", None)
+        region_results = getattr(result, "region_results", ()) if result is not None else ()
+        if not region_results or not region:
+            return ""
+        matching = (
+            tuple(region_results)
+            if region == "all-regions"
+            else tuple(item for item in region_results if item.region.region_id == region)
+        )
+        items_html: list[str] = []
+        region_labels = region_names(item.region.region_id for item in matching)
+        for reg_result in matching:
+            spot_slopes = getattr(reg_result, "spot_slopes", ())
+            if not spot_slopes:
+                continue
+            reml_rows = summarize_spot_slopes_reml(
+                spot_slopes, getattr(reg_result, "slope_covariance", None),
+            )
+            gls_by_key = {
+                (gls.candidate_id, gls.component_id): gls
+                for gls in getattr(reg_result, "aggregate_slopes", ())
+            }
+            decision = getattr(reg_result, "final_decision", None)
+            reg_prefix = (
+                f"{region_labels.get(reg_result.region.region_id, reg_result.region.region_id)} · "
+                if len(matching) > 1 or region == "all-regions"
+                else ""
+            )
+            for row in reml_rows:
+                if row.status != "available":
+                    continue
+                comp_label = (
+                    decision.peak_name(row.component_id)
+                    if decision is not None and hasattr(decision, "peak_name")
+                    else ""
+                ) or row.component_id
+                mean_txt = format_number_ko(row.reml_mean_slope, "cm1_per_v")
+                se_txt = format_number_ko(row.reml_standard_error, "cm1_per_v")
+                tau_txt = format_number_ko(row.between_spot_tau, "cm1_per_v")
+                ci_low, ci_high = row.reml_interval_95 or (None, None)
+                ci_txt = (
+                    f"{format_number_ko(ci_low, 'cm1_per_v')} – {format_number_ko(ci_high, 'cm1_per_v')}"
+                )
+                gls = gls_by_key.get((row.candidate_id, row.component_id))
+                gls_part = ""
+                if gls is not None and gls.mean_slope is not None:
+                    gls_mean = format_number_ko(gls.mean_slope, "cm1_per_v")
+                    if gls.standard_error is not None:
+                        gls_se = format_number_ko(gls.standard_error, "cm1_per_v")
+                        gls_part = tr(
+                            f"Conditional GLS {gls_mean} ± {gls_se} · ",
+                            f"조건부 GLS {gls_mean} ± {gls_se} · ",
+                        )
+                    else:
+                        gls_part = tr(
+                            f"Conditional GLS {gls_mean} · ",
+                            f"조건부 GLS {gls_mean} · ",
+                        )
+                line = (
+                    f"{reg_prefix}{comp_label} ({row.valid_spot_count}/{row.total_spot_count} SPOTs): "
+                    + gls_part
+                    + tr(
+                        f"REML {mean_txt} ± {se_txt} (95% CI {ci_txt}, τ̂={tau_txt})",
+                        f"REML {mean_txt} ± {se_txt} (95% CI {ci_txt}, τ̂={tau_txt})",
+                    )
+                )
+                items_html.append(f"<li>{escape(line)}</li>")
+        if not items_html:
+            return ""
+        heading = tr(
+            "Descriptive multi-SPOT heterogeneity summary (REML beside conditional GLS; not calibrated Stark evidence)",
+            "다중 SPOT 이질성 기술 요약 (조건부 GLS 병기 REML; 보정된 Stark 근거 아님)",
+        )
+        return (
+            '<div class="sers-evidence" data-reml-slope-summary="1">'
+            f"<strong>{escape(heading)}</strong>"
+            f"<ul>{''.join(items_html)}</ul></div>"
+        )
+
     def _render_status_strip(self, region: str | None) -> None:
+        reml_html = self._reml_slope_summary_html(region)
         row = next((item for item in self._status_rows if item["region_id"] == region), None)
         if row is None:
-            self.status_strip.object = ""
+            self.status_strip.object = reml_html
             return
         quant = (tr("descriptive centre use allowed", "진단용 중심 사용 허용")
                  if row["center_quantification"] == "allowed"
@@ -1184,7 +1283,8 @@ class ResultSection:
             f'data-qc-applicable="{str(row["qc_applicable"]).lower()}" '
             f'data-reference-observed="{row["reference_observed"]}">'
             + escape(" · ".join(parts) + folded) + "</p>"
-            + center_permission_html(row["trend_permissions"]))
+            + center_permission_html(row["trend_permissions"])
+            + reml_html)
 
     def _sync_gallery_options(self) -> None:
         from sers_core.plotting import final_status_rows
@@ -1251,10 +1351,14 @@ class ResultSection:
                                               "개별 참조 기록: 관측·피팅·잔차"),
                 "global-fit-voltage-set": tr("Fits by potential", "전위별 피팅"),
                 "voltage-set-mean": tr("Fits by potential · overall mean", "전위별 피팅 · 전체 평균"),
+                "component-trajectories": tr("Component trajectories · mean and SD",
+                                             "성분별 궤적 · 평균과 SD"),
                 "peak-vs-potential": tr("Peak centre vs potential · all SPOTs",
                                         "피크 중심 vs 전위 · 전체 SPOT"),
                 "peak-vs-potential-exclude-outlier": tr("Peak centre vs potential · outlier SPOT excluded",
                                                         "피크 중심 vs 전위 · 이탈 SPOT 제외"),
+                "named-peak-relative-shift": tr("Named peaks · shift vs applied 0 V",
+                                                "이름 붙인 피크 · 적용 0 V 대비 변화"),
                 "spot-slope-small-multiples": tr("Model center by SPOT", "SPOT별 모델 중심"),
                 "aggregate-slope-forest": tr("Registered aggregate slope (GLS)", "등록 집계 기울기 (GLS)"),
                 "spot-mean-slope": tr("All SPOT slopes", "전체 SPOT 기울기"),
@@ -1292,17 +1396,18 @@ class ResultSection:
                 kept = [spot for spot in self.spot_checks.value if spot in spots]
                 self.spot_checks.options = spots
                 self.spot_checks.value = kept or list(spots)
+            voltages = registry.voltages(region, self.spot_select.value)
+            labels = [format_number_ko(value, "voltage") for value in voltages]
+            label_counts = Counter(labels)
             self.voltage_select.options = {
                 tr("All potentials", "전체 전위"): None,
-                **{format_number_ko(value, "voltage"): value
-                   for value in registry.voltages(region, self.spot_select.value)},
+                **{(f"{float(value)!r} V" if label_counts[label] > 1 else label): value
+                   for value, label in zip(voltages, labels)},
             }
         self.render_preview()
 
     def _figure_file(self, fmt: str) -> io.BytesIO:
         """Rebuild the selected figure and save it as a vector file (white background)."""
-        from matplotlib import pyplot as plt
-
         from sers_core.gallery_rendering import GallerySelection
         from sers_core.plotting import MATPLOTLIB_LOCK
 
@@ -1321,7 +1426,7 @@ class ResultSection:
             try:
                 figure.savefig(buffer, format=fmt, facecolor="white", bbox_inches="tight")
             finally:
-                plt.close(figure)
+                figure.clear()
         buffer.seek(0)
         return buffer
 
@@ -1401,10 +1506,20 @@ class ResultSection:
             return
         encoded = base64.b64encode(png).decode("ascii")
         alt = escape(tr("Selected analysis result figure", "선택한 분석 결과 그림"))
+        image = f'<img src="data:image/png;base64,{encoded}" alt="{alt}" style="width:100%;height:auto;">'
+        if name == "global-model-evidence":
+            scroll_label = escape(tr(
+                "Model comparison and score details; scroll horizontally to read all columns",
+                "모델 비교와 점수 상세; 모든 열을 읽으려면 가로로 스크롤하세요",
+            ))
+            image = (
+                f'<div class="sers-figure-scroll" role="region" tabindex="0" aria-label="{scroll_label}" '
+                'style="overflow-x:auto;max-width:100%;">'
+                f'<img src="data:image/png;base64,{encoded}" alt="{alt}" '
+                'style="display:block;width:100%;min-width:1100px;height:auto;"></div>'
+            )
         self.preview.object = (
-            f'<img src="data:image/png;base64,{encoded}" '
-            f'alt="{alt}" style="width:100%;height:auto;">'
-            '<p class="sers-muted-note">'
+            image + '<p class="sers-muted-note">'
             + tr("Selected result figure.", "선택한 결과 그림입니다.") + '</p>'
             + ('<details><summary>' + tr("Details · figure record", "상세 · 그림 기록")
                + '</summary><pre>' + escape(caption) + '</pre></details>' if caption else '')

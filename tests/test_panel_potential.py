@@ -63,7 +63,7 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
     assert len(section.summary_table.value) == 2
     assert list(section.summary_table.value["File"]) == ["a.asc", "b.asc"]
     assert list(section.summary_table.value["Potential (V)"]) == ["0.100 V", "0.100 V"]
-    assert section.summary_table.value["Area"].iloc[0] == "20.0 units unknown·cm⁻¹"
+    assert section.summary_table.value["Area"].iloc[0] == "20 units unknown·cm⁻¹"
     assert section.summary_table.value["Area"].iloc[1] == "not computable"
     assert list(section.summary_table.value["Uncertainty"]) == ["no uncertainty"] * 2
     assert "spot/a.asc" in section.summary_details.object
@@ -83,7 +83,7 @@ def test_default_potential_summary_is_read_only_and_keeps_duplicate_records(
 ])
 def test_potential_summary_intensities_and_uncertainties_follow_all_a_records(
         session, section, monkeypatch, source_units, display_unit):
-    from sers_core.workspace_ux import format_number_ko
+    from sers_core.workspace_ux import format_measurement_ko, format_number_ko
 
     path = "spot/a.asc"
     row = StagedResultRow(
@@ -103,17 +103,17 @@ def test_potential_summary_intensities_and_uncertainties_follow_all_a_records(
 
     section._render_summary()
     cells = section.summary_table.value.iloc[0]
-    assert cells["Height"] == format_number_ko(row.height, "counts", intensity_unit=display_unit)
-    assert cells["Area"] == format_number_ko(row.area, "area", intensity_unit=display_unit)
+    assert cells["Height"] == format_measurement_ko(row.height, 0.234567, display_unit)[0]
+    assert cells["Area"] == format_measurement_ko(row.area, 1.234567, f"{display_unit}·cm⁻¹")[0]
     assert cells["Uncertainty"] == (
-        f"center_cm1: {format_number_ko(0.123456, 'uncertainty')}, "
-        f"height: {format_number_ko(0.234567, 'uncertainty')} {display_unit}, "
-        f"area: {format_number_ko(1.234567, 'uncertainty')} {display_unit}·cm⁻¹, "
-        f"fwhm_cm1: {format_number_ko(0.345678, 'uncertainty')}"
+        "center_cm1: 0.12 cm⁻¹, "
+        f"height: 0.23 {display_unit}, "
+        f"area: 1.2 {display_unit}·cm⁻¹, "
+        "fwhm_cm1: 0.35 cm⁻¹"
     )
-    assert cells["Center (cm⁻¹)"] == format_number_ko(row.center_cm1, "cm1")
+    assert cells["Center (cm⁻¹)"] == format_measurement_ko(row.center_cm1, 0.123456, "cm⁻¹")[0]
     assert cells["Potential (V)"] == format_number_ko(row.potential_v, "voltage")
-    assert cells["FWHM (cm⁻¹)"] == format_number_ko(row.fwhm_cm1, "cm1")
+    assert cells["FWHM (cm⁻¹)"] == format_measurement_ko(row.fwhm_cm1, 0.345678, "cm⁻¹")[0]
     assert cells["Reduced χ²"] == format_number_ko(row.reduced_chi2, "chi2")
     if display_unit == "units unknown":
         assert "counts" not in " ".join(str(cells[name]) for name in ("Height", "Area", "Uncertainty"))

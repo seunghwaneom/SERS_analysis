@@ -15,7 +15,12 @@ from typing import Any, Iterable, Sequence
 from sers_core.ui_text import is_korean, tr
 
 #: On-screen names of the background methods; the stored code stays as it is.
-_BASELINE_LABELS = {"arpls": "arPLS", "endpoint": "Endpoint"}
+_BASELINE_LABELS = {
+    "arpls": "arPLS",
+    "arpls_stable": "arPLS (stable)",
+    "iarpls": "iarPLS",
+    "endpoint": "Endpoint",
+}
 
 
 def baseline_label(method: object) -> str:
@@ -89,6 +94,8 @@ _STATUS_KO = {
         "모델 평가를 마쳤습니다. 영역마다 모델을 확정하세요.",
     "No finite fit was found; select the region again.":
         "유한한 피팅 해가 없습니다. 영역을 다시 지정하세요.",
+    "Select one or more peak candidates before assessing models.":
+        "모델을 평가하기 전에 피크 후보를 하나 이상 선택하세요.",
     "No model has a finite AICc to recommend; review the fitted models directly.":
         "유한한 AICc 권장 모델이 없습니다. 피팅된 모델을 직접 확인하세요.",
     "Model decision saved.": "모델 선택을 저장했습니다.",
@@ -157,6 +164,17 @@ _STATUS_PATTERNS = (
 
 #: Progress stages some exporters report by machine name.
 _STAGE_EN = {
+    "load": "Loading spectra",
+    "prepare": "Preparing spectra",
+    "background": "Background correction",
+    "discover": "Candidate discovery",
+    "discover_challengers": "Baseline comparison",
+    "assess": "Model assessment",
+    "final_fit": "Final fitting",
+    "finalize": "Summarizing results",
+    "comparison_capture": "Preparing comparison results",
+    "comparison_save": "Saving comparison",
+    "comparison_validate": "Verifying saved comparison",
     "publication_admission": "Publication admission",
     "publication_cohort": "Publication cohort",
     "publication_original_fit": "Publication original fit",
@@ -165,6 +183,17 @@ _STAGE_EN = {
 }
 
 _STAGE_KO = {
+    "load": "스펙트럼 읽기",
+    "prepare": "스펙트럼 준비",
+    "background": "배경 보정",
+    "discover": "후보 탐색",
+    "discover_challengers": "배경 방법 비교",
+    "assess": "모델 평가",
+    "final_fit": "최종 피팅",
+    "finalize": "결과 정리",
+    "comparison_capture": "비교 결과 준비",
+    "comparison_save": "비교 저장",
+    "comparison_validate": "저장된 비교 검증",
     "publication_admission": "출판 자료 확인",
     "publication_cohort": "출판 코호트",
     "publication_original_fit": "출판 원자료 피팅",
@@ -180,8 +209,15 @@ def format_status_text(status: str) -> str:
     text = str(status or "")
     stages = _STAGE_KO if is_korean() else _STAGE_EN
     progress = re.fullmatch(r"([a-z_]+): (\d+)/(\d+)", text)
-    if progress and progress.group(1) in stages:
-        return f"{stages[progress.group(1)]}: {progress.group(2)}/{progress.group(3)}"
+    if progress:
+        stage, current, total = progress.groups()
+        completed, count = int(current), int(total)
+        label = stages.get(stage, stage)
+        if count > 0 and completed <= count:
+            # Integer division never reports 100% before the last unit finishes.
+            return f"{label}: {completed * 100 // count}% ({completed}/{count})"
+        if count == 0 and completed == 0:
+            return f"{label}: " + tr("Preparing…", "준비 중…")
     if not is_korean():
         return text
     if text in _STATUS_KO:
@@ -191,6 +227,39 @@ def format_status_text(status: str) -> str:
         if match:
             return template.format(*match.groups())
     return text
+
+
+def comparison_progress_lines(snapshot: Any, request: Any) -> list[str]:
+    """Read only published progress; older live engines may not expose it yet."""
+    if not snapshot.busy:
+        return []
+    if getattr(snapshot, "cancel_requested", False):
+        return [tr("Cancelling…", "취소 처리 중…")]
+    if not hasattr(snapshot, "progress"):
+        return [tr(
+            "Fitting continues; this server cannot report progress. "
+            "Start the next analysis in a newly launched server to see percentages.",
+            "피팅 중 · 현재 서버는 진행률을 제공하지 않습니다. "
+            "다음 분석은 새로 실행한 서버에서 시작하면 완료율을 볼 수 있습니다.",
+        )]
+    if not snapshot.progress:
+        return [tr("Preparing comparison fitting…", "비교 피팅 준비 중…")]
+    labels = {} if request is None else {
+        entry.cohort_id: f"{entry.date} · {entry.metal_folder_label or 'Unknown'} · {entry.molecule}"
+        for entry in request.cohorts
+    }
+    if request is not None:
+        labels.update({
+            entry.reference_id: f"{entry.date} · {entry.metal_folder_label or 'Unknown'} · {entry.molecule}"
+            for entry in request.references
+        })
+    rows = snapshot.progress
+    global_rows = [row for row in rows if not row.item_id]
+    return [
+        (f"{labels.get(row.item_id, row.item_id)} · " if row.item_id else "")
+        + format_status_text(f"{row.stage}: {row.completed}/{row.total}")
+        for row in (global_rows or rows)
+    ]
 
 
 #: Refusals the core raises in English when a draft cannot become a reviewed
@@ -227,6 +296,8 @@ def format_refusal_text(message: str) -> str:
 _FAMILY_LABELS = {
     "pseudo_voigt": "pseudo-Voigt",
     "asymmetric_pseudo_voigt": "asymmetric pseudo-Voigt",
+    "generalized_gaussian": "Generalized Gaussian (super-Gaussian)",
+    "uniform_lorentzian": "Uniform distribution–Lorentzian convolution",
 }
 
 

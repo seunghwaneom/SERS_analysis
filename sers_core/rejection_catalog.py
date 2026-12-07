@@ -83,6 +83,7 @@ _COMPACT_LABEL_EN = {
     "unresolved_residual_peak": "Residual peak remains",
     "residual_flags": "Residual diagnostics",
     "covariance_unavailable": "No uncertainty",
+    "recommended_with_blocker_warnings": "Recommended with blocker warnings",
     "budget_limited_best_finite": "Iteration limit reached",
     "matrix_input_integrity_error": "Matrix input mismatch",
 }
@@ -392,6 +393,10 @@ _ENTRIES: tuple[RejectionInfo, ...] = (
             ("covariance_unavailable", "불확도 없음", "공분산을 구할 수 없어 표준오차를 제공하지 않습니다.",
              "The covariance could not be obtained, so no standard errors are given.",
              "quality", _ACTION_REVIEW, _ACTION_REVIEW_EN),
+            ("recommended_with_blocker_warnings", "차단 경고 포함 추천",
+             "적합된 대안 모두가 차단 경고를 가져 AICc 최저 모델을 표시했습니다.",
+             "All fitted alternatives carry blocking warnings; the lowest-AICc fit is shown for review.",
+             "quality", _ACTION_REFIT, _ACTION_REFIT_EN),
             ("budget_limited_best_finite", "반복 한도 도달", "최소 χ² 유한 해가 계산 예산 한도에서 종료되었습니다.",
              "The minimum-χ² finite solution stopped at the computation budget limit.",
              "quality", _ACTION_REVIEW, _ACTION_REVIEW_EN),

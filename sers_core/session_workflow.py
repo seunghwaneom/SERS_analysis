@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 if TYPE_CHECKING:
+    from .adaptive_peak_search import AdaptivePeakSearchConfig
     from .sif_to_asc import Options as SIFOptions
 
 import numpy as np
@@ -31,6 +32,7 @@ from .candidate_discovery import common_record_domain, record_content_digests
 from .discovery_background import DiscoveryBackground, prepare_discovery_background
 from .batch_plan import BatchExclusion, BatchPlanSource, FrozenBatchPlan, freeze_batch_plan
 from .config import (
+    RECOMMENDED_ACQUISITION_PROFILE_ID,
     AnalysisConfig,
     RegionProposal,
     RegionSelectionConflict,
@@ -45,7 +47,7 @@ from .config import (
 )
 from .cpa_preset import P0CPAPreset
 from .frozen_export import BandResultPayload, assemble_frozen_export, make_band_result_payload, write_frozen_export
-from .explorer_redesign import (
+from .staged_views import (
     StagedExplorerController,
     _analysis_config,
     validate_proposed_regions,
@@ -53,7 +55,11 @@ from .explorer_redesign import (
 from .fitters import (
     COVARIANCE_CONDITIONINGS,
     DEFAULT_COVARIANCE_CONDITIONING,
+    DEFAULT_NOISE_MODEL,
+    DEFAULT_VOLTAGE_SOLVER,
     DEFAULT_WIDTH_PARAMETRIZATION,
+    NOISE_MODELS,
+    VOLTAGE_SOLVERS,
     WIDTH_PARAMETRIZATIONS,
 )
 from .fit_window_review import padded_peak_region
@@ -81,11 +87,30 @@ from .potential_response_workflow import (
     verify_potential_response_source_current,
 )
 from .run_spec import NIRRunInputs, NIRRunSpec, build_run_spec
+from .region_alignment import RegionExpansion, expanded_region_draft
 from .spot_summary import summary_cohort_id
 from .types import AnalysisPlanDraft, AnalysisResult, BaselineSpec, CandidateSet, ModelChoice, SelectedRegion, SpectralRecord, canonical_sha256, freeze_json_mapping, native_record_content_sha256
 
 
 P0_BATCH_REVISION = "sers-p0-session-batch/v1"
+WORKFLOW_DEFAULT_VOLTAGE_SOLVER = "dense_exact"
+WORKFLOW_DEFAULT_COVARIANCE_CONDITIONING = "column_scaled"
+WORKFLOW_DEFAULT_NOISE_MODEL = DEFAULT_NOISE_MODEL
+_WIRE_BASELINE_FIT_OPTIONS = MappingProxyType({
+    "covariance_conditioning": DEFAULT_COVARIANCE_CONDITIONING,
+    "width_parametrization": DEFAULT_WIDTH_PARAMETRIZATION,
+    "voltage_solver": DEFAULT_VOLTAGE_SOLVER,
+    "noise_model": DEFAULT_NOISE_MODEL,
+})
+
+
+def _default_workflow_fit_options() -> dict[str, str]:
+    return {
+        "covariance_conditioning": WORKFLOW_DEFAULT_COVARIANCE_CONDITIONING,
+        "width_parametrization": DEFAULT_WIDTH_PARAMETRIZATION,
+        "voltage_solver": WORKFLOW_DEFAULT_VOLTAGE_SOLVER,
+        "noise_model": WORKFLOW_DEFAULT_NOISE_MODEL,
+    }
 
 if TYPE_CHECKING:
     from .batch_plan import RecordLedgerEntry
@@ -360,6 +385,21 @@ class _PotentialSourceAdmission:
 
 
 @dataclass(frozen=True, slots=True)
+class _WorkerCompletion:
+    """Typed completion payload sent from background workers to ``poll``."""
+
+    state: Any
+    message: str
+    error: str | None
+    commit: Any
+    task: str
+    invalidated: bool
+    a_invalidated: bool
+    cpa_invalidated: bool
+    a_reference_failed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _ReviewedFigureAuthority:
     """Owner-held, epoch-bound authority deliberately excluded from workflow state."""
 
@@ -374,12 +414,10 @@ class _WorkflowState:
     source: str = ""
     controller: StagedExplorerController | None = None
     config: AnalysisConfig | None = None
-    fit_options: dict[str, str] = field(default_factory=lambda: {
-        "covariance_conditioning": DEFAULT_COVARIANCE_CONDITIONING,
-        "width_parametrization": DEFAULT_WIDTH_PARAMETRIZATION,
-    })
+    fit_options: dict[str, str] = field(default_factory=_default_workflow_fit_options)
     extra_search_prior: AnalysisPlanDraft | None = None
     extra_search_comparison: dict[str, object] | None = None
+    adaptive_peak_search_results: dict[str, dict[str, object]] = field(default_factory=dict)
     random_refit_prior: AnalysisResult | None = None
     random_refit_receipt: dict[str, object] | None = None
     records: list[SpectralRecord] = field(default_factory=list)
@@ -508,6 +546,11 @@ class SessionWorkflow:
     @property
     def extra_search_comparison(self) -> dict[str, object] | None:
         return deepcopy(self._state.extra_search_comparison)
+
+    @property
+    def adaptive_peak_search_results(self) -> dict[str, dict[str, object]]:
+        """Detached exploratory evidence; never a final model decision."""
+        return deepcopy(self._state.adaptive_peak_search_results)
 
     @property
     def random_refit_prior(self) -> AnalysisResult | None:
@@ -1416,13 +1459,19 @@ class SessionWorkflow:
         source_path = Path(source.strip()).expanduser().resolve(strict=True)
         if source_path.is_file() and source_path.suffix.lower() != ".asc":
             raise ValueError("Choose an ASC file or a directory containing ASC files.")
-        if baseline not in {"arpls", "endpoint"}:
-            raise ValueError("Choose arpls or endpoint baseline.")
+        if baseline not in {"arpls", "arpls_stable", "iarpls", "endpoint"}:
+            raise ValueError("Choose arpls, arpls_stable, iarpls, or endpoint baseline.")
         if not isinstance(endpoint_leveling, bool):
             raise ValueError("endpoint_leveling must be boolean.")
         if not isinstance(auto_range, bool):
             raise ValueError("auto_range must be boolean.")
-        profile = built_in_acquisition_profile()
+        profile = (
+            built_in_acquisition_profile(RECOMMENDED_ACQUISITION_PROFILE_ID)
+            if baseline == "iarpls"
+            else built_in_acquisition_profile("nir-cn-stable-v2")
+            if baseline == "arpls_stable"
+            else built_in_acquisition_profile()
+        )
         discovery = profile.discovery
         if minimum_relative_prominence is not None:
             discovery = replace(discovery, minimum_relative_prominence=minimum_relative_prominence)
@@ -1505,21 +1554,92 @@ class SessionWorkflow:
             self._sync_reviewed_authorities()
         self._changed("Source configured; discover candidates next.")
 
-    def set_fit_options(
-        self, *, covariance_conditioning: str, width_parametrization: str,
-    ) -> None:
-        controller = self._require_controller()
+    def _validate_fit_options(
+        self,
+        *,
+        covariance_conditioning: str,
+        width_parametrization: str,
+        voltage_solver: str | None = None,
+        noise_model: str | None = None,
+    ) -> dict[str, str]:
+        resolved_solver = (
+            self._state.fit_options.get("voltage_solver", WORKFLOW_DEFAULT_VOLTAGE_SOLVER)
+            if voltage_solver is None
+            else voltage_solver
+        )
+        resolved_noise = (
+            self._state.fit_options.get("noise_model", WORKFLOW_DEFAULT_NOISE_MODEL)
+            if noise_model is None
+            else noise_model
+        )
         if covariance_conditioning not in COVARIANCE_CONDITIONINGS:
             raise ValueError(f"covariance_conditioning must be one of {COVARIANCE_CONDITIONINGS}.")
         if width_parametrization not in WIDTH_PARAMETRIZATIONS:
             raise ValueError(f"width_parametrization must be one of {WIDTH_PARAMETRIZATIONS}.")
-        if controller.draft.lifecycle != "regions_selected":
-            raise ValueError("Select regions before setting fit options for the next assessment.")
-        self._state.fit_options = {
+        if resolved_solver not in VOLTAGE_SOLVERS:
+            raise ValueError(f"voltage_solver must be one of {VOLTAGE_SOLVERS}.")
+        if resolved_noise not in NOISE_MODELS:
+            raise ValueError(f"noise_model must be one of {NOISE_MODELS}.")
+        return {
             "covariance_conditioning": covariance_conditioning,
             "width_parametrization": width_parametrization,
+            "voltage_solver": resolved_solver,
+            "noise_model": resolved_noise,
         }
+
+    def set_fit_options(
+        self,
+        *,
+        covariance_conditioning: str,
+        width_parametrization: str,
+        voltage_solver: str | None = None,
+        noise_model: str | None = None,
+    ) -> None:
+        controller = self._require_controller()
+        validated = self._validate_fit_options(
+            covariance_conditioning=covariance_conditioning,
+            width_parametrization=width_parametrization,
+            voltage_solver=voltage_solver,
+            noise_model=noise_model,
+        )
+        if controller.draft.lifecycle != "regions_selected":
+            raise ValueError("Select regions before setting fit options for the next assessment.")
+        self._state.fit_options = validated
         self._changed("Fit options selected; assess the candidate models next.")
+
+    def reassess_with_fit_options(
+        self,
+        *,
+        covariance_conditioning: str,
+        width_parametrization: str,
+        voltage_solver: str | None = None,
+        noise_model: str | None = None,
+        runner: Callable[..., AnalysisResult] | None = None,
+    ) -> AnalysisPlanDraft:
+        """Re-run model assessment on the current selected regions with updated fit options."""
+        controller = self._require_controller()
+        prior = controller.draft
+        if prior.lifecycle not in {"assessed", "awaiting_decisions"}:
+            raise ValueError("Assess selected regions before changing fit options in step 4.")
+        if prior.partial_decisions:
+            raise ValueError("Cannot change fit options after confirming model decisions.")
+        validated = self._validate_fit_options(
+            covariance_conditioning=covariance_conditioning,
+            width_parametrization=width_parametrization,
+            voltage_solver=voltage_solver,
+            noise_model=noise_model,
+        )
+        controller._publish(build_analysis_plan_draft(
+            lifecycle="regions_selected",
+            acquisition_profile=prior.acquisition_profile,
+            candidates=prior.candidates,
+            suggested_regions=prior.suggested_regions,
+            selected_regions=prior.selected_regions,
+            preprocessing_provenance=prior.preprocessing_provenance,
+            schema_version=prior.schema_version,
+        ))
+        self._state.fit_options = validated
+        return self.assess(runner=runner)
 
     def block_form_submission_while_busy(self) -> None:
         """Retire a worker/result when visible potential settings change while busy."""
@@ -3352,32 +3472,16 @@ class SessionWorkflow:
         plan: FrozenBatchPlan,
         target_id: str,
     ) -> BandResultPayload:
-        from .models import asymmetric_pseudo_voigt, pseudo_voigt
+        from .models import evaluate_component
         from .reporting import staged_fit_payload
 
         x_roi = np.asarray(fit.x_roi if fit.x_roi is not None else (), dtype=float)
         fitted = np.asarray(fit.fitted_y if fit.fitted_y is not None else (), dtype=float)
         observed = np.asarray(fit.y_roi if fit.y_roi is not None else (), dtype=float)
-        component_curves = []
-        for component in fit.components:
-            if fit.model_family == "asymmetric_pseudo_voigt":
-                curve = asymmetric_pseudo_voigt(
-                    x_roi,
-                    component.height,
-                    component.center_cm1,
-                    component.sigma_cm1,
-                    component.eta,
-                    component.asymmetry or 0.0,
-                )
-            else:
-                curve = pseudo_voigt(
-                    x_roi,
-                    component.height,
-                    component.center_cm1,
-                    component.sigma_cm1,
-                    component.eta,
-                )
-            component_curves.append(curve)
+        component_curves = [
+            evaluate_component(x_roi, component, fit.model_family)
+            for component in fit.components
+        ]
         model_key = f"{fit.model_family}/{len(fit.components)}"
         unconfirmed = tuple(record.metadata.get("unconfirmed_fields") or ())
         return make_band_result_payload(
@@ -3660,12 +3764,12 @@ class SessionWorkflow:
         )
         fit_options: dict[str, Any] = {
             name: value for name, value in self._state.fit_options.items()
-            if value != (
-                DEFAULT_COVARIANCE_CONDITIONING
-                if name == "covariance_conditioning" else DEFAULT_WIDTH_PARAMETRIZATION
-            )
+            if value != _WIRE_BASELINE_FIT_OPTIONS[name]
         }
-        return run_analysis_on_records(
+        runner = (
+            getattr(self._local, "assessment_runner", None) if assessment_only else None
+        ) or run_analysis_on_records
+        return runner(
             self.records, config, active,
             assessment_only=assessment_only, cancel_check=self._check_cancel,
             progress_callback=self._progress,
@@ -3712,14 +3816,16 @@ class SessionWorkflow:
         controller = self._require_controller()
         self._check_cancel()
         if Path(self._state.source).is_file():
+            self._progress("load", 0, 1)
             record = load_spectral_record(self._state.source)
             self._check_cancel()
+            self._progress("load", 1, 1)
             entry = AdmissionEntry(self._state.source, record=record)
             admission = AdmissionResult((self._state.source,), (entry,), ())
         else:
             conversion = {} if sif_options is None else {"sif_options": sif_options}
             admission = load_spectral_data(
-                self._state.source, cancel_check=self._check_cancel, **conversion
+                self._state.source, cancel_check=self._check_cancel, progress_callback=self._progress, **conversion
             )
         try:
             self._state.a_source_admission = self._capture_admitted_scope(
@@ -4050,7 +4156,9 @@ class SessionWorkflow:
                 and state.background_cohort_id == state.native_cohort_id
                 and state.background_config == config):
             return background
-        prepared = prepare_discovery_background(state.records, config, cancel_check=self._check_cancel)
+        prepared = prepare_discovery_background(
+            state.records, config, cancel_check=self._check_cancel, progress_callback=self._progress,
+        )
         self._check_cancel()
         state.config = config
         state.background = prepared
@@ -4087,6 +4195,7 @@ class SessionWorkflow:
 
     def _invalidate_result(self) -> None:
         self._retire_joint()
+        self._state.adaptive_peak_search_results = {}
         self._state.result = None
         self._state.random_refit_prior = None
         self._state.random_refit_receipt = None
@@ -4248,6 +4357,33 @@ class SessionWorkflow:
     def select_manual_region(self, low: float, high: float):
         return self._add_proposal(RegionProposal("manual", bounds_cm1=(low, high)))
 
+    def preview_region_alignment(
+        self, changes: Sequence[RegionExpansion],
+    ) -> AnalysisPlanDraft:
+        """Validate an expansion without changing published analysis state."""
+        self._guard()
+        if self.draft is None:
+            raise ValueError("Select fitting regions before aligning their bounds.")
+        domain = common_record_domain(list(self.records)) if self.records else None
+        return expanded_region_draft(self.draft, changes, native_domain=domain)
+
+    def align_regions(
+        self, changes: Sequence[RegionExpansion], *, expected_plan_sha256: str,
+    ) -> AnalysisPlanDraft:
+        """Publish expanded native fit domains and require a fresh assessment."""
+        controller = self._require_controller()
+        if controller.draft.content_sha256 != expected_plan_sha256:
+            raise ValueError("Region alignment is stale; review the current plan again.")
+        draft = self.preview_region_alignment(changes)
+        if draft is controller.draft:
+            return draft
+        controller._publish(draft)
+        self._clear_extra_search()
+        self._invalidate_result()
+        self._invalidate_cpa_batch()
+        self._changed("Fitting regions aligned; reassess models and refit before comparing results.")
+        return self.draft
+
     def remove_region(self, region_id: str):
         controller = self._require_controller()
         controller.remove_selected_region(region_id)
@@ -4322,15 +4458,22 @@ class SessionWorkflow:
         self._changed("Overlapping regions merged; assess models next.")
         return self.draft
 
-    def assess(self):
+    def assess(self, *, runner: Callable[..., AnalysisResult] | None = None):
         controller = self._require_controller()
         self._clear_extra_search()
         self._retire_joint()
-        controller.assess((self._state.source,))
+        previous_runner = getattr(self._local, "assessment_runner", None)
+        self._local.assessment_runner = runner
+        try:
+            controller.assess((self._state.source,))
+        finally:
+            self._local.assessment_runner = previous_runner
         self._invalidate_cpa_batch()
         self._invalidate_result()
         self._state.result = controller.result
-        if any(item.status == "fit_failed" for item in self.draft.recommendations):
+        if any(item.assessment_operation == "peak_selection_required" for item in self.draft.recommendations):
+            self._changed("Select one or more peak candidates before assessing models.")
+        elif any(item.status == "fit_failed" for item in self.draft.recommendations):
             self._changed("No finite fit was found; select the region again.")
         elif any(item.status == "review_required_no_finite_aicc" for item in self.draft.recommendations):
             self._changed("No model has a finite AICc to recommend; review the fitted models directly.")
@@ -4399,6 +4542,44 @@ class SessionWorkflow:
         self._changed("Model decision saved.")
         return self.draft
 
+    def set_peak_names(self, region_id: str, names: tuple[str, ...]) -> AnalysisPlanDraft:
+        """Annotate confirmed component slots before final fitting."""
+        controller = self._require_controller()
+        if controller.resolved_plan is not None or (
+            self.result is not None and self.result.plan is not None
+        ):
+            raise ValueError("Set peak names before final analysis.")
+        prior = controller.draft
+        decision = next(
+            (item for item in prior.partial_decisions if item.region_id == region_id),
+            None,
+        )
+        if decision is None:
+            raise ValueError("Confirm a model decision for the region before naming peaks.")
+        named = replace(decision, peak_names=names)
+        draft = build_analysis_plan_draft(
+            lifecycle=prior.lifecycle,
+            acquisition_profile=prior.acquisition_profile,
+            candidates=prior.candidates,
+            suggested_regions=prior.suggested_regions,
+            selected_regions=prior.selected_regions,
+            recommendations=prior.recommendations,
+            partial_decisions=tuple(
+                named if item.region_id == region_id else item
+                for item in prior.partial_decisions
+            ),
+            preprocessing_provenance=prior.preprocessing_provenance,
+            schema_version=prior.schema_version,
+        )
+        assessment_result = controller.result
+        controller._publish(draft)
+        if assessment_result is not None:
+            controller.result = replace(assessment_result, draft=draft)
+        if self._state.result is not None:
+            self._state.result = replace(self._state.result, draft=draft)
+        self._changed("Peak names saved.")
+        return draft
+
     def accept_recommendations(self):
         controller = self._require_controller()
         draft = controller.draft
@@ -4423,6 +4604,59 @@ class SessionWorkflow:
         controller.result = self._state.result = result
         self._changed("Final analysis complete; results and publication figures are ready.")
         return result
+
+    def _verify_adaptive_peak_sources(self, state: _WorkflowState) -> None:
+        """Check admitted native bytes before computation and publication."""
+        from .pipeline import _validate_staged_record_identity
+        from .types import verify_record_admission_binding
+
+        if state.controller is None or state.controller.draft.candidates is None:
+            raise ValueError("Discover and select a current region before peak search.")
+        _validate_staged_record_identity(state.records, state.controller.draft)
+        admission = state.a_source_admission
+        self._validate_source_admission(admission, label="A")
+        assert admission is not None
+        for record in state.records:
+            self._check_cancel()
+            verify_record_admission_binding(record)
+            binding = record.admission_binding
+            if binding is None:
+                raise ValueError("Exploratory search requires admitted native records.")
+            path = self._validate_admitted_file(admission, record.filepath, label="A")
+            raw = path.read_bytes()
+            if len(raw) != binding.raw_byte_length or sha256(raw).hexdigest() != binding.raw_bytes_sha256:
+                raise ValueError(f"Raw source changed since discovery: {record.filepath}")
+
+    def run_adaptive_peak_search(
+        self, region_id: str, settings: AdaptivePeakSearchConfig,
+    ) -> dict[str, object]:
+        """Run a submitted exploratory search; only owner poll publishes it."""
+        from .adaptive_peak_workflow import search_staged_region
+
+        controller = self._require_controller()
+        if not hasattr(self._local, "state"):
+            raise ValueError("Start peak search through SessionWorkflow.start and publish through poll.")
+        if not any(region.region_id == region_id for region in controller.draft.selected_regions):
+            raise ValueError("Select a current region before exploratory peak search.")
+        self._verify_adaptive_peak_sources(self._state)
+        config = _analysis_config(
+            self._state.source, controller.draft.acquisition_profile,
+            source_kind=controller.profile_source_kind,
+            provenance=controller.draft.preprocessing_provenance,
+        )
+        result = search_staged_region(
+            list(self.records), config, controller.draft, region_id, settings,
+            cancel_check=self._check_cancel,
+            progress_callback=lambda current, total: self._progress("adaptive_peak_search", current, total),
+        ).to_dict()
+        self._check_cancel()
+        self._verify_adaptive_peak_sources(self._state)
+        # Replace the map rather than mutating the shallow worker snapshot.
+        self._state.adaptive_peak_search_results = {
+            **self._state.adaptive_peak_search_results, region_id: result,
+        }
+        self._changed("Exploratory peak search complete; ranking and suitability are separate.")
+        return deepcopy(result)
 
     def retry_withheld(self) -> AnalysisResult:
         """Run one bounded retry on a worker; only owner ``poll`` may attach it."""
@@ -4566,13 +4800,16 @@ class SessionWorkflow:
             self._events.put((
                 generation,
                 "complete",
-                (
-                    *outcome,
-                    task,
-                    invalidated,
-                    a_invalidated,
-                    cpa_invalidated,
-                    bool(self._local.a_reference_failed),
+                _WorkerCompletion(
+                    state=outcome[0],
+                    message=outcome[1],
+                    error=outcome[2],
+                    commit=outcome[3],
+                    task=task,
+                    invalidated=invalidated,
+                    a_invalidated=a_invalidated,
+                    cpa_invalidated=cpa_invalidated,
+                    a_reference_failed=bool(self._local.a_reference_failed),
                 ),
             ))
 
@@ -4584,6 +4821,47 @@ class SessionWorkflow:
             self._cancel.set()
             self.status = "Cancellation requested; waiting for the current operation to stop."
             self.revision += 1
+
+    def _verify_published_references(
+        self,
+        candidate: _WorkflowState,
+        *,
+        invalidated: bool,
+        a_invalidated: bool,
+        cpa_invalidated: bool,
+        stale_context: str,
+    ) -> _WorkflowState:
+        """Retire invalidated or source-stale C, A, and CPA references on ``poll``."""
+        if invalidated:
+            candidate = self._without_potential_evidence(candidate)
+        if a_invalidated:
+            candidate = self._without_a_evidence(candidate)
+        try:
+            if candidate.potential_result_ref is not None:
+                self._verify_potential_current_files(
+                    candidate,
+                    result=candidate.potential_result,
+                    require_final_sources=(
+                        candidate.potential_figure_review is not None
+                    ),
+                )
+        except (OSError, TypeError, ValueError):
+            candidate = self._without_potential_evidence(candidate)
+        try:
+            if candidate.a_result_ref is not None:
+                current_a = self._verify_a_result_current_state(candidate)
+                if (
+                    current_a.result_ref.sha256
+                    != candidate.a_result_ref.sha256
+                    or current_a.evidence_ref.sha256
+                    != candidate.a_evidence_ref.sha256
+                ):
+                    raise ValueError(f"A references became stale {stale_context}.")
+        except (OSError, TypeError, ValueError):
+            candidate = self._without_a_evidence(candidate)
+        if cpa_invalidated:
+            candidate = replace(candidate, cpa_batch=CPABatchContext())
+        return candidate
 
     def poll(self) -> bool:
         changed = False
@@ -4608,98 +4886,36 @@ class SessionWorkflow:
                     self.status = payload
                     changed = True
             else:
-                (
-                    state,
-                    message,
-                    error,
-                    commit,
-                    task,
-                    invalidated,
-                    a_invalidated,
-                    cpa_invalidated,
-                    a_reference_failed,
-                ) = payload
+                completion: _WorkerCompletion = payload
+                state = completion.state
+                message = completion.message
+                error = completion.error
+                commit = completion.commit
+                task = completion.task
+                invalidated = completion.invalidated
+                a_invalidated = completion.a_invalidated
+                cpa_invalidated = completion.cpa_invalidated
+                a_reference_failed = completion.a_reference_failed
                 if self._cancel.is_set() and commit is None:
-                    candidate = self._published
-                    if invalidated:
-                        candidate = self._without_potential_evidence(candidate)
-                    if a_invalidated:
-                        candidate = self._without_a_evidence(candidate)
-                    try:
-                        if candidate.potential_result_ref is not None:
-                            self._verify_potential_current_files(
-                                candidate,
-                                result=candidate.potential_result,
-                                require_final_sources=(
-                                    candidate.potential_figure_review is not None
-                                ),
-                            )
-                    except (OSError, TypeError, ValueError):
-                        candidate = self._without_potential_evidence(candidate)
-                    try:
-                        if candidate.a_result_ref is not None:
-                            current_a = self._verify_a_result_current_state(
-                                candidate
-                            )
-                            if (
-                                current_a.result_ref.sha256
-                                != candidate.a_result_ref.sha256
-                                or current_a.evidence_ref.sha256
-                                != candidate.a_evidence_ref.sha256
-                            ):
-                                raise ValueError(
-                                    "A references became stale after cancellation."
-                                )
-                    except (OSError, TypeError, ValueError):
-                        candidate = self._without_a_evidence(candidate)
-                    if cpa_invalidated:
-                        candidate = replace(
-                            candidate,
-                            cpa_batch=CPABatchContext(),
-                        )
-                    self._published = candidate
+                    self._published = self._verify_published_references(
+                        self._published,
+                        invalidated=invalidated,
+                        a_invalidated=a_invalidated,
+                        cpa_invalidated=cpa_invalidated,
+                        stale_context="after cancellation",
+                    )
                     self.status = "Operation cancelled; previous valid state retained."
                     self.error = None
                 elif commit is not None:
                     # Retain only the commit path. Never reattach a worker
                     # snapshot merely because publication already committed.
-                    candidate = self._published
-                    if invalidated:
-                        candidate = self._without_potential_evidence(candidate)
-                    if a_invalidated:
-                        candidate = self._without_a_evidence(candidate)
-                    try:
-                        if candidate.potential_result_ref is not None:
-                            self._verify_potential_current_files(
-                                candidate,
-                                result=candidate.potential_result,
-                                require_final_sources=(
-                                    candidate.potential_figure_review is not None
-                                ),
-                            )
-                    except (OSError, TypeError, ValueError):
-                        candidate = self._without_potential_evidence(candidate)
-                    try:
-                        if candidate.a_result_ref is not None:
-                            current_a = self._verify_a_result_current_state(
-                                candidate
-                            )
-                            if (
-                                current_a.result_ref.sha256
-                                != candidate.a_result_ref.sha256
-                                or current_a.evidence_ref.sha256
-                                != candidate.a_evidence_ref.sha256
-                            ):
-                                raise ValueError(
-                                    "A references became stale after commit."
-                                )
-                    except (OSError, TypeError, ValueError):
-                        candidate = self._without_a_evidence(candidate)
-                    if cpa_invalidated:
-                        candidate = replace(
-                            candidate,
-                            cpa_batch=CPABatchContext(),
-                        )
+                    candidate = self._verify_published_references(
+                        self._published,
+                        invalidated=invalidated,
+                        a_invalidated=a_invalidated,
+                        cpa_invalidated=cpa_invalidated,
+                        stale_context="after commit",
+                    )
                     if isinstance(commit, _PotentialExportCommit):
                         candidate = replace(
                             candidate,
@@ -4737,6 +4953,11 @@ class SessionWorkflow:
                         except (OSError, TypeError, ValueError) as caught_error:
                             potential_attach_error = caught_error
                         try:
+                            if (
+                                state.adaptive_peak_search_results
+                                and state.adaptive_peak_search_results is not self._published.adaptive_peak_search_results
+                            ):
+                                self._verify_adaptive_peak_sources(state)
                             if retry_attachment:
                                 if self._published.result is not state.random_refit_prior:
                                     raise ValueError("Retry parent result changed before attachment.")

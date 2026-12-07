@@ -647,6 +647,25 @@ def display_intensity_unit(units: str) -> str:
     return units
 
 
+def format_measurement_ko(
+    value: Any, uncertainty: Any, unit: str,
+) -> tuple[str, str]:
+    """Pair display precision and append units only to available numbers."""
+    from .display_formatting import format_measurement
+
+    numeric = _finite_number(value)
+    estimate, error = format_measurement(numeric, _finite_number(uncertainty))
+    if numeric is not None and error in {"unavailable", "0"} and unit == "cm⁻¹":
+        # Retain the established centre display resolution when no positive SE
+        # exists; three significant digits would merge 2240 and 2241 cm^-1.
+        estimate = f"{numeric:z.2f}" if numeric == 0 or abs(numeric) >= 0.005 else f"{numeric:z.3g}"
+    suffix = f" {unit}" if unit else ""
+    return (
+        tr("not computable", "계산 불가") if estimate == "unavailable" else estimate + suffix,
+        tr("no uncertainty", "불확도 없음") if error == "unavailable" else error + suffix,
+    )
+
+
 def format_number_ko(value: Any, kind: str, *, intensity_unit: str = "counts") -> str:
     """Format a finite stored number for display in the active language.
 
@@ -830,6 +849,10 @@ _CANDIDATE_FLAG_LABELS: dict[str, tuple[str, str]] = {
         "측정 구간 경계에 닿아 중심이나 폭이 불안정할 수 있습니다.",
     ),
     "plateau": ("The peak top is flat.", "피크 정상부가 평평합니다."),
+    "broad_unresolved": (
+        "Detected within a broad band; its component count is unresolved.",
+        "넓은 신호에서 검출된 후보입니다. 내부 성분 개수는 아직 확정되지 않았습니다.",
+    ),
     "suspected_overlap": (
         "May overlap a nearby peak.", "가까운 피크와 겹쳤을 가능성이 있습니다.",
     ),

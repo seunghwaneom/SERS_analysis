@@ -17,6 +17,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.transforms import ScaledTranslation
 
+from .chart_theme import COMPONENT_SERIES_COLORS
 from .plotting import MATPLOTLIB_LOCK
 from .potential_response_types import canonical_role
 from .visuals import PublicationStyle, publication_rc_context
@@ -31,7 +32,7 @@ _FAMILY_ORDER = (
     "counterfactual_shapley",
     "injection_recovery",
 )
-_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
+_COLORS = COMPONENT_SERIES_COLORS
 _CAPTION_RECT = (0.0, 0.14, 1.0, 0.83)
 _REVIEWED_PANEL_RECT = (0.0, 0.30, 1.0, 0.68)
 _REVIEWED_CAPTION_RECT = (0.0, 0.0, 1.0, 0.28)

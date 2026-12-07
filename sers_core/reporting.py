@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, get_args, get_type_hints
 
-import matplotlib.pyplot as plt
+import matplotlib
 import numpy as np
 
 from .io import _extract_date_from_path
@@ -345,6 +345,8 @@ def _plain_json(value: object) -> object:
         return {
             item.name: _plain_json(getattr(value, item.name))
             for item in fields(value)
+            if item.name != "peak_names" or getattr(value, item.name)
+            if item.name not in {"power", "ratio"} or getattr(value, item.name) is not None
         }
     if isinstance(value, np.ndarray):
         return [_plain_json(item) for item in value.tolist()]
@@ -869,7 +871,8 @@ def _validate_region_decision_copies(
     final_decision = _closed_object(
         region["final_decision"],
         f"{location}.final_decision",
-        {"region_id", "choice", "origin", "override_reason", "decided_by", "decided_at"},
+        {"region_id", "choice", "origin", "override_reason", "decided_by", "decided_at", "peak_names"},
+        required={"region_id", "choice", "origin", "override_reason", "decided_by", "decided_at"},
     )
     if recommendation["status"] != assessment["decision_status"]:
         raise ValueError(f"{location}.recommendation.status is inconsistent.")
@@ -895,6 +898,12 @@ def _validate_region_decision_copies(
     final_choice = _closed_object(
         final_decision["choice"], final_location, {"family", "component_count"}
     )
+    if "peak_names" in final_decision:
+        names = _closed_sequence(final_decision["peak_names"], f"{location}.final_decision.peak_names")
+        if len(names) != final_choice["component_count"] or any(
+            not isinstance(name, str) or name != name.strip() for name in names
+        ):
+            raise ValueError(f"{location}.final_decision.peak_names is invalid.")
     if _validate_model_choice_identity(
         final_choice["family"], final_choice["component_count"], final_location
     ) != expected_choice_id:
@@ -1129,6 +1138,7 @@ def _validate_global_region_payload(
         if aggregate_data["status"] not in {
             "aggregate_slope_available", "aggregate_slope_single_spot",
             "aggregate_slope_ci_unavailable", "aggregate_slope_unavailable_no_valid_spots",
+            "aggregate_slope_unavailable_incompatible_targets",
         }:
             raise ValueError(f"{location}.aggregate_slopes[{index}].status is invalid.")
         if aggregate_data["method"] not in {
@@ -1173,6 +1183,16 @@ def _validate_global_region_payload(
                 or reason != "no_valid_spot_slopes"
             ):
                 raise ValueError(f"{location}.aggregate_slopes[{index}] has invalid unavailable values.")
+        elif status == "aggregate_slope_unavailable_incompatible_targets":
+            if (
+                valid_count < 1 or aggregate_data["method"] != "none"
+                or reason != "incompatible_target_mappings"
+                or any(aggregate_data.get(key) is not None for key in (
+                    "mean_slope", "standard_error", "interval_95", "interval_type",
+                    "between_spot_sd", "inference", "aggregation",
+                ))
+            ):
+                raise ValueError(f"{location}.aggregate_slopes[{index}] has invalid incompatible-target values.")
         elif status == "aggregate_slope_available":
             if (
                 valid_count < 2
@@ -1266,7 +1286,11 @@ def _validate_global_region_payload(
 
 
 def _validate_aggregate_provenance(region: Mapping[str, object], location: str) -> None:
-    annotated = [row for row in region["aggregate_slopes"] if row.get("aggregation") is not None]
+    annotated = [
+        row for row in region["aggregate_slopes"]
+        if row.get("aggregation") is not None
+        or row["status"] == "aggregate_slope_unavailable_incompatible_targets"
+    ]
     if not annotated:
         return
     from .analysis import aggregate_spot_slopes
@@ -1290,14 +1314,20 @@ def _validate_aggregate_provenance(region: Mapping[str, object], location: str) 
     )
     expected = {
         (row.region_id, row.candidate_id, row.component_id): row
-        for row in aggregate_spot_slopes(slopes, covariance)
+        for row in aggregate_spot_slopes(slopes, covariance, withhold_incompatible_targets=True)
     }
     by_identity = {row.identity: row for row in slopes}
     for row in annotated:
-        provenance = AggregateProvenance.from_dict(_plain_json(row["aggregation"]))
         key = (row["region_id"], row["candidate_id"], row["component_id"])
         reference = expected.get(key)
-        if reference is None or provenance.to_dict() != reference.aggregation.to_dict():
+        if row["status"] == "aggregate_slope_unavailable_incompatible_targets":
+            if reference is None or _plain_json(reference) != {
+                name: row.get(name) for name in _plain_json(reference)
+            }:
+                raise ValueError(f"{location} withheld aggregate disagrees with its members or target mappings.")
+            continue
+        provenance = AggregateProvenance.from_dict(_plain_json(row["aggregation"]))
+        if reference is None or reference.aggregation is None or provenance.to_dict() != reference.aggregation.to_dict():
             raise ValueError(f"{location} aggregate provenance disagrees with its members or covariance basis.")
         if row["status"] != reference.status or row["valid_spot_count"] != reference.valid_spot_count or row["total_spot_count"] != reference.total_spot_count:
             raise ValueError(f"{location} aggregate status or membership count is inconsistent.")
@@ -1526,7 +1556,10 @@ def _validate_report_manifest_v2(
                     component,
                     "report manifest "
                     f"regions[{region_index}].fits[{fit_index}].components[{component_index}]",
-                    component_keys,
+                    component_keys | (
+                        {"power"} if fit_data["model_family"] == "generalized_gaussian"
+                        else {"ratio"} if fit_data["model_family"] == "uniform_lorentzian" else set()
+                    ),
                 )
         additive = {
             "voltage_matrices", "global_assessment", "spot_slopes",
@@ -1794,7 +1827,6 @@ def render_frozen_cn_report(
                         FigureCanvasAgg(figure).print_png(stream)
                         encoded = b64encode(stream.getvalue()).decode("ascii")
                     finally:
-                        plt.close(figure)
                         figure.clear()
                 metrics = {
                     name: _numeric_evidence(value)["value"]
@@ -1899,7 +1931,7 @@ def _runtime_provenance() -> dict[str, object]:
         "python": platform.python_version(),
         "numpy": np.__version__,
         "scipy": scipy.__version__,
-        "matplotlib": plt.matplotlib.__version__,
+        "matplotlib": matplotlib.__version__,
         "source_sha256": source_hashes,
     }
 
@@ -1924,6 +1956,7 @@ _A_PREPROCESSING_FIELDS = frozenset({
     "legacy_requested_choice",
     "assessment_policy",
     "search_range_review",
+    "fit_window_review",
     "candidate_window",
     "explorer_stage",
     "provisional",
@@ -1977,11 +2010,12 @@ _A_FIT_ARRAY_FIELDS = frozenset({
     "y_corrected", "sigma", "fit_mask", "baseline",
 })
 _A_FULL_RANGE_PREPROCESSING_SCHEMA = "nir-full-range-preprocessing/v2"
-# Both algorithms use the same closed settings schema. Preserve the recorded
-# version so historical v2 evidence is validated, never relabelled or replayed.
+# These algorithms use the same closed settings schema. Preserve the recorded
+# version so historical evidence is validated, never relabelled or replayed.
 _A_DESPIKE_ALGORITHMS = (
     "guarded_modified_z_aggregate_edges/v2",
     "guarded_modified_z_aggregate_edges/v3",
+    "guarded_modified_z_aggregate_edges/v4",
 )
 _A_ENDPOINT_ALGORITHM = "robust_edge_median_linear_tilt/v1"
 _A_PROCESSING_ORDER = (
@@ -2008,6 +2042,7 @@ def _a_plain(value: object, location: str) -> object:
         return {
             item.name: _a_plain(getattr(value, item.name), f"{location}.{item.name}")
             for item in fields(value)
+            if item.name not in {"power", "ratio"} or getattr(value, item.name) is not None
         }
     if isinstance(value, Mapping):
         output: dict[str, object] = {}
@@ -2622,6 +2657,52 @@ def _a_preprocessing_payload(
             _a_sha256(review["proposal_digest"], "preprocessing.search_range_review.proposal_digest")
         elif review["proposal_digest"] is not None:
             raise ValueError("preprocessing.search_range_review has an unexpected proposal digest.")
+    if "fit_window_review" in payload:
+        history = payload["fit_window_review"]
+        reviews = [history] if isinstance(history, Mapping) else _closed_sequence(
+            history, "preprocessing.fit_window_review",
+        )
+        if not reviews:
+            raise ValueError("preprocessing.fit_window_review must not be empty.")
+        for review in reviews:
+            location = "preprocessing.fit_window_review"
+            review = _a_closed(review, location, frozenset({
+                "policy", "selected_candidate_ids", "padding_cm1",
+                "requested_bounds_cm1", "actual_bounds_cm1", "clipped",
+                "additional_candidate_ids", "width_unavailable_candidate_ids", "caveat",
+            }))
+            if review["policy"] != "observed_FWHM_envelope_plus_padding_clipped_to_native_domain":
+                raise ValueError(f"{location}.policy is unsupported.")
+            _validate_finite_real(review["padding_cm1"], f"{location}.padding_cm1", nonnegative=True)
+            groups = {}
+            for key in ("selected_candidate_ids", "additional_candidate_ids",
+                        "width_unavailable_candidate_ids"):
+                ids = _closed_sequence(review[key], f"{location}.{key}")
+                for candidate_id in ids:
+                    _a_text(candidate_id, f"{location}.{key}")
+                if len(ids) != len(set(ids)):
+                    raise ValueError(f"{location}.{key} must be unique.")
+                groups[key] = set(ids)
+            selected = groups["selected_candidate_ids"]
+            if (not selected or selected & groups["additional_candidate_ids"]
+                    or not groups["width_unavailable_candidate_ids"] <= selected):
+                raise ValueError(f"{location} has inconsistent candidate IDs.")
+            ranges = []
+            for key in ("requested_bounds_cm1", "actual_bounds_cm1"):
+                bounds = _closed_sequence(review[key], f"{location}.{key}")
+                if len(bounds) != 2:
+                    raise ValueError(f"{location}.{key} requires two bounds.")
+                for bound in bounds:
+                    _validate_finite_real(bound, f"{location}.{key}")
+                if bounds[0] >= bounds[1]:
+                    raise ValueError(f"{location}.{key} must increase.")
+                ranges.append(bounds)
+            requested, actual = ranges
+            if actual[0] < requested[0] or actual[1] > requested[1]:
+                raise ValueError(f"{location}.actual_bounds_cm1 exceeds requested bounds.")
+            if type(review["clipped"]) is not bool or review["clipped"] != (actual != requested):
+                raise ValueError(f"{location}.clipped differs from its bounds.")
+            _a_text(review["caveat"], f"{location}.caveat")
     if "candidate_window" in payload:
         window_fields = frozenset({
             "policy", "range_cm1", "source_discovery_range_cm1",
@@ -3760,9 +3841,11 @@ def _a_evidence_projection(result: AnalysisResult, result_ref: AReference, audit
     plan_payload = _a_plain(plan, "plan")
     if plan.schema_version == 1:
         for recommendation in plan_payload["recommendations"]:
-            recommendation.pop("warning_codes")
+            recommendation.pop("warning_codes", None)
+            recommendation.pop("warning_evidence", None)
             for assessment in recommendation["assessments"]:
-                assessment.pop("warning_codes")
+                assessment.pop("warning_codes", None)
+                assessment.pop("warning_evidence", None)
     return {
         "schema": SERS_A_EVIDENCE_PROJECTION_SCHEMA,
         "result_ref_sha256": result_ref.sha256,
@@ -4066,7 +4149,8 @@ def _a_validate_slope_inference(value: object, location: str) -> None:
         raise ValueError(f"{location}.independent_unit_count is unsupported.")
 
 
-def _a_validate_component(value: object, location: str) -> None:
+def _a_validate_component(value: object, location: str, family: str = "pseudo_voigt") -> None:
+    shape_key = {"generalized_gaussian": "power", "uniform_lorentzian": "ratio"}.get(family)
     data = _a_closed(
         value,
         location,
@@ -4074,13 +4158,25 @@ def _a_validate_component(value: object, location: str) -> None:
             "component_id", "candidate_id", "height", "center_cm1",
             "sigma_cm1", "eta", "asymmetry", "fwhm_cm1",
             "standard_errors",
-        }),
+        } | ({shape_key} if shape_key else set())),
     )
     _a_text(data["component_id"], f"{location}.component_id")
     if data["candidate_id"] is not None:
         _a_text(data["candidate_id"], f"{location}.candidate_id")
-    for key in ("height", "center_cm1", "sigma_cm1", "eta", "fwhm_cm1"):
+    for key in ("height", "center_cm1", "fwhm_cm1"):
         _validate_finite_real(data[key], f"{location}.{key}")
+    if shape_key:
+        if any(data[key] is not None for key in ("sigma_cm1", "eta", "asymmetry")):
+            raise ValueError(f"{location} cannot carry pseudo-Voigt parameters.")
+        _validate_finite_real(data[shape_key], f"{location}.{shape_key}")
+        from .models import shape_bounds
+
+        lower, upper = shape_bounds(family)
+        if not lower <= data[shape_key] <= upper:
+            raise ValueError(f"{location}.{shape_key} is outside the model bounds.")
+    else:
+        for key in ("sigma_cm1", "eta"):
+            _validate_finite_real(data[key], f"{location}.{key}")
     _a_validate_optional_real(data["asymmetry"], f"{location}.asymmetry")
     errors = _closed_sequence(data["standard_errors"], f"{location}.standard_errors")
     for index, error in enumerate(errors):
@@ -4181,6 +4277,7 @@ def _a_validate_aggregate_slope(value: object, location: str) -> None:
         "aggregate_slope_single_spot",
         "aggregate_slope_ci_unavailable",
         "aggregate_slope_unavailable_no_valid_spots",
+        "aggregate_slope_unavailable_incompatible_targets",
     }:
         raise ValueError(f"{location}.status is unsupported.")
     _a_count(data["valid_spot_count"], f"{location}.valid_spot_count")
@@ -4372,6 +4469,18 @@ def _a_validate_result_projection(value: Mapping[str, object]) -> None:
             (_V2_DECISION_STATUSES if context["producer_policy_version"] == SERS_A_PRODUCER_POLICY_VERSION
              else _DECISION_STATUSES),
         )
+        allowed_candidate_ids = (
+            set(candidate_ids)
+            if candidate_ids
+            else (
+                {f"manual-{region_data['region_id']}-0"}
+                if (
+                    context["producer_policy_version"] == SERS_A_PRODUCER_POLICY_VERSION
+                    and model["component_count"] == 1
+                )
+                else set()
+            )
+        )
         spot_slopes = _closed_sequence(
             region_data["spot_slopes"],
             f"A result projection.regions[{index}].spot_slopes",
@@ -4383,7 +4492,7 @@ def _a_validate_result_projection(value: Mapping[str, object]) -> None:
             )
             if slope["region_id"] != region_data["region_id"]:
                 raise ValueError("A result spot slope region_id differs from its region.")
-            if slope["candidate_id"] not in candidate_ids:
+            if slope["candidate_id"] not in allowed_candidate_ids:
                 raise ValueError("A result spot slope candidate_id is outside its region.")
         aggregate_slopes = _closed_sequence(
             region_data["aggregate_slopes"],
@@ -4396,8 +4505,18 @@ def _a_validate_result_projection(value: Mapping[str, object]) -> None:
             )
             if slope["region_id"] != region_data["region_id"]:
                 raise ValueError("A result aggregate slope region_id differs from its region.")
-            if slope["candidate_id"] not in candidate_ids:
+            if slope["candidate_id"] not in allowed_candidate_ids:
                 raise ValueError("A result aggregate slope candidate_id is outside its region.")
+        withheld = [
+            row for row in aggregate_slopes
+            if row["status"] == "aggregate_slope_unavailable_incompatible_targets"
+        ]
+        if withheld:
+            _validate_aggregate_provenance({
+                "aggregate_slopes": withheld,
+                "spot_slopes": spot_slopes,
+                "slope_covariance": None,
+            }, f"A result projection.regions[{index}]")
         covariance = _a_closed(
             region_data["slope_covariance"],
             f"A result projection.regions[{index}].slope_covariance",
@@ -4498,11 +4617,12 @@ def _a_validate_result_projection(value: Mapping[str, object]) -> None:
                 _a_validate_component(
                     component,
                     f"A result fit {fit_index}.components[{component_index}]",
+                    fit_data["model_family"],
                 )
                 component_data = component
                 if (
                     component_data["candidate_id"] is not None
-                    and component_data["candidate_id"] not in candidate_ids
+                    and component_data["candidate_id"] not in allowed_candidate_ids
                 ):
                     raise ValueError("A result fit component candidate_id is outside its region.")
             if fit_data["success"] and len(components) != model["component_count"]:
@@ -5289,7 +5409,6 @@ def all_data_summary_to_png(
                     companions = export_publication_figure(figure, destination.with_suffix(""))
                 finally:
                     with MATPLOTLIB_LOCK:
-                        plt.close(figure)
                         figure.clear()
                 overlay_paths.extend(companions.values())
         finally:
@@ -5324,7 +5443,6 @@ def all_data_summary_to_png(
                     )
                 finally:
                     with MATPLOTLIB_LOCK:
-                        plt.close(figure)
                         figure.clear()
                 gallery_paths.setdefault(figure_name, []).extend(companions.values())
         finally:

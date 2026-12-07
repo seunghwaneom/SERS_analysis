@@ -626,6 +626,8 @@ def convert_tree(
 
 
 def launch_gui() -> int:
+    from sers_core.folder_defaults import default_data_root
+
     try:
         import tkinter as tk
         from tkinter import filedialog, messagebox, ttk
@@ -648,19 +650,27 @@ def launch_gui() -> int:
     body.columnconfigure(1, weight=1)
 
     def browse_input() -> None:
-        value = filedialog.askdirectory(title="SIF 파일이 있는 폴더 선택")
+        value = filedialog.askdirectory(
+            title="SIF 파일이 있는 폴더 선택", initialdir=inp.get() or str(default_data_root()),
+        )
         if value:
             inp.set(value)
             p = Path(value)
             out.set(str(p.parent / (p.name + "_ASC")))
 
     def browse_output() -> None:
-        value = filedialog.askdirectory(title="ASC 저장 폴더 선택 (필요하면 새 폴더 생성)")
+        value = filedialog.askdirectory(
+            title="ASC 저장 폴더 선택 (필요하면 새 폴더 생성)",
+            initialdir=inp.get() or str(default_data_root()),
+        )
         if value:
             out.set(value)
 
     def browse_reference() -> None:
-        value = filedialog.askdirectory(title="기존 Solis ASC 폴더 선택 (선택 사항)")
+        value = filedialog.askdirectory(
+            title="기존 Solis ASC 폴더 선택 (선택 사항)",
+            initialdir=refs.get() or inp.get() or str(default_data_root()),
+        )
         if value:
             refs.set(value)
 

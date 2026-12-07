@@ -763,7 +763,7 @@ def test_discovery_view_reports_effective_background_only_policy_for_saved_smoot
     visualization = _visualization()
     try:
         view = visualization.render(result, draft, frozenset(), ())
-        assert "native counts (no normalization)" in view.summary
+        assert "native intensity (no normalization)" in view.summary
         assert "not despiked" in view.summary
         assert "smoothing (none)" in view.summary
         assert "Savitzky-Golay" not in view.summary
@@ -856,7 +856,7 @@ def test_working_view_plots_baseline_corrected_discovery_evidence() -> None:
 
     visualization.set_evidence_basis("raw")
     raw_axis = visualization.figure.axes[0]
-    assert raw_axis.get_ylabel() == "Raw detector counts"
+    assert raw_axis.get_ylabel() == "Raw intensity (units unknown)"
     raw_line = next(
         line for line in raw_axis.lines if line.get_label() == "sample-a.asc"
     )
@@ -1248,9 +1248,18 @@ def test_visualization_shutdown_releases_embedded_figure() -> None:
 def test_final_view_intensity_units_follow_provenance_without_rescaling() -> None:
     base = _final_result_with_numeric_string_rmse()
     fit = base.region_results[0].fits[0]
-    for normalization, suffix in (("none", " (counts)"), ("minmax", " (normalized units)"),
-                                  ("background_match", " (normalized units)"), ("unknown", "")):
-        result = replace(base, plan=replace(base.plan, preprocessing_provenance={"normalization": normalization}))
+    for normalization, units, suffix in (
+        ("none", None, ""), ("none", "counts", " (counts)"),
+        ("none", "photons", " (photons)"), ("minmax", "counts", " (normalized units)"),
+        ("background_match", "counts", " (normalized units)"), ("unknown", "counts", ""),
+    ):
+        raw_records = tuple(replace(
+            record, metadata={**record.metadata, **({"intensity_units": units} if units else {})},
+        ) for record in base.raw_records)
+        result = replace(
+            base, raw_records=raw_records,
+            plan=replace(base.plan, preprocessing_provenance={"normalization": normalization}),
+        )
         visualization = _visualization()
         try:
             view = visualization.render(result, result.plan, frozenset(), ())
@@ -1270,7 +1279,7 @@ def test_final_view_intensity_units_follow_provenance_without_rescaling() -> Non
 def test_discovery_discloses_display_scaling_and_only_recorded_preprocessing() -> None:
     base = _discovered_result()
     for provenance, expected in (
-        ({"normalization": "none", "despike": {"enabled": False}}, "native counts (no normalization)"),
+        ({"normalization": "none", "despike": {"enabled": False}}, "native intensity (no normalization)"),
         ({}, "working-processing provenance unavailable"),
     ):
         result = replace(base, draft=replace(base.draft, preprocessing_provenance=provenance))
@@ -1323,7 +1332,7 @@ def test_discovery_summary_prefers_explicit_execution_normalization_over_fit_set
                 "normalization": saved_fit, "despike": {"enabled": True},
                 "discovery_execution": {"normalization": "none", "primary_records": primary_records},
             })
-            assert "native counts (no normalization)" in summary
+            assert "native intensity (no normalization)" in summary
             assert "background-matched" not in summary
             assert "full-range normalized" not in summary
     for actual, expected in (("minmax", "full-range normalized"), ("background_match", "background-matched")):
@@ -1331,12 +1340,12 @@ def test_discovery_summary_prefers_explicit_execution_normalization_over_fit_set
             "normalization": "none", "discovery_execution": {"normalization": actual},
         })
         assert expected in summary
-        assert "native counts" not in summary
+        assert "native intensity" not in summary
 
 
 def test_discovery_summary_infers_legacy_execution_from_all_matching_record_ids() -> None:
     for kinds, expected in (
-        (("none", "none_native_intensity"), "native counts (no normalization)"),
+        (("none", "none_native_intensity"), "native intensity (no normalization)"),
         (("background_match_major_peak_excluded_safe",) * 2, "background-matched"),
         (("minmax_full_raw_wavenumber_range",) * 2, "full-range normalized"),
     ):
@@ -1366,7 +1375,7 @@ def test_discovery_summary_never_substitutes_fit_normalization_for_incomplete_ex
         })
         assert "normalization provenance unavailable" in summary
         assert "background-matched" not in summary
-        assert "native counts" not in summary
+        assert "native intensity" not in summary
     legacy = _render_discovery_preprocessing_summary({
         "normalization": "background_match", "despike": {"enabled": True},
     })
@@ -1391,7 +1400,7 @@ def test_discovery_summary_uses_actual_despike_metadata_or_reports_its_absence()
             },
         })
         assert expected in summary
-        assert "native counts (no normalization)" in summary
+        assert "native intensity (no normalization)" in summary
     partial = _render_discovery_preprocessing_summary({
         "despike": {"enabled": True}, "discovery_execution": {
             "normalization": "none",

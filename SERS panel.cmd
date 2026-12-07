@@ -32,18 +32,9 @@ exit /b 1
 
 :already_running
 echo A SERS Panel server is already running on port %SERS_PANEL_PORT% (PID %SERS_PORT_PID%).
-echo It keeps the code it was started with; restart it to use the current version.
-choice /c YN /m "Stop it and start a fresh server (Y), or open the running one (N)"
-if errorlevel 2 (
-    start "" "http://127.0.0.1:%SERS_PANEL_PORT%/"
-    exit /b 0
-)
-taskkill /PID %SERS_PORT_PID% /T /F >nul
-if errorlevel 1 (
-    echo Could not stop PID %SERS_PORT_PID%.
-    pause
-    exit /b 1
-)
+echo Opening an independent analysis window. Existing analyses keep running.
+start "" "http://127.0.0.1:%SERS_PANEL_PORT%/"
+exit /b 0
 
 :run
 if "%~1"=="" (

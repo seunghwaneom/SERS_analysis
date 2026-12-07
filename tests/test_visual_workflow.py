@@ -27,6 +27,7 @@ from sers_core.config import (
 )
 from sers_core.models import pseudo_voigt
 from sers_core.plotting import (
+    _close_figure,
     _gallery_representative_fit,
     build_analysis_gallery_figures,
     build_analysis_gallery_result,
@@ -1949,7 +1950,7 @@ class VisualWorkflowTests(unittest.TestCase):
             destination.mkdir()
             sentinel = destination / "keep.txt"
             sentinel.write_text("keep", encoding="utf-8")
-            with patch("sers_core.plotting.plt.close", wraps=plt.close) as close:
+            with patch("sers_core.plotting._close_figure", wraps=_close_figure) as close:
                 with self.assertRaisesRegex(ValueError, "collision"):
                     export_staged_center_voltage_plots(result, destination)
                 self.assertEqual(close.call_count, 0)
@@ -2049,7 +2050,7 @@ class VisualWorkflowTests(unittest.TestCase):
 
     def test_staged_plotting_closes_current_figure_after_render_failure_and_cancellation(self) -> None:
         result = self._staged_plot_result((("region-one", ("component-a",)),))
-        with patch("sers_core.plotting.plt.close", wraps=plt.close) as close:
+        with patch("sers_core.plotting._close_figure", wraps=_close_figure) as close:
             with patch("sers_core.plotting._legend_unique", side_effect=RuntimeError("render failure")):
                 with self.assertRaisesRegex(RuntimeError, "render failure"):
                     build_staged_fit_overlay_figures(result)
@@ -2061,7 +2062,7 @@ class VisualWorkflowTests(unittest.TestCase):
             calls += 1
             return calls >= 3
 
-        with patch("sers_core.plotting.plt.close", wraps=plt.close) as close:
+        with patch("sers_core.plotting._close_figure", wraps=_close_figure) as close:
             with self.assertRaisesRegex(RuntimeError, "cancel"):
                 build_staged_fit_overlay_figures(
                     result,
@@ -2069,7 +2070,7 @@ class VisualWorkflowTests(unittest.TestCase):
                 )
             self.assertGreaterEqual(close.call_count, 1)
 
-        with patch("sers_core.plotting.plt.close", wraps=plt.close) as close:
+        with patch("sers_core.plotting._close_figure", wraps=_close_figure) as close:
             with patch("sers_core.plotting._legend_unique", side_effect=RuntimeError("render failure")):
                 with self.assertRaisesRegex(RuntimeError, "render failure"):
                     build_staged_center_voltage_figures(result)
@@ -2082,7 +2083,7 @@ class VisualWorkflowTests(unittest.TestCase):
             center_calls += 1
             return center_calls >= 5
 
-        with patch("sers_core.plotting.plt.close", wraps=plt.close) as close:
+        with patch("sers_core.plotting._close_figure", wraps=_close_figure) as close:
             with self.assertRaisesRegex(RuntimeError, "cancel"):
                 build_staged_center_voltage_figures(
                     result,

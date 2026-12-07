@@ -95,8 +95,13 @@ def _assessment_audits(plan):
 
 def test_voltage_solver_parser_defaults_and_external_choices() -> None:
     parser = load_local_runner_module().build_parser()
-    assert parser.parse_args([]).voltage_solver == "lsmr"
+    defaults = parser.parse_args([])
+    assert defaults.voltage_solver == "dense-exact"
+    assert defaults.covariance_conditioning == "column-scaled"
+    assert defaults.noise_model == "roi-first-diff-mad"
+    assert parser.parse_args(["--voltage-solver", "lsmr"]).voltage_solver == "lsmr"
     assert parser.parse_args(["--voltage-solver", "dense-exact"]).voltage_solver == "dense-exact"
+    assert parser.parse_args(["--noise-model", "flank-ar1-profile"]).noise_model == "flank-ar1-profile"
     with pytest.raises(SystemExit) as error:
         parser.parse_args(["--voltage-solver", "dense_exact"])
     assert error.value.code == 2

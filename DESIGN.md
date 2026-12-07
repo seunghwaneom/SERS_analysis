@@ -1,5 +1,11 @@
 # SERS Lab Console Design System
 
+> **Surface Status:** The Panel browser console (`sers_panel`, launched via
+> `SERS data analysis panel.py` or `SERS data analysis local.py --gui`) is the
+> sole active interactive UI. The Tk desktop surface (`sers_local_gui`, opt-in
+> via `--gui --legacy-tk`) and ipywidgets notebook explorer (`explorer_redesign.py`)
+> are frozen legacy compatibility surfaces retained for historical parity.
+
 ## 1. Atmosphere & Identity
 
 The console is a calm scientific workbench: warm paper-like surfaces keep long
@@ -45,6 +51,20 @@ the controls that act on it.
 - Charts use the same semantic palette; they do not introduce a second visual
   language.
 - Add a color to this table before using it in reusable UI code.
+
+### Chart Series Palette
+
+| Series | Hex | Key | Usage |
+|---|---:|---|---|
+| Gold substrate | `#B8860B` | `au` | Au cohort series and markers |
+| Silver substrate | `#858C94` | `ag` | Ag cohort series and markers |
+| Okabe-Ito Blue | `#0072B2` | `blue` | Series / component P1 |
+| Okabe-Ito Vermilion | `#D55E00` | `vermilion` | Series / component P2 |
+| Okabe-Ito Bluish Green | `#009E73` | `bluish_green` | Series / component P3 |
+| Okabe-Ito Orange | `#E69F00` | `orange` | Series / component P5 |
+| Okabe-Ito Sky Blue | `#56B4E9` | `sky_blue` | Series / component P6 |
+| Okabe-Ito Reddish Purple | `#CC79A7` | `reddish_purple` | Series / component P4 |
+| Dark Slate | `#2B3A4A` | `dark_slate` | 7th series / high-contrast accent |
 
 ## 3. Typography
 

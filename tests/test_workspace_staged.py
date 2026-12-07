@@ -145,7 +145,7 @@ def test_legacy_baseline_migration_table_is_exact_and_non_executable(
     assert provenance["speed_profile"] == "accurate"
     assert provenance["normalization"] == "background_match"
     assert provenance["despike"] == {
-        "algorithm": "guarded_modified_z_aggregate_edges/v3",
+        "algorithm": "guarded_modified_z_aggregate_edges/v4",
         "enabled": True,
         "threshold": 7.5,
         "max_passes": 2,

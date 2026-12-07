@@ -6,7 +6,6 @@ from io import BytesIO
 from threading import Condition, Thread
 from time import perf_counter
 
-import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from . import plotting
@@ -20,6 +19,8 @@ INTERACTIVE_ONLY_FIGURE_NAMES = (
     "spot-mean-slope", "residual-atlas", "spot-mean-voltage-fit", "protocol-observables", "shape-summary",
     "spot-mean-selection", "peak-vs-potential", "peak-vs-potential-exclude-outlier",
     "voltage-set-mean",
+    "component-trajectories",
+    "named-peak-relative-shift",
     "reference-fit-residual",
 )
 _CATEGORY_CHOICES = {
@@ -29,6 +30,8 @@ _CATEGORY_CHOICES = {
                 ("spot-mean-selection", "Checked SPOTs vs all SPOTs · mean"),
                 ("global-fit-voltage-set", "Voltage overview"),
                 ("voltage-set-mean", "Fits by potential · overall mean"),
+                ("component-trajectories", "Component trajectories · mean and SD"),
+                ("named-peak-relative-shift", "Named peaks · shift vs applied 0 V"),
                 ("peak-vs-potential", "Peak centre vs potential"),
                 ("peak-vs-potential-exclude-outlier", "Peak centre vs potential · outlier SPOT excluded"),
                 ("spot-slope-small-multiples", "Spot center trends"),
@@ -52,6 +55,8 @@ class GallerySelection:
     highlight_low_r2_spots: bool = False
     # Checked SPOTs for "spot-mean-selection" (sorted tuple); None means every SPOT.
     spot_ids: tuple[str, ...] | None = None
+    # Shared colour domain in V for spectra compared across figures; part of the render cache key.
+    voltage_domain: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,8 +71,9 @@ class RenderedGalleryImage:
 
 
 class AnalysisGalleryRegistry:
-    def __init__(self, result: AnalysisResult, *, publication_context=None):
+    def __init__(self, result: AnalysisResult, *, publication_context=None, shared_y_scales=None):
         self.result = result
+        self._shared_y_scales = shared_y_scales
         self._publication_context = publication_context
         self._publication_unavailable_reason: str | None = None
         self._captions: dict[GallerySelection, str] = {}
@@ -200,6 +206,12 @@ class AnalysisGalleryRegistry:
     def build(self, selection: GallerySelection):
         with MATPLOTLIB_LOCK, plotting.headless_figures():
             figure = self._build_selection(selection)
+            if self._shared_y_scales is not None:
+                try:
+                    self._shared_y_scales.apply(self, selection, figure)
+                except BaseException:
+                    figure.clear()
+                    raise
             if selection.category == "voltage":
                 from .center_permissions import region_center_permissions
                 from .center_permission_plotting import annotate_center_permissions
@@ -237,7 +249,6 @@ class AnalysisGalleryRegistry:
                     include_supplement=False, asset_keys=(name,))
             if len(assets) != 1:
                 for asset in assets:
-                    plt.close(asset.figure)
                     asset.figure.clear()
                 raise ValueError("The selected publication figure is unavailable or ambiguous.")
             self._captions[selection] = assets[0].caption
@@ -275,25 +286,33 @@ class AnalysisGalleryRegistry:
         if name == "residual-atlas":
             return plotting.build_residual_atlas_figure(self.result, selection.region_id)
         if name == "spot-mean-voltage-fit":
-            return plotting.build_spot_mean_voltage_fit_figure(self.result, selection.region_id)
+            return plotting.build_spot_mean_voltage_fit_figure(
+                self.result, selection.region_id, voltage_domain=selection.voltage_domain)
         if name == "spot-mean-selection":
-            return plotting.build_spot_mean_selection_figure(self.result, selection.region_id, selection.spot_ids)
+            return plotting.build_spot_mean_selection_figure(
+                self.result, selection.region_id, selection.spot_ids, voltage_domain=selection.voltage_domain)
         if name == "voltage-set-mean":
             from .voltage_mean_plotting import build_voltage_mean_summary
 
-            return build_voltage_mean_summary(self.result, selection.region_id)
+            return build_voltage_mean_summary(
+                self.result, selection.region_id, voltage_domain=selection.voltage_domain)
+        if name == "component-trajectories":
+            from .component_trajectory_plotting import build_component_trajectories
+
+            return build_component_trajectories(self.result, selection.region_id)
         if name == "global-fit-voltage-set" and selection.spot_id is None and sum(
                 key[0] == selection.region_id for key in self._voltage_groups) > 1:
             from .voltage_mean_plotting import build_voltage_mean_summary
 
-            return build_voltage_mean_summary(self.result, selection.region_id)
+            return build_voltage_mean_summary(
+                self.result, selection.region_id, voltage_domain=selection.voltage_domain)
         if name == "global-fit-voltage-set":
             groups = {key: tuple(fit for fit in fits if selection.spot_id is None
                                 or plotting._fit_spot_identity(fit) == selection.spot_id)
                       for key, fits in self._voltage_groups.items() if key[0] == selection.region_id}
             figures = plotting.build_staged_voltage_set_summary_figures(
                 self.result, region_ids=(selection.region_id,), global_only=True,
-                max_figures=1, _grouped_fits=groups,
+                max_figures=1, _grouped_fits=groups, voltage_domain=selection.voltage_domain,
             )
             if figures:
                 return next(iter(figures.values()))
@@ -306,6 +325,10 @@ class AnalysisGalleryRegistry:
             return plotting.build_peak_vs_potential_exclude_outlier_figure(region)
         if name == "peak-vs-potential":
             return plotting.build_peak_vs_potential_figure(region, result=self.result)
+        if name == "named-peak-relative-shift":
+            from .named_peak_shift_plotting import build_named_peak_relative_shift_figure
+
+            return build_named_peak_relative_shift_figure(region, result=self.result)
         if name == "spot-mean-slope":
             return plotting.build_spot_mean_slope_figure(
                 region, highlight_low_r2_spots=selection.highlight_low_r2_spots)
@@ -432,7 +455,6 @@ class GalleryRenderWorker:
                         png = stream.getvalue()
                     finally:
                         if figure is not None:
-                            plt.close(figure)
                             figure.clear()
                             figure = None
                         with self._condition:

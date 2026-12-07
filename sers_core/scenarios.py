@@ -358,6 +358,7 @@ def _staged_plain(value: object) -> object:
             if (item.name != "candidate_filter_cm1" or getattr(value, item.name) is not None)
             # Assessments without evidence keep their pre-evidence bytes.
             and (item.name != "warning_evidence" or getattr(value, item.name))
+            and (item.name != "peak_names" or getattr(value, item.name))
         }
     if _is_frozen_json_mapping(value) or isinstance(value, _FrozenJsonArray):
         return _canonical_json_value(value)
@@ -395,9 +396,11 @@ def analysis_plan_to_dict(
     assert isinstance(payload, dict)
     if plan.schema_version == 1:
         for recommendation in payload["recommendations"]:
-            recommendation.pop("warning_codes")
+            recommendation.pop("warning_codes", None)
+            recommendation.pop("warning_evidence", None)
             for assessment in recommendation["assessments"]:
-                assessment.pop("warning_codes")
+                assessment.pop("warning_codes", None)
+                assessment.pop("warning_evidence", None)
     return {"artifact_type": artifact_type, **payload}
 
 
@@ -947,9 +950,10 @@ def _recommendation_from_dict(value: object, schema_version: int) -> ComponentRe
 
 
 def _decision_from_dict(value: object) -> FinalRegionDecision:
+    optional_keys = {"peak_names"} if isinstance(value, Mapping) and "peak_names" in value else set()
     data = _closed_mapping(value, "decision", {
         "region_id", "choice", "origin", "override_reason", "decided_by", "decided_at",
-    })
+    } | optional_keys)
     def optional_string(key: str) -> str | None:
         item = _required(data, key)
         return None if item is None else _string(item, f"decision.{key}")
@@ -960,6 +964,7 @@ def _decision_from_dict(value: object) -> FinalRegionDecision:
         override_reason=optional_string("override_reason"),
         decided_by=optional_string("decided_by"),
         decided_at=optional_string("decided_at"),
+        peak_names=_strings(data.get("peak_names", ()), "decision.peak_names"),
     )
 
 

@@ -186,7 +186,7 @@ class CandidateSection:
         # Every candidate at once: touching windows share one multi-peak region.
         self.all_button = pn.widgets.Button(
             label=tr("Make regions for all candidates", "모든 후보로 영역 만들기"),
-            color="primary", button_style="outline", disabled=True, stylesheets=action_css,
+            color="primary", variant="outline", disabled=True, stylesheets=action_css,
             description=tr("Replaces the regions: one region per peak; close peaks share one "
                            "multi-peak region; "
                            "step 4 compares 1..N components in a group of N.",
@@ -201,7 +201,7 @@ class CandidateSection:
             label=tr("Region to remove", "삭제할 영역"), options={}, stylesheets=css)
         self.remove_region_button = pn.widgets.Button(
             # Outlined: a secondary, destructive action must not be the loudest control.
-            label=tr("Remove region", "영역 삭제"), color="danger", button_style="outline",
+            label=tr("Remove region", "영역 삭제"), color="danger", variant="outline",
             disabled=True, stylesheets=css)
         self.remove_region_button.on_click(self._on_remove_region)
         self.remove_region_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
@@ -570,7 +570,7 @@ class CandidateSection:
     # -- rendering -----------------------------------------------------
 
     def _candidate_rows(self) -> list[dict[str, Any]]:
-        from sers_core.explorer_redesign import build_staged_candidate_cards
+        from sers_core.staged_views import build_staged_candidate_cards
 
         draft = self.state.workflow.draft
         if draft is None:

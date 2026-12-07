@@ -23,7 +23,7 @@ from .types import (
 if TYPE_CHECKING:
     from .config import AnalysisConfig
 
-DESPIKE_ALGORITHM = "guarded_modified_z_aggregate_edges/v3"
+DESPIKE_ALGORITHM = "guarded_modified_z_aggregate_edges/v4"
 ENDPOINT_LEVELING_ALGORITHM = "robust_edge_median_linear_tilt/v1"
 FULL_RANGE_PREPROCESSING_SCHEMA = "nir-full-range-preprocessing/v2"
 FULL_RANGE_PREPROCESSING_ORDER = (
@@ -243,6 +243,7 @@ def despike_spectrum(
     threshold: float = 8.0,
     max_passes: int = 3,
     max_width_cm1: float = 2.0,
+    local_mad_window_points: int | None = None,
 ) -> tuple[np.ndarray, DespikeAudit]:
     """Repair isolated 1–3-sample impulses without smoothing the spectrum.
 
@@ -253,6 +254,12 @@ def despike_spectrum(
     shoulders; unresolved narrow physical peaks can remain indistinguishable
     from impulses. Negative impulses receive the same guards.
     """
+    if local_mad_window_points is not None and (
+        isinstance(local_mad_window_points, bool)
+        or not isinstance(local_mad_window_points, int)
+        or local_mad_window_points < 1
+    ):
+        raise ValueError("despike local_mad_window_points must be a positive integer or None.")
     x_values, y_values = _validate_despike_input(
         x,
         y,
@@ -283,7 +290,7 @@ def despike_spectrum(
             high_edges = np.flatnonzero(scores > threshold)
         primitive_components = _despike_components(
             x_values,
-            differences,
+            differences - median_difference,
             high_edges,
         )
         edge_points = {point for points, _, _ in primitive_components for point in points}
@@ -348,10 +355,15 @@ def despike_spectrum(
 
             first = points[0]
             last = points[-1]
-            outsider_indices = np.asarray(
-                [first - 2, first - 1, last + 1, last + 2],
-                dtype=int,
-            )
+            if local_mad_window_points is None:
+                outsider_offsets = [first - 2, first - 1, last + 1, last + 2]
+            else:
+                window = int(local_mad_window_points)
+                outsider_offsets = [
+                    *range(first - window, first),
+                    *range(last + 1, last + window + 1),
+                ]
+            outsider_indices = np.asarray(outsider_offsets, dtype=int)
             outsider_indices = np.unique(
                 outsider_indices[
                     (outsider_indices >= 0)
@@ -392,7 +404,7 @@ def despike_spectrum(
                 # Spread/aggregate proposals retain their original local gate.
                 if (
                     zero_mad or len(points) > 3
-                    or component_width > max_width_cm1
+                    or (len(points) > 1 and component_width > max_width_cm1)
                     or not set(points).issubset(edge_points)
                 ):
                     continue
@@ -493,7 +505,7 @@ def despike_spectrum(
                 reason = "zero_mad"
             elif is_endpoint:
                 reason = "endpoint"
-            elif component_width > max_width_cm1:
+            elif len(points) > 1 and component_width > max_width_cm1:
                 reason = "over_width"
             elif len(points) > 3 or not same_sign:
                 reason = "multi_sample"
@@ -787,6 +799,8 @@ def replay_full_range_preprocessing(
     leveling = processed_metadata.get("endpoint_leveling")
     if not isinstance(despike, dict) or not isinstance(leveling, dict):
         raise ValueError("Full-range preprocessing replay requires both stage audits.")
+    if despike.get("algorithm") != DESPIKE_ALGORITHM:
+        raise ValueError("Full-range preprocessing replay requires the current despike algorithm version.")
     try:
         despiked_record = prepare_despiked_record(
             raw_record, enabled=despike["enabled"], threshold=despike["threshold"],
@@ -960,11 +974,17 @@ def _provider_parameters(spec: BaselineSpec) -> dict[str, object]:
         "endpoint": set(),
         "arpls": {
             "lam", "tol", "max_iter", "diff_order",
+            "reference_dx_cm1",
             "stability_comparison_max_iter",
             "stability_max_difference_noise_ratio",
         },
-        "asls": {"lam", "p", "tol", "max_iter", "diff_order"},
-        "iarpls": {"lam", "tol", "max_iter", "diff_order"},
+        "asls": {"lam", "p", "tol", "max_iter", "diff_order", "reference_dx_cm1"},
+        "iarpls": {
+            "lam", "tol", "max_iter", "diff_order",
+            "reference_dx_cm1",
+            "stability_comparison_max_iter",
+            "stability_max_difference_noise_ratio",
+        },
         "rolling_ball": {"half_window_cm1", "smooth_half_window_cm1"},
         "snip": {
             "max_half_window_cm1",
@@ -976,17 +996,28 @@ def _provider_parameters(spec: BaselineSpec) -> dict[str, object]:
     if method not in schemas:
         raise ValueError(f"Unsupported baseline method: {method!r}.")
     keys = set(parameters)
-    if method == "arpls":
+    if method in {"arpls", "iarpls"}:
         provider_keys = {"lam", "tol", "max_iter", "diff_order"}
+        optional_dx = {"reference_dx_cm1"}
         stability_keys = {
             "stability_comparison_max_iter",
             "stability_max_difference_noise_ratio",
         }
-        if keys not in {frozenset(provider_keys), frozenset(provider_keys | stability_keys)}:
+        allowed_sets = {
+            frozenset(provider_keys),
+            frozenset(provider_keys | optional_dx),
+            frozenset(provider_keys | stability_keys),
+            frozenset(provider_keys | optional_dx | stability_keys),
+        }
+        if keys not in allowed_sets:
             raise ValueError(
-                "arpls baseline parameters must contain provider parameters and "
+                f"{method} baseline parameters must contain provider parameters and "
                 "either both or neither stability policy parameters."
             )
+    elif method == "asls":
+        if keys not in {frozenset(schemas["asls"] - {"reference_dx_cm1"}), frozenset(schemas["asls"])}:
+            expected = "/".join(sorted(schemas[method] - {"reference_dx_cm1"}))
+            raise ValueError(f"{method} baseline parameters must contain {expected}.")
     elif keys != schemas[method]:
         expected = "/".join(sorted(schemas[method])) or "no parameters"
         raise ValueError(f"{method} baseline parameters must contain exactly {expected}.")
@@ -1003,23 +1034,25 @@ def _provider_parameters(spec: BaselineSpec) -> dict[str, object]:
             raise ValueError(f"{method} parameter tol must be positive.")
         if tolerance is not None and tolerance < 0:
             raise ValueError(f"{method} parameter tol must be non-negative.")
-        _positive_provider_integer(method, parameters, "max_iter")
+        max_iter_value = _positive_provider_integer(method, parameters, "max_iter")
         _positive_provider_integer(method, parameters, "diff_order")
-        if method == "arpls" and "stability_comparison_max_iter" in parameters:
-            _positive_provider_integer(
+        if "reference_dx_cm1" in parameters:
+            _finite_provider_number(method, parameters, "reference_dx_cm1")
+        if method in {"arpls", "iarpls"} and "stability_comparison_max_iter" in parameters:
+            comparison_max_iter = _positive_provider_integer(
                 method, parameters, "stability_comparison_max_iter",
             )
-            _finite_provider_number(
+            max_diff_ratio = _finite_provider_number(
                 method, parameters, "stability_max_difference_noise_ratio",
             )
             if (
-                parameters["max_iter"] != 200
-                or parameters["stability_comparison_max_iter"] != 400
-                or float(parameters["stability_max_difference_noise_ratio"]) != 0.1
+                comparison_max_iter <= max_iter_value
+                or max_diff_ratio is None
+                or max_diff_ratio <= 0.0
             ):
                 raise ValueError(
-                    "arpls output stability policy requires fixed 200/400 iterations "
-                    "and a 0.1 noise-sigma maximum difference."
+                    f"{method} output stability policy requires stability_comparison_max_iter > max_iter "
+                    "and a positive stability_max_difference_noise_ratio."
                 )
         if method == "asls":
             probability = _finite_provider_number(method, parameters, "p")
@@ -1180,12 +1213,20 @@ class ProjectBaselineProvider:
             )
 
         effective_parameters: dict[str, Any]
+        reference_dx_cm1: float | None = None
+        scaled_lam: float | None = None
         if spec.method in _WHITTAKER_METHODS:
             effective_parameters = {
                 key: value
                 for key, value in requested_parameters.items()
-                if not key.startswith("stability_")
+                if not key.startswith("stability_") and key != "reference_dx_cm1"
             }
+            if "reference_dx_cm1" in requested_parameters:
+                reference_dx_cm1 = float(requested_parameters["reference_dx_cm1"])
+                scaled_lam = float(requested_parameters["lam"]) * (
+                    (reference_dx_cm1 / median_spacing) ** (2 * diff_order)
+                )
+                effective_parameters["lam"] = scaled_lam
         elif spec.method == "rolling_ball":
             effective_parameters = {
                 "half_window": _half_window_samples(
@@ -1286,6 +1327,9 @@ class ProjectBaselineProvider:
             "source_point_count": int(x_values.size),
             "provider_point_count": int(provider_x.size),
         }
+        if reference_dx_cm1 is not None and scaled_lam is not None:
+            diagnostics["reference_dx_cm1"] = reference_dx_cm1
+            diagnostics["scaled_lam"] = scaled_lam
         if spec.method in _WHITTAKER_METHODS:
             tolerance_history = tuple(
                 float(value)
@@ -1346,7 +1390,8 @@ class ProjectBaselineProvider:
                 comparison_parameters["max_iter"] = int(
                     requested_parameters["stability_comparison_max_iter"]
                 )
-                comparison_baseline, comparison_diagnostics = fitter.arpls(
+                comparison_method = fitter.iarpls if spec.method == "iarpls" else fitter.arpls
+                comparison_baseline, comparison_diagnostics = comparison_method(
                     provider_y,
                     **comparison_parameters,
                 )

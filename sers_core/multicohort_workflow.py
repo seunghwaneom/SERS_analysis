@@ -8,7 +8,9 @@ from queue import Empty, SimpleQueue
 from threading import Event, Thread, get_ident
 
 from .config import AnalysisConfig
-from .multicohort import CancellationToken, ComparisonRun, WindowCompatibility, run_comparison, window_compatibility
+from .multicohort import (
+    CancellationToken, ComparisonProgress, ComparisonRun, WindowCompatibility, run_comparison, window_compatibility,
+)
 from .multicohort_types import ComparisonRequest, ItemStatus
 
 
@@ -20,6 +22,8 @@ class MultiCohortSnapshot:
     result: ComparisonRun | None = None
     error: str | None = None
     compatibility: WindowCompatibility = field(default_factory=lambda: window_compatibility({}))
+    progress: tuple[ComparisonProgress, ...] = ()
+    cancel_requested: bool = False
 
 
 class MultiCohortWorkflow:
@@ -69,6 +73,7 @@ class MultiCohortWorkflow:
                     request, output_root, config=config, cancel=token,
                     progress=lambda status: self._events.put((generation, "item", status)),
                     compatibility=lambda gate: self._events.put((generation, "compatibility", gate)),
+                    progress_callback=lambda update: self._events.put((generation, "progress", update)),
                 )
                 self._events.put((generation, "complete", result))
             except Exception as exc:
@@ -81,6 +86,8 @@ class MultiCohortWorkflow:
     def cancel(self) -> None:
         self._require_owner()
         self._cancel.set()
+        if self.busy:
+            self._snapshot = replace(self._snapshot, progress=(), cancel_requested=True)
 
     def close(self) -> None:
         self._require_owner()
@@ -99,7 +106,14 @@ class MultiCohortWorkflow:
                 break
             if generation != self._generation or self._closed:
                 continue
-            if kind == "item":
+            if kind == "progress":
+                if self._cancel.is_set() or not self.busy:
+                    continue
+                assert isinstance(payload, ComparisonProgress)
+                rows = {row.item_id: row for row in self._snapshot.progress}
+                rows[payload.item_id] = payload
+                self._snapshot = replace(self._snapshot, progress=tuple(rows.values()))
+            elif kind == "item":
                 assert isinstance(payload, ItemStatus)
                 self._snapshot = replace(self._snapshot, statuses=tuple(
                     payload if item.item_id == payload.item_id else item for item in self._snapshot.statuses
@@ -112,9 +126,10 @@ class MultiCohortWorkflow:
                 self._snapshot = replace(
                     self._snapshot, busy=False, result=payload, statuses=payload.stored.statuses,
                     compatibility=payload.compatibility,
+                    progress=(),
                 )
             else:
                 assert isinstance(payload, str)
-                self._snapshot = replace(self._snapshot, busy=False, error=payload)
+                self._snapshot = replace(self._snapshot, busy=False, error=payload, progress=())
             changed = True
         return changed

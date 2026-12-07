@@ -799,6 +799,29 @@ class IsolatedImpulseTests(unittest.TestCase):
                     np.testing.assert_array_equal(x, original_x)
                     self.assertLess(float(np.max(np.abs(result - clean))), 6.0)
 
+    def test_despike_native_spacing_steep_baselines_both_directions(self) -> None:
+        x = 1900.0 + np.cumsum(np.resize([0.54, 0.70, 0.63, 0.66], 1024))
+        noise = np.random.default_rng(981).normal(0, 2, x.size)
+        original_x = x.copy()
+        for slope in (-100.0, 100.0):
+            clean = 50000.0 + slope * (x - x[0]) + noise
+            for width, shape in ((1, [200]), (2, [180, 200]), (3, [140, 200, 160])):
+                for sign in (-1, 1):
+                    with self.subTest(slope=slope, width=width, sign=sign):
+                        observed = clean.copy()
+                        observed[400:400 + width] += sign * np.asarray(shape)
+                        original_y = observed.copy()
+                        result, audit = preprocess.despike_spectrum(x, observed)
+                        self.assertEqual(
+                            audit["corrected_indices"], list(range(400, 400 + width)),
+                        )
+                        outside = np.ones(x.size, dtype=bool)
+                        outside[400:400 + width] = False
+                        np.testing.assert_array_equal(result[outside], observed[outside])
+                        np.testing.assert_array_equal(observed, original_y)
+                        np.testing.assert_array_equal(x, original_x)
+                        self.assertLess(float(np.max(np.abs(result - clean))), 12.0)
+
     def test_despike_preserves_resolved_narrow_peak_apex_with_noise(self) -> None:
         x = 1900.0 + np.arange(1024) * 0.64
         noise = np.random.default_rng(981).normal(0, 2, x.size)
@@ -944,3 +967,47 @@ class IsolatedImpulseTests(unittest.TestCase):
                     x, np.asarray(differences), 0.0, 17.0, 8.0, 2.0,
                 )
                 self.assertEqual(proposals, [])
+
+    def test_despike_exempts_isolated_single_sample_on_coarse_grating_and_supports_mad_window(self) -> None:
+        x = 1900.0 + np.arange(200) * 1.6  # coarse spacing > 1.0 cm^-1
+        clean = 1000.0 + np.random.default_rng(77).normal(0.0, 2.0, x.size)
+        observed = clean.copy()
+        observed[90] += 300.0
+        repaired, audit = preprocess.despike_spectrum(
+            x, observed, max_width_cm1=1.0, local_mad_window_points=4,
+        )
+        self.assertEqual(audit["corrected_indices"], [90])
+        self.assertLess(abs(repaired[90] - clean[90]), 15.0)
+        with self.assertRaises(ValueError):
+            preprocess.despike_spectrum(x, observed, local_mad_window_points=0)
+
+    def test_whittaker_reference_dx_scales_lambda_and_records_diagnostics(self) -> None:
+        from sers_core.types import BaselineSpec, freeze_json_mapping
+
+        x_ref = np.linspace(2180.0, 2280.0, int(round(100.0 / 0.63)) + 1)
+        x_fine = np.linspace(2180.0, 2280.0, int(round(100.0 / 0.315)) + 1)
+        y_fine = 50.0 + 0.01 * (x_fine - 2180.0) + np.random.default_rng(11).normal(0.0, 0.2, x_fine.size)
+        spec = BaselineSpec(
+            method="iarpls",
+            parameters=freeze_json_mapping({
+                "lam": 1e5, "tol": 1e-6, "max_iter": 200, "diff_order": 2, "reference_dx_cm1": 0.63,
+            }),
+            context_pad_cm1=25.0,
+            provider="pybaselines",
+            provider_version="1.2.1",
+            irregular_grid_policy="uniform_baseline_interpolation",
+        )
+        captured = {}
+        from unittest.mock import patch
+
+        def fake_iarpls(_self, values, **kwargs):
+            captured.update(kwargs)
+            return np.zeros_like(values), {"tol_history": np.array([1e-7])}
+
+        with patch("pybaselines.Baseline.iarpls", autospec=True, side_effect=fake_iarpls):
+            result = preprocess.estimate_baseline(x_fine, y_fine, spec)
+        expected_lam = 1e5 * ((0.63 / float(np.median(np.diff(x_fine)))) ** 4)
+        self.assertNotIn("reference_dx_cm1", captured)
+        self.assertAlmostEqual(captured["lam"], expected_lam, places=3)
+        self.assertAlmostEqual(float(dict(result.diagnostics)["scaled_lam"]), expected_lam, places=3)
+        self.assertGreater(x_ref.size, 10)

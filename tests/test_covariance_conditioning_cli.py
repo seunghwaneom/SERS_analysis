@@ -70,6 +70,13 @@ def _audit_envelope(covariance_conditioning: str) -> dict[str, object]:
 
 def test_covariance_conditioning_parser_accepts_external_spelling() -> None:
     parser = load_local_runner_module().build_parser()
+    assert parser.parse_args([]).covariance_conditioning == "column-scaled"
+    assert (
+        parser.parse_args(
+            ["--covariance-conditioning", "raw"]
+        ).covariance_conditioning
+        == "raw"
+    )
     assert (
         parser.parse_args(
             ["--covariance-conditioning", "column-scaled"]

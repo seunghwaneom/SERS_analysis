@@ -1923,6 +1923,8 @@ class StagedReportingV2Tests(unittest.TestCase):
                         self.assertGreaterEqual(min(image.info["dpi"]), 300)
 
     def test_png_writer_preserves_published_gallery_assets_without_closing_ui_figures(self) -> None:
+        import matplotlib.pyplot as plt
+        from sers_core import plotting as plotting_module
         from sers_core.plotting import build_analysis_gallery_result
         from sers_core.types import MANDATORY_GALLERY_FIGURE_NAMES
 
@@ -1931,22 +1933,15 @@ class StagedReportingV2Tests(unittest.TestCase):
             gallery = build_analysis_gallery_result(result)
             self.assertEqual(gallery.status, "complete")
             result = replace(result, gallery_result=gallery)
-            figure_numbers = {figure.number for figure in gallery.figures.values()}
+            original_axes = {key: tuple(figure.axes) for key, figure in gallery.figures.items()}
             original_canvases = {key: figure.canvas for key, figure in gallery.figures.items()}
             original_sizes = {key: tuple(figure.get_size_inches()) for key, figure in gallery.figures.items()}
+            before = set(plt.get_fignums())
             try:
                 output = Path(tmpdir) / "report"
-                with (
-                    patch(
-                        "sers_core.plotting.plt.subplots",
-                        side_effect=AssertionError("Report export must not create GUI figure managers."),
-                    ),
-                    patch(
-                        "sers_core.plotting.plt.figure",
-                        side_effect=AssertionError("Report export must not create GUI figure managers."),
-                    ),
-                ):
-                    manifest = all_data_summary_to_png(result, output)
+                self.assertFalse(hasattr(plotting_module, "plt"))
+                self.assertFalse(hasattr(reporting, "plt"))
+                manifest = all_data_summary_to_png(result, output)
                 gallery_kinds = {key[1] for key in gallery.figures}
                 assets = [asset for asset in manifest["assets"] if asset["kind"] in gallery_kinds]
                 self.assertEqual(len(assets), 2 * len(gallery.figures))
@@ -1956,22 +1951,25 @@ class StagedReportingV2Tests(unittest.TestCase):
                 for asset in assets:
                     signatures = {".png": b"\x89PNG\r\n\x1a\n", ".pdf": b"%PDF"}
                     self.assertTrue((output / asset["path"]).read_bytes().startswith(signatures[Path(asset["path"]).suffix]))
-                self.assertTrue(all(reporting.plt.fignum_exists(number) for number in figure_numbers))
+                self.assertEqual(set(plt.get_fignums()), before)
                 for key, figure in gallery.figures.items():
+                    self.assertEqual(tuple(figure.axes), original_axes[key])
                     self.assertIs(figure.canvas, original_canvases[key])
                     self.assertEqual(tuple(figure.get_size_inches()), original_sizes[key])
             finally:
                 for figure in gallery.figures.values():
-                    reporting.plt.close(figure)
+                    figure.clear()
 
     def test_lazy_png_writer_streams_mandatory_gallery_without_caching_figures_on_result(self) -> None:
+        import matplotlib.pyplot as plt
+        from sers_core import plotting as plotting_module
         from sers_core.types import MANDATORY_GALLERY_FIGURE_NAMES
 
         with tempfile.TemporaryDirectory() as tmpdir:
             result = _global_reporting_result(str(Path(tmpdir) / "source.asc"))
             self.assertIsNone(result.gallery_result)
             produced = []
-            before = set(reporting.plt.get_fignums())
+            before = set(plt.get_fignums())
 
             def track(iterator):
                 def tracked(*args, **kwargs):
@@ -1981,16 +1979,17 @@ class StagedReportingV2Tests(unittest.TestCase):
                         yield key, figure
                 return tracked
 
+            self.assertFalse(hasattr(plotting_module, "plt"))
+            self.assertFalse(hasattr(reporting, "plt"))
             with (
                 patch.object(reporting, "iter_staged_fit_overlay_figures", track(reporting.iter_staged_fit_overlay_figures)),
                 patch.object(reporting, "iter_analysis_gallery_figures", track(reporting.iter_analysis_gallery_figures)),
-                patch("sers_core.plotting.plt.figure", side_effect=AssertionError("GUI figure manager")),
             ):
                 manifest = all_data_summary_to_png(result, Path(tmpdir) / "report")
             self.assertIsNone(result.gallery_result)
             self.assertTrue(set(MANDATORY_GALLERY_FIGURE_NAMES) <= {asset["kind"] for asset in manifest["assets"]})
             self.assertTrue(produced and all(not figure.axes for figure in produced))
-            self.assertEqual(set(reporting.plt.get_fignums()), before)
+            self.assertEqual(set(plt.get_fignums()), before)
 
     def test_lazy_gallery_save_failure_preserves_prior_report_and_closes_generated_figures(self) -> None:
         from matplotlib.figure import Figure

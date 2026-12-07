@@ -615,8 +615,11 @@ def test_assessment_returns_peak_compatible_family_choices_in_stable_order() -> 
 
     recommendation = assess_region_models(inputs, _region(candidate), built_in_acquisition_profile())
 
-    assert tuple(assessment.choice for assessment in recommendation.assessments) == ASSESSMENT_CHOICES[:2]
-    assert len(recommendation.assessments) == 2
+    assert tuple(assessment.choice for assessment in recommendation.assessments) == (
+        *ASSESSMENT_CHOICES[:2], ModelChoice("generalized_gaussian", 1),
+        ModelChoice("uniform_lorentzian", 1),
+    )
+    assert len(recommendation.assessments) == 4
 
 
 def test_one_component_symmetric_signal_recovers_ordered_generic_component() -> None:
@@ -773,7 +776,11 @@ def test_resolved_narrow_doublet_is_globally_eligible_at_three_potentials() -> N
     assert assessment.fit_status == "fit_success"
     assert assessment.rejection_reasons == ()
     assert recommendation.assessment_input_sha256
-    assert tuple(item.choice for item in recommendation.assessments) == ASSESSMENT_CHOICES
+    assert tuple(item.choice for item in recommendation.assessments) == tuple(
+        ModelChoice(family, count) for count in (1, 2) for family in (
+            "pseudo_voigt", "asymmetric_pseudo_voigt", "generalized_gaussian", "uniform_lorentzian",
+        )
+    )
 
 
 def test_resolved_narrow_doublet_preserves_advisory_residual_flags() -> None:
@@ -1010,7 +1017,8 @@ def test_single_maximum_with_curvature_shoulder_carries_residual_warning() -> No
     assert "unresolved_residual_peak" in recommendation.warning_codes
     assert tuple(
         assessment.choice for assessment in recommendation.assessments
-    ) == ASSESSMENT_CHOICES[:2]
+    ) == (*ASSESSMENT_CHOICES[:2], ModelChoice("generalized_gaussian", 1),
+          ModelChoice("uniform_lorentzian", 1))
 
 
 def test_noise_only_region_is_exactly_no_eligible_model() -> None:
@@ -2024,3 +2032,87 @@ def test_warning_evidence_round_trips_and_is_omitted_when_empty() -> None:
         for recommendation in without["recommendations"]
         for assessment in recommendation["assessments"]
     )
+
+
+def test_estimate_flank_ar1_noise_distinguishes_white_vs_correlated_and_short_flanks() -> None:
+    from sers_core.pipeline import estimate_flank_ar1_noise
+
+    rng = np.random.default_rng(2026)
+    x = np.linspace(2180.0, 2300.0, 241)
+    active = (x >= 2220.0) & (x <= 2260.0)
+
+    white = rng.normal(0.0, 2.0, size=x.size)
+    sigma_white, rho_white, source_white = estimate_flank_ar1_noise(x, white, active)
+    assert source_white == "flanks"
+    assert 0.0 <= rho_white <= 0.25
+    assert sigma_white == pytest.approx(2.0, rel=0.35)
+
+    # Strong AR(1) innovations -> rho_hat catches autocorrelation and inflates sigma vs naive MAD.
+    corr = np.zeros_like(x)
+    rho_true = 0.7
+    innov = rng.normal(0.0, 1.0, size=x.size)
+    for t in range(1, x.size):
+        corr[t] = rho_true * corr[t - 1] + innov[t]
+    sigma_corr, rho_corr, source_corr = estimate_flank_ar1_noise(x, corr, active)
+    assert source_corr == "flanks"
+    assert rho_corr > 0.45
+    assert sigma_corr > first_difference_mad_sigma(corr[~active]) * 1.15
+
+    # Fewer than 8 flank points triggers ROI fallback with rho = 0.0.
+    short_active = (x >= 2181.5) & (x <= 2298.5)
+    sigma_fb, rho_fb, source_fb = estimate_flank_ar1_noise(x, white, short_active)
+    assert source_fb == "roi_fallback"
+    assert rho_fb == 0.0
+    assert sigma_fb == pytest.approx(first_difference_mad_sigma(white[short_active]))
+
+
+def test_profile_ar1_information_criteria_is_scale_invariant_and_reflects_whitening() -> None:
+    from sers_core.fitters import profile_ar1_information_criteria
+
+    rng = np.random.default_rng(99)
+    obs = rng.normal(0.0, 3.0, size=80)
+    pred = np.zeros_like(obs)
+    sig = np.full_like(obs, 1.5)
+
+    base = profile_ar1_information_criteria(obs, pred, sig, 4, 0.5)
+    scaled = profile_ar1_information_criteria(obs, pred, sig * 7.25, 4, 0.5)
+    for left, right in zip(base, scaled, strict=True):
+        assert left == pytest.approx(right, rel=1e-12, abs=1e-12)
+
+    # Positive AR(1) residuals achieve lower profiled neg2ll when rho matches autocorrelation.
+    ar_obs = np.zeros(120)
+    for t in range(1, 120):
+        ar_obs[t] = 0.75 * ar_obs[t - 1] + rng.normal(0.0, 1.0)
+    unit_sig = np.ones_like(ar_obs)
+    ic_zero = profile_ar1_information_criteria(ar_obs, np.zeros_like(ar_obs), unit_sig, 4, 0.0)
+    ic_ar = profile_ar1_information_criteria(ar_obs, np.zeros_like(ar_obs), unit_sig, 4, 0.75)
+    assert ic_ar[0] < ic_zero[0]
+    assert ic_ar[2] < ic_zero[2]
+
+
+def test_recommend_region_model_prefers_nonblocked_candidate_and_falls_back_gracefully() -> None:
+    blocked_low_aicc = replace(
+        _assessment(ASSESSMENT_CHOICES[3], aicc=100.0, bic=120.0),
+        warning_codes=("ill_conditioned_covariance",),
+    )
+    clean_runner = replace(
+        _assessment(ASSESSMENT_CHOICES[1], aicc=110.0, bic=130.0),
+        warning_codes=("residual_lag1_autocorrelation",),
+    )
+    preferred = recommend_region_model("region-cn", (blocked_low_aicc, clean_runner))
+    assert preferred.status == "recommended"
+    assert preferred.recommendation == clean_runner.choice
+    assert "recommended_with_blocker_warnings" not in preferred.warning_codes
+    assert "without blocking warnings" in preferred.rationale
+
+    # When every alternative carries a blocking warning, lowest finite AICc wins with explicit flag.
+    all_blocked = recommend_region_model(
+        "region-cn",
+        (
+            blocked_low_aicc,
+            replace(_assessment(ASSESSMENT_CHOICES[1], aicc=110.0, bic=130.0), warning_codes=("active_parameter_bound",)),
+        ),
+    )
+    assert all_blocked.status == "recommended"
+    assert all_blocked.recommendation == blocked_low_aicc.choice
+    assert "recommended_with_blocker_warnings" in all_blocked.warning_codes

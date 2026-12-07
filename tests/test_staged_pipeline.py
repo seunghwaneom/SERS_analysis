@@ -548,6 +548,71 @@ def test_final_region_inputs_use_constant_corrected_first_difference_mad_sigma()
     assert not np.allclose(sigma, poisson_sigma)
 
 
+@pytest.mark.parametrize("irregular", (False, True))
+def test_final_baseline_preserves_broad_peak_and_is_independent_of_region_crop(
+    irregular: bool,
+) -> None:
+    from sers_core import pipeline
+
+    profile = built_in_acquisition_profile()
+    fraction = np.linspace(0.0, 1.0, 1650)
+    x = 1650.0 + 1050.0 * (fraction**1.1 if irregular else fraction)
+    truth = 18000.0 + 0.2 * (x - 2000.0)
+    peak = 23000.0 * np.exp(-0.5 * ((x - 2000.0) / 25.0) ** 2)
+    y = truth + peak + 20.0 * np.sin(np.arange(x.size) * 1.7)
+    record = SpectralRecord(
+        filepath="/synthetic/broad-peak.asc", datetime=datetime(2026, 1, 1),
+        voltage=0.0, suffix=0, spot_folder="SPOT B1", spot_letter="B",
+        wavenumbers=x, intensities=y, metadata={},
+    )
+    candidate = PeakCandidate(
+        candidate_id="broad", center_cm1=2000.0, prominence=23000.0,
+        width_cm1=40.0, support_record_count=1, total_record_count=1,
+        support_fraction=1.0, observations=(),
+    )
+    regions = tuple(SelectedRegion(
+        region_id=f"region-{i}", bounds_cm1=bounds,
+        candidate_ids=(candidate.candidate_id,), selection_origin="manual",
+        rationale="Same broad peak with alternative fit windows.",
+    ) for i, bounds in enumerate(((1935.0, 2085.0), (1970.0, 2030.0)), 1))
+    # Use separate plans: a peak cannot belong to two regions in one plan.
+    def plan_for(region):
+        return build_analysis_plan_draft(
+            lifecycle="regions_selected", acquisition_profile=profile,
+            candidates=CandidateSet(
+                search_range_cm1=(float(x[0]), float(x[-1])),
+                candidates=(candidate,), config=profile.discovery,
+                record_ids=(record.filepath,),
+            ),
+            selected_regions=(region,), preprocessing_provenance={},
+        )
+
+    provider = ProjectBaselineProvider()
+    expected = provider.estimate(x, y, profile.discovery.baseline)
+    outputs = []
+    for region in regions:
+        inputs = pipeline._build_staged_region_inputs(
+            [record], plan_for(region), provider, cancel_check=None,
+        )[region.region_id]
+        context = (x >= region.bounds_cm1[0] - 25.0) & (x <= region.bounds_cm1[1] + 25.0)
+        np.testing.assert_array_equal(inputs.x_values[0], x[context])
+        np.testing.assert_array_equal(inputs.baseline_values[0], expected.baseline[context])
+        np.testing.assert_allclose(inputs.corrected_y_values[0] + inputs.baseline_values[0], y[context])
+        assert not inputs.baseline_values[0].flags.writeable
+        active = inputs.fit_masks[0]
+        # Known synthetic peak, with an a priori 5% amplitude tolerance.
+        assert np.max(inputs.corrected_y_values[0][active]) == pytest.approx(23000.0, rel=0.05)
+        provenance = json.loads(canonical_json_bytes(inputs.baseline_provenance))
+        assert provenance["estimation_domain"] == "shared_discovery_context/v1"
+        assert provenance["records"][0]["diagnostics"]["estimation_range_cm1"] == [1650.0, 2700.0]
+        outputs.append(inputs)
+    common, left, right = np.intersect1d(
+        outputs[0].x_values[0], outputs[1].x_values[0], return_indices=True,
+    )
+    assert common.size > 0
+    np.testing.assert_array_equal(outputs[0].baseline_values[0][left], outputs[1].baseline_values[0][right])
+
+
 def test_assessment_uses_deterministic_bounded_screening() -> None:
     from sers_core import pipeline
 
@@ -790,20 +855,28 @@ def test_bounded_assessment_preserves_recommendation_and_rejections() -> None:
             ].append((completed, total)),
         )
 
-    assert curve_fit_calls == 45 * 6 * 2
+    assert curve_fit_calls == 45 * 12 * 2
     assert progress_by_region[region.region_id] == [
-        (completed, 45 * 2) for completed in range(1, 91)
-    ]
-    assert progress_by_region[paired_region.region_id] == [
         (completed, 45 * 4) for completed in range(1, 181)
     ]
+    assert progress_by_region[paired_region.region_id] == [
+        (completed, 45 * 8) for completed in range(1, 361)
+    ]
+    expanded_choices = tuple(
+        ModelChoice(family, count)
+        for count in (1, 2)
+        for family in (
+            "pseudo_voigt", "asymmetric_pseudo_voigt",
+            "generalized_gaussian", "uniform_lorentzian",
+        )
+    )
     assert [assessment.choice for assessment in recommendation.assessments] == list(
-        choice for choice in _ASSESSMENT_CHOICES if choice.component_count == 1
+        choice for choice in expanded_choices if choice.component_count == 1
     )
     assert [
         assessment.choice for assessment in paired_recommendation.assessments
     ] == list(
-        _ASSESSMENT_CHOICES
+        expanded_choices
     )
     assert all(
         assessment.record_count == len(records)
@@ -876,6 +949,7 @@ def test_final_run_after_bounded_assessment_uses_all_records() -> None:
     class _FakeFitter:
         last_voltage_matrices = ()
         last_matrix_fit_provenance = ()
+        last_iteration_traces = ()
         last_voltage_audit = {}
         last_record_audit = ()
 

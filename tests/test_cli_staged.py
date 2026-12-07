@@ -533,12 +533,12 @@ def test_staged_parser_defaults_to_native_intensity_and_accepts_explicit_legacy_
 
 
 def test_nir_cn_v1_and_speed_profiles_resolve_to_frozen_exact_values(runner) -> None:
-    expected = {
-        "accurate": (6, 3, 2, "arpls", 50),
-        "balanced": (4, 2, 1, "arpls", 30),
+    expected_default = {
+        "accurate": (6, 3, 2, "iarpls", 200),
+        "balanced": (4, 2, 1, "iarpls", 200),
         "fast": (2, 1, 1, "endpoint", None),
     }
-    for speed, values in expected.items():
+    for speed, values in expected_default.items():
         args = _parse(runner, "--base-dir", ".", "--speed-profile", speed)
         spec, plan = runner.resolve_staged_nir_request(args, source_paths=("source",))
         fit_attempts, refinement_iterations, optimization_iterations, method, max_iter = values
@@ -554,22 +554,57 @@ def test_nir_cn_v1_and_speed_profiles_resolve_to_frozen_exact_values(runner) -> 
         assert spec.acquisition_profile.discovery.baseline.method == method
         parameters = dict(spec.acquisition_profile.discovery.baseline.parameters)
         assert parameters.get("max_iter") == max_iter
+        if method == "iarpls":
+            assert parameters.get("reference_dx_cm1") == 0.63
+
+    expected_legacy = {
+        "accurate": (6, 3, 2, "arpls", 50),
+        "balanced": (4, 2, 1, "arpls", 30),
+        "fast": (2, 1, 1, "endpoint", None),
+    }
+    for speed, values in expected_legacy.items():
+        args = _parse(
+            runner,
+            "--base-dir", ".",
+            "--acquisition-profile", "nir-cn-v1",
+            "--speed-profile", speed,
+        )
+        spec, plan = runner.resolve_staged_nir_request(args, source_paths=("source",))
+        fit_attempts, refinement_iterations, optimization_iterations, method, max_iter = values
+        assert plan is None
+        assert spec.fit_attempts == fit_attempts
+        assert spec.refinement_iterations == refinement_iterations
+        assert spec.acquisition_profile.region_search.optimization_iterations == optimization_iterations
+        assert spec.acquisition_profile.discovery.baseline.method == method
+        parameters = dict(spec.acquisition_profile.discovery.baseline.parameters)
+        assert parameters.get("max_iter") == max_iter
         with pytest.raises(FrozenInstanceError):
             spec.fit_attempts = 99
         with pytest.raises(FrozenInstanceError):
             spec.acquisition_profile.region_search.step_cm1 = 99.0
 
-    accurate, _ = runner.resolve_staged_nir_request(
+    accurate_default, _ = runner.resolve_staged_nir_request(
         _parse(runner, "--base-dir", ".", "--speed-profile", "accurate"),
         source_paths=("source",),
     )
-    assert accurate.profile_id == "nir-cn-v1"
-    assert accurate.acquisition_profile.region_search.search_range_cm1 == (2200.0, 2280.0)
-    assert accurate.acquisition_profile.discovery.minimum_prominence_noise_ratio == 3.0
-    assert accurate.acquisition_profile.discovery.minimum_separation_cm1 == 5.0
-    assert accurate.acquisition_profile.discovery.minimum_width_cm1 == 0.5
-    assert accurate.acquisition_profile.discovery.maximum_width_cm1 == 40.0
-    assert accurate.acquisition_profile.discovery.maximum_candidates == 50
+    assert accurate_default.profile_id == "nir-cn-iarpls-v3"
+    assert accurate_default.acquisition_profile.region_search.search_range_cm1 == (2200.0, 2280.0)
+    assert accurate_default.acquisition_profile.discovery.minimum_prominence_noise_ratio == 3.0
+    assert accurate_default.acquisition_profile.discovery.minimum_separation_cm1 == 5.0
+    assert accurate_default.acquisition_profile.discovery.minimum_width_cm1 == 0.5
+    assert accurate_default.acquisition_profile.discovery.maximum_width_cm1 == 40.0
+    assert accurate_default.acquisition_profile.discovery.maximum_candidates == 50
+
+    accurate_legacy, _ = runner.resolve_staged_nir_request(
+        _parse(
+            runner,
+            "--base-dir", ".",
+            "--acquisition-profile", "nir-cn-v1",
+            "--speed-profile", "accurate",
+        ),
+        source_paths=("source",),
+    )
+    assert accurate_legacy.profile_id == "nir-cn-v1"
     with pytest.raises(TypeError):
         runner.NIR_SPEED_PROFILES["balanced"] = runner.NIR_SPEED_PROFILES["fast"]
 
@@ -588,7 +623,7 @@ def test_profile_resolution_order_and_derived_hash_are_deterministic(runner) -> 
     second, _ = runner.resolve_staged_nir_request(_parse(runner, *argv), source_paths=("source",))
 
     assert first == second
-    assert first.profile_id.startswith("nir-cn-v1@")
+    assert first.profile_id.startswith("nir-cn-iarpls-v3@")
     assert first.acquisition_profile_sha256 == acquisition_profile_sha256(first.acquisition_profile)
     assert first.acquisition_profile.region_search.optimization_iterations == 1
     assert first.acquisition_profile.region_search.search_range_cm1 == (2190.0, 2290.0)
@@ -639,6 +674,25 @@ def test_baseline_primary_challenger_validation_happens_before_discovery(runner)
     )
     with pytest.raises(runner.CLIUsageError, match="challenger"):
         runner.resolve_staged_nir_request(invalid, source_paths=("source",))
+
+    self_challenger = _parse(
+        runner,
+        "--base-dir", ".",
+        "--baseline-challengers", "iarpls",
+    )
+    with pytest.raises(runner.CLIUsageError, match="challenger"):
+        runner.resolve_staged_nir_request(self_challenger, source_paths=("source",))
+
+    valid_iarpls = _parse(
+        runner,
+        "--base-dir", ".",
+        "--baseline-challengers", "rolling_ball,snip",
+    )
+    spec_iarpls, _ = runner.resolve_staged_nir_request(valid_iarpls, source_paths=("source",))
+    assert spec_iarpls.acquisition_profile.discovery.baseline.method == "iarpls"
+    assert spec_iarpls.acquisition_profile.discovery.challengers.methods == (
+        "rolling_ball", "snip"
+    )
 
     valid = _parse(
         runner,
@@ -694,7 +748,7 @@ def test_migrated_asls_requires_review_and_explicit_replacement_invalidates_evid
     assert unchanged.lifecycle == "needs_baseline_review"
     assert unchanged_spec.acquisition_profile.discovery.challengers.enabled is False
 
-    for method in ("arpls", "endpoint"):
+    for method in ("iarpls", "arpls", "endpoint"):
         spec, replacement = runner.resolve_staged_nir_request(
             _parse(
                 runner,
@@ -1651,12 +1705,13 @@ def test_invalid_cli_values_are_usage_errors_before_analysis(runner, tmp_path, c
     assert "Traceback" not in capsys.readouterr().err
 
 
-def test_data_root_uses_cwd_then_environment_then_explicit_override(tmp_path, monkeypatch):
+def test_data_root_uses_nir_then_environment_then_explicit_override(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("SERS_DATA_ROOT", raising=False)
     local = load_local_runner_module()
     args = local.build_parser().parse_args([])
-    assert local.resolve_analysis_dirs(args, Path(args.data_root)) == [tmp_path.resolve()]
+    assert Path(args.data_root) == Path("G:/내 드라이브/KAIST/_CCM/SERS/NIR")
+    assert local.DEFAULT_UVVIS_DATA_ROOT == local.DEFAULT_DATA_ROOT
 
     environment_root = tmp_path / "environment"
     monkeypatch.setenv("SERS_DATA_ROOT", str(environment_root))
@@ -1676,3 +1731,53 @@ def test_invalid_profile_encoding_is_a_usage_error(runner, tmp_path, capsys):
         "--acquisition-profile", str(profile_path), "--plot-scope", "none",
     ]) == 2
     assert "Traceback" not in capsys.readouterr().err
+
+
+def test_cli_preserves_input_admission_and_applies_minimum_relative_prominence(runner, tmp_path) -> None:
+    from sers_core.reporting import load_report_manifest
+    from sers_core.types import AdmissionLedgerSnapshot
+
+    source = tmp_path / "spectra"
+    source.mkdir()
+    x = np.linspace(2200.0, 2280.0, 401)
+    y = 10.0 + np.exp(-0.5 * ((x - 2240.0) / 1.2) ** 2)
+    (source / "sample_0_5V.asc").write_text(
+        "\n".join(f"{point:.8f} {intensity:.12f}" for point, intensity in zip(x, y)),
+        encoding="utf-8",
+    )
+    report_dir = tmp_path / "report_out"
+    args = _parse(
+        runner,
+        "--base-dir", str(source),
+        "--speed-profile", "fast",
+        "--baseline-challengers", "",
+        "--minimum-relative-prominence", "0.05",
+        "--fit-attempts", "1",
+        "--fit-maxfev", "200",
+        "--report-output", str(report_dir),
+        "--plot-scope", "none",
+    )
+    outcome = runner.run_from_args(args, run_plots=False)
+
+    assert outcome.result is not None
+    assert isinstance(outcome.result.input_admission, AdmissionLedgerSnapshot)
+    assert outcome.analysis_plan.acquisition_profile.discovery.minimum_relative_prominence == pytest.approx(0.05)
+    assert list(outcome.result.input_admission.admitted_record_ids) == [
+        r.filepath for r in outcome.result.raw_records
+    ]
+    assert list(outcome.result.input_admission.selected_record_ids) == [
+        r.filepath for r in outcome.result.raw_records
+    ]
+    assert all(r.admission_binding is not None for r in outcome.result.raw_records)
+    manifest = load_report_manifest(report_dir / "summary_manifest.json")
+    assert len(manifest["records"]) == 1
+
+    with pytest.raises(runner.CLIUsageError):
+        runner._apply_staged_decisions(
+            _parse(
+                runner,
+                "--decide", "r1", "pseudo_voigt", "1",
+                "--minimum-relative-prominence", "0.1",
+            ),
+            None,
+        )

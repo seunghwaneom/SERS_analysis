@@ -1074,7 +1074,10 @@ def _independent_assessment_digest(
                 "selected_candidate_ids": selected,
             }
             for component_count in range(1, len(selected) + 1)
-            for family in ("pseudo_voigt", "asymmetric_pseudo_voigt")
+            for family in (
+                "pseudo_voigt", "asymmetric_pseudo_voigt",
+                "generalized_gaussian", "uniform_lorentzian",
+            )
         ],
         "model_search_policy": "selected_candidate_pool_counts_1_through_n/v1",
         "provenance": {
@@ -1857,3 +1860,42 @@ def test_common_basin_retains_competitive_minima_across_further_optimization(
         "multi_start_excess_center_spread"
         in diagnostics["optimization_rejection_reasons"]
     ) is (expected_span > 0.0)
+
+
+def test_flat_folder_spot_underscore_files_keep_distinct_spots_in_voltage_matrix(tmp_path: Path) -> None:
+    from sers_core.io import load_spectral_data
+
+    x = np.linspace(100.0, 110.0, 41)
+    filenames = (
+        "SPOT_A_-0_20V.asc",
+        "SPOT_A_0_00V.asc",
+        "SPOT_B_-0_20V.asc",
+        "SPOT_B_0_00V.asc",
+    )
+    for offset, filename in enumerate(filenames):
+        y = pseudo_voigt(x, 8.0 + offset, 105.0, 1.0, 0.5)
+        np.savetxt(tmp_path / filename, np.column_stack((x, y)))
+
+    records = list(load_spectral_data(str(tmp_path)).require_complete().records)
+    candidate = PeakCandidate("candidate", 105.0, 8.0, 2.0, len(records), len(records), 1.0, (), ())
+    inputs = RegionModelInput(
+        tuple(record.filepath for record in records),
+        tuple(record.filepath for record in records),
+        tuple(record.wavenumbers for record in records),
+        tuple(record.intensities for record in records),
+        tuple(np.ones(record.wavenumbers.size, dtype=bool) for record in records),
+        tuple(np.full(record.wavenumbers.size, 0.2) for record in records),
+        tuple(np.zeros(record.wavenumbers.size) for record in records),
+        (candidate,),
+        freeze_json_mapping({"method": "flat-spot-matrix"}),
+    )
+    region = SelectedRegion("region-flat-spot", (100.0, 110.0), (candidate.candidate_id,), "cli_plan", "fixture")
+    matrix = build_voltage_matrices(region, inputs, {record.filepath: record for record in records})[0]
+    assert matrix.status == "global_eligible"
+    assert [(row.spot_id, row.voltage, row.row_status) for row in matrix.rows] == [
+        ("A", -0.2, "included_global"),
+        ("B", -0.2, "included_global"),
+        ("A", 0.0, "included_global"),
+        ("B", 0.0, "included_global"),
+    ]
+    assert all(cell.status == "observed" for cell in matrix.qc_cells)

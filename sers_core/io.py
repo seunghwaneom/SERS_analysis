@@ -5,7 +5,7 @@ import io as _text_io
 import json
 import os
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,10 +28,21 @@ from .types import (
 )
 
 _DATE_TIME_RE = re.compile(r"Date and Time:\s+(.*)")
-_SPOT_LETTER_RE = re.compile(r"SPOT\s*([A-Z])(?:\d+)?", re.IGNORECASE)
-_VOLTAGE_RE = re.compile(r"(?P<sign>[+-]?)(?P<int>\d+)(?:[._](?P<dec>\d+))?\s*V(?P<suffix>\d*)", re.IGNORECASE)
+_SPOT_LETTER_RE = re.compile(
+    r"(?<![A-Za-z0-9])SPOT(?:[\s_-]*([A-Z])(?:\d+)?|[\s_-]+(\d+)|(\d+))(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_VOLTAGE_DIGITS_PATTERN = r"(?:0|[1-9]\d?)_\d+|\d+(?:\.\d+)?"
+_VOLTAGE_RE = re.compile(
+    rf"(?P<sign>[+-]?)(?P<digits>{_VOLTAGE_DIGITS_PATTERN})\s*(?P<unit>m?V)(?P<suffix>\d*)",
+    re.IGNORECASE,
+)
 _OCV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])OCV(?![A-Za-z0-9])", re.IGNORECASE)
-_VOLTAGE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([+-]?\d+(?:[._]\d+)?\s*V\d*)(?![A-Za-z0-9])", re.IGNORECASE)
+_VOLTAGE_TOKEN_RE = re.compile(
+    rf"(?<![A-Za-z0-9])([+-]?(?:{_VOLTAGE_DIGITS_PATTERN})\s*m?V\d*)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+MAX_ABS_APPLIED_VOLTAGE_V = 10.0
 _SUFFIX_TAG_RE = re.compile(r"(?i)[ _-]+(sig|bgd)$")
 _INSTRUMENT_HINT_RE = re.compile(r"(\d+nm|\d+mw|xlense|\d+um|grating\d+|\d+sx\d+|plate|cell)", re.IGNORECASE)
 _WAVENUMBER_HINT_RE = re.compile(r"(?<!\d)(\d{3,4})(?:[_-]\d+)?(?!\d)")
@@ -235,21 +246,37 @@ def parse_voltage(voltage_text: str) -> Tuple[float, int]:
         return 0.0, 0
 
     sign = -1.0 if match.group("sign") == "-" else 1.0
-    integer = float(match.group("int"))
-    decimal_raw = match.group("dec")
+    digits_raw = match.group("digits")
+    if "_" in digits_raw:
+        integer_raw, decimal_raw = digits_raw.split("_", 1)
+    elif "." in digits_raw:
+        integer_raw, decimal_raw = digits_raw.split(".", 1)
+    else:
+        integer_raw, decimal_raw = digits_raw, ""
+    integer = float(integer_raw)
     decimal = float(f"0.{decimal_raw}") if decimal_raw else 0.0
     value = sign * (integer + decimal)
+    if match.group("unit").lower() == "mv":
+        value /= 1000.0
     suffix_raw = match.group("suffix")
     suffix = int(suffix_raw) if suffix_raw else 0
     return value, suffix
 
 
 def _potential_tokens(stem: str) -> tuple[str, ...]:
+    masked_stem = _SPOT_LETTER_RE.sub(lambda match: " " * len(match.group(0)), stem)
     matches = (
-        *((match.start(), match.group(0)) for match in _OCV_TOKEN_RE.finditer(stem)),
-        *((match.start(), match.group(1)) for match in _VOLTAGE_TOKEN_RE.finditer(stem)),
+        *((match.start(), match.group(0)) for match in _OCV_TOKEN_RE.finditer(masked_stem)),
+        *((match.start(), match.group(1)) for match in _VOLTAGE_TOKEN_RE.finditer(masked_stem)),
     )
     return tuple(token for _, token in sorted(matches, key=lambda item: item[0]))
+
+
+def _format_voltage_label(value: float) -> str:
+    if round(value, 2) == round(value, 6):
+        return f"{value:.2f}V"
+    formatted = f"{value:.6f}".rstrip("0").rstrip(".")
+    return f"{formatted}V"
 
 
 def extract_voltage_info(filename: str) -> Tuple[float, int, str, str, bool]:
@@ -263,9 +290,13 @@ def extract_voltage_info(filename: str) -> Tuple[float, int, str, str, bool]:
 
     parsed = tuple(parse_voltage(token) for token in numeric)
     first_value, first_suffix = parsed[0]
-    if ocv_count or any(value != first_value or suffix != first_suffix for value, suffix in parsed[1:]):
+    if (
+        ocv_count
+        or any(abs(value) > MAX_ABS_APPLIED_VOLTAGE_V for value, _ in parsed)
+        or any(value != first_value or suffix != first_suffix for value, suffix in parsed[1:])
+    ):
         return 0.0, 0, "none", "ambiguous", False
-    return first_value, first_suffix, "applied", f"{first_value:.2f}V", True
+    return first_value, first_suffix, "applied", _format_voltage_label(first_value), True
 
 
 def _read_asc_bytes(filepath: str) -> bytes:
@@ -320,13 +351,12 @@ def parse_datetime(content: str) -> Optional[datetime]:
 
 
 def extract_spot_letter(spot_folder: str, filename: str) -> Optional[str]:
-    folder_match = _SPOT_LETTER_RE.search(spot_folder or "")
-    if folder_match:
-        return folder_match.group(1).upper()
-
-    file_match = _SPOT_LETTER_RE.search(filename or "")
-    if file_match:
-        return file_match.group(1).upper()
+    for text in (spot_folder or "", filename or ""):
+        match = _SPOT_LETTER_RE.search(text)
+        if match:
+            token = match.group(1) or match.group(2) or match.group(3)
+            if token:
+                return token.upper()
     return None
 
 
@@ -432,6 +462,18 @@ def parse_metadata(
     }
 
 
+def _split_spectral_columns(line: str) -> list[str]:
+    stripped = line.strip()
+    if not stripped:
+        return []
+    parts = stripped.split()
+    if len(parts) == 1 or ("," in parts[0] or ";" in parts[0]):
+        for sep in (",", ";"):
+            if sep in stripped:
+                return [item.strip() for item in stripped.split(sep) if item.strip()]
+    return parts
+
+
 def parse_wavenumber_intensity_with_counts(
     content: str,
 ) -> Tuple[np.ndarray, np.ndarray, AscParseCounts]:
@@ -446,13 +488,18 @@ def parse_wavenumber_intensity_with_counts(
     malformed_rows = 0
     non_finite_rows = 0
     for line in content.splitlines():
-        parts = line.split()
+        parts = _split_spectral_columns(line)
         if not parts:
             continue
         try:
             wavenumber = float(parts[0])
         except ValueError:
             continue
+        if not wavenumbers and len(parts) > 2:
+            try:
+                float(parts[1])
+            except ValueError:
+                continue
         data_rows += 1
         if len(parts) < 2:
             malformed_rows += 1
@@ -647,6 +694,7 @@ def load_spectral_data(
     *,
     cancel_check: CancelCheck | None = None,
     sif_options: SIFOptions | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> AdmissionResult:
     if cancel_check is not None:
         cancel_check()
@@ -721,8 +769,10 @@ def load_spectral_data(
             to_load.append(path)
 
     worker_count = max(1, int(max_workers))
+    if progress_callback is not None:
+        progress_callback("load", 0, len(to_load))
     if worker_count == 1 or len(to_load) < 2:
-        for path in to_load:
+        for completed, path in enumerate(to_load, 1):
             if cancel_check is not None:
                 cancel_check()
             _, record, error = _load_spectral_record_result(
@@ -735,6 +785,8 @@ def load_spectral_data(
                 skipped.append(AdmissionEntry(filepath=path, reason=str(error)))
             elif record is not None:
                 loaded.append(AdmissionEntry(filepath=path, record=record))
+            if progress_callback is not None:
+                progress_callback("load", completed, len(to_load))
         skipped.sort(key=lambda entry: entry.filepath)
         return AdmissionResult(discovered, tuple(loaded), tuple(skipped))
 
@@ -757,7 +809,7 @@ def load_spectral_data(
         executor.shutdown(wait=True, cancel_futures=True)
         raise
     try:
-        for future in futures:
+        for completed, future in enumerate(futures, 1):
             if cancel_check is not None:
                 cancel_check()
             path, record, error = future.result()
@@ -767,6 +819,8 @@ def load_spectral_data(
                 skipped.append(AdmissionEntry(filepath=path, reason=str(error)))
             elif record is not None:
                 loaded.append(AdmissionEntry(filepath=path, record=record))
+            if progress_callback is not None:
+                progress_callback("load", completed, len(to_load))
     except BaseException:
         for future in futures:
             future.cancel()

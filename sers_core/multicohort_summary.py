@@ -16,7 +16,7 @@ from .multicohort_types import (
 )
 from .plotting import _fit_curve_xy, _fit_spot_identity, within_spot_scales
 from .preprocess import first_difference_mad_sigma
-from .types import AnalysisResult, FitResult, RegionAnalysisResult, canonical_json_bytes
+from .types import AnalysisResult, FitResult, RegionAnalysisResult, SpotSlopeResult, canonical_json_bytes
 
 
 def descriptor_bounds(
@@ -284,25 +284,65 @@ def _descriptor_fields(observations: list[RecordObservable], convention: RelACon
     }
 
 
+def _component_slopes(
+    region: RegionAnalysisResult, members: list[FitResult], spot: str,
+) -> tuple[ComponentSlope, ...]:
+    # Repeated sweeps of one physical SPOT have separate matrix-local keys.
+    # Rank inside each matrix before comparing their descriptive positions.
+    matrix_ids = {fit.global_fit_id or "" for fit in members}
+    slopes = [slope for slope in region.spot_slopes if slope.spot_id == spot]
+    ranked: dict[int, list[tuple[tuple[str, str], list[float], list[SpotSlopeResult]]]] = {}
+    for matrix_id in sorted(matrix_ids):
+        centers: dict[tuple[str, str], list[float]] = {}
+        for fit in members:
+            if fit.success and (fit.global_fit_id or "") == matrix_id:
+                for component in fit.components:
+                    # The fitter's covariance/slope identity uses this sentinel
+                    # for an unassigned candidate, not the component ID itself.
+                    key = (component.candidate_id or "unassigned", component.component_id)
+                    centers.setdefault(key, []).append(float(component.center_cm1))
+        medians = {key: float(np.median(values)) for key, values in centers.items()}
+        matrix_slopes = [slope for slope in slopes if not matrix_id or slope.matrix_id == matrix_id]
+        for slope in matrix_slopes:
+            centers.setdefault((slope.candidate_id, slope.component_id), [])
+        keys = sorted(centers, key=lambda key: (medians.get(key, float("inf")), key))
+        for rank, key in enumerate(keys, 1):
+            matches = [s for s in matrix_slopes if (s.candidate_id, s.component_id) == key]
+            ranked.setdefault(rank, []).append((key, centers[key], matches))
+
+    rows = []
+    for rank, groups in sorted(ranked.items()):
+        keys = {key for key, _centers, _slopes in groups}
+        values = [center for _key, centers, _slopes in groups for center in centers]
+        matches = [slope for _key, _centers, slopes in groups for slope in slopes]
+        median = float(np.median(values)) if values else None
+        if len(keys) > 1:
+            rows.append(ComponentSlope(
+                rank, median, "unassigned", f"rank-{rank}-unassigned",
+                "slope_ineligible_candidate_identity", 0, None, None,
+                "candidate_identity_differs_between_matrices",
+            ))
+            continue
+        key = next(iter(keys))
+        # There is no registered pooling rule for independent sweep slopes.
+        # Keep them in the result; never select the first or fabricate an SE.
+        slope = matches[0] if len(groups) == 1 and len(matches) == 1 else None
+        reason = "multiple_matrix_slopes_require_review" if len(groups) > 1 or len(matches) > 1 else "no_slope_result"
+        rows.append(ComponentSlope(
+            rank, median, key[0], key[1], slope.status if slope else "no_slope_result",
+            slope.voltage_count if slope else 0, slope.slope if slope else None,
+            slope.standard_error if slope else None,
+            slope.uncertainty_unavailable_reason if slope else reason,
+        ))
+    return tuple(rows)
+
+
 def _summarize_region(region: RegionAnalysisResult, convention: RelAConvention) -> RegionProjection:
     fits = _applied_fits(region)
     shape_rows, scales, shape_reasons = shape_voltage_rows(region)
     spots = []
     for spot in sorted({_fit_spot_identity(fit) for fit in fits}):
         members = [fit for fit in fits if _fit_spot_identity(fit) == spot]
-        # Component IDs are matrix-local, including across SPOTs in one cohort.
-        # Match by median-centre rank, not by those unrelated IDs.
-        centers: dict[tuple[str, str], list[float]] = {}
-        for fit in members:
-            if fit.success:
-                for component in fit.components:
-                    key = (component.candidate_id or component.component_id, component.component_id)
-                    centers.setdefault(key, []).append(float(component.center_cm1))
-        medians = {key: float(np.median(values)) for key, values in centers.items()}
-        for slope in region.spot_slopes:
-            if slope.spot_id == spot:
-                centers.setdefault((slope.candidate_id, slope.component_id), [])
-        keys = sorted(centers, key=lambda key: (medians.get(key, float("inf")), key))
         observations = []
         for fit in members:
             c, a = region_window_values(fit, region.region.bounds_cm1)
@@ -311,21 +351,10 @@ def _summarize_region(region: RegionAnalysisResult, convention: RelAConvention) 
                 c.reason or a.reason or "denominator_not_computed",
             ))
         descriptor_fields = _descriptor_fields(observations, convention)
-        component_rows = []
-        for rank, key in enumerate(keys, 1):
-            slope = next((s for s in region.spot_slopes
-                          if s.spot_id == spot and (s.candidate_id, s.component_id) == key), None)
-            component_rows.append(ComponentSlope(
-                rank, medians.get(key), key[0], key[1],
-                slope.status if slope else "no_slope_result",
-                slope.voltage_count if slope else 0, slope.slope if slope else None,
-                slope.standard_error if slope else None,
-                slope.uncertainty_unavailable_reason if slope else "no_slope_result",
-            ))
         curves = [values for (_v, s), values in sorted(shape_rows.items()) if s == spot]
         shape_y = tuple(float(v) for v in np.mean([y for _x, y in curves], axis=0)) if curves else ()
         spots.append(SpotQuantities(
-            spot_id=spot, record_count=len(members), centre_slopes=tuple(component_rows),
+            spot_id=spot, record_count=len(members), centre_slopes=_component_slopes(region, members, spot),
             shape_x_cm1=tuple(float(v) for v in curves[0][0]) if curves else (), shape_y=shape_y,
             shape_scale=scales.get(spot) if curves else None, shape_n_potentials=len(curves),
             shape_reason=None if curves else shape_reasons.get(spot, "no_shape_curves"),

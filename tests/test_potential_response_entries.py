@@ -470,10 +470,15 @@ def test_session_bootstrap_validation_passes_explicit_model_to_shared_helper(
 
 def test_gui_task_selection_is_explicit_and_does_not_leak_between_runs(monkeypatch):
     runner = _runner()
-    opened_tasks = []
+    panel_calls = []
+    monkeypatch.setattr(
+        "sers_panel.launcher.main",
+        lambda argv=None: panel_calls.append(list(argv or ())) or 0,
+    )
+    opened_tk_tasks = []
     monkeypatch.setattr(
         "sers_local_gui.run_gui",
-        lambda core, *, initial_task="peak": opened_tasks.append(initial_task) or 0,
+        lambda core, *, initial_task="peak": opened_tk_tasks.append(initial_task) or 0,
     )
     assert runner.main(["--gui", "--task", "potential_response"]) == 0
     assert runner.main(["--gui"]) == 0
@@ -482,7 +487,14 @@ def test_gui_task_selection_is_explicit_and_does_not_leak_between_runs(monkeypat
     with pytest.raises(SystemExit) as stopped:
         runpy.run_path(sys.argv[0], run_name="__main__")
     assert stopped.value.code == 0
-    assert opened_tasks == ["potential_response", "peak", "peak", "peak"]
+    assert panel_calls == [[], [], [], []]
+    assert opened_tk_tasks == []
+
+    with pytest.warns(DeprecationWarning, match="legacy and frozen"):
+        assert runner.main(["--gui", "--legacy-tk", "--task", "potential_response"]) == 0
+    with pytest.warns(DeprecationWarning, match="legacy and frozen"):
+        assert runner.main(["--gui", "--legacy-tk"]) == 0
+    assert opened_tk_tasks == ["potential_response", "peak"]
 
 
 def test_gui_rejects_incompatible_backend_before_launch(monkeypatch, capsys):
@@ -492,14 +504,14 @@ def test_gui_rejects_incompatible_backend_before_launch(monkeypatch, capsys):
         pytest.fail("Incompatible backend must not open the GUI")
 
     monkeypatch.setattr(runner, "run_gui", unexpected_launch)
-    assert runner.main(["--gui", "--matplotlib-backend", "Agg"]) == 2
+    assert runner.main(["--gui", "--legacy-tk", "--matplotlib-backend", "Agg"]) == 2
     assert "TkAgg" in capsys.readouterr().err
 
 
 def test_gui_accepts_explicit_tkagg_backend(monkeypatch):
     runner = _runner()
     monkeypatch.setattr(runner, "run_gui", lambda **kwargs: 0)
-    assert runner.main(["--gui", "--matplotlib-backend", "TkAgg"]) == 0
+    assert runner.main(["--gui", "--legacy-tk", "--matplotlib-backend", "TkAgg"]) == 0
 
 
 @pytest.mark.parametrize(

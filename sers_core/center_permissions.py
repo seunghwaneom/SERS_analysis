@@ -41,7 +41,7 @@ def _spot_sweep(
     folder = spot_folder.strip().replace("\\", "/").rstrip("/")
     spot = PurePosixPath(folder).name if folder else next(
         (part for part in reversed(path.parts[:-1])
-         if re.match(r"^spot(?:\s|[_-]|[a-z0-9])", part, re.IGNORECASE)),
+         if re.fullmatch(r"spot[\s_-]*[a-z0-9]+", part, re.IGNORECASE)),
         spot_letter,
     )
     # The actual folder/path carries the repeat identity that spot_letter loses.

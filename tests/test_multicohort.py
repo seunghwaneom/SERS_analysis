@@ -31,6 +31,22 @@ def _automatic_entry(**kwargs):
     return _cohort(plan_source="automatic", plan_path=None, plan_sha256=None, **kwargs)
 
 
+@pytest.mark.parametrize("cohorts,cpus,requested,expected", [
+    (6, 24, 0, 4), (2, 24, 0, 2), (6, 2, 0, 2),
+    (6, None, 0, 1), (1, 24, 0, 1), (6, 24, 1, 1),
+    (2, 24, 8, 2), (6, 2, 4, 4),
+])
+def test_comparison_worker_count(cohorts, cpus, requested, expected, monkeypatch):
+    monkeypatch.setattr(batch.os, "process_cpu_count", lambda: cpus)
+    assert batch.comparison_worker_count(cohorts, requested) == expected
+
+
+@pytest.mark.parametrize("cohorts,requested", [(0, 0), (2, -1), (2, 1.5), (2, True)])
+def test_comparison_worker_count_rejects_invalid_limits(cohorts, requested):
+    with pytest.raises(ValueError):
+        batch.comparison_worker_count(cohorts, requested)
+
+
 def _admission(paths):
     records = tuple(SpectralRecord(
         filepath=path, datetime=None, voltage=0, suffix=0, spot_folder="SPOTA1", spot_letter="A",
@@ -125,7 +141,9 @@ def test_decided_and_automatic_routing(tmp_path, monkeypatch, decided):
     monkeypatch.setattr(batch, "analysis_plan_to_dict", lambda *args: {"resolved": True})
     monkeypatch.setattr(batch, "summarize_cohort", lambda *args, **kwargs: _projection())
 
-    def direct(*args, **kwargs):
+    def direct(records, config, plan, *, input_admission, **kwargs):
+        assert records == list(admission.records)
+        assert input_admission is admission
         calls.append("decided")
         return final
 
@@ -133,12 +151,71 @@ def test_decided_and_automatic_routing(tmp_path, monkeypatch, decided):
         calls.append("automatic")
         return final
 
-    monkeypatch.setattr(batch, "run_analysis", direct)
+    monkeypatch.setattr(batch, "run_analysis_on_records", direct)
     monkeypatch.setattr(batch, "_automatic", automatic)
     outcome = batch.run_item(entry, _request(entry, auto_policy="cli_auto_unambiguous"), _config())
     assert outcome.status.state == "resolved"
     assert outcome.result is final
     assert calls == ["decided" if decided else "automatic"]
+
+
+def test_decided_cohort_keeps_reviewed_asc_members_in_mixed_folder(tmp_path, monkeypatch):
+    import hashlib
+
+    from sers_core.io import InputAdmissionError, load_spectral_data
+
+    source = tmp_path / "20250911" / "Au" / "CPA"
+    spot = source / "SPOT A1"
+    spot.mkdir(parents=True)
+    stem = "CPA EG 633nm 20mW 50Xlense 100um grating2 3sx10 cell 2200 -0_10V"
+    asc = spot / f"{stem}_sig.asc"
+    asc.write_text("2200 10\n2240 20\n2280 11\n", encoding="utf-8")
+    sif = spot / f"{stem}.sif"
+    sif.write_bytes(b"unpaired SIF must not be converted or fitted")
+    original_bytes = {path: path.read_bytes() for path in (asc, sif)}
+    intake = load_spectral_data(str(source), max_workers=1)
+    assert [item.filepath for item in intake.skipped] == [str(sif)]
+    with pytest.raises(InputAdmissionError):
+        intake.require_complete()
+    intake.require_complete(acknowledged=True)
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_bytes(b"reviewed plan")
+    entry = _cohort(
+        molecule="CPA EG", date="20250911", source_dir=str(source),
+        member_paths=tuple(record.filepath for record in intake.records),
+        plan_path=str(plan_path), plan_sha256=hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+    )
+    plan = object()
+    monkeypatch.setattr(batch, "load_analysis_plan", lambda *_: plan)
+    monkeypatch.setattr(batch, "config_from_plan", lambda *_: replace(_config(), base_dir=str(source)))
+    monkeypatch.setattr(batch, "analysis_plan_to_dict", lambda *_: {"resolved": True})
+    monkeypatch.setattr(batch, "summarize_cohort", lambda *args, **kwargs: _projection())
+    calls = []
+
+    def fit(records, config, decided_plan, *, input_admission, cancel_check, progress_callback):
+        calls.append(tuple(record.filepath for record in records))
+        assert decided_plan is plan
+        assert config.base_dir == str(source)
+        assert input_admission.discovered == (str(asc),)
+        assert all(record is admitted for record, admitted in zip(records, input_admission.records))
+        assert not input_admission.skipped
+        cancel_check()
+        progress_callback("final_fit", 1, 1)
+        return _final(input_admission)
+
+    progress = []
+    monkeypatch.setattr(batch, "run_analysis_on_records", fit)
+    outcome = batch.run_item(
+        entry, _request(entry), _config(), progress_callback=lambda *event: progress.append(event),
+    )
+    assert outcome.status.state == "resolved", outcome.status.reasons
+    assert calls == [(str(asc),)]
+    assert ("final_fit", 1, 1) in progress
+    assert outcome.admission["admitted"] == [{
+        "record_id": str(asc), "raw_sha256": hashlib.sha256(original_bytes[asc]).hexdigest(),
+    }]
+    assert {path: path.read_bytes() for path in original_bytes} == original_bytes
 
 
 @pytest.mark.parametrize("opt_in", [False, True])
@@ -157,11 +234,11 @@ def test_different_reviewed_profile_requires_explicit_request(tmp_path, monkeypa
     monkeypatch.setattr(batch, "iter_asc_filepaths", lambda *_: entry.member_paths)
     calls = []
 
-    def run(config, *_args, **_kwargs):
+    def run(records, config, *_args, **_kwargs):
         calls.append(config.acquisition_profile.profile_id)
         return _final(admission)
 
-    monkeypatch.setattr(batch, "run_analysis", run)
+    monkeypatch.setattr(batch, "run_analysis_on_records", run)
     monkeypatch.setattr(batch, "analysis_plan_to_dict", lambda *_: {})
     monkeypatch.setattr(batch, "summarize_cohort", lambda *_args, **_kwargs: _projection())
     outcome = batch.run_item(
@@ -394,7 +471,7 @@ def test_two_worker_capsules_equal_serial_without_second_fit(tmp_path, monkeypat
         pytest.fail("Descriptor reprojection must not fit or reload a source")
 
     monkeypatch.setattr(batch, "run_item", run_item)
-    monkeypatch.setattr(batch, "run_analysis", forbidden)
+    monkeypatch.setattr("sers_core.pipeline.run_analysis", forbidden)
     monkeypatch.setattr(batch, "run_analysis_on_records", forbidden)
     monkeypatch.setattr(batch, "load_spectral_record", forbidden)
     serial = batch.run_comparison(_request(*entries), tmp_path / "serial", config=_config())

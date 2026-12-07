@@ -223,6 +223,7 @@ def retry_withheld_matrices(
     selected_regions = []
     receipt_rows = []
     replacement_audits = {}
+    replacement_traces: dict = {}
     completed = 0
     for region in original.region_results:
         region_id = region.region.region_id
@@ -281,6 +282,7 @@ def retry_withheld_matrices(
                     provenance, decision_status=region.recommendation.status,
                 )
                 replacement_audits[key] = new_audit
+                replacement_traces[key] = fitter._last_iteration_traces
             region_receipts.append({
                 "region_id": region_id,
                 "matrix_id": matrix.matrix_id,
@@ -343,6 +345,15 @@ def retry_withheld_matrices(
             *deepcopy(original.diagnostics.get("random_refit_history", [])), deepcopy(receipt),
         ],
     }
+    # An adopted retry owns its matrix's convergence traces; an original without
+    # traces stays "unavailable" rather than gaining a partial set.
+    traces = original.optimizer_traces
+    if traces is not None:
+        traces = tuple(
+            trace for trace in traces
+            if (trace.region_id, trace.matrix_id) not in replacement_traces
+        ) + tuple(item for group in replacement_traces.values() for item in group)
     return replace(
         original, region_results=tuple(selected_regions), diagnostics=diagnostics, gallery_result=None,
+        optimizer_traces=traces,
     ), receipt

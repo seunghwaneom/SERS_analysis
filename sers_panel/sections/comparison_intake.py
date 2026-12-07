@@ -13,22 +13,26 @@ from typing import Any, Callable
 import panel as pn
 import param
 
+from sers_core.assessment_parallel import AssessmentPool
 from sers_core.config import (
     RegionProposal, RegionSelectionConflict, assert_region_selection_allowed,
     built_in_acquisition_profile, can_accept_recommended_decisions, resolve_analysis_plan,
 )
 from sers_core.io import AdmissionResult, InputAdmissionError
+from sers_core.multicohort import comparison_worker_count
 from sers_core.multicohort_types import CohortEntry, ComparisonRequest, ReferenceEntry
 from sers_core.pipeline import auto_confirm_blocking_codes
+from sers_core.region_alignment import RegionExpansion, plan_region_alignment
 from sers_core.scenarios import analysis_plan_to_dict
 from sers_core.spot_summary import summary_cohort_id
-from sers_core.types import canonical_json_bytes
+from sers_core.types import AnalysisPlanDraft, ResolvedAnalysisPlan, canonical_json_bytes
 from sers_core.ui_text import count_noun, tr
 
 from .. import theme
 from ..comparison_state import ComparisonState
 from ..display import format_refusal_text, format_status_text, region_names
 from ..state import SessionState, SubmitForm
+from ..spot_selection import SpotSelection
 from ..widgets import AccessibleCheckbox
 from .candidates import CandidateSection
 from .models import ModelSection
@@ -58,9 +62,11 @@ class IntakeItem:
         return self.entry.cohort_id if isinstance(self.entry, CohortEntry) else self.entry.reference_id
 
 
-def comparison_items(admission: AdmissionResult) -> tuple[IntakeItem, ...]:
+def comparison_items(
+    admission: AdmissionResult, *, acknowledged: bool = False,
+) -> tuple[IntakeItem, ...]:
     """Use admitted literal metadata and the same navigational cohort as step 1."""
-    admission.require_complete()
+    admission.require_complete(acknowledged=acknowledged)
     grouped: dict[tuple[str, str, str, str | None], list[Any]] = {}
     for record in admission.records:
         metadata = record.metadata
@@ -220,11 +226,16 @@ def short_label(entry: CohortEntry | ReferenceEntry) -> str:
 class CohortReview:
     """One independently published cohort, with the existing step-2/3/4 controls."""
 
-    def __init__(self, item: IntakeItem, changed: Callable[[], None]) -> None:
+    def __init__(
+        self, item: IntakeItem, changed: Callable[[], None], *,
+        acknowledged_exclusions: tuple[tuple[str, str], ...] = (),
+    ) -> None:
         self.item = item
+        self._resolved_plan_cache: tuple[AnalysisPlanDraft, ResolvedAnalysisPlan | str] | None = None
         self.state = SessionState()
         self.source = SourceSection(
             self.state, cohort_id=item.folder_id, member_paths=item.entry.member_paths,
+            acknowledged_exclusions=acknowledged_exclusions,
         )
         self.summary = SummarySection(self.state)
         self.candidates = CandidateSection(self.state)
@@ -354,7 +365,7 @@ class CohortReview:
                         "assessment_fit_maxfev", "auto_range", "low", "high")
         )
 
-    def resolved_plan(self):
+    def resolved_plan(self) -> ResolvedAnalysisPlan:
         item_id = self.item.item_id
         if self.state.busy:
             raise ValueError(tr(f"Finish the running review: {item_id}",
@@ -371,9 +382,26 @@ class CohortReview:
         if self.settings_pending():
             raise ValueError(tr(f"Apply the edited background settings: {item_id}",
                                 f"수정한 배경 설정을 적용하세요: {item_id}"))
-        return resolve_analysis_plan(workflow.draft)
+        # Published drafts are immutable. Revalidate each replacement, while
+        # avoiding full evidence hashing on every unchanged view notification.
+        draft = workflow.draft
+        cached = self._resolved_plan_cache
+        if cached is None or cached[0] is not draft:
+            self._resolved_plan_cache = None
+            result: ResolvedAnalysisPlan | str
+            try:
+                result = resolve_analysis_plan(draft)
+            except ValueError as exc:
+                # Undecided immutable drafts are checked just as frequently.
+                # Retain only the refusal text, never an exception traceback.
+                result = str(exc)
+            cached = self._resolved_plan_cache = (draft, result)
+        if isinstance(cached[1], str):
+            raise ValueError(cached[1])
+        return cached[1]
 
     def close(self) -> None:
+        self._resolved_plan_cache = None
         self.state.close()
 
 
@@ -579,9 +607,14 @@ class ComparisonIntake:
     def __init__(self, comparison: ComparisonState) -> None:
         self.comparison = comparison
         self.items: dict[str, IntakeItem] = {}
+        self.spot_selections: dict[str, SpotSelection] = {}
+        self.admissions: dict[str, AdmissionResult] = {}
+        self._confirmed_items: dict[str, IntakeItem] = {}
         self.folders: set[Path] = set()
         self.confirmed: tuple[str, ...] = ()
         self.reviews: dict[str, CohortReview] = {}
+        self._plan_digest_cache: dict[str, tuple[ResolvedAnalysisPlan, str]] = {}
+        self._assessment_pool: AssessmentPool | None = None
         self.loader = SessionState()
         self._loading: Path | None = None
         self._admission: AdmissionResult | None = None
@@ -671,12 +704,13 @@ class ComparisonIntake:
         )
         self.confirm_button.on_click(self._confirm)
         self.notice = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
+        self.sif_exclusions = pn.Column(sizing_mode="stretch_width", stylesheets=css)
         self.members = pn.pane.HTML(stylesheets=css, sizing_mode="stretch_width")
         #: Confirmed applied cohorts in tab order: tab ``i`` shows ``_tab_keys[i]``.
         self._tab_keys: tuple[str, ...] = ()
         #: The last run of each batch action: cohort key -> (outcome code, text).
         self.outcomes: dict[str, dict[str, tuple[str, str]]] = {
-            action: {} for action in ("settings", "discovery", "copy", "assess", "accept")
+            action: {} for action in ("settings", "discovery", "copy", "align", "assess", "accept")
         }
         self._alerts: dict[str, str] = {action: "" for action in self.outcomes}
         # The same widgets and starting values as each cohort's source form.
@@ -786,6 +820,12 @@ class ComparisonIntake:
             stylesheets=css,
         )
         self.copy_regions_button.on_click(self._copy_regions)
+        self.align_regions_button = pn.widgets.Button(
+            label=tr("Align overlapping regions to the wider bounds", "겹치는 Region을 넓은 범위로 맞추기"),
+            stylesheets=css,
+        )
+        self.align_regions_button.on_click(self._align_regions)
+        self.alignment_preview = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.copy_source = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.discovery_status = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.discovery_tabs = pn.Tabs(sizing_mode="stretch_width", stylesheets=css)
@@ -793,15 +833,30 @@ class ComparisonIntake:
         self.bars["discovery"] = CohortBar(self, "discovery", self.discovery_tabs)
         self.discovery = pn.Column(
             self.pending_notices[1], self.bars["discovery"].layout(),
-            theme.responsive_row(self.discover_all_button, self.copy_regions_button),
-            self.copy_source, self.discovery_status, self.discovery_tabs,
+            theme.responsive_row(self.discover_all_button, self.copy_regions_button, self.align_regions_button),
+            self.copy_source, self.alignment_preview, self.discovery_status, self.discovery_tabs,
             sizing_mode="stretch_width", stylesheets=css,
         )
-        self.assess_all_button = pn.widgets.Button(
-            label=tr("Assess models in all cohorts", "모든 코호트 모델 평가"),
-            color="primary", stylesheets=css,
+        self.assessment_workers = pn.widgets.Select(
+            label=tr("Concurrent assessment datasets", "동시 모델 평가 데이터셋 수"),
+            options={
+                tr("Automatic (up to 4)", "자동 (최대 4개)"): 0,
+                tr("1 (sequential)", "1개 (순차 실행)"): 1,
+                "2": 2, "4": 4, "8": 8,
+            },
+            value=0, sizing_mode="stretch_width", stylesheets=css,
         )
-        self.assess_all_button.on_click(self._assess_all)
+        self.align_before_assessment = AccessibleCheckbox(
+            label=tr("Align overlapping same-molecule regions before batch assessment",
+                     "일괄 평가 전 같은 분자의 겹치는 Region을 넓은 범위로 맞추기"),
+            value=True, stylesheets=css,
+        )
+        self.assessment_form = SubmitForm(
+            {"workers": self.assessment_workers, "align_regions": self.align_before_assessment},
+            submit_label=tr("Assess models in all cohorts", "모든 코호트 모델 평가"),
+            on_submit=self._assess_all, stylesheets=css,
+        )
+        self.assess_all_button = self.assessment_form.submit_button
         self.accept_all_button = pn.widgets.Button(
             label=tr("Accept recommended models where unambiguous",
                      "명확한 권장 모델만 수락"),
@@ -820,6 +875,7 @@ class ComparisonIntake:
         #: Step 4 as app.py places it: batch controls, open decisions, cohort tabs.
         self.models = pn.Column(
             self.pending_notices[2], self.bars["review"].layout(),
+            self.assessment_workers, self.align_before_assessment,
             theme.responsive_row(self.assess_all_button, self.accept_all_button),
             self.accept_scope,
             pn.pane.HTML('<p class="sers-muted-note">' + escape(tr(
@@ -846,7 +902,7 @@ class ComparisonIntake:
                 title=tr("Browse server folders", "서버 폴더 찾아보기"), collapsed=True,
                 sizing_mode="stretch_width", stylesheets=[*css, theme.SHRINK_CSS],
             ),
-            self.load_status, self.notice,
+            self.load_status, self.notice, self.sif_exclusions,
             pn.pane.HTML('<h3 class="sers-heading">' + escape(tr(
                 "Cohorts and references to compare", "비교할 코호트와 참조",
             )) + "</h3>", stylesheets=css),
@@ -869,7 +925,16 @@ class ComparisonIntake:
 
     @property
     def membership_current(self) -> bool:
-        return bool(self.confirmed) and set(self.selection.value) == set(self.confirmed)
+        return (
+            bool(self.confirmed) and set(self.selection.value) == set(self.confirmed)
+            and all(
+                key not in self.spot_selections
+                or set(self.spot_selections[key].value) == set(
+                    self._confirmed_items.get(key, self.items[key]).entry.member_paths
+                )
+                for key in self.confirmed
+            )
+        )
 
     def subscribe(self, callback: Callable[[], None]) -> None:
         self._subscribers.append(callback)
@@ -1054,24 +1119,78 @@ class ComparisonIntake:
             if admission is None or admission is self._admission:
                 raise ValueError("The load finished without a new admission ledger.")
             self._admission = admission
-            items = comparison_items(admission)
-            for old in self.items.values():
-                shared = set(old.entry.member_paths).intersection(
-                    path for item in items for path in item.entry.member_paths)
-                if shared:
-                    raise ValueError(tr(
-                        f"{len(shared)} files are already in {display_label(old.entry)}; "
-                        "the folder was not added.",
-                        f"파일 {len(shared)}개가 이미 {display_label(old.entry)}에 있어 이 폴더는 "
-                        "추가하지 않았습니다.",
-                    ))
-            self.items.update((item.item_id, item) for item in items)
-            self.folders.add(folder)
-            self._add_rows(items)
-            self.selection.value = [*self.selection.value, *(item.item_id for item in items)]
+            if admission.loaded and admission.skipped and all(
+                entry.reason.startswith("sif_missing_asc:") for entry in admission.skipped
+            ):
+                self._review_sif_exclusions(folder, admission)
+            else:
+                self._add_admission(folder, admission)
         except (ValueError, TypeError, KeyError, InputAdmissionError) as exc:
             self._errors.append(f"{folder}: {exc}")
         self._next()
+
+    def _add_admission(
+        self, folder: Path, admission: AdmissionResult, *, acknowledged: bool = False,
+    ) -> None:
+        items = comparison_items(admission, acknowledged=acknowledged)
+        for old in self.items.values():
+            shared = set(old.entry.member_paths).intersection(
+                path for item in items for path in item.entry.member_paths)
+            if shared:
+                raise ValueError(tr(
+                    f"{len(shared)} files are already in {display_label(old.entry)}; "
+                    "the folder was not added.",
+                    f"파일 {len(shared)}개가 이미 {display_label(old.entry)}에 있어 이 폴더는 "
+                    "추가하지 않았습니다.",
+                ))
+        self.items.update((item.item_id, item) for item in items)
+        self.admissions.update((item.item_id, admission) for item in items)
+        self.folders.add(folder)
+        self._add_rows(items)
+        self.selection.value = [*self.selection.value, *(item.item_id for item in items)]
+
+    def _review_sif_exclusions(self, folder: Path, admission: AdmissionResult) -> None:
+        """Keep the excluded sources visible and require a folder-specific decision."""
+        css = [theme.component_css()]
+        message = pn.pane.HTML(
+            '<p class="sers-muted-note">' + escape(tr(
+                f"{folder}: {len(admission.loaded)} ASC files loaded; "
+                f"{len(admission.skipped)} SIF files have no verified ASC correspondence. "
+                "Review the exclusions below. Only the loaded ASC files will be analyzed; "
+                "SIF files will not be converted or matched by guessed names.",
+                f"{folder}: ASC {len(admission.loaded)}개를 불러왔으며 "
+                f"SIF {len(admission.skipped)}개는 ASC와의 대응을 확인할 수 없습니다. "
+                "아래 제외 내역을 확인하세요. 불러온 ASC만 분석하며 "
+                "SIF는 변환하거나 이름을 추측해 연결하지 않습니다.",
+            )) + "</p><ul>" + "".join(
+                "<li><code>" + escape(entry.filepath) + "</code><br>"
+                + escape(entry.reason) + "</li>" for entry in admission.skipped
+            ) + "</ul>",
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        accept = pn.widgets.Button(
+            label=tr("Confirm exclusions; add ASC only", "제외 확인 후 ASC만 추가"),
+            stylesheets=css,
+        )
+
+        def acknowledge(_event) -> None:
+            if self.intake_busy or self.comparison.busy:
+                return
+            try:
+                self._validated_folder(str(folder))
+                self._add_admission(folder, admission, acknowledged=True)
+            except (OSError, ValueError, TypeError, KeyError, InputAdmissionError) as exc:
+                self._errors.append(f"{folder}: {exc}")
+                self._show_errors()
+                return
+            accept.disabled = True
+            accept.label = tr("ASC added; SIF excluded", "ASC 추가 완료 · SIF 제외")
+            self._notify()
+
+        accept.on_click(acknowledge)
+        self.sif_exclusions.append(pn.Column(
+            message, accept, sizing_mode="stretch_width", stylesheets=css,
+        ))
 
     def _add_rows(self, items: tuple[IntakeItem, ...]) -> None:
         """One readable row per new item: its checkbox, then its folder and id on demand."""
@@ -1080,6 +1199,14 @@ class ComparisonIntake:
             box = AccessibleCheckbox(label=display_label(item.entry), value=True, stylesheets=css)
             box.param.watch(self._on_check, "value")
             self.item_checks[item.item_id] = box
+            spots = SpotSelection()
+            paths = set(item.entry.member_paths)
+            spots.set_records(tuple(
+                record for record in self.admissions[item.item_id].records
+                if record.filepath in paths
+            ))
+            spots.subscribe(self._on_spots)
+            self.spot_selections[item.item_id] = spots
             details = (
                 f'<details class="sers-muted-note" data-item-id="{escape(item.item_id)}">'
                 "<summary>" + escape(tr("Folder and ID", "폴더와 ID")) + "</summary>"
@@ -1091,7 +1218,8 @@ class ComparisonIntake:
                     else self.cohort_rows)
             self.reference_heading.visible |= rows is self.reference_rows
             rows.append(pn.Column(
-                box, pn.pane.HTML(details, sizing_mode="stretch_width", stylesheets=css),
+                box, spots.layout,
+                pn.pane.HTML(details, sizing_mode="stretch_width", stylesheets=css),
                 sizing_mode="stretch_width", stylesheets=css,
             ))
 
@@ -1100,6 +1228,8 @@ class ComparisonIntake:
             self.selection.value = [key for key, box in self.item_checks.items() if box.value]
 
     def _on_selection(self, _event: Any) -> None:
+        for review in self.reviews.values():
+            review.state.clear_discard()
         self._syncing = True
         try:
             for key, box in self.item_checks.items():
@@ -1107,6 +1237,30 @@ class ComparisonIntake:
         finally:
             self._syncing = False
         self._notify()
+
+    def _on_spots(self) -> None:
+        for review in self.reviews.values():
+            review.state.clear_discard()
+        self._notify()
+
+    def _selected_item(self, key: str) -> IntakeItem:
+        item = self.items[key]
+        if key not in self.spot_selections:
+            return item
+        selected = set(self.spot_selections[key].value)
+        members = tuple(path for path in item.entry.member_paths if path in selected)
+        if not members:
+            raise ValueError(tr(
+                f"Select at least one SPOT in {display_label(item.entry)}.",
+                f"{display_label(item.entry)}에서 SPOT을 하나 이상 선택하세요.",
+            ))
+        changes: dict[str, Any] = {"member_paths": members}
+        if isinstance(item.entry, ReferenceEntry):
+            changes["voltage_kinds"] = tuple(
+                kind for path, kind in zip(item.entry.member_paths, item.entry.voltage_kinds)
+                if path in selected
+            )
+        return replace(item, entry=replace(item.entry, **changes))
 
     def _confirm(self, _event: Any = None) -> None:
         try:
@@ -1116,13 +1270,37 @@ class ComparisonIntake:
                 raise ValueError("Finish the running operation before changing membership.")
             if not any(isinstance(self.items[key].entry, CohortEntry) for key in selected):
                 raise ValueError("Select at least one applied-potential cohort.")
+            items = {key: self._selected_item(key) for key in selected}
+            retiring = [
+                (key, review) for key, review in self.reviews.items()
+                if key not in items or review.item != items[key]
+            ]
+            confirmation = ("comparison_membership", tuple(
+                (key, item.entry.member_paths) for key, item in items.items()
+            ))
+            warnings = []
+            for key, review in retiring:
+                if not review.state.confirm_discard(confirmation, self.notice):
+                    warnings.append(f"{self._label(key)}: {review.state.unsaved_result_warning()}")
+            if warnings:
+                raise ValueError("\n".join(warnings))
+            replacements = {
+                key: CohortReview(
+                    item, self._notify,
+                    acknowledged_exclusions=tuple(
+                        (entry.filepath, entry.reason) for entry in self.admissions[key].skipped
+                    ) if key in self.admissions else (),
+                ) for key, item in items.items()
+                if isinstance(item.entry, CohortEntry)
+                and (key not in self.reviews or self.reviews[key].item != item)
+            }
             for key in tuple(self.reviews):
-                if key not in selected:
+                if key not in items or self.reviews[key].item != items[key]:
                     self.reviews.pop(key).close()
             self.confirmed = selected
-            for key in selected:
-                if isinstance(self.items[key].entry, CohortEntry) and key not in self.reviews:
-                    self.reviews[key] = CohortReview(self.items[key], self._notify)
+            self._plan_digest_cache.clear()
+            self._confirmed_items = items
+            self.reviews.update(replacements)
             self._tab_keys = tuple(key for key in selected if key in self.reviews)
             for tabs, attribute in ((self.background_tabs, "background"),
                                     (self.discovery_tabs, "discovery"),
@@ -1170,14 +1348,16 @@ class ComparisonIntake:
             raise ValueError(reason)
         cohorts, references = [], []
         for key in self.confirmed:
-            item = self.items[key]
+            item = self._confirmed_items.get(key, self.items[key])
             entry = item.entry
             if isinstance(entry, ReferenceEntry):
                 references.append(entry)
                 continue
+            self.reviews[key].models.apply_pending_peak_names()
             plan = self.reviews[key].resolved_plan()
             payload = canonical_json_bytes(analysis_plan_to_dict(plan))
             digest = hashlib.sha256(payload).hexdigest()
+            self._plan_digest_cache[key] = (plan, digest)
             path = Path(self._plans.name) / f"{digest}.json"
             if not path.exists():
                 path.write_bytes(payload)
@@ -1209,6 +1389,7 @@ class ComparisonIntake:
         binds; ``None`` while a cohort has no review or its plan does not resolve.
         """
         digests: dict[str, str | None] = {}
+        current_cache: dict[str, tuple[ResolvedAnalysisPlan, str]] = {}
         for key in self.confirmed:
             if not isinstance(self.items[key].entry, CohortEntry):
                 continue
@@ -1217,9 +1398,19 @@ class ComparisonIntake:
                 plan = None if review is None else review.resolved_plan()
             except (ValueError, RuntimeError):
                 plan = None
-            digests[key] = None if plan is None else hashlib.sha256(
-                canonical_json_bytes(analysis_plan_to_dict(plan))
-            ).hexdigest()
+            if plan is None:
+                digests[key] = None
+                continue
+            cached = self._plan_digest_cache.get(key)
+            if cached is None or cached[0] is not plan:
+                cached = (plan, hashlib.sha256(
+                    canonical_json_bytes(analysis_plan_to_dict(plan))
+                ).hexdigest())
+            current_cache[key] = cached
+            digests[key] = cached[1]
+        # Keep only the latest resolvable plan for each confirmed cohort; no
+        # serialized payloads or previous plan generations remain in memory.
+        self._plan_digest_cache = current_cache
         return digests
 
     # -- batch actions over every confirmed cohort ------------------------
@@ -1481,6 +1672,80 @@ class ComparisonIntake:
             f"영역 {len(added)}개 추가 (복사한 경계 안의 이 코호트 후보로 다시 만든 영역): ",
         ) + "; ".join(added) + "." + (" " + skipped if skipped else "")
 
+    def _alignment_changes(self) -> tuple[RegionExpansion, ...]:
+        groups: dict[str, dict[str, Any]] = {}
+        for key, review in self._applied_reviews():
+            draft = review.state.workflow.draft
+            if draft is not None and draft.selected_regions:
+                molecule = self.items[key].entry.molecule
+                groups.setdefault(molecule, {})[key] = draft.selected_regions
+        changes = tuple(change for group in groups.values()
+                        for change in plan_region_alignment(group))
+        if changes and not self.membership_current:
+            raise ValueError(tr("Confirm comparison membership first.", "먼저 비교 구성을 확정하세요."))
+        participants = {member.cohort_id for change in changes for member in change.matched_regions}
+        for key in sorted(participants):
+            review = self.reviews[key]
+            reason = (_busy_reason() if review.state.busy else
+                      _pending_reason() if review.settings_pending() else None)
+            if reason:
+                raise ValueError(f"{self._label(key)}: {reason}")
+        return changes
+
+    def _alignment_text(self, change: RegionExpansion) -> str:
+        review = self.reviews[change.source.cohort_id]
+        name = region_names(region.region_id for region in
+                            review.state.workflow.draft.selected_regions)[change.source.region_id]
+        return (f"{self._label(change.source.cohort_id)} · {name}: "
+                f"{_bounds_text(change.source.bounds_cm1)} → {_bounds_text(change.bounds_cm1)} cm⁻¹")
+
+    def _align_regions(self, _event: Any = None) -> bool:
+        """Preflight every cohort before applying any actual fit-domain change."""
+        try:
+            changes = self._alignment_changes()
+            by_cohort: dict[str, tuple[RegionExpansion, ...]] = {
+                key: tuple(change for change in changes if change.source.cohort_id == key)
+                for key in dict.fromkeys(change.source.cohort_id for change in changes)
+            }
+            hashes = {}
+            for key, updates in by_cohort.items():
+                workflow = self.reviews[key].state.workflow
+                workflow.preview_region_alignment(updates)
+                hashes[key] = workflow.draft.content_sha256
+        except (ValueError, RuntimeError) as error:
+            self._finish("align", {}, format_refusal_text(str(error)))
+            return False
+        # Keep the existing unsaved-result confirmation, bound to the entire
+        # proposed change so a modified counterpart cannot reuse old consent.
+        approved = True
+        for key, updates in by_cohort.items():
+            review = self.reviews[key]
+            approved = review.state.confirm_discard(
+                ("align_regions", hashes[key], updates), review.candidates.manual_discard_notice,
+            ) and approved
+        if not approved:
+            self._finish("align", {}, _unsaved_reason())
+            return False
+        outcomes = {}
+        for key, updates in by_cohort.items():
+            review = self.reviews[key]
+            text = "; ".join(self._alignment_text(change) for change in updates)
+            workflow = review.state.workflow
+            review.state.execute(
+                lambda workflow=workflow, updates=updates, key=key: workflow.align_regions(
+                    updates, expected_plan_sha256=hashes[key],
+                ), self.align_regions_button.label, background=False,
+            )
+            if review.state.notice:
+                outcomes[key] = ("failed", review.state.notice)
+                self._finish("align", outcomes, review.state.notice)
+                return False
+            outcomes[key] = ("applied", text + tr(
+                ". Reassess models and refit.", ". 모델 재평가·재피팅이 필요합니다.",
+            ))
+        self._finish("align", outcomes)
+        return True
+
     @staticmethod
     def _assess_skip_reason(review: CohortReview) -> str | None:
         if review.state.busy:
@@ -1496,7 +1761,15 @@ class ComparisonIntake:
 
     def _assess_all(self, _event: Any = None) -> None:
         outcomes: dict[str, tuple[str, str]] = {}
-        for key, review in self._applied_reviews():
+        reviews = self._applied_reviews()
+        submitted = self.assessment_form.value or {"workers": 0, "align_regions": True}
+        if submitted.get("align_regions", True) and not self._align_regions():
+            self._finish("assess", {
+                key: ("skipped", self._alerts["align"]) for key, _review in reviews
+            })
+            return
+        pending = []
+        for key, review in reviews:
             reason = self._assess_skip_reason(review)
             if reason is None and not review.state.confirm_discard(
                 ("assess",), review.models.assess_discard_notice,
@@ -1505,20 +1778,44 @@ class ComparisonIntake:
             if reason is not None:
                 outcomes[key] = ("skipped", reason)
                 continue
-            workflow = review.state.workflow
             # The cohort tab's own fit options, exactly as its assess button uses them.
             covariance = review.models.covariance_conditioning_select.value
             width = review.models.width_parametrization_select.value
+            solver = review.models.voltage_solver_select.value
+            noise = review.models.noise_model_select.value
+            pending.append((key, review, covariance, width, solver, noise))
+
+        if not pending:
+            self._finish("assess", outcomes)
+            return
+        workers = comparison_worker_count(len(reviews), submitted["workers"])
+        pool = self._assessment_pool
+        # An additional ready cohort joins the existing limit while others run.
+        if pool is None or (pool.workers != workers and not any(
+            review.state.busy for _key, review in reviews
+        )):
+            if pool is not None:
+                pool.close()
+            self._assessment_pool = pool = AssessmentPool(workers)
+
+        for key, review, covariance, width, solver, noise in pending:
+            workflow = review.state.workflow
 
             def assess(workflow: Any = workflow, covariance: str = covariance,
-                       width: str = width) -> None:
+                       width: str = width, solver: str = solver,
+                       noise: str = noise, runner: AssessmentPool = pool) -> None:
                 workflow.set_fit_options(
                     covariance_conditioning=covariance, width_parametrization=width,
+                    voltage_solver=solver, noise_model=noise,
                 )
-                workflow.assess()
+                workflow.assess(runner=runner)
 
-            review.state.execute(assess, tr("Model assessment", "모델 평가"))
-            outcomes[key] = self._started(review, tr("Model assessment started.", "모델 평가 시작"))
+            label = tr(
+                f"Model assessment · up to {pool.workers} datasets at once",
+                f"모델 평가 · 최대 {pool.workers}개 데이터셋 동시 실행",
+            )
+            review.state.execute(assess, label)
+            outcomes[key] = self._started(review, label)
         self._finish("assess", outcomes)
 
     @staticmethod
@@ -1817,6 +2114,7 @@ class ComparisonIntake:
             "settings": self.shared_form.submit_button.label,
             "discovery": self.discover_all_button.label,
             "copy": self.copy_regions_button.label,
+            "align": self.align_regions_button.label,
             "assess": self.assess_all_button.label,
             "accept": self.accept_all_button.label,
         }
@@ -1848,6 +2146,22 @@ class ComparisonIntake:
 
     def _render_batch(self) -> None:
         reviews = self._applied_reviews()
+        self.assessment_workers.disabled = any(review.state.busy for _key, review in reviews)
+        self.align_before_assessment.disabled = self.assessment_workers.disabled
+        try:
+            changes = self._alignment_changes()
+            self.align_regions_button.disabled = not changes
+            self.alignment_preview.object = '<p class="sers-muted-note">' + escape(tr(
+                "Align actual fitting regions of the same molecule to their union. "
+                "Changed cohorts need model reassessment and refitting.",
+                "같은 분자의 겹치는 실제 피팅 Region을 가장 넓은 경계로 맞춥니다. "
+                "변경된 코호트는 모델 재평가·재피팅이 필요합니다.",
+            )) + "</p>" + ("<ul>" + "".join(
+                "<li>" + escape(self._alignment_text(change)) + "</li>" for change in changes
+            ) + "</ul>" if changes else "")
+        except ValueError as error:
+            self.align_regions_button.disabled = True
+            self.alignment_preview.object = _error_html(format_refusal_text(str(error)))
         self.shared_form.submit_button.disabled = not reviews or any(
             review.state.busy for _key, review in reviews
         )
@@ -1886,8 +2200,8 @@ class ComparisonIntake:
         for pane in self.pending_notices:
             pane.object = notice
         self.settings_status.object = self._outcome_html(("settings",))
-        self.discovery_status.object = self._outcome_html(("discovery", "copy"))
-        self.models_status.object = self._outcome_html(("assess", "accept"))
+        self.discovery_status.object = self._outcome_html(("discovery", "copy", "align"))
+        self.models_status.object = self._outcome_html(("align", "assess", "accept"))
         rows = self._decision_rows()
         heading = '<h3 class="sers-heading">' + escape(tr(
             "Needs your decision", "결정이 필요한 항목",
@@ -1934,6 +2248,7 @@ class ComparisonIntake:
 
     def render(self) -> None:
         busy = self.loader.busy or self.comparison.busy
+        membership_busy = busy or any(review.state.busy for review in self.reviews.values())
         self.add_button.disabled = busy
         self.add_selected_button.disabled = busy
         self.add_current_button.disabled = busy
@@ -1949,9 +2264,11 @@ class ComparisonIntake:
                f"선택한 코호트 {cohorts}개를 비교 대상으로 확정")
             if cohorts else tr("Confirm comparison membership", "비교 구성 확정")
         )
-        self.confirm_button.disabled = busy or not cohorts
+        self.confirm_button.disabled = membership_busy or not cohorts
         for box in self.item_checks.values():
-            box.disabled = self.comparison.busy
+            box.disabled = membership_busy
+        for spots in self.spot_selections.values():
+            spots.disabled = membership_busy
         queued = len(self._queue)
         self.load_status.object = "" if self._loading is None else (
             '<p role="status">' + escape(
@@ -1959,15 +2276,18 @@ class ComparisonIntake:
                     f"불러오기 취소 중: {self._loading}") if self._load_cancelled
                  else tr(f"Loading {self._loading}", f"불러오는 중: {self._loading}"))
                 + (tr(f" · {queued} more queued", f" · 대기 {queued}개") if queued else "")
+                + ("" if self._load_cancelled else " · " + format_status_text(self.loader.workflow.status))
             ) + "</p>"
         )
         self._no_items.visible = not self.items
         rows = []
         for key in self.selection.value:
             item = self.items[key]
+            paths = (self.spot_selections[key].value if key in self.spot_selections
+                     else item.entry.member_paths)
             rows.append(
                 "<details><summary>" + escape(display_label(item.entry)) + "</summary><pre>"
-                + escape("\n".join(item.entry.member_paths)) + "</pre></details>"
+                + escape("\n".join(paths)) + "</pre></details>"
             )
         self.members.object = (
             '<p role="status">' + tr("Membership confirmed", "비교 구성 확정됨")
@@ -1980,6 +2300,9 @@ class ComparisonIntake:
         return self._layout
 
     def close(self) -> None:
+        self._plan_digest_cache.clear()
+        if self._assessment_pool is not None:
+            self._assessment_pool.close()
         self.loader.close()
         for review in self.reviews.values():
             review.close()

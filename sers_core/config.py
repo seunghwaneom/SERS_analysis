@@ -9,6 +9,7 @@ import numpy as np
 from scipy.special import gammaincc
 
 from .ui_text import tr
+from .models import MODEL_FAMILIES
 from .types import (
     AcquisitionProfile,
     AcquisitionProfileSourceKind,
@@ -38,6 +39,7 @@ from .types import (
 
 BUILT_IN_ACQUISITION_PROFILE_ID = "nir-cn-v1"
 STABLE_ACQUISITION_PROFILE_ID = "nir-cn-stable-v2"
+RECOMMENDED_ACQUISITION_PROFILE_ID = "nir-cn-iarpls-v3"
 _CURRENT_PLAN_SCHEMA_VERSION = ANALYSIS_PLAN_SCHEMA_VERSION
 _ASSESSMENT_ORDER = (
     ("pseudo_voigt", 1),
@@ -184,6 +186,8 @@ def _semantic_value(
             # Plans assessed before warning evidence existed keep their hashes.
             if item.name == "warning_evidence" and not getattr(value, item.name):
                 continue
+            if item.name == "peak_names" and not getattr(value, item.name):
+                continue
             if (
                 omit_plan_hash
                 and item.name
@@ -246,6 +250,7 @@ def built_in_acquisition_profile(
     if profile_id not in {
         BUILT_IN_ACQUISITION_PROFILE_ID,
         STABLE_ACQUISITION_PROFILE_ID,
+        RECOMMENDED_ACQUISITION_PROFILE_ID,
     }:
         raise ValueError(f"Unknown acquisition profile: {profile_id!r}.")
     baseline_parameters: dict[str, object] = {
@@ -260,8 +265,13 @@ def built_in_acquisition_profile(
             "stability_comparison_max_iter": 400,
             "stability_max_difference_noise_ratio": 0.1,
         })
+    elif profile_id == RECOMMENDED_ACQUISITION_PROFILE_ID:
+        baseline_parameters.update({
+            "max_iter": 200,
+            "reference_dx_cm1": 0.63,
+        })
     baseline = BaselineSpec(
-        method="arpls",
+        method="iarpls" if profile_id == RECOMMENDED_ACQUISITION_PROFILE_ID else "arpls",
         parameters=freeze_json_mapping(baseline_parameters),
         context_pad_cm1=25.0,
         provider="pybaselines",
@@ -357,43 +367,59 @@ def _validate_baseline_parameters(baseline: BaselineSpec) -> None:
         if keys:
             raise ValueError("endpoint baseline parameters must be empty.")
         return
-    if baseline.method == "arpls":
+    if baseline.method in {"arpls", "iarpls"}:
         required = {"lam", "tol", "max_iter", "diff_order"}
+        optional_dx = {"reference_dx_cm1"}
         stability = {
             "stability_comparison_max_iter",
             "stability_max_difference_noise_ratio",
         }
-        if keys not in {frozenset(required), frozenset(required | stability)}:
+        allowed_sets = {
+            frozenset(required),
+            frozenset(required | optional_dx),
+            frozenset(required | stability),
+            frozenset(required | optional_dx | stability),
+        }
+        if keys not in allowed_sets:
             raise ValueError(
-                "arpls baseline parameters must be lam/tol/max_iter/diff_order "
-                "with both optional stability policy parameters."
+                f"{baseline.method} baseline parameters must be lam/tol/max_iter/diff_order "
+                "with optional reference_dx_cm1 and stability policy parameters."
             )
-        _validate_numeric_parameter("arpls", parameters, "lam")
-        _validate_numeric_parameter("arpls", parameters, "tol")
+        _validate_numeric_parameter(baseline.method, parameters, "lam")
+        _validate_numeric_parameter(baseline.method, parameters, "tol")
+        if "reference_dx_cm1" in parameters:
+            _validate_numeric_parameter(baseline.method, parameters, "reference_dx_cm1")
         if stability.issubset(keys):
             _validate_numeric_parameter(
-                "arpls", parameters, "stability_comparison_max_iter", integer=True,
+                baseline.method, parameters, "stability_comparison_max_iter", integer=True,
             )
             _validate_numeric_parameter(
-                "arpls", parameters, "stability_max_difference_noise_ratio",
+                baseline.method, parameters, "stability_max_difference_noise_ratio",
             )
             if (
-                parameters["max_iter"] != 200
-                or parameters["stability_comparison_max_iter"] != 400
-                or float(parameters["stability_max_difference_noise_ratio"]) != 0.1
+                int(parameters["stability_comparison_max_iter"]) <= int(parameters["max_iter"])
+                or float(parameters["stability_max_difference_noise_ratio"]) <= 0.0
             ):
                 raise ValueError(
-                    "arpls output stability policy requires fixed 200/400 iterations "
-                    "and a 0.1 noise-sigma maximum difference."
+                    f"{baseline.method} output stability policy requires stability_comparison_max_iter > max_iter "
+                    "and a positive stability_max_difference_noise_ratio."
                 )
     else:
         full = {"lam", "p", "max_iter", "tol", "diff_order"}
         legacy_review = {"lam", "tol", "max_iter", "diff_order"}
-        if frozenset(keys) not in {frozenset(full), frozenset(legacy_review)}:
+        allowed_asls = {
+            frozenset(full),
+            frozenset(legacy_review),
+            frozenset(full | {"reference_dx_cm1"}),
+            frozenset(legacy_review | {"reference_dx_cm1"}),
+        }
+        if frozenset(keys) not in allowed_asls:
             raise ValueError("asls baseline parameters are incomplete.")
         _validate_numeric_parameter("asls", parameters, "lam")
         if "p" in parameters:
             _validate_numeric_parameter("asls", parameters, "p", probability=True)
+        if "reference_dx_cm1" in parameters:
+            _validate_numeric_parameter("asls", parameters, "reference_dx_cm1")
         _validate_numeric_parameter("asls", parameters, "tol", positive=False)
         if float(parameters["tol"]) < 0:
             raise ValueError("asls parameter tol must be non-negative.")
@@ -462,6 +488,7 @@ def validate_acquisition_profile(profile: AcquisitionProfile) -> AcquisitionProf
         _finite_positive("CandidateDiscoveryConfig.maximum_width_cm1", discovery.maximum_width_cm1)
         if discovery.maximum_width_cm1 < discovery.minimum_width_cm1:
             raise ValueError("CandidateDiscoveryConfig width bounds are not ordered.")
+    # Legacy/deprecated for primary native-grid detection; validate only when present in schema-v1 profiles.
     if discovery.smoothing_window_cm1 is not None:
         _finite_positive("CandidateDiscoveryConfig.smoothing_window_cm1", discovery.smoothing_window_cm1)
     for name, value in (
@@ -494,7 +521,7 @@ def validate_acquisition_profile(profile: AcquisitionProfile) -> AcquisitionProf
             or baseline.provider_version != "project-endpoint/v1"
         ):
             raise ValueError("endpoint baseline requires project_endpoint/v1 provider.")
-    elif baseline.method in {"arpls", "asls"}:
+    elif baseline.method in {"arpls", "iarpls", "asls"}:
         if baseline.provider != "pybaselines" or baseline.provider_version != "1.2.1":
             raise ValueError(f"{baseline.method} baseline requires pybaselines 1.2.1 provider.")
     else:
@@ -518,8 +545,12 @@ def validate_acquisition_profile(profile: AcquisitionProfile) -> AcquisitionProf
         raise ValueError("Enabled baseline challengers require at least one method.")
     if not challengers.enabled and challengers.methods:
         raise ValueError("Disabled baseline challengers must be empty.")
-    if challengers.enabled and baseline.method != "arpls":
+    if challengers.enabled and baseline.method not in {"arpls", "iarpls"}:
         raise ValueError(f"{baseline.method} baseline cannot enable challengers.")
+    if challengers.enabled and baseline.method in challengers.methods:
+        raise ValueError(
+            f"{baseline.method} baseline cannot use {baseline.method} as a challenger."
+        )
     _validate_baseline_parameters(baseline)
     return profile
 
@@ -648,6 +679,7 @@ def _validate_unique(name: str, values: list[str]) -> None:
 _CANDIDATE_FLAGS = {
     "edge",
     "plateau",
+    "broad_unresolved",
     "suspected_overlap",
     "possible_saturation",
     "baseline_sensitive",
@@ -750,12 +782,17 @@ def _validate_decision_origin(decision: FinalRegionDecision) -> None:
         )
 
 
+def _is_manual_bounds_only_region(region: SelectedRegion) -> bool:
+    return region.selection_origin == "manual" and len(region.candidate_ids) == 0
+
+
 def _decision_is_supported(
     decision: FinalRegionDecision,
     recommendation: ComponentRecommendation,
     *,
     selected_peak_count: int,
     schema_version: int = 2,
+    manual_bounds_only: bool = False,
 ) -> bool:
     assessment = next(
         (
@@ -768,10 +805,13 @@ def _decision_is_supported(
     if assessment is None:
         return False
     if schema_version == 2:
+        effective_peak_count = (
+            1 if (selected_peak_count == 0 and manual_bounds_only) else selected_peak_count
+        )
         if (
             recommendation.assessment_operation != "ready"
             or recommendation.assessment_input_sha256 is None
-            or not 1 <= decision.choice.component_count <= selected_peak_count
+            or not 1 <= decision.choice.component_count <= effective_peak_count
             or assessment.fit_status != "fit_success"
             or not assessment.eligible
         ):
@@ -831,6 +871,7 @@ def _validate_recommendation(
     selected_peak_count: int,
     legacy_component_count: int | None = None,
     schema_version: int = 2,
+    manual_bounds_only: bool = False,
 ) -> None:
     actual = tuple(
         (assessment.choice.family, assessment.choice.component_count)
@@ -857,7 +898,12 @@ def _validate_recommendation(
             )
         expected = ()
     else:
-        if selected_peak_count < 1:
+        effective_peak_count = (
+            1
+            if selected_peak_count == 0 and manual_bounds_only and schema_version == 2
+            else selected_peak_count
+        )
+        if effective_peak_count < 1:
             raise ValueError(
                 "Peak selection must contain at least one candidate before assessment."
             )
@@ -866,23 +912,32 @@ def _validate_recommendation(
                 "A ready peak-first recommendation requires an exact assessment hash."
             )
         if legacy_component_count is not None and not (
-            1 <= legacy_component_count <= selected_peak_count
+            1 <= legacy_component_count <= effective_peak_count
         ):
             raise ValueError("Requested component count exceeds the selected candidate pool.")
         counts = (
-            range(1, selected_peak_count + 1)
+            range(1, effective_peak_count + 1)
             if legacy_component_count is None or schema_version == 2
             else (legacy_component_count,)
         )
-        expected = tuple(
+        legacy_expected = tuple(
             (family, count)
             for count in counts
             for family in ("pseudo_voigt", "asymmetric_pseudo_voigt")
         )
+        expanded_expected = tuple(
+            (family, count) for count in counts for family in MODEL_FAMILIES
+        )
+        # Archived two-family evidence stays exactly as stored. New producers
+        # compare all four; do not fabricate missing historical assessments.
+        expected = (
+            expanded_expected if schema_version == 2 and actual == expanded_expected
+            else legacy_expected
+        )
     if actual != expected:
         raise ValueError(
             "Recommendation assessments must compare every supported component count "
-            "in the selected candidate pool and both model families. Reassess the selected region."
+            "in the selected candidate pool and the complete model-family set. Reassess the selected region."
         )
     for assessment in recommendation.assessments:
         if schema_version == 1 and (assessment.warning_codes or assessment.warning_evidence):
@@ -1107,6 +1162,7 @@ def _validate_draft_structure(
             item,
             selected_peak_count=len(regions_by_id[item.region_id].candidate_ids),
             schema_version=draft.schema_version,
+            manual_bounds_only=_is_manual_bounds_only_region(regions_by_id[item.region_id]),
             legacy_component_count=(
                 len(regions_by_id[item.region_id].candidate_ids)
                 if allow_outdated_assessment_policy and _uses_outdated_fixed_count_assessment(
@@ -1132,6 +1188,7 @@ def _validate_draft_structure(
             recommendation,
             selected_peak_count=len(regions_by_id[item.region_id].candidate_ids),
             schema_version=draft.schema_version,
+            manual_bounds_only=_is_manual_bounds_only_region(regions_by_id[item.region_id]),
         ):
             raise ValueError(
                 "Every partial decision must select an exact-hash fitted "
@@ -1203,6 +1260,12 @@ def candidate_region_bounds(
             # width estimate. Include the parent envelope on both sides instead
             # of clipping a broad band to the default narrow-peak window.
             half_width = max(half_width, 2.0 * candidate.width_cm1)
+        if "broad_unresolved" in candidate.flags and candidate.width_cm1 is not None:
+            # Unsplit broad maxima carry the full measured parent FWHM.
+            # Curvature children inherit this source-envelope flag but keep
+            # their component width estimates; the overlap window above applies.
+            # Include the band and its flanks instead of a narrow default crop.
+            half_width = max(half_width, candidate.width_cm1)
         windows.append(
             (candidate.center_cm1 - half_width, candidate.center_cm1 + half_width)
         )
@@ -1387,6 +1450,7 @@ def _validate_resolved_plan_structure(
             item,
             selected_peak_count=len(regions_by_id[item.region_id].candidate_ids),
             schema_version=plan.schema_version,
+            manual_bounds_only=_is_manual_bounds_only_region(regions_by_id[item.region_id]),
             legacy_component_count=(
                 len(regions_by_id[item.region_id].candidate_ids)
                 if allow_outdated_assessment_policy and _uses_outdated_fixed_count_assessment(
@@ -1403,6 +1467,7 @@ def _validate_resolved_plan_structure(
             recommendation,
             selected_peak_count=len(regions_by_id[decision.region_id].candidate_ids),
             schema_version=plan.schema_version,
+            manual_bounds_only=_is_manual_bounds_only_region(regions_by_id[decision.region_id]),
         ):
             raise ValueError(
                 "Final decision must select an exact-hash fitted assessment "
@@ -1511,8 +1576,8 @@ def replace_migration_baseline(
         raise ValueError("Baseline replacement requires needs_baseline_review lifecycle.")
     if baseline.method == "endpoint" and baseline.parameters == ():
         baseline = replace(baseline, parameters=freeze_json_mapping({}))
-    if baseline.method not in {"arpls", "endpoint"}:
-        raise ValueError("Reviewed baseline must be arpls or endpoint.")
+    if baseline.method not in {"iarpls", "arpls", "endpoint"}:
+        raise ValueError("Reviewed baseline must be iarpls, arpls, or endpoint.")
     if challengers is None:
         challengers = BaselineChallengeSpec(
             enabled=False,

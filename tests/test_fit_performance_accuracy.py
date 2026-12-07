@@ -342,3 +342,106 @@ def test_exhausted_native_refinement_remains_a_failed_fit(policy):
         assert all(result.success and len(result.components) == 3 for result in results)
         assert all("budget_limited_best_finite" in result.warnings for result in results)
         assert provenance.fit_status == "fit_success"
+
+
+def test_assess_region_models_parallel_workers_matches_serial_identically():
+    from sers_core.fitters import assess_region_models
+
+    region, inputs, records, _ = _fixture(count=2, points=81)
+    profile = built_in_acquisition_profile()
+    serial_audit: dict[str, dict[str, dict[str, object]]] = {}
+    parallel_audit: dict[str, dict[str, dict[str, object]]] = {}
+
+    serial = assess_region_models(
+        inputs,
+        region,
+        profile,
+        fit_attempts=2,
+        fit_maxfev=400,
+        random_seed=7,
+        records_by_id=records,
+        optimization_audit=serial_audit,
+        max_workers=1,
+    )
+    parallel = assess_region_models(
+        inputs,
+        region,
+        profile,
+        fit_attempts=2,
+        fit_maxfev=400,
+        random_seed=7,
+        records_by_id=records,
+        optimization_audit=parallel_audit,
+        max_workers=2,
+    )
+
+    assert parallel.status == serial.status
+    assert parallel.recommendation == serial.recommendation
+    assert parallel.warning_codes == serial.warning_codes
+    assert parallel.rationale == serial.rationale
+    assert parallel.assessment_input_sha256 == serial.assessment_input_sha256
+    assert len(parallel.assessments) == len(serial.assessments)
+    for p_item, s_item in zip(parallel.assessments, serial.assessments, strict=True):
+        assert p_item.choice == s_item.choice
+        assert p_item.aicc == s_item.aicc
+        assert p_item.bic == s_item.bic
+        assert p_item.neg2_log_likelihood == s_item.neg2_log_likelihood
+        assert p_item.chi2 == s_item.chi2
+        assert p_item.warning_codes == s_item.warning_codes
+        assert p_item.eligible == s_item.eligible
+        assert p_item.fit_status == s_item.fit_status
+        assert repr(p_item) == repr(s_item)
+        for p_prov, s_prov in zip(
+            p_item.matrix_fit_provenance, s_item.matrix_fit_provenance, strict=True,
+        ):
+            if p_prov.center_covariance is not None or s_prov.center_covariance is not None:
+                assert p_prov.center_covariance is not None and s_prov.center_covariance is not None
+                np.testing.assert_array_equal(
+                    p_prov.center_covariance.values, s_prov.center_covariance.values,
+                )
+    assert list(parallel_audit.keys()) == list(serial_audit.keys())
+    assert parallel_audit == serial_audit
+
+
+def test_lsmr_warm_reuse_skips_redundant_full_solve_on_same_objective():
+    region, inputs, _records, _ = _fixture(count=2, points=101)
+    fitter = StagedRegionFitter(
+        region,
+        built_in_acquisition_profile(),
+        fit_attempts=1,
+        fit_tolerance=1e-12,
+        fit_maxfev=200,
+        voltage_solver="lsmr",
+    )
+    calls: list[object] = []
+
+    def fake(residuals, candidate, **kwargs):
+        values = residuals(candidate)
+        calls.append(kwargs.get("tr_solver"))
+        return SimpleNamespace(
+            success=True,
+            status=2,
+            x=candidate.copy(),
+            fun=values,
+            cost=float(values @ values / 2.0),
+            optimality=5e-5,
+            nfev=3,
+            jac=kwargs["jac"](candidate),
+            message="fixture lsmr converged within dx tolerance",
+        )
+
+    with patch("sers_core.fitters.least_squares", fake):
+        results = fitter._fit_voltage_set(
+            inputs,
+            ModelChoice("pseudo_voigt", 2),
+            tuple(range(len(inputs.record_ids))),
+            "lsmr-reuse-fixture",
+            cancel_check=None,
+        )
+
+    assert all(result.success for result in results)
+    assert calls == [None]
+    assert fitter._last_voltage_fit_diagnostics["reused_warm_result_count"] == 1
+    event = fitter._last_voltage_fit_diagnostics["optimization_audit"]["rounds"][0]["events"][0]
+    assert event["full"]["executed"] is False
+    assert event["full"]["reused"] is True

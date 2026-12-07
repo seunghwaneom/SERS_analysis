@@ -92,6 +92,8 @@ def _indexed_hashes(values: dict) -> dict:
 def _declarations(region, matrix, candidates: dict, settings: dict) -> tuple[tuple[SpectralVariant, ...], dict]:
     paths = {_path(row.canonical_filepath) for row in matrix.rows}
     choice = region.final_decision.choice
+    if choice.family not in ('pseudo_voigt', 'asymmetric_pseudo_voigt'):
+        raise ValueError('Measured diagnostic challengers support PV/APV primary models only.')
     fits = tuple(fit for fit in region.fits if _path(fit.filepath) in paths
         and fit.model_family == choice.family and len(fit.components) == choice.component_count)
     components = {}

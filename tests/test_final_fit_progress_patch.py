@@ -154,6 +154,7 @@ def test_final_pipeline_progress_accumulates_across_regions(monkeypatch):
     class Fitter:
         last_voltage_matrices = ()
         last_matrix_fit_provenance = ()
+        last_iteration_traces = ()
         last_voltage_audit = {}
         last_record_audit = ()
 

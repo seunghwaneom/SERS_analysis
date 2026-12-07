@@ -13,6 +13,7 @@ import panel as pn
 from sers_core import workspace_ux as ux
 from sers_core.spot_combination import spot_record_id
 from sers_core.spot_summary import summary_cohort_id
+from ..spot_selection import SpotSelection
 from sers_core.ui_text import count_noun, is_korean, tr
 
 from .. import theme, workspace_root
@@ -22,7 +23,12 @@ from ..state import SessionState, SubmitForm
 from ..widgets import AccessibleCheckbox
 
 def baselines() -> dict[str, str]:
-    return {tr("arPLS (default)", "arPLS (기본)"): "arpls", "Endpoint": "endpoint"}
+    return {
+        tr("arPLS (default)", "arPLS (기본)"): "arpls",
+        tr("arPLS (stable · nir-cn-stable-v2)", "arPLS (안정화 · nir-cn-stable-v2)"): "arpls_stable",
+        tr("iarPLS (recommended · nir-cn-iarpls-v3)", "iarPLS (권장 · nir-cn-iarpls-v3)"): "iarpls",
+        "Endpoint": "endpoint",
+    }
 
 
 #: Stable column keys; the Korean interface shows ``_LEDGER_TITLES_KO``.
@@ -138,10 +144,12 @@ class SourceSection:
     def __init__(
         self, state: SessionState, *, cohort_id: str | None = None,
         member_paths: tuple[str, ...] | None = None,
+        acknowledged_exclusions: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self.state = state
         self.fixed_cohort_id = cohort_id
         self.member_paths = member_paths
+        self.acknowledged_exclusions = acknowledged_exclusions
         css = [theme.component_css()]
 
         # The picker lists the analysis server's own disk. It is not an upload.
@@ -316,7 +324,9 @@ class SourceSection:
             sizing_mode="stretch_width",
             stylesheets=css,
         )
-        self.cohort_select.param.watch(lambda _e: self._sync_buttons(), "value")
+        self.spot_selection = SpotSelection()
+        self.spot_selection.subscribe(self._sync_buttons)
+        self.cohort_select.param.watch(lambda _e: self._sync_spots(), "value")
         self.cohort_button = pn.widgets.Button(
             label=tr("Apply selected cohort", "선택한 코호트 적용"),
             color="primary",
@@ -466,10 +476,14 @@ class SourceSection:
                 )
             workflow = self.state.workflow
             workflow.configure(**settings)
-            workflow.load_native_records(**conversion)
+            admission = workflow.load_native_records(**conversion)
             if self.fixed_cohort_id is not None:
                 workflow.select_native_cohort(
                     self.fixed_cohort_id, member_paths=self.member_paths,
+                    acknowledge_exclusions=bool(admission.skipped) and all(
+                        (entry.filepath, entry.reason) in self.acknowledged_exclusions
+                        for entry in admission.skipped
+                    ),
                 )
                 if workflow.native_range_status.code == "ready":
                     workflow.prepare_background_view()
@@ -483,8 +497,11 @@ class SourceSection:
         cohort, members = self._cohort_members.get(
             selection, (selection, self.member_paths),
         )
+        members = self.spot_selection.value
+        if not members:
+            return
         if not self.state.confirm_discard(
-            ("cohort", selection), self.cohort_discard_notice
+            ("cohort", selection, members), self.cohort_discard_notice
         ):
             return
         self.state.execute(
@@ -636,6 +653,8 @@ class SourceSection:
             return tr("Load the data first.", "먼저 자료를 불러오세요.")
         if not self.cohort_select.value:
             return tr("Choose a cohort.", "코호트를 고르세요.")
+        if not self.spot_selection.value:
+            return tr("Select at least one SPOT.", "SPOT을 하나 이상 선택하세요.")
         if (
             workflow.native_admission.has_skipped
             and not self.exclusion_acknowledgement.value
@@ -923,6 +942,7 @@ class SourceSection:
             else:
                 self.cohort_select.value = None
 
+        self._sync_spots()
         mixed = len(available) > 1 and workflow.native_cohort_id is None
         # Two folders in one load is an expected state that blocks until a choice:
         # announced as an alert, but styled as attention rather than as an error.
@@ -1089,7 +1109,23 @@ class SourceSection:
         else:
             self.metal_table.object = ""
 
+    def _sync_spots(self) -> None:
+        admission = self.state.workflow.native_admission
+        selection = self.cohort_select.value
+        cohort, members = self._cohort_members.get(
+            selection, (selection, self.member_paths),
+        )
+        allowed = None if members is None else set(members)
+        records = tuple(
+            record for record in (() if admission is None else admission.records)
+            if summary_cohort_id(record) == cohort
+            and (allowed is None or record.filepath in allowed)
+        )
+        self.spot_selection.set_records(records)
+        self._sync_buttons()
+
     def _sync_buttons(self) -> None:
+        self.spot_selection.disabled = self.state.workflow.busy
         cohort_reason = self.cohort_blocked_reason()
         self.cohort_button.disabled = cohort_reason is not None
         if cohort_reason:
@@ -1313,6 +1349,7 @@ class SourceSection:
                 stylesheets=css,
             ),
             self.cohort_select,
+            self.spot_selection.layout,
             self.cohort_button,
             self.cohort_discard_notice,
             self.cohort_notice,

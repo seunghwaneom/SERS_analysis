@@ -184,7 +184,7 @@ def test_residual_flags_and_legacy_rejection_reasons_do_not_change_status() -> N
 def test_table_exposes_status_separately_from_recommended_row(
     language: str, monkeypatch,
 ) -> None:
-    from sers_core.explorer_redesign import (
+    from sers_core.staged_views import (
         StagedAssessmentCard,
         build_staged_assessment_table_html,
     )
@@ -193,7 +193,7 @@ def test_table_exposes_status_separately_from_recommended_row(
     monkeypatch.setattr("sers_core.ui_text._language", language)
     sentinel = '<unsafe> & "reason"'
     monkeypatch.setattr(
-        "sers_core.explorer_redesign.describe_rejection",
+        "sers_core.staged_views.describe_rejection",
         lambda code: replace(
             describe_rejection(code), label_en=sentinel, label_ko=sentinel,
         ),

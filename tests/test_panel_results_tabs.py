@@ -56,6 +56,19 @@ def test_overall_voltage_mean_is_selectable_and_downloadable():
         session.workflow.close()
 
 
+def test_component_trajectories_are_selectable_from_overview_and_dependence():
+    session, section = _section()
+    try:
+        for tab in ("overview", "dependence"):
+            section.category_select.value = tab
+            assert "voltage|component-trajectories" in section.figure_select.options.values()
+            section.figure_select.value = "voltage|component-trajectories"
+            assert section.preview.object.startswith("<img")
+        assert b"trajectory-reference" in section._figure_file("svg").read()
+    finally:
+        session.workflow.close()
+
+
 def test_spot_checks_only_show_for_checked_vs_all_mean_and_redraw_on_change():
     session, section = _section()
     try:

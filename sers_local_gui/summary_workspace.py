@@ -15,6 +15,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from sers_core.config import build_analysis_plan_draft
+from sers_core.folder_defaults import default_data_root
 from sers_core.fit_window_review import FitWindowAudit, padded_peak_region
 from sers_core.spot_combination import spot_record_id
 from sers_core.spot_summary import (
@@ -367,6 +368,7 @@ class SpotSummaryWindow:
             destination = filedialog.asksaveasfilename(
                 parent=self.window,
                 title="Choose a new SPOT-summary output folder",
+                initialdir=str(default_data_root()),
                 initialfile="spot-mean-review",
             )
             if not destination:

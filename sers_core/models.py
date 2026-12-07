@@ -1,13 +1,60 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import numpy as np
 from scipy.special import wofz
-from .types import FitResult, ModelFamily
+from .types import FitResult, ModelFamily, PeakComponentFit
 
 if TYPE_CHECKING:
     from .nir_publication_quantity_types import PublicationQuantities
+
+
+MODEL_FAMILIES: tuple[ModelFamily, ...] = get_args(ModelFamily)
+FWHM_MODEL_FAMILIES = frozenset({"generalized_gaussian", "uniform_lorentzian"})
+_COMPONENT_FIELDS = {
+    "pseudo_voigt": ("height", "center_cm1", "sigma_cm1", "eta"),
+    "asymmetric_pseudo_voigt": ("height", "center_cm1", "sigma_cm1", "eta", "asymmetry"),
+    "generalized_gaussian": ("height", "center_cm1", "fwhm_cm1", "power"),
+    "uniform_lorentzian": ("height", "center_cm1", "fwhm_cm1", "ratio"),
+}
+_SHAPE_DEFAULTS = {
+    "pseudo_voigt": 0.5, "asymmetric_pseudo_voigt": 0.5,
+    "generalized_gaussian": 4.0, "uniform_lorentzian": 2.0,
+}
+_SHAPE_BOUNDS = {
+    "pseudo_voigt": (0.0, 1.0), "asymmetric_pseudo_voigt": (0.0, 1.0),
+    "generalized_gaussian": (2.0, 8.0), "uniform_lorentzian": (0.0, 10.0),
+}
+
+
+def component_fields(family: ModelFamily) -> tuple[str, ...]:
+    """Physical parameter names; new symmetric families use exact FWHM."""
+    try:
+        return _COMPONENT_FIELDS[family]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported model family: {family!r}.") from exc
+
+
+def shape_default(family: ModelFamily) -> float:
+    return _SHAPE_DEFAULTS[family]
+
+
+def shape_bounds(family: ModelFamily) -> tuple[float, float]:
+    return _SHAPE_BOUNDS[family]
+
+
+def component_parameters(component: PeakComponentFit, family: ModelFamily) -> np.ndarray:
+    values = [getattr(component, name) for name in component_fields(family)]
+    if any(value is None for value in values):
+        raise ValueError(f"Missing {family} component parameter.")
+    return np.asarray(values, dtype=float)
+
+
+def evaluate_component(x: np.ndarray, component: PeakComponentFit, family: ModelFamily) -> np.ndarray:
+    return composite_pseudo_voigt(
+        x, component_parameters(component, family), family=family, component_count=1,
+    )
 
 
 def gaussian(x: np.ndarray, amp: float, cen: float, sigma: float) -> np.ndarray:
@@ -30,6 +77,74 @@ def voigt(x: np.ndarray, amp: float, cen: float, sigma: float, gamma: float) -> 
 def pseudo_voigt(x: np.ndarray, amp: float, cen: float, sigma: float, eta: float) -> np.ndarray:
     eta = float(np.clip(eta, 0.0, 1.0))
     return eta * lorentzian(x, amp, cen, sigma) + (1.0 - eta) * gaussian(x, amp, cen, sigma)
+
+
+def _broad_profile_inputs(
+    x: np.ndarray, height: float, center: float, fwhm: float, shape: float,
+) -> tuple[np.ndarray, float, float, float, float]:
+    """Validate the explicit height/FWHM contract of exploratory profiles."""
+    values = np.asarray(x, dtype=float)
+    height, center, fwhm, shape = map(float, (height, center, fwhm, shape))
+    if not np.all(np.isfinite(values)) or not all(
+        np.isfinite(value) for value in (height, center, fwhm, shape)
+    ):
+        raise ValueError("Peak coordinates and parameters must be finite.")
+    if height < 0.0 or fwhm <= 0.0:
+        raise ValueError("Peak height must be nonnegative and FWHM must be positive.")
+    return values, height, center, fwhm, shape
+
+
+def generalized_gaussian(
+    x: np.ndarray, height: float, center: float, fwhm: float, power: float,
+) -> np.ndarray:
+    """Height-normalized generalized Gaussian with exact FWHM.
+
+    ``power=2`` is a Gaussian; larger powers flatten the apex. ``center`` is
+    the symmetric model maximum, not a fitted chemical-mode assignment.
+    """
+    values, height, center, fwhm, power = _broad_profile_inputs(
+        x, height, center, fwhm, power,
+    )
+    if power < 2.0:
+        raise ValueError("Generalized Gaussian power must be at least 2.")
+    # Overflow in a remote tail correctly tends to zero intensity. It must
+    # not become a non-finite model prediction or an optimizer warning.
+    with np.errstate(over="ignore", under="ignore"):
+        distance = np.abs(2.0 * (values - center) / fwhm)
+        return height * np.exp(-np.log(2.0) * np.power(distance, power))
+
+
+def uniform_lorentzian(
+    x: np.ndarray, height: float, center: float, fwhm: float, ratio: float,
+) -> np.ndarray:
+    """Height-normalized uniform--Lorentzian convolution with exact FWHM.
+
+    ``ratio`` is uniform half-width / Lorentzian HWHM. With half-width ``a``
+    and HWHM ``g``, FWHM is ``2*sqrt(a*a + g*g)``. Ratio zero is exactly a
+    Lorentzian. ``center`` is the symmetric model maximum; the infinite-
+    support mean is undefined because the profile retains Lorentzian tails.
+    """
+    values, height, center, fwhm, ratio = _broad_profile_inputs(
+        x, height, center, fwhm, ratio,
+    )
+    if ratio < 0.0:
+        raise ValueError("Uniform--Lorentzian ratio must be nonnegative.")
+    with np.errstate(over="ignore", under="ignore"):
+        distance = 2.0 * (values - center) / fwhm
+        if ratio == 0.0:
+            return height / (1.0 + distance**2)
+        hypotenuse = float(np.hypot(1.0, ratio))
+        uniform_width = ratio / hypotenuse
+        lorentzian_width = 1.0 / hypotenuse
+        # atan2 is the positive arctangent difference on its correct branch;
+        # subtracting two arctangents loses precision in the remote tails.
+        angle = np.arctan2(
+            2.0 * uniform_width * lorentzian_width,
+            distance**2 + lorentzian_width**2 - uniform_width**2,
+        )
+        shape = angle / (2.0 * np.arctan(ratio))
+        shape = np.where(values == center, 1.0, shape)
+        return height * np.clip(shape, 0.0, 1.0)
 
 
 def observed_pseudo_voigt_unit_area(
@@ -158,6 +273,8 @@ def _pseudo_voigt_value_and_jacobian(
     At a clipping boundary the derivative is the interior, one-sided derivative,
     as required by the bounded optimizer. Outside a clipped interval it is zero.
     """
+    if family in FWHM_MODEL_FAMILIES:
+        return _fwhm_profile_value_and_jacobian(x, parameters, family=family)
     if family not in {"pseudo_voigt", "asymmetric_pseudo_voigt"}:
         raise ValueError(f"Unsupported model family: {family!r}.")
     values = np.asarray(parameters, dtype=float)
@@ -210,28 +327,80 @@ def _pseudo_voigt_value_and_jacobian(
     return height * shape, np.stack(np.broadcast_arrays(*derivatives), axis=-1)
 
 
+def _fwhm_profile_value_and_jacobian(
+    x: np.ndarray, parameters: np.ndarray, *, family: ModelFamily,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact first derivatives in height, center, FWHM and shape coordinates."""
+    values = np.asarray(parameters, dtype=float)
+    if values.shape[-1] != 4:
+        raise ValueError(f"{family} requires four component parameters.")
+    height, center, width, shape_parameter = (values[..., index] for index in range(4))
+    distance = 2.0 * (np.asarray(x, dtype=float) - center) / width
+    if family == "generalized_gaussian":
+        absolute = np.abs(distance)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+            exponent = np.log(2.0) * absolute**shape_parameter
+            shape = np.exp(-exponent)
+            weighted = np.nan_to_num(exponent * shape, nan=0.0)
+            distance_derivative = np.divide(
+                -shape_parameter * weighted, distance,
+                out=np.zeros_like(weighted), where=distance != 0.0,
+            )
+            shape_derivative = np.where(absolute > 0.0, -weighted * np.log(absolute), 0.0)
+            shape_derivative = np.nan_to_num(shape_derivative, nan=0.0)
+    elif family == "uniform_lorentzian":
+        ratio = shape_parameter
+        squared = distance**2
+        denominator = 1.0 + ratio**2
+        numerator = 2.0 * ratio / denominator
+        real = squared + (1.0 - ratio**2) / denominator
+        angle = np.arctan2(numerator, real)
+        normalization = 2.0 * np.arctan(ratio)
+        small = ratio < 1e-4
+        safe_normalization = np.where(small, 1.0, normalization)
+        norm_squared = real**2 + numerator**2
+        shape = angle / safe_normalization
+        distance_derivative = -2.0 * distance * numerator / norm_squared / safe_normalization
+        angle_derivative = (
+            real * 2.0 * (1.0 - ratio**2) + numerator * 4.0 * ratio
+        ) / denominator**2 / norm_squared
+        shape_derivative = (
+            angle_derivative * normalization - angle * 2.0 / denominator
+        ) / safe_normalization**2
+        # The even Taylor limit avoids cancellation of two O(ratio) terms.
+        # The omitted term is O(ratio**4); the FWHM remains fixed.
+        correction = (2.0 / 3.0) * squared * (1.0 - squared) / (1.0 + squared)**3
+        correction_derivative = (
+            (4.0 / 3.0) * distance * (1.0 - 4.0 * squared + squared**2)
+            / (1.0 + squared)**4
+        )
+        shape = np.where(small, 1.0 / (1.0 + squared) + ratio**2 * correction, shape)
+        distance_derivative = np.where(
+            small, -2.0 * distance / (1.0 + squared)**2 + ratio**2 * correction_derivative,
+            distance_derivative,
+        )
+        shape_derivative = np.where(small, 2.0 * ratio * correction, shape_derivative)
+    else:
+        raise ValueError(f"Unsupported FWHM model family: {family!r}.")
+    derivatives = (
+        shape, -2.0 * height * distance_derivative / width,
+        -height * distance * distance_derivative / width, height * shape_derivative,
+    )
+    return height * shape, np.stack(np.broadcast_arrays(*derivatives), axis=-1)
+
+
 def component_parameter_names(
     family: ModelFamily,
     component_count: int,
 ) -> tuple[str, ...]:
-    if family not in {"pseudo_voigt", "asymmetric_pseudo_voigt"}:
-        raise ValueError(f"Unsupported model family: {family!r}.")
+    fields = component_fields(family)
     if type(component_count) is not int or component_count < 1:
         raise ValueError("component_count must be a positive integer.")
 
     names: list[str] = []
     for index in range(component_count):
         prefix = f"component_{index}"
-        names.extend(
-            (
-                f"{prefix}.height",
-                f"{prefix}.center_cm1",
-                f"{prefix}.sigma_cm1",
-                f"{prefix}.eta",
-            )
-        )
-        if family == "asymmetric_pseudo_voigt":
-            names.append(f"{prefix}.asymmetry")
+        names.extend(f"{prefix}.{name}" for name in fields)
     return tuple(names)
 
 
@@ -264,6 +433,10 @@ def composite_pseudo_voigt(
                 values[offset + 3],
                 values[offset + 4],
             )
+        elif family == "generalized_gaussian":
+            result += generalized_gaussian(x_values, *values[offset:offset + block_size])
+        elif family == "uniform_lorentzian":
+            result += uniform_lorentzian(x_values, *values[offset:offset + block_size])
         else:
             result += pseudo_voigt(
                 x_values,

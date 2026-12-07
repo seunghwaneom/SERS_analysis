@@ -649,6 +649,7 @@ class _ModelProblem:
                 penalty_matrix=penalty_matrix if self.s.baseline_penalty else None,
                 penalty=self.s.baseline_penalty,
                 maxiter=300,
+                include_background_coefficients=curves,
                 _prepared=prepared,
             )
             full_residual = (
@@ -675,19 +676,19 @@ class _ModelProblem:
             else:
                 for coefficient_index, role_index in enumerate(other_indices):
                     area_values[role_index] = projection.coefficients[coefficient_index]
-            baseline_coefficients = projection.background_coefficients
-            if baseline_coefficients is None:
-                raise RuntimeError(
-                    "sign-free background projection did not return coefficients"
-                )
-            baseline = background @ baseline_coefficients
-            components = profiles * area_values
-            fitted = baseline + np.sum(components, axis=1)
-            residual = record.y - fitted
-            whitened_residual = whiten_ar1(
-                residual, record.native_indices, rho=noise.rho, sigma=noise.sigma
-            )
             if curves:
+                baseline_coefficients = projection.background_coefficients
+                if baseline_coefficients is None:
+                    raise RuntimeError(
+                        "sign-free background projection did not return coefficients"
+                    )
+                baseline = background @ baseline_coefficients
+                components = profiles * area_values
+                fitted = baseline + np.sum(components, axis=1)
+                residual = record.y - fitted
+                whitened_residual = whiten_ar1(
+                    residual, record.native_indices, rho=noise.rho, sigma=noise.sigma
+                )
                 outputs.append(
                     {
                         "record_id": record.record_id,

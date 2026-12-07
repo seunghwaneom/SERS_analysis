@@ -10,13 +10,16 @@ from typing import Literal
 from matplotlib.figure import Figure
 import numpy as np
 
+from sers_core.display_formatting import format_measurement
 from sers_core.plotting import (
+    _result_intensity_units,
     component_curve,
     component_style,
     intensity_axis_label,
     representative_fit,
 )
 from sers_core.rejection_catalog import describe_rejection
+from sers_core.workspace_ux import display_intensity_unit, result_intensity_unit
 from sers_core.types import (
     MANDATORY_GALLERY_FIGURE_NAMES,
     OPTIONAL_GALLERY_FIGURE_NAMES,
@@ -347,8 +350,8 @@ def _assessment_axis_max(recommendation: ComponentRecommendation) -> float:
     )
 
 
-def _format_metric(value: float | None) -> str:
-    return "unavailable" if value is None else f"{value:.3g}"
+def _format_metric(value: float | None, uncertainty: float | None = None) -> str:
+    return format_measurement(value, uncertainty)[0]
 
 
 def _spot_items(region: RegionAnalysisResult) -> tuple[PresentationItem, ...]:
@@ -358,8 +361,8 @@ def _spot_items(region: RegionAnalysisResult) -> tuple[PresentationItem, ...]:
             label=f"Spot {slope.spot_id}; {slope.candidate_id}",
             status=slope.status,
             summary=(
-                f"{slope.voltage_count} voltage(s); slope {_format_metric(slope.slope)} cm⁻¹/V; "
-                f"95% interval {_format_interval(slope.interval_95)}."
+                f"{slope.voltage_count} voltage(s); slope {_format_metric(slope.slope, slope.standard_error)} cm⁻¹/V; "
+                f"95% interval {_format_interval(slope.interval_95, slope.standard_error)}."
             ),
             diagnostics=(() if slope.uncertainty_unavailable_reason is None else (slope.uncertainty_unavailable_reason,)),
             values=(
@@ -382,8 +385,8 @@ def _aggregate_items(region: RegionAnalysisResult) -> tuple[PresentationItem, ..
             status=slope.status,
             summary=(
                 f"{slope.valid_spot_count}/{slope.total_spot_count} valid spot(s); "
-                f"mean {_format_metric(slope.mean_slope)} cm⁻¹/V; "
-                f"95% interval {_format_interval(slope.interval_95)}."
+                f"mean {_format_metric(slope.mean_slope, slope.standard_error)} cm⁻¹/V; "
+                f"95% interval {_format_interval(slope.interval_95, slope.standard_error)}."
             ),
             diagnostics=(() if slope.uncertainty_unavailable_reason is None else (slope.uncertainty_unavailable_reason,)),
             values=(
@@ -398,8 +401,15 @@ def _aggregate_items(region: RegionAnalysisResult) -> tuple[PresentationItem, ..
     )
 
 
-def _format_interval(value: tuple[float, float] | None) -> str:
-    return "unavailable" if value is None else f"[{value[0]:.3g}, {value[1]:.3g}]"
+def _format_interval(
+    value: tuple[float, float] | None, uncertainty: float | None = None,
+) -> str:
+    if value is None:
+        return "unavailable"
+    precision_error = uncertainty if uncertainty is not None else (value[1] - value[0]) / 2
+    lower = format_measurement(value[0], precision_error)[0]
+    upper = format_measurement(value[1], precision_error)[0]
+    return f"[{lower}, {upper}]"
 
 
 def build_global_presentation_payload(
@@ -566,6 +576,7 @@ def render_voltage_independent(
         return AnalysisView(mode, title, summary)
     record = region.records[min(max(record_index, 0), len(region.records) - 1)]
     fit = next((item for item in record.fits if item.key == model_key), record.fits[0])
+    units = _result_intensity_units(result) or "units unknown"
     if metric == "Fit":
         axis.plot(fit.x, fit.raw_y, color="black", linewidth=1, label="Native observations")
         axis.plot(fit.x, fit.fitted_y, label="Independent total fit")
@@ -574,13 +585,13 @@ def render_voltage_independent(
             label = fit.component_labels[index] if index < len(fit.component_labels) else f"Untracked component {index + 1}"
             axis.plot(fit.x, fit.baseline + component, linewidth=1, label=label)
         axis.set_xlabel("Raman shift (cm⁻¹)")
-        axis.set_ylabel("Native detector counts")
+        axis.set_ylabel(f"Intensity ({units})")
         axis.set_title(f"{record.spot} · {record.voltage_label or f'{record.voltage:g} V'} · {fit.key}", fontsize=9)
         axis.legend(fontsize=7)
     else:
         attribute, ylabel = {
             "Center": ("centers_cm1", "Center (cm⁻¹)"),
-            "Area": ("component_areas", "Component area (counts × cm⁻¹)"),
+            "Area": ("component_areas", f"Component area ({units} × cm⁻¹)"),
             "FWHM": ("fwhm_cm1", "FWHM (cm⁻¹)"),
         }[metric]
         # Points deliberately remain unjoined: even matching labels cannot bridge
@@ -646,7 +657,7 @@ def render_spectra(
     merged_candidate_groups: Sequence[Sequence[str]],
     evidence_basis: EvidenceBasis = "working",
 ) -> AnalysisView:
-    """Draw working evidence stacked; raw evidence remains unscaled detector counts."""
+    """Draw working evidence stacked; raw evidence retains its recorded scale."""
     axis = figure.add_subplot(111)
     all_traces = _discovery_traces(result, evidence_basis)
     traces = all_traces[:8]
@@ -733,7 +744,10 @@ def render_spectra(
                 fontsize=8,
                 fontweight="bold",
             )
-    _style_spectra_axis(axis, evidence_basis)
+    raw_units = display_intensity_unit(result_intensity_unit(
+        result.raw_records, (record_id for record_id, _x, _y in traces),
+    ))
+    _style_spectra_axis(axis, evidence_basis, raw_units)
     figure.subplots_adjust(left=0.13, right=0.98, bottom=0.24, top=0.88)
     mode: ViewMode = "selected" if draft.lifecycle == "regions_selected" else "discovered"
     sensitive, nonconverged = _discovery_cautions(draft, candidates)
@@ -811,7 +825,7 @@ def _discovery_summary(
     method = draft.acquisition_profile.discovery.baseline.method
     if basis == "raw":
         explanation = (
-            "RAW: original detector counts; no spike removal, endpoint leveling, normalization, or baseline correction. "
+            "RAW: original intensities at their recorded scale; no spike removal, endpoint leveling, normalization, or baseline correction. "
             "Markers retain candidates found from WORKING evidence."
         )
     else:
@@ -920,8 +934,8 @@ def _working_preprocessing(provenance: Mapping[str, object]) -> str:
     )
     normalization_text = {
         "none": (
-            "detector-count units (no scaling)" if leveling.get("enabled") is True
-            else "native counts (no normalization)"
+            "native intensity (no scaling)" if leveling.get("enabled") is True
+            else "native intensity (no normalization)"
         ),
         "background_match": "background-matched",
         "minmax": "full-range normalized",
@@ -1060,9 +1074,9 @@ def _fit_counts(result: AnalysisResult) -> tuple[int, int, int, int]:
     }
     return successful, len(fits), len(failed_records), len(failed_regions)
 
-def _style_spectra_axis(axis, basis: EvidenceBasis) -> None:
+def _style_spectra_axis(axis, basis: EvidenceBasis, raw_units: str) -> None:
     x_label = "Raman shift (cm⁻¹)"
-    y_label = "Display-normalized intensity + offset" if basis == "working" else "Raw detector counts"
+    y_label = "Display-normalized intensity + offset" if basis == "working" else f"Raw intensity ({raw_units})"
     axis.set_xlabel(x_label)
     axis.set_ylabel(y_label)
     axis.xaxis.label.set_visible(False)

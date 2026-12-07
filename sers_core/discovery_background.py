@@ -5,7 +5,7 @@ fed back into candidate detection or model fitting.
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import cast
@@ -86,6 +86,7 @@ class DiscoveryBackground:
 def prepare_discovery_background(
     records: Sequence[SpectralRecord], config: AnalysisConfig, *,
     cancel_check: CancelCheck | None = None, provider: BaselineProvider | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> DiscoveryBackground:
     """Preprocess raw records and estimate each primary baseline exactly once."""
     from .pipeline import _prepare_staged_working_records
@@ -97,6 +98,8 @@ def prepare_discovery_background(
     if profile.discovery.baseline.method == "asls":
         raise ValueError("needs_baseline_review")
     _check_cancel(cancel_check)
+    if progress_callback is not None:
+        progress_callback("prepare", 0, len(records))
     working = _prepare_staged_working_records(list(records), config, profile, cancel_check=cancel_check)
     native = _working_records(working)
     display_window = profile.region_search.candidate_filter_cm1 or profile.region_search.search_range_cm1
@@ -132,7 +135,9 @@ def prepare_discovery_background(
     )
     raw_by_id = {record.filepath: record for record in records}
     traces = []
-    for row in native:
+    if progress_callback is not None:
+        progress_callback("background", 0, len(native))
+    for completed, row in enumerate(native, 1):
         _check_cancel(cancel_check)
         raw = raw_by_id[row.record_id]
         if row.record_id not in retained_ids:
@@ -142,6 +147,8 @@ def prepare_discovery_background(
                 np.zeros(row.x.shape, dtype=bool), None, "not_run",
                 "quarantined_insufficient_shared_coverage", _condition(raw), row.y,
             ))
+            if progress_callback is not None:
+                progress_callback("background", completed, len(native))
             continue
         low = effective_range[0] - baseline_spec.context_pad_cm1
         high = effective_range[1] + baseline_spec.context_pad_cm1
@@ -194,6 +201,8 @@ def prepare_discovery_background(
             x, corrected, baseline, search, convergence, termination, reason,
             _condition(raw), y, diagnostics, iterations,
         ))
+        if progress_callback is not None:
+            progress_callback("background", completed, len(native))
     return DiscoveryBackground(
         config.acquisition_profile_sha256, record_content_digests(list(records)), baseline_spec.method,
         effective_range, display_window, tuple(traces), tuple(warnings),
@@ -214,6 +223,7 @@ def _result_for_trace(trace: DiscoveryBackgroundTrace) -> BaselineResult:
 def discover_peak_candidates_from_background(
     background: DiscoveryBackground, profile: AcquisitionProfile, *,
     cancel_check: CancelCheck | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> CandidateSet:
     """Detect on the retained corrected search slice, without a second primary fit."""
     from .candidate_discovery import (
@@ -235,7 +245,10 @@ def discover_peak_candidates_from_background(
     warnings = list(background.warnings)
     working = {record.record_id: record for record in _working_records(list(background.working_records))}
     observations = []
-    for trace in background.usable_traces:
+    usable = background.usable_traces
+    if progress_callback is not None:
+        progress_callback("discover", 0, len(usable))
+    for completed, trace in enumerate(usable, 1):
         _check_cancel(cancel_check)
         # The baseline result is supplied to the detector; it never calls the provider.
         class ReplayProvider:
@@ -250,8 +263,11 @@ def discover_peak_candidates_from_background(
             profile.discovery.baseline, record_warnings, cancel_check, role="primary",
         ))
         warnings.extend(item for item in record_warnings if item not in background.warnings)
+        if progress_callback is not None:
+            progress_callback("discover", completed, len(usable))
+    primary_filter_counts: dict[str, int] = {}
     primary = _aggregate_candidates(observations, effective_profile, len(background.usable_traces),
-                                    warnings, cancel_check)
+                                    warnings, cancel_check, filter_counts_out=primary_filter_counts)
     challengers = effective_profile.discovery.challengers
     if challengers.enabled:
         provider = background.challenger_provider or ProjectBaselineProvider(
@@ -260,15 +276,22 @@ def discover_peak_candidates_from_background(
         retained = tuple(working[trace.record_id] for trace in background.usable_traces)
         from .candidate_discovery import _discover_for_spec
 
-        for method in challengers.methods:
+        total = len(retained) * len(challengers.methods)
+        if progress_callback is not None:
+            progress_callback("discover_challengers", 0, total)
+        for index, method in enumerate(challengers.methods):
+            def report(completed: int, _count: int) -> None:
+                if progress_callback is not None:
+                    progress_callback("discover_challengers", index * len(retained) + completed, total)
+
             challenger = _discover_for_spec(retained, effective_profile, provider,
                                             _challenger_spec(method, effective_profile),
-                                            warnings, cancel_check, role="challenger")
+                                            warnings, cancel_check, role="challenger", progress_callback=report)
             primary = _apply_challenger_evidence(primary, challenger, method, effective_profile, warnings)
             _check_cancel(cancel_check)
     candidate_filter = profile.region_search.candidate_filter_cm1
     if candidate_filter is not None:
-        discovered_count = len(primary)
+        discovered_count = primary_filter_counts.get("discovered", len(primary))
         primary = tuple(item for item in primary if candidate_filter[0] <= item.center_cm1 <= candidate_filter[1])
         warnings.append(f"candidate_filter_applied:lower={candidate_filter[0]:.17g}:"
                         f"upper={candidate_filter[1]:.17g}:retained={len(primary)}:discovered={discovered_count}")

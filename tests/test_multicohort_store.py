@@ -146,7 +146,7 @@ def test_intersection_audit_is_immutable_and_replays_without_inputs(tmp_path, mo
         pytest.fail("Replay must use only published evidence")
 
     monkeypatch.setattr("sers_core.multicohort.capture_projection_inputs", forbidden)
-    monkeypatch.setattr("sers_core.multicohort.run_analysis", forbidden)
+    monkeypatch.setattr("sers_core.pipeline.run_analysis", forbidden)
     monkeypatch.setattr("sers_core.multicohort.load_spectral_record", forbidden)
     saved = load_comparison(store.root)
     assert saved.window_policy == "molecule_selected_region_intersection"

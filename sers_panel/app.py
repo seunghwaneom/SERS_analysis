@@ -36,7 +36,7 @@ from sers_core import workspace_ux as ux
 from sers_core.ui_text import count_noun, tr
 
 from . import theme
-from .display import baseline_label, format_status_text, progress_items, substeps_html
+from .display import baseline_label, comparison_progress_lines, format_status_text, progress_items, substeps_html
 from .state import SessionState
 
 #: DESIGN.md section 6: no decorative animation, deterministic redraws.
@@ -128,6 +128,33 @@ class ConsoleShell:
         # Assertive, and only present when there is something to report.
         self.error = pn.pane.HTML(
             stylesheets=css, sizing_mode="stretch_width", visible=False
+        )
+
+        self.new_window_button = pn.widgets.Button(
+            label=tr("New analysis window", "새 분석 창"), color="default",
+            description=tr(
+                "Open an independent analysis while this one keeps running.",
+                "현재 분석을 유지하면서 별도 창에서 새 분석을 시작합니다.",
+            ),
+            stylesheets=button_css,
+        )
+        # Run in the click event so opening a window needs no server round trip.
+        # Drop the query/hash: a copied Bokeh session ID must never be reused.
+        self.new_window_button.js_on_click(code=(
+            'window.open(window.location.origin + window.location.pathname, '
+            '"_blank", "noopener");'
+        ))
+
+        self.update_button = pn.widgets.Button(
+            label=tr("Update / refresh", "업데이트 · 새로고침"),
+            description=tr(
+                "Apply screen and plot patches while keeping this analysis.",
+                "현재 분석 결과를 유지하며 화면·그래프 패치를 적용합니다.",
+            ),
+            stylesheets=button_css,
+        )
+        self.update_notice = pn.pane.HTML(
+            sizing_mode="stretch_width", stylesheets=css, visible=False,
         )
 
         self.cancel_button = pn.widgets.Button(
@@ -234,6 +261,8 @@ class ConsoleShell:
             self.header,
             self.session_info,
             self.status,
+            self.new_window_button,
+            self.update_button,
             self.cancel_button,
             self.reset_button,
             flex_wrap="wrap",
@@ -250,6 +279,7 @@ class ConsoleShell:
         )
         notices = pn.Column(
             self.error,
+            self.update_notice,
             self.reset_discard_notice,
             styles={"padding": f"0 {theme.SPACE['space-6']}"},
             sizing_mode="stretch_width",
@@ -311,9 +341,19 @@ class ComparisonHeader:
             # A new comparison is being set up while the saved one is shown.
             session = f"{saved} · {tr('new', '새 비교')}: {session.split(' · ', 1)[1]}"
         shell.session_info.object = '<div class="sers-session">' + escape(session) + "</div>"
+        progress = comparison_progress_lines(comparison.workflow.snapshot, comparison.request)
+        if intake.intake_busy:
+            progress.append(format_status_text(intake.loader.workflow.status))
+        for key, review in intake.reviews.items():
+            if review.state.busy:
+                label = intake._label(key) if key in intake.items else key
+                progress.append(f"{label} · {format_status_text(review.state.workflow.status)}")
+        status = "<br>".join(escape(line) for line in progress) if progress else escape(
+            tr("Busy", "계산 중") if busy else tr("Nothing running", "실행 중인 작업 없음")
+        )
         shell.status.object = (
             '<div class="sers-status" role="status" aria-live="polite">'
-            + escape(tr("Busy", "계산 중") if busy else tr("Nothing running", "실행 중인 작업 없음"))
+            + status
             + "</div>"
         )
         # Run and load refusals happen in steps 1 and 4, before step 5 opens.
@@ -1169,22 +1209,47 @@ def _advanced_title(changed: int) -> str:
     )
 
 
-def build_app(state: SessionState | None = None) -> pn.Column:
-    """Build the console. Pass a state to drive it from a test."""
-    from .sections.candidates import CandidateSection
+def build_app(
+    state: SessionState | None = None, *, comparison_intake: Any = None,
+    live_update: bool = True,
+) -> pn.Column:
+    """Build views around retained workflows; updates never create new analyses."""
     from .comparison_state import ComparisonState
-    from .sections.comparison import ComparisonSection
     from .sections.comparison_intake import ComparisonIntake
+    from .live_update import LiveUpdate, ViewBindings
+
+    session = state if state is not None else SessionState()
+    intake = comparison_intake if comparison_intake is not None else ComparisonIntake(ComparisonState())
+    bindings = ViewBindings(session, intake)
+    try:
+        layout = _build_app(session, intake, start_polling=live_update)
+    except Exception:
+        bindings.capture()
+        bindings.detach()
+        raise
+    bindings.capture()
+    layout.view_bindings = bindings
+    if live_update:
+        layout.live_update = LiveUpdate(layout)
+    return layout
+
+
+def _build_app(session: SessionState, comparison_intake: Any, *, start_polling: bool) -> pn.Column:
+    from .sections.candidates import CandidateSection
+    from .sections.comparison import ComparisonSection
     from .sections.models import ModelSection
     from .sections.potential import PotentialResponseSection
     from .sections.results import ResultSection
+    from .sections.saved_fits import SavedFitsSection
     from .sections.source import SourceSection
     from .sections.summary import SummarySection
 
-    pn.config.raw_css = [*pn.config.raw_css, theme.root_css()]
-    session = state if state is not None else SessionState()
+    root_css = theme.root_css()
+    if root_css not in pn.config.raw_css:
+        pn.config.raw_css = [*pn.config.raw_css, root_css]
     shell = ConsoleShell(session)
 
+    saved_fits = SavedFitsSection(session, comparison_intake.comparison)
     # Analyst order. Each section subscribes itself to the session, so a poll
     # that publishes new state re-renders all of them from one tick.
     sections = {
@@ -1192,6 +1257,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
         "candidates": CandidateSection(session),
         "models": ModelSection(session),
         "results": ResultSection(session),
+        "saved_fits": saved_fits,
         # Descriptive only: shares intake and cohort with A, never a fit.
         "summary": SummarySection(session),
         # Opt-in and last: it shares only the worker lifecycle with the staged
@@ -1209,13 +1275,13 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     review_progress = ReviewProgress(session)
     save_lanes = SaveLanes(session, sections["results"].save_layout(),
                            sections["potential"].save_layout())
-    comparison_intake = ComparisonIntake(ComparisonState())
     comparison = ComparisonSection(
         comparison_intake.comparison, request_builder=comparison_intake.build_request,
         blocked_reason=comparison_intake.blocked_reason, model_reviews=comparison_intake.models,
         current_plan_digests=comparison_intake.plan_digests,
     )
     current_review = sections["results"].review_layout()
+    current_review.insert(4, saved_fits.save_layout())
     # Dynamic: only the shown tab is rendered. Bokeh keeps every tab in one grid
     # cell, so the tall hidden comparison otherwise left an empty band under the
     # short current-cohort review.
@@ -1231,6 +1297,7 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     steps = {
         "source": pn.Column(
             comparison_intake.mode, sections["source"].layout(), comparison_intake.layout(),
+            saved_fits.load_layout(),
             sizing_mode="stretch_width", stylesheets=css,
         ),
         "background": pn.Column(
@@ -1523,6 +1590,13 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     refresh_advanced_titles()
     progress = UnifiedProgress(session)
     navigator = StepNavigator(session, steps, comparison_intake, comparison=comparison)
+
+    def open_saved_comparison() -> None:
+        comparison_intake.mode.value = "multiple"
+        review_tabs.active = 1
+        navigator.show("potential")
+
+    saved_fits.open_comparison = open_saved_comparison
     comparison_host = pn.Column(sizing_mode="stretch_width", visible=False, stylesheets=css)
 
     def place_comparison(_event: Any = None) -> None:
@@ -1630,10 +1704,11 @@ def build_app(state: SessionState | None = None) -> pn.Column:
     )
     layout.append(body)
     layout.min_width = theme.MIN_VIEWPORT[0]
-    session.start_polling()
-    comparison.state.start_polling()
+    if start_polling:
+        session.start_polling()
+        comparison.state.start_polling()
     document = pn.state.curdoc
-    if document is not None and document.session_context is not None:
+    if start_polling and document is not None and document.session_context is not None:
         pn.state.on_session_destroyed(lambda _context: comparison_intake.close())
     # Kept so a caller and the tests can reach the parts without rebuilding.
     layout.shell = shell  # type: ignore[attr-defined]
@@ -1655,8 +1730,9 @@ def build_app(state: SessionState | None = None) -> pn.Column:
 
 def serve() -> None:
     """Entry point for ``panel serve`` and for the Windows launcher."""
-    # The workflow owns its own worker thread and the shared matplotlib lock is
-    # not re-entrant across threads, so the server stays single-threaded.
+    # Callbacks stay on the document owner thread. Each session's workflow
+    # runs analysis in its own worker; Matplotlib rendering keeps its lock.
     pn.config.nthreads = None
+    pn.config.reuse_sessions = False
     pn.extension(design=DESIGN)
     build_app().servable(title="SERS Lab Console")

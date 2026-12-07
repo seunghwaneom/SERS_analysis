@@ -17,9 +17,12 @@ def test_panel_entries_do_not_create_a_callback_thread_pool(monkeypatch, entry):
     import sers_panel.app as app
 
     previous = pn.config.nthreads
+    previous_reuse = pn.config.reuse_sessions
     pn.config.nthreads = None
+    pn.config.reuse_sessions = True
+    served = []
     monkeypatch.setattr(pn, "extension", lambda **_kwargs: None)
-    monkeypatch.setattr(pn, "serve", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pn, "serve", lambda app, **_kwargs: served.append(app))
     monkeypatch.setattr(
         app, "build_app",
         lambda: SimpleNamespace(servable=lambda **_kwargs: None),
@@ -30,14 +33,17 @@ def test_panel_entries_do_not_create_a_callback_thread_pool(monkeypatch, entry):
                 str(Path(__file__).parents[1] / "SERS data analysis panel.py"),
             )
             assert namespace["main"](["--no-show"]) == 0
+            assert served == [app.build_app]
         else:
             app.serve()
         # Panel zero means an automatically sized executor, not no executor.
         # Check the installed runtime effect, not just the assigned integer.
         assert pn.state._thread_pool is None
+        assert pn.config.reuse_sessions is False
     finally:
         pn.config.nthreads = None
         pn.config.nthreads = previous
+        pn.config.reuse_sessions = previous_reuse
 
 
 def test_bound_discard_confirmation_rearms_when_c_result_changes():

@@ -19,6 +19,7 @@ from tests.test_reporting import _a_reference_result
 @pytest.mark.parametrize("algorithm", [
     "guarded_modified_z_aggregate_edges/v2",
     "guarded_modified_z_aggregate_edges/v3",
+    "guarded_modified_z_aggregate_edges/v4",
 ])
 def test_versioned_despike_provenance_round_trips_without_relabelling(tmp_path, algorithm):
     result = _a_reference_result(str(tmp_path / "source.asc"))
@@ -39,9 +40,10 @@ def test_versioned_despike_provenance_round_trips_without_relabelling(tmp_path, 
 @pytest.mark.parametrize("algorithm", [
     "guarded_modified_z_aggregate_edges/v2",
     "guarded_modified_z_aggregate_edges/v3",
+    "guarded_modified_z_aggregate_edges/v4",
 ])
 @pytest.mark.parametrize("change", [
-    {"algorithm": "guarded_modified_z_aggregate_edges/v4"},
+    {"algorithm": "guarded_modified_z_aggregate_edges/v5"},
     {"algorithm": None},
     {"enabled": "true"},
     {"threshold": float("inf")},

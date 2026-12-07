@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import Any, Iterable, Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Iterable, Literal, Optional, Tuple
 
 import numpy as np
 
@@ -179,8 +179,13 @@ def aggregate_spot_slopes(
     slope_covariance: SlopeCovariance | None,
     *,
     location_free_order: bool = True,
+    withhold_incompatible_targets: bool = False,
 ) -> tuple[AggregateSlopeResult, ...]:
-    """Aggregate spot estimates without pooling raw fitted centers."""
+    """Aggregate spot estimates without pooling raw fitted centers.
+
+    Incompatible targets raise unless explicitly withheld. Withheld results
+    retain membership counts but have no shared target or aggregation algebra.
+    """
 
     slopes = tuple(spot_slopes)
     if len({item.identity for item in slopes}) != len(slopes):
@@ -210,17 +215,27 @@ def aggregate_spot_slopes(
         all_spots = grouped[identity]
         if len({item.selected_choice_id for item in all_spots}) != 1:
             raise ValueError("Cannot aggregate slopes with mixed selected model choices.")
-        contexts = [item.inference for item in all_spots if item.slope is not None]
+        valid = [item for item in all_spots if item.slope is not None and np.isfinite(item.slope)]
+        total_count = len(all_spots)
+        valid_count = len(valid)
+        contexts = [item.inference for item in valid]
         if any(context is not None for context in contexts):
             if any(context is None for context in contexts) or len({
                 (context.quantity_kind, context.center_definition, context.voltage_range_v,
                  context.target_population, context.target_id)
                 for context in contexts if context is not None
             }) != 1:
-                raise ValueError("Cannot aggregate slopes with different or unknown target mappings.")
-        valid = [item for item in all_spots if item.slope is not None and np.isfinite(item.slope)]
-        total_count = len(all_spots)
-        valid_count = len(valid)
+                if not withhold_incompatible_targets:
+                    raise ValueError("Cannot aggregate slopes with different or unknown target mappings.")
+                results.append(
+                    AggregateSlopeResult(
+                        region_id, candidate_id, component_id,
+                        "aggregate_slope_unavailable_incompatible_targets",
+                        "none", valid_count, total_count,
+                        uncertainty_unavailable_reason="incompatible_target_mappings",
+                    )
+                )
+                continue
         if valid_count == 0:
             results.append(
                 AggregateSlopeResult(
@@ -352,9 +367,187 @@ def aggregate_spot_slopes(
             )
         )
     return tuple(
+        item if item.status == "aggregate_slope_unavailable_incompatible_targets" else
         _annotate_aggregate(item, grouped[(item.region_id, item.candidate_id, item.component_id)], slope_covariance)
         for item in results
     )
+
+
+RemlSpotSlopeStatus = Literal[
+    "available",
+    "unavailable_single_spot",
+    "unavailable_no_covariance",
+    "unavailable_reml_failed",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class RemlSpotSlopeSummary:
+    """Descriptive between-SPOT REML heterogeneity summary alongside GLS."""
+
+    region_id: str
+    candidate_id: str
+    component_id: str
+    status: RemlSpotSlopeStatus
+    valid_spot_count: int
+    total_spot_count: int
+    reml_mean_slope: float | None = None
+    reml_standard_error: float | None = None
+    reml_interval_95: tuple[float, float] | None = None
+    between_spot_tau: float | None = None
+    between_spot_variance: float | None = None
+    reason: str | None = None
+
+
+def summarize_spot_slopes_reml(
+    spot_slopes: Iterable[SpotSlopeResult],
+    slope_covariance: SlopeCovariance | None,
+    *,
+    location_free_order: bool = True,
+    maxiter: int = 200,
+) -> tuple[RemlSpotSlopeSummary, ...]:
+    """Summarize multi-SPOT random-effects heterogeneity via REML without altering GLS."""
+    from .stark_hierarchy import _reml
+
+    slopes = tuple(spot_slopes)
+    if len({item.identity for item in slopes}) != len(slopes):
+        raise ValueError("Cannot summarize duplicate slope identities.")
+    grouped: dict[tuple[str, str, str], list[SpotSlopeResult]] = {}
+    for item in slopes:
+        grouped.setdefault(
+            (item.region_id, item.candidate_id, item.component_id), []
+        ).append(item)
+
+    covariance_index = (
+        {}
+        if slope_covariance is None
+        else {
+            entry.identity: index
+            for index, entry in enumerate(slope_covariance.order)
+        }
+    )
+    summaries: list[RemlSpotSlopeSummary] = []
+    for identity in grouped if location_free_order else sorted(grouped):
+        region_id, candidate_id, component_id = identity
+        all_spots = grouped[identity]
+        if len({item.selected_choice_id for item in all_spots}) != 1:
+            raise ValueError("Cannot summarize slopes with mixed selected model choices.")
+        valid = [
+            item
+            for item in all_spots
+            if item.slope is not None and np.isfinite(item.slope)
+        ]
+        total_count = len(all_spots)
+        valid_count = len(valid)
+        if valid_count < 2:
+            summaries.append(
+                RemlSpotSlopeSummary(
+                    region_id=region_id,
+                    candidate_id=candidate_id,
+                    component_id=component_id,
+                    status="unavailable_single_spot",
+                    valid_spot_count=valid_count,
+                    total_spot_count=total_count,
+                    reason="fewer_than_two_valid_spots",
+                )
+            )
+            continue
+
+        values = np.asarray([float(item.slope) for item in valid], dtype=float)
+        indices = [covariance_index.get(item.identity) for item in valid]
+        within_cov: np.ndarray | None = None
+        if slope_covariance is not None and all(index is not None for index in indices):
+            integer_indices = np.asarray(indices, dtype=int)
+            candidate_slice = slope_covariance.values[
+                np.ix_(integer_indices, integer_indices)
+            ]
+            if _usable_covariance(candidate_slice, valid_count):
+                within_cov = candidate_slice
+        if within_cov is None and all(
+            item.standard_error is not None
+            and np.isfinite(item.standard_error)
+            and float(item.standard_error) > 0.0
+            for item in valid
+        ):
+            candidate_diag = np.diag(
+                np.asarray([float(item.standard_error) ** 2 for item in valid], dtype=float)
+            )
+            if _usable_covariance(candidate_diag, valid_count):
+                within_cov = candidate_diag
+
+        if within_cov is None:
+            summaries.append(
+                RemlSpotSlopeSummary(
+                    region_id=region_id,
+                    candidate_id=candidate_id,
+                    component_id=component_id,
+                    status="unavailable_no_covariance",
+                    valid_spot_count=valid_count,
+                    total_spot_count=total_count,
+                    reason="within_spot_covariance_unavailable",
+                )
+            )
+            continue
+
+        fit = _reml(
+            values,
+            within_cov,
+            [np.eye(valid_count, dtype=float)],
+            maxiter=maxiter,
+        )
+        if not fit.get("fit_success"):
+            summaries.append(
+                RemlSpotSlopeSummary(
+                    region_id=region_id,
+                    candidate_id=candidate_id,
+                    component_id=component_id,
+                    status="unavailable_reml_failed",
+                    valid_spot_count=valid_count,
+                    total_spot_count=total_count,
+                    reason=str(fit.get("reason", "reml_optimizer_failed")),
+                )
+            )
+            continue
+
+        mean = float(fit["mean"])
+        mean_variance = float(fit["mean_variance"])
+        variance_values = fit.get("variance_values") or (0.0,)
+        tau2 = max(float(variance_values[0]), 0.0)
+        se = float(np.sqrt(max(mean_variance, 0.0)))
+        tau = float(np.sqrt(tau2))
+        if not (np.isfinite(mean) and np.isfinite(se) and np.isfinite(tau)):
+            summaries.append(
+                RemlSpotSlopeSummary(
+                    region_id=region_id,
+                    candidate_id=candidate_id,
+                    component_id=component_id,
+                    status="unavailable_reml_failed",
+                    valid_spot_count=valid_count,
+                    total_spot_count=total_count,
+                    reason="nonfinite_reml_estimate",
+                )
+            )
+            continue
+
+        summaries.append(
+            RemlSpotSlopeSummary(
+                region_id=region_id,
+                candidate_id=candidate_id,
+                component_id=component_id,
+                status="available",
+                valid_spot_count=valid_count,
+                total_spot_count=total_count,
+                reml_mean_slope=mean,
+                reml_standard_error=se,
+                reml_interval_95=(
+                    mean - _NORMAL_95 * se,
+                    mean + _NORMAL_95 * se,
+                ),
+                between_spot_tau=tau,
+                between_spot_variance=tau2,
+            )
+        )
+    return tuple(summaries)
 
 
 def fallback_center_axis_ids(
@@ -769,7 +962,8 @@ def compute_correlated_slope_inference(
             )
             basis_collector[item.identity]["basis_id"] = slope_basis_digest(basis_collector[item.identity])
     return spot_tuple, slope_covariance, aggregate_spot_slopes(
-        spot_tuple, slope_covariance, location_free_order=location_free_order
+        spot_tuple, slope_covariance, location_free_order=location_free_order,
+        withhold_incompatible_targets=True,
     )
 
 

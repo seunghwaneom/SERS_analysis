@@ -1,0 +1,52 @@
+{
+  "artifact_type": "acquisition_profile",
+  "schema_version": 1,
+  "profile_id": "nir-cn-iarpls-v3",
+  "region_search": {
+    "search_range_cm1": [2200.0, 2280.0],
+    "fallback_region_cm1": [2180.0, 2280.0],
+    "suggested_region_width_cm1": 40.0,
+    "step_cm1": 5.0,
+    "minimum_region_points": 6,
+    "optimization_iterations": 2,
+    "minimum_points_for_score": 3,
+    "selection_policy": "automatic"
+  },
+  "discovery": {
+    "minimum_prominence_noise_ratio": 3.0,
+    "minimum_relative_prominence": 0.2,
+    "minimum_separation_cm1": 5.0,
+    "minimum_width_cm1": 0.5,
+    "maximum_width_cm1": 40.0,
+    "maximum_candidates": 50,
+    "baseline": {
+      "method": "iarpls",
+      "parameters": {
+        "lam": 100000.0,
+        "tol": 0.000001,
+        "max_iter": 200,
+        "diff_order": 2,
+        "reference_dx_cm1": 0.63
+      },
+      "context_pad_cm1": 25.0,
+      "provider": "pybaselines",
+      "provider_version": "1.2.1",
+      "irregular_grid_policy": "uniform_baseline_interpolation"
+    },
+    "challengers": {
+      "enabled": false,
+      "methods": [],
+      "center_drift_cm1": 1.0,
+      "width_relative_drift": 0.25,
+      "count_mismatch_is_sensitive": true
+    },
+    "smoothing_window_cm1": null,
+    "aggregation_tolerance_cm1": 2.5,
+    "minimum_support_fraction": 0.25,
+    "minimum_support_records": 2,
+    "maximum_spacing_ratio": 1.05,
+    "plateau_minimum_samples": 3,
+    "saturation_relative_tolerance": 0.001,
+    "instrument_ceiling_fraction": 0.995
+  }
+}

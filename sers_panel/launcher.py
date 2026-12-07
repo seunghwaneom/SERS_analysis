@@ -47,9 +47,10 @@ def main(argv: list[str] | None = None) -> int:
 
     port = int(_option(argv, "--port") or DEFAULT_PORT)
 
-    # The workflow owns its worker thread and the shared matplotlib lock is not
-    # safe across concurrent renders, so the server stays single-threaded.
+    # Callbacks stay on the document owner thread. Each browser session gets
+    # its own workflow worker, so independent analyses can run concurrently.
     pn.config.nthreads = None
+    pn.config.reuse_sessions = False
     pn.extension(design=app.DESIGN)
     pn.serve(
         app.build_app,

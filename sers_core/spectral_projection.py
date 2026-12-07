@@ -136,6 +136,7 @@ def project_sign_free_background_nnls(
     penalty_matrix: np.ndarray | None = None,
     penalty: float = 0.0,
     maxiter: int = 300,
+    include_background_coefficients: bool = True,
     _prepared: _PreparedBackground | None = None,
 ) -> ProjectedNNLSResult:
     """Project an unrestricted background before a non-negative peak solve.
@@ -157,6 +158,8 @@ def project_sign_free_background_nnls(
         raise ValueError("response must be a finite vector matching columns rows")
     if type(maxiter) is not int or maxiter < 1:
         raise ValueError("maxiter must be a positive integer")
+    if type(include_background_coefficients) is not bool:
+        raise ValueError("include_background_coefficients must be a boolean")
     penalty_value = float(penalty)
     if not np.isfinite(penalty_value) or penalty_value < 0.0:
         raise ValueError("penalty must be a finite non-negative number")
@@ -230,31 +233,37 @@ def project_sign_free_background_nnls(
         else augmented_y - q @ (q.T @ augmented_y)
     )
     coefficients, _ = nnls(projected_columns, projected_response, maxiter=maxiter)
-    background_coefficients: np.ndarray | None = None
-    if (
-        q_background is None
-        and augmented_background is not None
-        and augmented_background.shape[1]
-    ):
-        rhs = augmented_y - augmented_peak @ coefficients
-        background_coefficients, *_ = np.linalg.lstsq(
-            augmented_background, rhs, rcond=None
-        )
     projected_residual = projected_response - projected_columns @ coefficients
-    if (
-        q_background is None
-        and original_background is not None
-        and original_background.shape[1]
-    ):
-        residual = (
-            y - peak @ coefficients - original_background @ background_coefficients
-        )
-    elif q_background is None:
-        residual = y - peak @ coefficients
+    background_coefficients: np.ndarray | None = None
+    if include_background_coefficients:
+        if (
+            q_background is None
+            and augmented_background is not None
+            and augmented_background.shape[1]
+        ):
+            rhs = augmented_y - augmented_peak @ coefficients
+            background_coefficients, *_ = np.linalg.lstsq(
+                augmented_background, rhs, rcond=None
+            )
+        if (
+            q_background is None
+            and original_background is not None
+            and original_background.shape[1]
+        ):
+            assert background_coefficients is not None
+            residual = (
+                y - peak @ coefficients - original_background @ background_coefficients
+            )
+        elif q_background is None:
+            residual = y - peak @ coefficients
+        else:
+            # No background design is available to reconstruct the original-space
+            # residual; q's contrast is the mathematically defined CC residual.
+            residual = projected_residual
     else:
-        # No background design is available to reconstruct the original-space
-        # residual; q's contrast is the mathematically defined CC residual.
-        residual = projected_residual
+        residual = (
+            projected_residual[: len(y)] if q_background is None else projected_residual
+        )
     return ProjectedNNLSResult(
         coefficients=coefficients,
         residual=residual,

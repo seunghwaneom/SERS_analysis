@@ -206,15 +206,11 @@ def load_sensitivity_inputs(
 
 
 def _component_parameters(result: FitResult) -> np.ndarray:
-    parameters: list[float] = []
-    for component in result.components:
-        parameters.extend((
-            component.height, component.center_cm1, component.sigma_cm1, component.eta,
-        ))
-        if result.model_family == "asymmetric_pseudo_voigt":
-            assert component.asymmetry is not None
-            parameters.append(component.asymmetry)
-    return np.asarray(parameters, dtype=float)
+    from .models import component_parameters
+
+    return np.concatenate([
+        component_parameters(component, result.model_family) for component in result.components
+    ])
 
 
 def _record_trial(

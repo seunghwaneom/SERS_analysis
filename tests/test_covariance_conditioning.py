@@ -223,3 +223,103 @@ def test_fitter_threads_conditioning_to_covariance_and_audits(monkeypatch, globa
     audits = fitter.last_voltage_audit.values() if global_fit else fitter._last_record_audits
     assert audits
     assert all(audit["covariance_conditioning"] == "column_scaled" for audit in audits)
+
+
+def test_global_covariance_schur_column_scaled_avoids_dense_normal_for_large_p() -> None:
+    rng = np.random.default_rng(19)
+    n_records = 20
+    local_size = 3
+    shared_size = 4
+    rows_per_record = 12
+    total_cols = n_records * local_size + shared_size
+    assert total_cols > fitters.GLOBAL_VOLTAGE_DENSE_COVARIANCE_PARAMETER_LIMIT
+    blocks = []
+    for record_index in range(n_records):
+        row = np.zeros((rows_per_record, total_cols), dtype=float)
+        start = record_index * local_size
+        row[:, start:start + local_size] = rng.normal(size=(rows_per_record, local_size))
+        row[:, n_records * local_size:] = rng.normal(size=(rows_per_record, shared_size))
+        blocks.append(row)
+    jacobian = np.vstack(blocks) * np.asarray(
+        [1e-6 if i % local_size == 0 else 1.0 for i in range(n_records * local_size)]
+        + [1e5, 1.0, 1e-4, 10.0],
+        dtype=float,
+    )
+    sparse_jac = csr_matrix(jacobian)
+    result = _global_voltage_covariance(
+        sparse_jac,
+        (rows_per_record,) * n_records,
+        local_size=local_size,
+        shared_size=shared_size,
+        component_count=1,
+        conditioning="column_scaled",
+    )
+    assert result.method == "schur"
+    assert result.centers is not None
+    assert result.normal_rank == total_cols
+    reference = np.linalg.inv(jacobian.T @ jacobian)
+    center_indices = np.arange(1, n_records * local_size, local_size)
+    np.testing.assert_allclose(
+        result.centers,
+        reference[np.ix_(center_indices, center_indices)],
+        rtol=1e-8,
+        atol=1e-12,
+    )
+
+
+def test_assess_model_eligibility_gates_on_scaled_correlation_for_column_scaled() -> None:
+    profile = built_in_acquisition_profile()
+    region, _, _, _ = _fixture(count=1, points=81)
+    residual = ResidualDiagnostics(0.0, 1.0, 0.0, 2.0, 0, ())
+    base_evidence = AlternativeFitEvidence(
+        choice=ModelChoice("pseudo_voigt", 1),
+        record_count=1,
+        n_points=81,
+        n_parameters=4,
+        neg2_log_likelihood=100.0,
+        chi2=80.0,
+        chi2_dof=77,
+        all_fits_complete=True,
+        all_values_finite=True,
+        component_heights=(50.0,),
+        component_noise_sigmas=(1.0,),
+        component_centers=(2240.0,),
+        component_fwhm_cm1=(6.0,),
+        robust_noise_sigma=1.0,
+        covariance=np.diag([1e13, 1.0, 1.0, 1.0]),
+        converged_start_count=2,
+        center_spans_cm1=(0.0,),
+        fwhm_relative_spans=(0.0,),
+        residuals=(residual,),
+        selected_candidate_flags=(),
+        row_labels=("SPOT A1 · 0 V",),
+    )
+
+    raw_assessment = assess_model_eligibility(
+        base_evidence, region, profile, covariance_conditioning="raw",
+    )
+    scaled_assessment = assess_model_eligibility(
+        base_evidence, region, profile, covariance_conditioning="column_scaled",
+    )
+
+    assert "ill_conditioned_covariance" in raw_assessment.warning_codes
+    assert "ill_conditioned_covariance" not in scaled_assessment.warning_codes
+    assert scaled_assessment.covariance_condition == pytest.approx(1.0, rel=1e-9)
+
+    # Genuninely collinear correlation (almost rank-deficient) still fails under column_scaled.
+    collinear = np.array(
+        [
+            [1e12, 1e6 - 1e-8, 0.0, 0.0],
+            [1e6 - 1e-8, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=float,
+    )
+    from dataclasses import replace
+
+    collinear_evidence = replace(base_evidence, covariance=collinear)
+    collinear_scaled = assess_model_eligibility(
+        collinear_evidence, region, profile, covariance_conditioning="column_scaled",
+    )
+    assert "ill_conditioned_covariance" in collinear_scaled.warning_codes

@@ -1,6 +1,6 @@
 # 브라우저 콘솔 사용자 흐름
 
-저장소 루트에서 Panel을 시작한다.
+SERS Panel은 현재 유일한 활성 대화형 UI다(`"SERS data analysis local.py" --gui`도 Panel을 실행하며, 기존 Tk GUI는 `--gui --legacy-tk` 동결 레거시로만 남아 있다). 저장소 루트에서 Panel을 시작한다.
 
 ```powershell
 .\.venv-panel\Scripts\python.exe "SERS data analysis panel.py"
@@ -51,7 +51,9 @@ Expand **Default folder**, enter an existing directory and press **Save default*
 or press **Use current folder as default**. New sessions use this preference
 before `SERS_DATA_ROOT`; saving it does not change loaded records. Invalid paths
 leave the previous preference intact. A removed saved directory falls back to
-`SERS_DATA_ROOT`, then the workspace's `Data` directory. The preference belongs
+`SERS_DATA_ROOT`, then `G:\내 드라이브\KAIST\_CCM\SERS\NIR`. The preference also
+sets the potential-response source and the parent of the `output` folders for
+results, potential-response packages and comparisons. The preference belongs
 to the server's OS user, not an individual browser tab.
 
 ### OCV folders and peak errors
@@ -129,6 +131,11 @@ cohort를 적용하면 후보 탐색을 하기 전에도 설정된 방법으로 
    수락한다. 확정한 카드는 **Recommended model**(권장 모델)과 **Analyst decision**(분석자
    결정) 두 줄로 접히고, **Change decision · R1**(결정 변경 · R1)로 다시 열 수 있다.
    다시 열어도 기존 확정은 그대로다.
+   Optional: after confirming a model, enter a name for each peak in its region
+   card and press **Apply peak names** before final fitting. Names annotate fixed
+   model component slots and appear in result tables and potential-summary plots.
+   Blank entries retain the default labels. A model change clears the names;
+   names do not establish chemical identity.
 3. 모든 영역이 확정되면 **Run final analysis**(최종 분석 실행)를 누른다. 아직 실행할
    수 없으면 버튼 아래에 이유가 나온다(예: **Confirm a model for R2 first.**). 실행할
    수 있으면 `Ready to fit: …`처럼 몇 개 영역의 확정 모델을 피팅하는지 나온다.
@@ -279,12 +286,40 @@ cohort**(이 코호트 스펙트럼 미리보기)로 나뉜다. 한 코호트만
 
 실행이 끝나거나 저장된 비교를 불러오면 자동으로 열린다. 위에서 아래로 요약
 (코호트별 독립 분석, 합산 추정 없음, 결과가 있는 코호트·없는 코호트·참조 줄 수), 보기
-선택, 그림 탭 다섯 개, 코호트 표, 참조 줄(없으면 `No reference data`), 분자별
+선택과 비교 개요, 접힌 상세 그림, 코호트 표, 참조 줄(없으면 `No reference data`), 분자별
 공통 창 요약, 접힌 창 상세와 전체 기록이 차례로 나온다. **Metal folder group**(금속
-폴더 그룹)은 모든 그림에 적용되며 코호트나 공통 창을 바꾸지 않는다. 분자 선택은
-**Side by side · one molecule** 탭 안에만 있고, 나머지 네 탭(**C slopes (region-window
-C)**, **Model-centre slopes (fitted centres)**, **Relative A(V)**, **Mean shape**)은
+폴더 그룹)은 상세 그림에만 적용되며 코호트나 공통 창을 바꾸지 않는다. 분자 선택은
+**Side by side · one molecule** 탭 안에만 있고, 나머지 세 탭(**C slopes (region-window
+C)**, **Model-centre slopes (fitted centres)**, **Mean shape**)은
 그룹의 모든 분자를 그린다. 다시 피팅하거나 코호트를 합치지 않는다.
+
+비교 개요에는 위치·이동·스펙트럼 모양과 같은 구성을 담은 PNG 내려받기가 있다.
+**Region / 피크 대응 및 Au 기준**을 열어 자료마다 Region과 전체
+candidate/component 키를 직접 고른다. 같은 금속 안에서도 Au/Ag 사이에서도
+가능하며 화학적 대응을 자동 추정하지 않는다. 0 mV 기록 중심 범위는 읽기용이고
+전체 ID는 선택지에 남는다. 미선택·유효하지 않은 선택은 이유와 함께 미대응으로 남는다.
+
+**공통 Au 0 mV 스펙트럼 기준**에서 Au 코호트·Region·피크를 따로 고른다.
+정확히 인가 0.0 V인 반복 측정을 Au SPOT 안에서 먼저 평균한 뒤, SPOT 평균들을
+같은 가중치로 평균한 기준 하나를 모든 선택 자료의 중심에서 뺀다. Au를 숨겨도
+기준은 바뀌지 않는다. 기준이 없거나 모호하면 이동을 보류하며 OCV로 대체하지
+않는다. SD는 고정 기준 조건부 SPOT 간 기술적 퍼짐이며 기준 불확도를 전파하지
+않는다. 이 스펙트럼 기준은 전극 기준과 다르며 전극 기준 메타데이터는 미확인이다.
+
+**추가 비교 플롯 → 공통 전압 · Au/Ag 겹쳐 보기**는 선택한 Au/Ag 자료를 한 축에
+겹쳐 표시한다. 표시 중인 모든 자료에 실제 측정값이 있는 전압만 사용하며, 선택한
+Region/피크와 공통 Au 0 mV 기준을 유지한다. 점은 자료별 평균, 오차막대는 SPOT 간
+표본 SD이고 선은 평균점 연결이다. 보간하거나 기울기를 새로 피팅하지 않는다.
+Au와 Ag가 모두 선택되어야 하며, 공통 전압이나 선택 피크가 없으면 이유를 표시한다.
+
+모양은 선택한 Region별 원래 격자 패싯이며 실제 y축이 0..1이다. 관측 실선과
+피팅 점선은 각각 독립 최소-최대 변환하고 관측 SD도 같은 배율로 변환한다.
+음영은 표시에서만 0..1로 자르며 상수·누락 곡선은 사용 불가로 남긴다.
+전위 색상 범위는 숨김 여부를 적용하기 전 전체 비교 결과에서 정하고 폴더별
+관측/피팅 스펙트럼에도 전달하므로 같은 전위의 색이 유지된다. 전위 표시는 mV,
+파수 표시는 소수 한 자리지만 저장 값의 V 단위와 정밀도는 바꾸지 않는다.
+일반 새로 고침은 위젯과 선택을 유지한다. 개요의 Area 카드·다운로드와 별도
+Relative A(V) 상세 탭은 제거되며 저장된 A 값과 기존 나란히 보기 수량은 유지된다.
 
 **6단계**는 여러 자료 모드에서 쓰지 않는다. 비교 결과는 4단계 실행이 새 폴더에
 저장한다. joint 피팅과 검토된 출판 저장은 단일 자료 모드에서 한다. 단일 자료

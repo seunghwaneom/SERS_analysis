@@ -31,6 +31,7 @@ snapshot never refits; the workflow remains the authority for currentness.
 from __future__ import annotations
 
 import base64
+import weakref
 import io
 import json
 import math
@@ -59,7 +60,9 @@ from sers_core.potential_response_reporting import (
 from sers_core.publication_export import FixedPageSpec
 from sers_core.ui_text import count_noun, tr
 
-from .. import theme, workspace_root
+from .. import theme
+from ..cn_local_view import CNLocalCorrectionView
+from ..folder_preferences import default_folder
 from ..display import (
     model_label, progress_items, region_names, short_record_names, substeps_html,
 )
@@ -188,11 +191,11 @@ def _not_selected() -> str:
 
 
 def default_source() -> str:
-    return os.environ.get("SERS_DATA_ROOT", str(workspace_root() / "Data"))
+    return default_folder()
 
 
 def default_export_dir() -> str:
-    return str(workspace_root() / "output" / "potential-response")
+    return str(Path(default_folder()) / "output" / "potential-response")
 
 
 def valid_bootstrap_models(result: Any, settings: Any) -> tuple[str, ...]:
@@ -865,8 +868,13 @@ class PotentialResponseSection:
                 tr("Area · FWHM", "면적·FWHM"): "area_fwhm",
             }, value="potential_position_intensity", stylesheets=css)
         self.summary_plot = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.convergence_pane = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self._convergence_result: Any = None
+        self._convergence_traces: Any = None
         self._summary_plot_key: tuple[Any, ...] | None = None
         self.summary_spot_mean = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
+        self.cn_local = CNLocalCorrectionView(is_active=lambda owner=weakref.ref(self):
+            (section := owner()) is not None and section.render in section.state._subscribers)
         self._summary_spot_mean_key: tuple[Any, ...] | None = None
         for widget in (self.summary_region, self.summary_family):
             widget.param.watch(lambda _event: self.render_summary_plot(), "value")
@@ -2044,6 +2052,11 @@ class PotentialResponseSection:
 
     def render(self) -> None:
         self._render_summary()
+        self.cn_local.update(
+            {"current": self.state.workflow.result} if self._resolved_a() else {},
+            labels={"current": tr("Current fitted dataset", "현재 피팅 자료")},
+            busy=self.state.workflow.busy,
+        )
         self._render_intake()
         self._render_review()
         self._render_joint_roles()
@@ -2221,16 +2234,17 @@ class PotentialResponseSection:
         intensity_unit = ux.display_intensity_unit(
             ux.result_intensity_unit(records, (row.filepath for row in rows)))
         source_record_count = len({row.filepath for row in rows})
-        # The formatter's own wording for a missing uncertainty, in the active
-        # language, so a unit is never appended to "no uncertainty".
-        missing_uncertainty = ux.format_number_ko(None, "uncertainty")
+        units = {"center_cm1": "cm⁻¹", "height": intensity_unit,
+                 "area": f"{intensity_unit}·cm⁻¹", "fwhm_cm1": "cm⁻¹"}
+
+        def measurement(row: Any, quantity: str) -> str:
+            error = next((value for key, value in (row.standard_errors or ())
+                          if key.rsplit(".", 1)[-1] == quantity), None)
+            return ux.format_measurement_ko(getattr(row, quantity), error, units[quantity])[0]
 
         def uncertainty(key: str, value: float) -> str:
-            formatted = ux.format_number_ko(value, "uncertainty")
             quantity = key.rsplit(".", 1)[-1]
-            if formatted != missing_uncertainty and quantity in ("height", "area"):
-                unit = intensity_unit if quantity == "height" else f"{intensity_unit}·cm⁻¹"
-                formatted = f"{formatted} {unit}"
+            formatted = ux.format_measurement_ko(None, value, units.get(quantity, ""))[1]
             return f"{key}: {formatted}"
 
         columns = list(self.summary_table.value.columns)
@@ -2242,10 +2256,10 @@ class PotentialResponseSection:
             "Component": _component_label(row.component_id),
             "File": names[row.filepath], "SPOT": row.spot,
             "Potential (V)": ux.format_number_ko(row.potential_v, "voltage"),
-            "Center (cm⁻¹)": ux.format_number_ko(row.center_cm1, "cm1"),
-            "Height": ux.format_number_ko(row.height, "counts", intensity_unit=intensity_unit),
-            "Area": ux.format_number_ko(row.area, "area", intensity_unit=intensity_unit),
-            "FWHM (cm⁻¹)": ux.format_number_ko(row.fwhm_cm1, "cm1"),
+            "Center (cm⁻¹)": measurement(row, "center_cm1"),
+            "Height": measurement(row, "height"),
+            "Area": measurement(row, "area"),
+            "FWHM (cm⁻¹)": measurement(row, "fwhm_cm1"),
             "Reduced χ²": ux.format_number_ko(row.reduced_chi2, "chi2"),
             "Warnings": " ".join(ux.format_warning_ko(warning).detail_ko
                                  for warning in row.warnings),
@@ -2308,6 +2322,26 @@ class PotentialResponseSection:
         )
         if not workflow.busy:
             self.render_summary_plot()
+        self._render_convergence(region_label)
+
+    def _render_convergence(self, region_label: Mapping[str, str]) -> None:
+        """Show the completed result's recorded optimizer traces beside its rows."""
+        result = self.state.workflow.result
+        traces = getattr(result, "optimizer_traces", None)
+        if (
+            result is self._convergence_result
+            and traces is self._convergence_traces
+            and self.convergence_pane.object
+        ):
+            return
+        self._convergence_result = result
+        self._convergence_traces = traces
+        if not self._resolved_a():
+            self.convergence_pane.object = ""
+            return
+        from ..convergence_view import convergence_html
+
+        self.convergence_pane.object = convergence_html(traces, region_label)
 
     def render_summary_plot(self) -> None:
         """Plot confirmed A rows without invoking either fitter."""
@@ -3227,10 +3261,16 @@ class PotentialResponseSection:
             theme.responsive_row(self.summary_region, self.summary_family, stylesheets=css),
             self.summary_plot,
             self.summary_spot_mean,
+            self.cn_local.card,
             pn.pane.HTML('<h4 class="sers-heading">'
                          + escape(tr("Component rows by record", "기록별 성분 행"))
                          + '</h4>', stylesheets=css),
             self.summary_table, self.summary_details,
+            pn.Card(
+                self.convergence_pane,
+                title=tr("Optimizer convergence (per iteration)",
+                         "최적화 수렴 곡선 (반복별)"),
+                collapsed=False, sizing_mode="stretch_width", stylesheets=css),
             joint_card,
             sizing_mode="stretch_width", stylesheets=css,
         )

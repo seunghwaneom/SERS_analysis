@@ -121,6 +121,77 @@ def test_add_folder_shows_exclusion_reasons_without_accepting_partial_membership
     assert "broken.asc" in intake.notice.object
 
 
+def test_sif_exclusion_confirmation_adds_only_asc_and_preserves_ledger(intake, tmp_path):
+    root = tmp_path / "20260804" / "Au"
+    write_spot(root)
+    raw = root / "differently_named_original.sif"
+    raw.write_bytes(b"archival SIF must not be parsed")
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    _add(intake, root)
+
+    assert not intake.items
+    panel = intake.sif_exclusions[0]
+    assert str(raw) in panel[0].object
+    panel[1].clicks += 1
+
+    assert len(intake.items) == 1
+    item = next(iter(intake.items.values()))
+    assert set(item.entry.member_paths) == {
+        str(path) for path in before if path.suffix.lower() == ".asc"
+    }
+    ledger = intake.admissions[item.item_id]
+    assert [entry.filepath for entry in ledger.skipped] == [str(raw)]
+    assert panel[1].disabled
+    intake.confirm_button.clicks += 1
+    review = intake.reviews[item.item_id]
+    _publish(review.state)
+    assert review.state.workflow.error is None
+    assert {record.filepath for record in review.state.workflow.records} == set(item.entry.member_paths)
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+def test_sif_confirmation_is_folder_specific_and_never_approves_broken_asc(intake, tmp_path):
+    for date in ("20260804", "20260805"):
+        root = tmp_path / date / "Au"
+        write_spot(root)
+        (root / "original.sif").write_bytes(b"archival SIF")
+        _add(intake, root)
+    intake.sif_exclusions[0][1].clicks += 1
+    assert {item.entry.date for item in intake.items.values()} == {"20260804"}
+    assert not intake.sif_exclusions[1][1].disabled
+
+    broken = tmp_path / "20260806" / "Au"
+    write_spot(broken)
+    (broken / "original.sif").write_bytes(b"archival SIF")
+    (broken / "broken.asc").write_text("not a spectrum", encoding="utf-8")
+    _add(intake, broken)
+    assert len(intake.sif_exclusions) == 2
+    assert "broken.asc" in intake.notice.object
+    assert {item.entry.date for item in intake.items.values()} == {"20260804"}
+
+
+@pytest.mark.parametrize("new_file", ["new_original.sif", "broken.asc"])
+def test_reviewed_sif_exclusions_do_not_approve_new_reload_failures(intake, tmp_path, new_file):
+    root = tmp_path / "20260804" / "Au"
+    write_spot(root)
+    (root / "original.sif").write_bytes(b"archival SIF")
+    _add(intake, root)
+    intake.sif_exclusions[0][1].clicks += 1
+    intake.confirm_button.clicks += 1
+    review = next(iter(intake.reviews.values()))
+    _publish(review.state)
+    assert review.state.workflow.error is None
+    previous_records = review.state.workflow.records
+
+    (root / new_file).write_bytes(b"new unreviewed input")
+    review.source.form.submit()
+    _publish(review.state)
+
+    assert "InputAdmissionError" in review.state.workflow.error
+    assert new_file in review.state.workflow.error
+    assert review.state.workflow.records is previous_records
+
+
 def test_confirmation_preserves_independent_review_states(intake, tmp_path):
     for date in ("20260804", "20260805"):
         root = tmp_path / date / "Au"
@@ -170,6 +241,7 @@ def test_auto_built_request_snapshots_decisions_and_in_cohort_reference(intake, 
     intake.confirmed = (item.item_id,)
     intake.reviews[item.item_id] = SimpleNamespace(
         resolved_plan=lambda: result.plan,
+        models=SimpleNamespace(apply_pending_peak_names=lambda: None),
         state=SimpleNamespace(workflow=SimpleNamespace(records=result.source_records)),
         close=lambda: None,
     )
@@ -451,6 +523,32 @@ def _copy_target(workflow):
     )
 
 
+def test_build_request_saves_entered_names_without_separate_apply(intake, tmp_path):
+    (review,) = _confirmed_reviews(intake, tmp_path, ("20260804",))
+    _discover_all(intake, (review,))
+    workflow = review.state.workflow
+    ids = (workflow.draft.candidates.candidates[0].candidate_id,)
+    review.state.execute(lambda: workflow.add_candidate_regions(ids), "test", background=False)
+    workflow.controller._assess_regions = lambda _paths, draft: tuple(
+        _recommendation(region.region_id) for region in draft.selected_regions
+    )
+    intake.assess_all_button.clicks += 1
+    _publish(review.state)
+    intake.accept_all_button.clicks += 1
+    form, = review.models.peak_name_forms.values()
+    form.widgets["0"].value_input = "  Ring low  "
+    before = intake.plan_digests()
+    assert workflow.draft.partial_decisions[0].peak_names == ()
+
+    request = intake.build_request()
+
+    plan = load_analysis_plan(request.cohorts[0].plan_path)
+    assert plan.final_decisions[0].peak_names == ("Ring low",)
+    assert workflow.draft.partial_decisions[0].peak_names == ("Ring low",)
+    assert intake.plan_digests() != before
+    assert intake.plan_digests() == {review.item.item_id: request.cohorts[0].plan_sha256}
+
+
 def test_copy_checks_every_region_together_before_adding_any(tmp_path):
     # Target candidates at 2220 and 2230 cm-1: each copied bound passes its own
     # preview, but the region rebuilt around 2220 also holds 2230 (F-05).
@@ -623,6 +721,7 @@ def test_plan_digests_bind_the_request_plan_and_are_none_until_resolved(intake, 
     intake.confirmed = (item.item_id,)
     intake.reviews[item.item_id] = SimpleNamespace(
         resolved_plan=lambda: result.plan,
+        models=SimpleNamespace(apply_pending_peak_names=lambda: None),
         state=SimpleNamespace(workflow=SimpleNamespace(records=result.source_records)),
         close=lambda: None,
     )

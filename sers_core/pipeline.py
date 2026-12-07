@@ -25,7 +25,9 @@ from .config import (
 from .fitters import (
     COVARIANCE_CONDITIONINGS,
     DEFAULT_COVARIANCE_CONDITIONING,
+    DEFAULT_NOISE_MODEL,
     DEFAULT_WIDTH_PARAMETRIZATION,
+    NOISE_MODELS,
     WIDTH_PARAMETRIZATIONS,
     DEFAULT_VOLTAGE_SOLVER,
     GLOBAL_VOLTAGE_ASSESSMENT_MAX_ROUNDS,
@@ -51,6 +53,7 @@ from .preprocess import (
     prepare_full_range_record,
 )
 from .types import (
+    OptimizerIterationTrace,
     AcquisitionProfile,
     AdmissionLedgerExclusion,
     AdmissionLedgerRecord,
@@ -1091,6 +1094,65 @@ def _validate_input_records(records: list[SpectralRecord]) -> None:
             )
 
 
+def estimate_flank_ar1_noise(
+    x_context: np.ndarray,
+    corrected: np.ndarray,
+    active_mask: np.ndarray,
+) -> tuple[float, float, str]:
+    """Estimate noise scale and lag-1 correlation from off-peak context flanks.
+
+    Uses contiguous left/right segments outside ``active_mask`` without bridging
+    across the peak ROI gap, then adjusts the first-difference MAD scale for
+    lag-1 autocorrelation ``rho``. Falls back to ``first_difference_mad_sigma``
+    on the active ROI with ``rho = 0.0`` when flanks are shorter than 8 points
+    or have fewer than 4 contiguous pairs.
+    """
+    x = np.asarray(x_context, dtype=np.float64)
+    y = np.asarray(corrected, dtype=np.float64)
+    active = np.asarray(active_mask, dtype=bool)
+    if x.ndim != 1 or x.shape != y.shape or x.shape != active.shape:
+        raise ValueError("Flank noise estimation requires equal-length 1D arrays.")
+    finite = np.isfinite(x) & np.isfinite(y)
+    segments: list[np.ndarray] = []
+    if np.any(active):
+        active_x = x[active]
+        active_low = float(np.min(active_x))
+        active_high = float(np.max(active_x))
+        left = y[finite & (~active) & (x < active_low)]
+        right = y[finite & (~active) & (x > active_high)]
+        if left.size > 0:
+            segments.append(np.asarray(left, dtype=np.float64))
+        if right.size > 0:
+            segments.append(np.asarray(right, dtype=np.float64))
+
+    total_flank = sum(int(segment.size) for segment in segments)
+    diff_pairs = sum(max(0, int(segment.size) - 1) for segment in segments)
+    floor = float(np.finfo(np.float64).eps)
+    if total_flank >= 8 and diff_pairs >= 4:
+        diffs = np.concatenate([np.diff(segment) for segment in segments if segment.size >= 2])
+        median_diff = float(np.median(diffs))
+        sigma_diff = max(
+            1.4826 * float(np.median(np.abs(diffs - median_diff))) / float(np.sqrt(2.0)),
+            floor,
+        )
+        num = 0.0
+        den = 0.0
+        for segment in segments:
+            if segment.size >= 3:
+                indices = np.arange(segment.size, dtype=np.float64)
+                slope, intercept = np.polyfit(indices, segment, 1)
+                resid = segment - (slope * indices + intercept)
+                num += float(np.sum(resid[:-1] * resid[1:]))
+                den += float(np.sum(resid ** 2))
+        ratio = num / den if den > 0.0 else 0.0
+        rho_hat = float(np.clip(ratio, 0.0, 0.95)) if np.isfinite(ratio) else 0.0
+        sigma = float(max(sigma_diff / float(np.sqrt(max(1.0 - rho_hat, 0.05))), floor))
+        return sigma, rho_hat, "flanks"
+
+    roi_y = np.asarray(y[finite & active], dtype=np.float64)
+    return float(first_difference_mad_sigma(roi_y)), 0.0, "roi_fallback"
+
+
 def _build_staged_region_input(
     working_records: list[SpectralRecord],
     region: SelectedRegion,
@@ -1098,7 +1160,12 @@ def _build_staged_region_input(
     provider: ProjectBaselineProvider,
     *,
     cancel_check: CancelCheck | None,
+    baseline_results: dict[str, BaselineResult] | None = None,
+    use_shared_baseline_context: bool = True,
+    noise_model: str = DEFAULT_NOISE_MODEL,
 ) -> RegionModelInput:
+    if noise_model not in NOISE_MODELS:
+        raise ValueError(f"Unsupported noise model: {noise_model!r}.")
     candidates = plan.candidates
     if candidates is None:
         raise ValueError("Selected staged regions require candidate evidence.")
@@ -1106,6 +1173,8 @@ def _build_staged_region_input(
     ordered_ids = candidates.record_ids
     baseline_spec = plan.acquisition_profile.discovery.baseline
     context_pad = baseline_spec.context_pad_cm1
+    if baseline_results is None:
+        baseline_results = {}
 
     x_values: list[np.ndarray] = []
     corrected_values: list[np.ndarray] = []
@@ -1113,6 +1182,7 @@ def _build_staged_region_input(
     sigma_values: list[np.ndarray] = []
     baseline_values: list[np.ndarray] = []
     baseline_runs: list[dict[str, object]] = []
+    ar1_rhos: list[float] = []
 
     for record_id in ordered_ids:
         _check_staged_cancel(cancel_check)
@@ -1123,10 +1193,8 @@ def _build_staged_region_input(
         context_high = region.bounds_cm1[1] + context_pad
         context_mask = (x_full >= context_low) & (x_full <= context_high)
         x_context = np.asarray(x_full[context_mask], dtype=float)
-        y_context = np.asarray(y_full[context_mask], dtype=float)
         if x_context.size < 2:
             x_context = np.asarray([], dtype=float)
-            y_context = np.asarray([], dtype=float)
             baseline = np.asarray([], dtype=float)
             corrected = np.asarray([], dtype=float)
             termination = "insufficient_context_points"
@@ -1134,17 +1202,48 @@ def _build_staged_region_input(
             converged = None
             iterations = None
         else:
-            baseline_result = provider.estimate(
-                x_context,
-                y_context,
-                baseline_spec,
-                cancel_check=cancel_check,
-            )
-            x_context = np.asarray(baseline_result.x, dtype=float)
-            baseline = np.asarray(baseline_result.baseline, dtype=float)
-            corrected = np.asarray(baseline_result.corrected, dtype=float)
+            if use_shared_baseline_context:
+                # Match discovery's shared spectral context. Re-estimating after
+                # cropping to a peak region can make arPLS absorb a broad peak into
+                # the background, even when its weight iteration converges.
+                if record_id not in baseline_results:
+                    search_low, search_high = candidates.search_range_cm1
+                    baseline_mask = (
+                        (x_full >= search_low - context_pad)
+                        & (x_full <= search_high + context_pad)
+                    )
+                    baseline_results[record_id] = provider.estimate(
+                        x_full[baseline_mask],
+                        y_full[baseline_mask],
+                        baseline_spec,
+                        cancel_check=cancel_check,
+                    )
+                baseline_result = baseline_results[record_id]
+                baseline_x = np.asarray(baseline_result.x, dtype=float)
+                region_context = (
+                    (baseline_x >= context_low) & (baseline_x <= context_high)
+                )
+                x_context = baseline_x[region_context]
+                baseline = np.asarray(baseline_result.baseline, dtype=float)[region_context]
+                corrected = np.asarray(baseline_result.corrected, dtype=float)[region_context]
+            else:
+                baseline_result = provider.estimate(
+                    x_context,
+                    y_full[context_mask],
+                    baseline_spec,
+                    cancel_check=cancel_check,
+                )
+                baseline_x = np.asarray(baseline_result.x, dtype=float)
+                x_context = baseline_x
+                baseline = np.asarray(baseline_result.baseline, dtype=float)
+                corrected = np.asarray(baseline_result.corrected, dtype=float)
             termination = baseline_result.termination
             diagnostics = _thaw_staged_json(baseline_result.diagnostics)
+            assert isinstance(diagnostics, dict)
+            diagnostics = {
+                **diagnostics,
+                "estimation_range_cm1": [float(baseline_x[0]), float(baseline_x[-1])],
+            }
             converged = baseline_result.converged
             iterations = baseline_result.iterations
         _check_staged_cancel(cancel_check)
@@ -1158,11 +1257,26 @@ def _build_staged_region_input(
             < plan.acquisition_profile.region_search.minimum_region_points
         ):
             active_mask = np.zeros_like(active_mask, dtype=bool)
-        sigma = np.full(
-            corrected.shape,
-            first_difference_mad_sigma(corrected[active_mask]),
-            dtype=np.float64,
-        )
+        if noise_model == "flank_ar1_profile":
+            flank_sigma, flank_rho, flank_source = estimate_flank_ar1_noise(
+                x_context, corrected, active_mask,
+            )
+            sigma = np.full(corrected.shape, flank_sigma, dtype=np.float64)
+            ar1_rhos.append(flank_rho)
+            extra_run_fields: dict[str, object] = {
+                "flank_ar1_noise": {
+                    "sigma": flank_sigma,
+                    "rho": flank_rho,
+                    "source": flank_source,
+                }
+            }
+        else:
+            sigma = np.full(
+                corrected.shape,
+                first_difference_mad_sigma(corrected[active_mask]),
+                dtype=np.float64,
+            )
+            extra_run_fields = {}
 
         x_values.append(_readonly_staged_array(x_context, np.float64))
         corrected_values.append(_readonly_staged_array(corrected, np.float64))
@@ -1176,6 +1290,7 @@ def _build_staged_region_input(
                 "iterations": iterations,
                 "termination": termination,
                 "diagnostics": diagnostics,
+                **extra_run_fields,
             }
         )
 
@@ -1198,6 +1313,7 @@ def _build_staged_region_input(
             "parameters": _thaw_staged_json(baseline_spec.parameters),
             "context_pad_cm1": baseline_spec.context_pad_cm1,
             "irregular_grid_policy": baseline_spec.irregular_grid_policy,
+            "estimation_domain": "shared_discovery_context/v1",
             "records": baseline_runs,
         }
     )
@@ -1212,6 +1328,8 @@ def _build_staged_region_input(
         selected_candidates=selected_candidates,
         baseline_provenance=provenance,
         likelihood="estimated_noise_gaussian",
+        noise_model=noise_model,
+        ar1_rhos=tuple(ar1_rhos) if noise_model == "flank_ar1_profile" else (),
     )
 
 
@@ -1221,8 +1339,10 @@ def _build_staged_region_inputs(
     provider: ProjectBaselineProvider,
     *,
     cancel_check: CancelCheck | None,
+    noise_model: str = DEFAULT_NOISE_MODEL,
 ) -> dict[str, RegionModelInput]:
     inputs: dict[str, RegionModelInput] = {}
+    baseline_results: dict[str, BaselineResult] = {}
     for region in plan.selected_regions:
         _check_staged_cancel(cancel_check)
         inputs[region.region_id] = _build_staged_region_input(
@@ -1231,6 +1351,8 @@ def _build_staged_region_inputs(
             plan,
             provider,
             cancel_check=cancel_check,
+            baseline_results=baseline_results,
+            noise_model=noise_model,
         )
         _check_staged_cancel(cancel_check)
     return inputs
@@ -1396,6 +1518,7 @@ def _run_staged_final_fits(
     matrices_by_region: dict[str, tuple[VoltageSetMatrix, ...]] = {}
     provenance_by_region: dict[str, tuple[MatrixFitProvenance, ...]] = {}
     final_audit_regions: list[dict[str, object]] = []
+    optimizer_traces: list[OptimizerIterationTrace] = []
     completed_fits = 0
     total_fits = sum(
         len(region_inputs[region.region_id].record_ids)
@@ -1462,6 +1585,7 @@ def _run_staged_final_fits(
                 fit_policy=fit_policy,
             )["regions"][0]
         )
+        optimizer_traces.extend(fitter.last_iteration_traces)
         matrices_by_region[region.region_id] = fitter.last_voltage_matrices
         final_provenance = tuple(
             replace(
@@ -1482,6 +1606,7 @@ def _run_staged_final_fits(
 
     group_maps = build_group_maps(working_records, config.group_kinds)
     region_results: list[RegionAnalysisResult] = []
+    _emit_staged_progress(progress_callback, "finalize", 0, len(plan.selected_regions), cancel_check)
     for region in plan.selected_regions:
         _check_staged_cancel(cancel_check)
         fits = fitted_by_region[region.region_id]
@@ -1508,14 +1633,9 @@ def _run_staged_final_fits(
                 final_fit_provenance=provenance_by_region[region.region_id],
             )
         )
-        _check_staged_cancel(cancel_check)
-    _emit_staged_progress(
-        progress_callback,
-        "finalize",
-        len(region_results),
-        len(plan.selected_regions),
-        cancel_check,
-    )
+        _emit_staged_progress(
+            progress_callback, "finalize", len(region_results), len(plan.selected_regions), cancel_check,
+        )
 
     all_fits = [
         fit
@@ -1564,6 +1684,7 @@ def _run_staged_final_fits(
         plan=plan,
         region_results=region_results,
         diagnostics=diagnostics,
+        optimizer_traces=tuple(optimizer_traces),
     )
 
 
@@ -1652,11 +1773,20 @@ def _assessment_bundle_matches_current_inputs(
         assessment_digest = recommendation.assessment_input_sha256
         decision = decisions[region.region_id]
         selected_peak_count = len(region.candidate_ids)
+        effective_peak_count = (
+            1
+            if (
+                selected_peak_count == 0
+                and region.selection_origin == "manual"
+                and fit_policy != LEGACY_FIT_POLICY
+            )
+            else selected_peak_count
+        )
         if (
             getattr(recommendation, "assessment_operation", "ready") != "ready"
             or assessment_digest is None
-            or selected_peak_count < 1
-            or not 1 <= decision.choice.component_count <= selected_peak_count
+            or effective_peak_count < 1
+            or not 1 <= decision.choice.component_count <= effective_peak_count
         ):
             return False
         selected_assessment = next(
@@ -2071,6 +2201,7 @@ def run_analysis_on_records(
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
+    noise_model: str = DEFAULT_NOISE_MODEL,
     discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     """Run staged analysis and optionally retain the complete intake ledger.
@@ -2092,6 +2223,8 @@ def run_analysis_on_records(
         raise ValueError(
             f"width_parametrization must be one of {WIDTH_PARAMETRIZATIONS}."
         )
+    if noise_model not in NOISE_MODELS:
+        raise ValueError(f"noise_model must be one of {NOISE_MODELS}.")
     stage_timings: dict[str, float] = {}
     started = perf_counter()
     sources = tuple(records)
@@ -2136,6 +2269,7 @@ def run_analysis_on_records(
             voltage_solver=voltage_solver,
             covariance_conditioning=covariance_conditioning,
             width_parametrization=width_parametrization,
+            noise_model=noise_model,
             discovery_background=discovery_background if combination is None else None,
         )
     stage_timings["total"] = perf_counter() - started
@@ -2160,6 +2294,7 @@ def _run_analysis_on_records(
     voltage_solver: str = DEFAULT_VOLTAGE_SOLVER,
     covariance_conditioning: str = DEFAULT_COVARIANCE_CONDITIONING,
     width_parametrization: str = DEFAULT_WIDTH_PARAMETRIZATION,
+    noise_model: str = DEFAULT_NOISE_MODEL,
     discovery_background: DiscoveryBackground | None = None,
 ) -> AnalysisResult:
     _validate_input_records(records)
@@ -2254,7 +2389,9 @@ def _run_analysis_on_records(
         started = perf_counter()
         background = discovery_background
         if background is None:
-            background = prepare_discovery_background(records, discovery_config, cancel_check=cancel_check)
+            background = prepare_discovery_background(
+                records, discovery_config, cancel_check=cancel_check, progress_callback=progress_callback,
+            )
         elif (background.profile_sha256 != config.acquisition_profile_sha256
               or background.record_digests != record_content_digests(records)
               or background.config != config):
@@ -2281,7 +2418,7 @@ def _run_analysis_on_records(
             for trace in background.usable_traces
         })
         candidates = discover_peak_candidates_from_background(
-            background, active.acquisition_profile, cancel_check=cancel_check,
+            background, active.acquisition_profile, cancel_check=cancel_check, progress_callback=progress_callback,
         )
         stage_timings["candidate_discovery"] = perf_counter() - started
         candidate_ids = set(candidates.record_ids)
@@ -2392,6 +2529,7 @@ def _run_analysis_on_records(
         active,
         provider,
         cancel_check=cancel_check,
+        noise_model=noise_model,
     )
     stage_timings["preprocessing"] = perf_counter() - started
     _emit_staged_progress(
@@ -2457,6 +2595,7 @@ def _run_analysis_on_records(
             * len(
                 assessment_policy_for_selected_peaks(
                     region, legacy_component_count=requested_count,
+                    policy=fit_policy,
                 )[1]
             )
             for region in active.selected_regions
@@ -2651,6 +2790,7 @@ def run_analysis(
         config.base_dir,
         max_workers=config.io_workers,
         cancel_check=cancel_check,
+        **({} if progress_callback is None else {"progress_callback": progress_callback}),
     ).require_complete()
     _check_staged_cancel(cancel_check)
     return run_analysis_on_records(

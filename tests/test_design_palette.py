@@ -71,3 +71,16 @@ def test_the_shared_preview_figure_uses_only_design_tokens() -> None:
     used = {m.upper() for m in re.findall(r"#[0-9A-Fa-f]{6}", source)}
     allowed = {value.upper() for value in design_md_palette().values()}
     assert used <= allowed, sorted(used - allowed)
+
+
+def test_chart_theme_matches_design_contract() -> None:
+    from sers_core import chart_theme
+
+    assert dict(chart_theme.UI_COLORS) == design_md_palette()
+    series_row = re.compile(
+        r"^\|[^|]+\|\s*`(?P<value>#[0-9A-Fa-f]{6})`\s*\|\s*`(?P<key>[a-z_]+)`\s*\|",
+        re.MULTILINE,
+    )
+    text = DESIGN_MD.read_text(encoding="utf-8")
+    parsed = {m.group("key"): m.group("value") for m in series_row.finditer(text)}
+    assert parsed == dict(chart_theme.CHART_SERIES_COLORS)

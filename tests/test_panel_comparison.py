@@ -1,6 +1,8 @@
 """Independent comparison publication, replay, submitted forms and lazy figures."""
 
+import base64
 import re
+import struct
 from types import SimpleNamespace
 from dataclasses import replace
 from datetime import datetime
@@ -13,6 +15,7 @@ import panel as pn
 import pytest
 
 from sers_core import multicohort_workflow as lifecycle
+from sers_core.comparison_plotting import build_dataset_comparison_figure, comparison_peak_options
 from sers_core.multicohort import ComparisonRun
 from sers_core.multicohort_store import ComparisonStore, StoredComparison
 from sers_core.multicohort_types import ComparisonRequest, ItemStatus
@@ -23,6 +26,7 @@ from sers_panel.sections import comparison as comparison_module
 from sers_panel.sections.comparison import ComparisonSection
 from sers_panel.sections.comparison_intake import display_label
 from sers_panel.state import SessionState
+from test_comparison_plotting import _overview_fixture
 from test_multicohort_types import _cohort, _projection, _reference_row, _request_fixture
 
 
@@ -65,10 +69,13 @@ def test_worker_result_and_error_only_reach_view_after_poll(state, monkeypatch, 
     assert state.stored is None
     assert state.busy
     assert section.cancel_button.disabled is False
+    assert section.workers.disabled
+    assert section.notice.object in section.run_reason.object
     state.refresh()
     assert state.stored is result.stored
     assert state.statuses == (status,)
     assert section.cancel_button.disabled
+    assert not section.workers.disabled
 
     def fail(*args, **kwargs):
         raise ValueError("bad <source>")
@@ -155,18 +162,51 @@ def test_load_retires_late_worker_events(state, saved, monkeypatch, tmp_path):
     assert state.stored.request.comparison_id == "demo-D"
 
 
-def test_run_builds_reviewed_request_and_uses_submitted_output(state, monkeypatch, tmp_path):
+def test_run_builds_reviewed_request_and_uses_submitted_settings(state, monkeypatch, tmp_path):
     received = []
     monkeypatch.setattr(state, "run", lambda request, output: received.append((request, output)))
     request = _request_fixture()
     section = ComparisonSection(state, request_builder=lambda: request)
     section.output.value = str(tmp_path / "first")
+    section.workers.value = 1
     section.form.submit()
     section.output.value = str(tmp_path / "edited")
+    section.workers.value = 4
     submitted = section.form.value
     assert submitted is not None
     section._run(submitted)
-    assert received == [(request, str(tmp_path / "first"))] * 2
+    assert received == [(replace(request, workers=1), str(tmp_path / "first"))] * 2
+
+
+def test_run_automatically_parallelizes_reviewed_cohorts(state, monkeypatch, tmp_path):
+    from sers_core import multicohort
+
+    monkeypatch.setattr(multicohort.os, "process_cpu_count", lambda: 8)
+    received = []
+    monkeypatch.setattr(state, "run", lambda request, output: received.append(request))
+    request = _request_fixture()
+    section = ComparisonSection(state, request_builder=lambda: request)
+    section.output.value = str(tmp_path / "parallel")
+    section.form.submit()
+    assert received == [replace(request, workers=len(request.cohorts))]
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_older_core_keeps_existing_execution_settings(state, monkeypatch, tmp_path, workers):
+    from sers_core import multicohort
+
+    monkeypatch.delattr(multicohort, "comparison_worker_count")
+    received = []
+    monkeypatch.setattr(state, "run", lambda request, output: received.append((request, output)))
+    request = replace(_request_fixture(), workers=workers)
+    section = ComparisonSection(state, request_builder=lambda: request)
+    section.output.value = str(tmp_path / "existing-policy")
+
+    assert not section.workers.visible
+    section.form.submit()
+    assert len(received) == 1
+    assert received[0][0] is request
+    assert received[0][1] == section.output.value
 
 
 def test_cancel_subscribes_before_trigger_and_finishes_on_poll(state, monkeypatch, tmp_path):
@@ -196,12 +236,12 @@ def test_all_quantity_tabs_render_lazily_and_keep_metal_groups(state, saved):
     section = ComparisonSection(state)
     state.load(str(saved))
     assert section.metal.options == ["Au", "Ag", "no metal folder"]
-    for index in range(5):
+    for index in range(4):
         section.figure_tabs.active = index
         assert len(_figures(section.figure_columns[index])) == 1
         assert all(len(column) == 0 for i, column in enumerate(section.figure_columns) if i != index)
     section.metal.value = "Ag"
-    assert len(_figures(section.figure_columns[4])) == 1
+    assert len(_figures(section.figure_columns[3])) == 1
 
 
 def _figures(column):
@@ -245,8 +285,8 @@ def test_comparison_figure_tabs_wrap_only_below_the_shared_breakpoint(state):
     assert "flex-wrap: wrap" in css
     assert "white-space: normal" in css
     assert section.figure_tabs.active == 0
-    assert len(section.figure_tabs) == 5
-    assert section.molecule in section.figure_tabs[4].select(pn.widgets.Select)
+    assert len(section.figure_tabs) == 4
+    assert section.molecule in section.figure_tabs[3].select(pn.widgets.Select)
 
 
 def test_failed_load_preserves_published_store(state, saved, tmp_path):
@@ -410,8 +450,10 @@ def test_run_and_results_layouts_split_while_layout_keeps_both(state):
                  section.cancel_button):
         assert item in run.objects
     for item in (section.notice, section.summary, section.cohort_table, section.window_summary,
-                 section.window_details, section.record_card, section.figure_tabs, section.references):
+                 section.window_details, section.record_card, section.references,
+                 section.overview_controls, section.overview, section.detail_card, section.folder_plots):
         assert item in results.objects
+    assert section.figure_tabs in results.select(pn.Tabs)
     assert section.window_note in section.window_details.objects
     assert section.drafts in section.record_card.objects
     assert section.metal in results.select(pn.widgets.Select)
@@ -424,7 +466,7 @@ def test_run_and_results_layouts_split_while_layout_keeps_both(state):
 
 
 def test_default_output_folder_is_new_and_unique(state, monkeypatch, tmp_path):
-    monkeypatch.setattr(comparison_module, "workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(comparison_module, "default_folder", lambda: str(tmp_path))
     base = tmp_path / "output" / "comparisons"
     now = datetime(2026, 10, 15, 9, 30, 5)
     first = Path(comparison_module.default_output_folder(now))
@@ -453,7 +495,7 @@ def test_multiple_mode_header_cancel_and_finished_run_open_step_five(monkeypatch
         return ComparisonRun(StoredComparison(request, (status,), {}, {}), ())
 
     monkeypatch.setattr(lifecycle, "run_comparison", run)
-    monkeypatch.setattr(comparison_module, "workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(comparison_module, "default_folder", lambda: str(tmp_path))
     session = SessionState()
     app = build_app(session)
     intake, comparison, shell, navigator = (
@@ -705,9 +747,19 @@ def test_results_come_before_folded_audit_and_counts_match_the_store(state, save
     results = section.results_layout()
     assert [id(item) for item in results.objects] == [id(item) for item in (
         section.saved_banner, section.stale_banner, section.notice, section.summary,
-        section.view_controls, section.figure_tabs, section.cohort_table, section.references,
+        section.overview_controls, section.overview, section.response_card,
+        section.cn_local.card,
+        section.detail_card, section.named_peak_card,
+        section.cohort_table, section.references,
         section.window_summary, section.window_details, section.record_card,
+        section.folder_plots,
     )]
+    # The overview is the open result surface; the per-metal views, the named-peak
+    # figure and the single-folder plots stay present but folded below it.
+    assert not section.response_card.collapsed
+    assert section.detail_card.collapsed and section.named_peak_card.collapsed
+    assert section.folder_plots.collapsed
+    assert [id(item) for item in section.detail_card.objects] == [id(section.view_controls), id(section.figure_tabs)]
     # Long audit content stays present, folded, and the banner stays on top.
     assert section.window_details.collapsed and section.record_card.collapsed
     assert [id(item) for item in section.window_details.objects] == [id(section.window_note)]
@@ -763,24 +815,24 @@ def test_molecule_choice_is_scoped_to_side_by_side_and_never_changes_membership(
     stored = state.stored
     assert section.metal in section.view_controls.select(pn.widgets.Select)
     assert section.molecule not in section.view_controls.select(pn.widgets.Select)
-    assert section.molecule in section.figure_tabs[4].select(pn.widgets.Select)
+    assert section.molecule in section.figure_tabs[3].select(pn.widgets.Select)
     assert all(section.molecule not in section.figure_tabs[index].select(pn.widgets.Select)
-               for index in range(4))
+               for index in range(3))
     quantities = []
-    for index in range(4):
+    for index in range(3):
         section.figure_tabs.active = index
         caption = _caption(section.figure_columns[index])
         assert (caption["data-figure-scope"], caption["data-metal"]) == ("all-molecules", section.metal.value)
         quantities.append(caption["data-quantity"])
     # C and the model centre stay separately labelled quantities.
-    assert len(set(quantities)) == 4
+    assert len(set(quantities)) == 3
     records = (section.summary.object, section.cohort_table.object, section.window_summary.object,
                section.window_note.object, section.full_record.object)
-    section.figure_tabs.active = 4
+    section.figure_tabs.active = 3
     assert len(section.molecule.options) == 2
     for molecule in section.molecule.options:
         section.molecule.value = molecule
-        caption = _caption(section.figure_columns[4])
+        caption = _caption(section.figure_columns[3])
         assert (caption["data-figure-scope"], caption["data-molecule"]) == ("selected-molecule", molecule)
         assert state.stored is stored
         assert (section.summary.object, section.cohort_table.object, section.window_summary.object,
@@ -801,3 +853,620 @@ def test_missing_references_are_stated_instead_of_left_blank(state):
     assert "<li" not in section.references.object
     counts, = _Attributes(section.summary.object, "data-shown").found
     assert (counts["data-shown"], counts["data-not-shown"], counts["data-reference-rows"]) == ("0", "1", "0")
+
+
+def _overview_section(state, count=3):
+    """A section over synthetic stored fits only: no runner, no refit, no disk."""
+    comparison, results = _overview_fixture(count)
+    state.request, state.stored = comparison.request, comparison
+    return ComparisonSection(state), comparison, results
+
+
+def _overview_pane(section, marker):
+    """The one overview pane carrying ``marker``."""
+    panes = [pane for pane in section.overview.select()
+        if isinstance(pane, (pn.pane.HTML, comparison_module.ResponsiveOverview))
+             and marker in str(pane.object)]
+    assert len(panes) == 1, marker
+    return panes[0].object
+
+
+def _overview_caption(section):
+    return _Attributes(_overview_pane(section, "data-overview-caption"), "data-overview-caption").found[0]
+
+
+def _overview_spy(monkeypatch):
+    """Record every overview draw while still drawing it for real; forbid any worker."""
+    calls = []
+    real = comparison_module.build_dataset_comparison_panel
+
+    def spy(comparison, folder_results, panel, **kwargs):
+        assert kwargs["caption"] == "brief" and kwargs["tick_pt"] == 10.8
+        # One completed redraw consists of the three currently displayed panels.
+        if panel == "spectrum":
+            calls.append((comparison, dict(folder_results),
+                          {k: v for k, v in kwargs.items()
+                           if k not in ("width_in", "height_in", "caption", "tick_pt")}))
+        return real(comparison, folder_results, panel, **kwargs)
+
+    monkeypatch.setattr(comparison_module, "build_dataset_comparison_panel", spy)
+    monkeypatch.setattr(lifecycle, "run_comparison",
+                        lambda *args, **kwargs: pytest.fail("display choices must never start a worker"))
+    return calls
+
+
+def test_overview_is_the_default_surface_with_every_dataset_and_all_local_components(state, monkeypatch):
+    calls = _overview_spy(monkeypatch)
+    section, comparison, results = _overview_section(state)
+    objects = [id(item) for item in section.results_layout().objects]
+    assert objects.index(id(section.summary)) < objects.index(id(section.overview_controls)) \
+        < objects.index(id(section.overview)) < objects.index(id(section.detail_card)) \
+        < objects.index(id(section.cohort_table)) < objects.index(id(section.folder_plots)) == len(objects) - 1
+    assert section.detail_card.collapsed and section.named_peak_card.collapsed and section.folder_plots.collapsed
+    assert section.figure_tabs in section.detail_card.select(pn.Tabs)
+    assert section.view_controls in section.detail_card.objects
+    # Three metal folder groups gate the per-metal figure; the overview shows every dataset.
+    assert len(section.metal.options) == 3
+    assert section.overview_controls.visible and section.peak_card.collapsed
+    assert not section.dataset_checks.inline and not section.reference_checks.inline
+    assert list(section.dataset_checks.options.values()) == list(section.dataset_checks.value) \
+        == ["dataset-0", "dataset-1", "dataset-2"]
+    assert section.reference_checks.visible is False and section.reference_checks.value == []
+    assert 'data-overview-references="0"' in section.reference_note.object
+    assert set(section.peak_selects) == set(results)
+    options = comparison_peak_options(comparison, results)
+    for cohort_id, select in section.peak_selects.items():
+        assert select.value is None
+        assert list(select.options.values()) == [None, *[key for key, _label in options[cohort_id]]]
+    assert len(calls) == 1 and calls[0][0] is comparison and calls[0][1] == results
+    assert calls[0][2] == {"visible_cohort_ids": ("dataset-0", "dataset-1", "dataset-2"),
+                           "selected_peaks": {}, "visible_reference_ids": (), "show_spots": False,
+                           "baseline_cohort_id": None, "baseline_peak": None,
+                           "voltage_domain": (0.0, 2.0)}
+    caption = _overview_caption(section)
+    assert (caption["data-visible"], caption["data-total"], caption["data-references"]) == ("3", "3", "0")
+    assert 'data-overview-figure="1"' in _overview_pane(section, "data-overview-figure")
+    # Every withheld series reason reaches the page, keyed to its dataset and panel.
+    _figure, rows = build_dataset_comparison_figure(comparison, results)
+    expected = {(row["cohort"], row["panel"], row["reason"]) for row in rows if row["kind"] == "unavailable"}
+    found = _Attributes(_overview_pane(section, "data-overview-reasons"), "data-reason").found
+    assert {(item["data-cohort-id"], item["data-panel"], item["data-reason"]) for item in found} == expected
+
+
+def test_overview_choices_change_only_the_display_and_survive_an_ordinary_refresh(state, monkeypatch):
+    calls = _overview_spy(monkeypatch)
+    section, comparison, _results = _overview_section(state)
+    untouched = (section.summary.object, section.cohort_table.object, section.metal.value,
+                 section.figure_tabs.active)
+    select = section.peak_selects["dataset-1"]
+    key = list(select.options.values())[1]
+    select.value = key
+    assert len(calls) == 2 and calls[-1][2]["selected_peaks"] == {"dataset-1": key}
+    assert calls[-1][2]["visible_cohort_ids"] == ("dataset-0", "dataset-1", "dataset-2")
+    # Hiding a dataset keeps its choice; the redraw never reselects it.
+    section.dataset_checks.value = ["dataset-2", "dataset-0"]
+    assert len(calls) == 3 and calls[-1][2]["visible_cohort_ids"] == ("dataset-0", "dataset-2")
+    assert select.value == key and calls[-1][2]["selected_peaks"] == {"dataset-1": key}
+    assert _overview_caption(section)["data-visible"] == "2"
+    # Explicit empty is a choice, not a fallback to all.
+    section.dataset_checks.value = []
+    assert len(calls) == 4 and calls[-1][2]["visible_cohort_ids"] == ()
+    assert _overview_caption(section)["data-visible"] == "0"
+    assert 'data-overview-figure="1"' in _overview_pane(section, "data-overview-figure")
+    # An ordinary refresh keeps every widget and choice and draws nothing again.
+    section.render()
+    assert len(calls) == 4
+    assert section.dataset_checks.value == [] and section.peak_selects["dataset-1"] is select
+    assert select.value == key
+    section.dataset_checks.value = ["dataset-0", "dataset-1", "dataset-2"]
+    assert len(calls) == 4  # This exact evidence was already drawn before hiding datasets.
+    assert section._selected_overview_peaks() == {"dataset-1": key}
+    assert _overview_caption(section)["data-visible"] == "3"
+    section.dataset_checks.value = []
+    assert state.stored is comparison and not state.busy
+    assert (section.summary.object, section.cohort_table.object, section.metal.value,
+            section.figure_tabs.active) == untouched
+    # A genuinely new comparison resets to every dataset and all local components.
+    other, _other_results = _overview_fixture(2)
+    state.request, state.stored = other.request, other
+    section.render()
+    assert calls[-1][0] is other
+    assert section.dataset_checks.value == ["dataset-0", "dataset-1"]
+    assert set(section.peak_selects) == {"dataset-0", "dataset-1"}
+    assert all(item.value is None for item in section.peak_selects.values())
+
+
+def test_reference_visibility_is_independent_and_missing_stored_evidence_is_readable(
+    state, saved, monkeypatch,
+):
+    calls = _overview_spy(monkeypatch)
+    section = ComparisonSection(state)
+    assert section.overview_controls.visible is False and calls == []
+    assert [pane for pane in section.overview.select(pn.pane.HTML)
+            if "data-overview-figure" in str(pane.object)] == []
+    state.load(str(saved))
+    stored = state.stored
+    cohorts = [entry.cohort_id for entry in stored.request.cohorts]
+    references = [entry.reference_id for entry in stored.request.references]
+    assert section.overview_controls.visible and section.reference_checks.visible
+    assert list(section.reference_checks.options.values()) == list(section.reference_checks.value) == references
+    assert calls[-1][2] == {"visible_cohort_ids": tuple(cohorts), "selected_peaks": {},
+                            "visible_reference_ids": tuple(references), "show_spots": False,
+                            "baseline_cohort_id": None, "baseline_peak": None,
+                            "voltage_domain": None}
+    caption = _overview_caption(section)
+    assert (caption["data-visible"], caption["data-total"], caption["data-references"],
+            caption["data-reference-rows"]) == ("2", "2", "2", "1")
+    section.reference_checks.value = [references[1]]
+    assert calls[-1][2]["visible_reference_ids"] == (references[1],)
+    assert calls[-1][2]["visible_cohort_ids"] == tuple(cohorts)
+    assert _overview_caption(section)["data-reference-rows"] == "0"
+    section.dataset_checks.value = [cohorts[0]]
+    assert calls[-1][2]["visible_cohort_ids"] == (cohorts[0],)
+    assert calls[-1][2]["visible_reference_ids"] == (references[1],)
+    # Without stored fitted centres there is no empty control: each dataset says why.
+    assert section.peak_selects == {}
+    notes = _Attributes("".join(str(pane.object) for pane in section.peak_controls.objects),
+                        "data-peak-control").found
+    assert [note["data-cohort-id"] for note in notes] == cohorts
+    assert all(note["data-peak-control"] == "unavailable" for note in notes)
+    reasons = _Attributes(_overview_pane(section, "data-overview-reasons"), "data-reason").found
+    assert any(item["data-cohort-id"] == cohorts[0] and item["data-reason"].startswith("unpaired:")
+               for item in reasons)
+    assert any(item["data-cohort-id"] == references[1]
+               and item["data-reason"].startswith("missing_reference_rows") for item in reasons)
+
+
+def test_overview_cache_tracks_published_results_full_peak_identity_and_language(state, monkeypatch):
+    from sers_core.ui_text import language, set_language
+
+    calls = _overview_spy(monkeypatch)
+    section, comparison, results = _overview_section(state)
+    published = dict(results)
+    monkeypatch.setattr(ComparisonState, "folder_results", property(lambda _self: dict(published)))
+    select = section.peak_selects["dataset-1"]
+    key = list(select.options.values())[1]
+    select.value = key
+    section.dataset_checks.value = ["dataset-0"]
+    before = len(calls)
+    section.render()
+    assert len(calls) == before
+    # Replacing a published result redraws without resetting visibility or local choice.
+    published["dataset-0"] = replace(published["dataset-0"])
+    section.render()
+    assert len(calls) == before + 1
+    assert section.dataset_checks.value == ["dataset-0"]
+    assert section.peak_selects["dataset-1"].value == key
+    original_language = language()
+    try:
+        set_language("ko" if original_language == "en" else "en")
+        section.render()
+        assert len(calls) == before + 2
+        assert calls[-1][2]["selected_peaks"] == {"dataset-1": key}
+    finally:
+        set_language(original_language)
+    assert state.stored is comparison
+
+
+def test_stale_local_peak_is_preserved_and_explained_instead_of_selecting_all(state, monkeypatch):
+    section, comparison, results = _overview_section(state)
+    select = section.peak_selects["dataset-1"]
+    key = list(select.options.values())[1]
+    select.value = key
+    options = comparison_peak_options(comparison, results)
+    # The stored option list changed while this same comparison remains displayed.
+    options["dataset-1"] = ((("region", "other-candidate", "other-component"), "Other stored peak"),)
+    monkeypatch.setattr(comparison_module, "comparison_peak_options", lambda *_args: options)
+    section.render()
+    assert section.peak_selects["dataset-1"].value == key
+    assert key in section.peak_selects["dataset-1"].options.values()
+    assert section._overview_key[5] == (("dataset-1", key),)
+    options["dataset-1"] = ()
+    section.render()
+    assert section.peak_selects["dataset-1"].value == key
+    assert section._overview_key[5] == (("dataset-1", key),)
+
+
+def test_overview_cards_render_only_the_requested_width_profiles(state, monkeypatch):
+    calls = []
+    real = comparison_module.build_dataset_comparison_panel
+
+    def spy(comparison, results, panel, **kwargs):
+        calls.append((panel, kwargs))
+        return real(comparison, results, panel, **kwargs)
+
+    monkeypatch.setattr(comparison_module, "build_dataset_comparison_panel", spy)
+    section, _comparison, _results = _overview_section(state)
+    html = _overview_pane(section, "data-overview-figure")
+    assert [item["data-overview-panel"] for item in _Attributes(html, "data-overview-panel").found] \
+        == ["position", "shift", "spectrum"]
+    assert "min-width" not in html and "overflow-x:auto" not in html
+    assert "<picture" not in html and "<source " not in html
+    profiles = comparison_module.OVERVIEW_PROFILE_WIDTHS
+    assert html.count("<img ") == 3
+    assert 'grid-column:1 / -1' in html
+    assert "repeat(auto-fit, minmax(min(440px, 100%), 1fr))" in comparison_module.OVERVIEW_GRID_CSS
+    assert "repeat(2, minmax(0, 1fr))" in comparison_module.OVERVIEW_GRID_CSS
+    assert [(panel, options["width_in"]) for panel, options in calls] == [
+        (panel, width) for panel in ("position", "shift", "spectrum")
+        for width in (profiles[0] / 80,)
+    ]
+    assert all(options["show_spots"] is False for _panel, options in calls)
+    assert all(options["caption"] == "brief" and options["tick_pt"] == 10.8
+               for _panel, options in calls)
+    images = _Attributes(html, "data-overview-width").found
+    assert [int(image["data-overview-width"]) for image in images] == [profiles[0]] * 3
+    for image in images:
+        png = base64.b64decode(image["src"].split(",", 1)[1])
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        assert struct.unpack(">I", png[16:20])[0] == round(
+            int(image["data-overview-width"]) / 80 * comparison_module.OVERVIEW_DPI)
+    css = comparison_module.OVERVIEW_GRID_CSS
+    assert "container: sers-overview-card / inline-size" in css
+    assert "display:none" not in css
+    # A browser width update draws only changed bins; returning reuses exact PNGs.
+    section.overview_picture.widths = {"position": 962, "shift": 962, "spectrum": 442}
+    assert [(panel, options["width_in"]) for panel, options in calls[-3:]] == [
+        ("position", 962 / 80), ("shift", 962 / 80), ("spectrum", 442 / 80)]
+    section.overview_picture.widths = {"position": 844, "shift": 962, "spectrum": 442}
+    assert len(calls) == 7 and calls[-1][0] == "position"
+    section.overview_picture.widths = {}
+    assert len(calls) == 7 and section.overview_picture.object == html
+    # Definitions precede their images; there is one native method fold, closed by default.
+    for panel in ("position", "shift", "spectrum"):
+        card = html.split(f'data-overview-panel="{panel}"', 1)[1].split("</section>", 1)[0]
+        assert card.index(f'data-overview-definition="{panel}"') < card.index("<img ")
+    methods, = _Attributes(_overview_pane(section, "data-overview-caption"), "data-overview-methods").found
+    assert "open" not in methods
+    reasons = _overview_pane(section, "data-overview-reasons")
+    if '<details' in reasons:
+        assert "open" in _Attributes(reasons, "data-overview-reasons").found[0]
+    assert len(section.overview.select(pn.widgets.FileDownload)) == 1
+
+
+def test_overview_ladder_tick_minimum_and_transitions_include_grid_reflow():
+    profiles = comparison_module.OVERVIEW_PROFILE_WIDTHS
+
+    def ticks(card_width):
+        lower = max(lower for lower in profiles if lower <= card_width)
+        return comparison_module.OVERVIEW_TICK_PT * card_width / (72 * lower / 80)
+
+    # Astra's supported card range, including both sides of every profile boundary.
+    for width in range(300, 1093):
+        assert 12 - 1e-12 <= ticks(width) <= 13.68 + 1e-12
+    for lower in profiles[1:]:
+        before, after = ticks(lower - 1), ticks(lower + 1)
+        assert abs(before - after) / min(before, after) <= 0.15
+    # 1059/1060/1061 viewport estimates from the existing chrome/grid geometry.
+    # A reflow may skip profiles; the same size-change criterion still applies.
+    for before, after in ((711, 712), (712, 348.5), (712, 713)):
+        assert abs(ticks(before) - ticks(after)) / min(ticks(before), ticks(after)) <= 0.15
+
+
+@pytest.fixture
+def markup_renderer(monkeypatch):
+    """Cheap images for markup/cache tests only; scientific tests above draw real panels."""
+    from matplotlib.figure import Figure
+
+    calls = []
+
+    def draw(_stored, _results, panel, **options):
+        calls.append((panel, options))
+        return Figure(figsize=(options["width_in"], 0.1)), []
+
+    monkeypatch.setattr(comparison_module, "build_dataset_comparison_panel", draw)
+    return calls
+
+
+def test_overview_profile_settings_invalidate_existing_cache(state, monkeypatch, markup_renderer):
+    section, _comparison, _results = _overview_section(state, count=1)
+    assert len(markup_renderer) == 3
+    section.render()
+    assert len(markup_renderer) == 3
+    for name, value in (
+        ("OVERVIEW_PROFILE_WIDTHS", (*comparison_module.OVERVIEW_PROFILE_WIDTHS, 1096)),
+        ("OVERVIEW_TICK_PT", 11.0), ("OVERVIEW_CAPTION", "full"),
+        ("OVERVIEW_DPI", 100), ("OVERVIEW_HEIGHT_IN", 4.6),
+    ):
+        before = len(markup_renderer)
+        monkeypatch.setattr(comparison_module, name, value)
+        section.render()
+        assert len(markup_renderer) == before + 3
+        section.render()
+        assert len(markup_renderer) == before + 3
+    # One visible Shift remains a half card on the wide grid, with the same ladder.
+    html = _overview_pane(section, "data-overview-figure")
+    shift = html.split('data-overview-panel="shift"', 1)[1].split("</section>", 1)[0]
+    assert "grid-column" not in shift
+    assert len(_Attributes(shift, "data-overview-width").found) == 1
+
+
+def test_overview_key_has_six_associated_fields_and_retains_hidden_state(state, markup_renderer):
+    section, comparison, _results = _overview_section(state, count=6)
+    fields = ("d", "marker", "molecule", "metal", "date", "state")
+
+    def key_contract(hidden):
+        html = section.dataset_key.object
+        rows = _Attributes(html, "data-overview-dataset").found
+        assert [row["data-overview-dataset"] for row in rows] == [
+            entry.cohort_id for entry in comparison.request.cohorts]
+        assert [row["aria-disabled"] for row in rows] == [
+            str(entry.cohort_id in hidden).lower() for entry in comparison.request.cohorts]
+        headers = _Attributes(html, "scope").found
+        assert [header["id"] for header in headers] == [f"sers-key-{field}" for field in fields]
+        cells = _Attributes(html, "headers").found
+        assert len(cells) == 36
+        for index, cell in enumerate(cells):
+            field = fields[index % 6]
+            assert cell["class"] == f"sers-key__{field}" and cell["headers"] == f"sers-key-{field}"
+            assert cell["data-label"] and cell["role"] == "cell"
+        return html
+
+    original = key_contract(set())
+    select = section.peak_selects["dataset-0"]
+    choice = list(select.options.values())[1]
+    select.value = choice
+    section.dataset_checks.value = [f"dataset-{index}" for index in range(1, 6)]
+    hidden = key_contract({"dataset-0"})
+    assert 'style="color:#666;background:#eee;"' in hidden
+    assert section.peak_selects["dataset-0"] is select and select.value == choice
+    section.render()
+    assert section.dataset_checks.value == [f"dataset-{index}" for index in range(1, 6)]
+    section.dataset_checks.value = [f"dataset-{index}" for index in range(6)]
+    assert key_contract(set()) == original
+    assert section.peak_selects["dataset-0"] is select and select.value == choice
+    assert comparison_module.OVERVIEW_KEY_CSS in section.dataset_key.stylesheets
+
+
+def test_overview_key_discloses_unconfirmed_folder_metal(state, markup_renderer):
+    from sers_core.comparison_plotting import UNCONFIRMED_METAL_FOOTNOTE
+    from sers_core.ui_text import language, set_language
+
+    previous = language()
+    try:
+        set_language("en")
+        section, comparison, _results = _overview_section(state)
+        html = section.dataset_key.object
+        for entry in comparison.request.cohorts:
+            if entry.metal_folder_label is not None:
+                assert entry.metal_confirmed is False
+                assert escape(entry.metal_folder_label + "\u2020") in html
+        # Use the shared disclosure value rather than freezing its English prose.
+        assert escape(UNCONFIRMED_METAL_FOOTNOTE) in html
+        assert html.index(escape(UNCONFIRMED_METAL_FOOTNOTE)) > html.index("</table>")
+        before = section.dataset_key.object
+        section.dataset_checks.value = ["dataset-0"]
+        assert escape(UNCONFIRMED_METAL_FOOTNOTE) in section.dataset_key.object
+        assert section.dataset_key.object != before
+    finally:
+        set_language(previous)
+
+
+def test_overview_spot_toggle_key_rows_and_notice_are_accessible(state, monkeypatch):
+    calls = _overview_spy(monkeypatch)
+    section, comparison, _results = _overview_section(state)
+    assert section.show_spots.value is False
+    before = section._overview_key
+    section.show_spots.value = True
+    assert section._overview_key != before and len(calls) == 2
+    assert calls[-1][2]["show_spots"] is True
+    assert 'data-overview-spots="true"' in section.spot_state.object
+    assert 'data-overview-notice="1"' in section.overview_notice.object
+    assert 'data-overview-methods="1"' in _overview_pane(section, "data-overview-caption")
+    original = _Attributes(section.dataset_key.object, "data-overview-dataset").found
+    assert [row["data-overview-dataset"] for row in original] == [
+        entry.cohort_id for entry in comparison.request.cohorts]
+    section.dataset_checks.value = ["dataset-0", "dataset-2"]
+    hidden = _Attributes(section.dataset_key.object, "data-overview-dataset").found
+    assert len(hidden) == len(original)
+    assert [row["aria-disabled"] for row in hidden] == ["false", "true", "false"]
+
+
+def test_manual_mapping_and_independent_au_baseline_survive_refresh_and_visibility(
+    state, markup_renderer,
+):
+    section, comparison, results = _overview_section(state, count=6)
+    options = comparison_peak_options(comparison, results)
+    baseline_widget = section.baseline_select
+    assert baseline_widget.value is None
+    assert set(value[0] for value in baseline_widget.options.values() if value) == {
+        "dataset-1", "dataset-4"}
+    # Same-metal selections are explicit, then an Ag member is added.
+    for cohort in ("dataset-1", "dataset-4", "dataset-0"):
+        section.peak_selects[cohort].value = options[cohort][0][0]
+    chosen = {key: widget.value for key, widget in section.peak_selects.items() if widget.value}
+    baseline = ("dataset-4", options["dataset-4"][0][0])
+    before = len(markup_renderer)
+    baseline_widget.value = baseline
+    assert len(markup_renderer) > before
+    latest = markup_renderer[-1][1]
+    assert latest["selected_peaks"] == chosen
+    assert (latest["baseline_cohort_id"], latest["baseline_peak"]) == baseline
+    widgets = dict(section.peak_selects)
+    section.dataset_checks.value = ["dataset-0"]
+    section.reference_checks.value = []
+    assert baseline_widget.value == baseline
+    assert markup_renderer[-1][1]["baseline_cohort_id"] == "dataset-4"
+    assert markup_renderer[-1][1]["voltage_domain"] == (0.0, 2.0)
+    before = len(markup_renderer)
+    section.render()
+    assert len(markup_renderer) == before
+    assert section.baseline_select is baseline_widget and baseline_widget.value == baseline
+    assert all(section.peak_selects[key] is widget for key, widget in widgets.items())
+    assert {key: widget.value for key, widget in section.peak_selects.items() if widget.value} == chosen
+    assert state.stored is comparison and not state.busy
+
+
+def test_overview_cache_includes_domain_and_preserves_stale_baseline(
+    state, monkeypatch, markup_renderer,
+):
+    from sers_core.ui_text import language, set_language
+
+    section, comparison, results = _overview_section(state)
+    baseline_widget = section.baseline_select
+    baseline = next(value for value in baseline_widget.options.values() if value)
+    baseline_widget.value = baseline
+    old_key = section._overview_key
+    # Change the full-domain input in place; identity alone cannot detect this.
+    results["dataset-2"].region_results[0].fits[-2].voltage = -0.6
+    region = results["dataset-2"].region_results[0]
+    region.fits = (*region.fits, replace(
+        region.fits[0], filepath="non-applied-reference.asc",
+        voltage=-0.9, is_voltage_applied=False,
+    ))
+    before = len(markup_renderer)
+    section.render()
+    assert len(markup_renderer) > before and section._overview_key != old_key
+    assert markup_renderer[-1][1]["voltage_domain"] == (-0.6, 2.0)
+    before = len(markup_renderer)
+    section.render()
+    assert len(markup_renderer) == before
+    original_language = language()
+    try:
+        set_language("ko" if original_language == "en" else "en")
+        section.render()
+        assert len(markup_renderer) > before
+        assert section.baseline_select is baseline_widget and baseline_widget.value == baseline
+    finally:
+        set_language(original_language)
+    options = comparison_peak_options(comparison, results)
+    options[baseline[0]] = ()
+    monkeypatch.setattr(comparison_module, "comparison_peak_options", lambda *_args: options)
+    section.render()
+    assert baseline_widget.value == baseline and baseline in baseline_widget.options.values()
+    assert all(not any(part in label for part in baseline[1])
+               for label, value in baseline_widget.options.items() if value == baseline)
+
+
+def test_readable_peak_controls_keep_full_values_through_rename_and_missing_evidence(
+    state, markup_renderer,
+):
+    from test_comparison_peak_labels import labelled_fixture
+
+    comparison, results = labelled_fixture()
+    state.request, state.stored = comparison.request, comparison
+    section = ComparisonSection(state)
+    options = comparison_peak_options(comparison, results)
+    selected = options["dataset-0"][1][0]
+    baseline = ("dataset-1", options["dataset-1"][0][0])
+    section.peak_selects["dataset-0"].value = selected
+    section.baseline_select.value = baseline
+    for widget in [*section.peak_selects.values(), section.baseline_select]:
+        assert len(widget.options) == 5
+        assert all("candidate-" not in label and "component-" not in label
+                   and "region-" not in label for label in widget.options)
+    # Names can change without changing the selected identity or merging duplicate names.
+    source = results["dataset-0"].region_results[0]
+    source.final_decision = replace(source.final_decision, peak_names=("renamed", "renamed"))
+    section.render()
+    assert section.peak_selects["dataset-0"].value == selected
+    assert any("renamed" in label for label in section.peak_selects["dataset-0"].options)
+    assert section.baseline_select.value == baseline
+    # Unavailable choices stay explicit, with full IDs retained as values only.
+    for result in results.values():
+        result.region_results = ()
+    section._sync_overview_controls({})
+    assert section.peak_selects["dataset-0"].value == selected
+    assert section.baseline_select.value == baseline
+    for widget in [section.peak_selects["dataset-0"], section.baseline_select]:
+        assert all("candidate-" not in label and "region-" not in label for label in widget.options)
+
+
+def test_compared_folder_gallery_receives_full_union_domain(state, monkeypatch, markup_renderer):
+    import sers_core.preview_views as previews
+
+    selections = []
+    monkeypatch.setattr(previews, "gallery_preview",
+                        lambda registry, selection: (selections.append(selection) or b"png", ""))
+    section, _comparison, results = _overview_section(state)
+    section.folder_plots.collapsed = False
+    results["dataset-2"].region_results[0].fits[-2].voltage = -0.6
+    section.render()
+    gallery = section.folder_gallery
+    for cohort in ("dataset-0", "dataset-1"):
+        gallery.folder_select.value = cohort
+        # The available category key comes from the existing result-tab registry.
+        for category in gallery.category_select.options.values():
+            gallery.category_select.value = category
+            target = next((value for value in gallery.figure_select.options.values()
+                           if value.endswith("|voltage-set-mean")), None)
+            if target:
+                gallery.figure_select.value = target
+                break
+        assert target is not None
+        assert selections[-1].voltage_domain == (-0.6, 2.0)
+        assert all(label.endswith("mV") for label, value in gallery.voltage_select.options.items()
+                   if value is not None)
+    section.dataset_checks.value = ["dataset-0"]
+    assert gallery.voltage_domain == (-0.6, 2.0)
+    assert markup_renderer[-1][1]["voltage_domain"] == selections[-1].voltage_domain
+
+
+def test_build_app_saved_multiregion_controls_and_download_use_identical_inputs(
+    monkeypatch, tmp_path,
+):
+    from test_comparison_plot_evidence import _fixture, _store
+
+    result, entry = _fixture(multiple=True)
+    # Synthetic archived voltage-set fits exercise actual native overlay curves.
+    result.region_results = tuple(replace(
+        region, fits=tuple(replace(fit, fit_strategy="global_voltage_set")
+                           if fit.is_voltage_applied else fit for fit in region.fits))
+        for region in result.region_results)
+    store, _result, entry = _store(tmp_path / "saved-gallery", result, entry)
+    monkeypatch.setattr(comparison_module, "OVERVIEW_PROFILE_WIDTHS", (300, 844))
+    monkeypatch.setattr(lifecycle, "run_comparison",
+                        lambda *_a, **_k: pytest.fail("Saved controls must not fit"))
+    panel_calls, download_calls = [], []
+    real_panel = comparison_module.build_dataset_comparison_panel
+    real_download = comparison_module.build_dataset_comparison_figure
+
+    def panel(stored, results, name, **options):
+        figure, rows = real_panel(stored, results, name, **options)
+        if name == "spectrum" and options["selected_peaks"]:
+            facets = [axis for axis in figure.axes if axis.get_label() == "spectrum"]
+            assert facets and all(axis.get_ylim() == (0.0, 1.0) for axis in facets)
+            assert all(any(line.get_linestyle() == "-" for line in axis.lines)
+                       and any(line.get_linestyle() == "--" for line in axis.lines)
+                       for axis in facets)
+        panel_calls.append((name, options, rows))
+        return figure, rows
+
+    def download(stored, results, **options):
+        download_calls.append(options)
+        return real_download(stored, results, **options)
+
+    monkeypatch.setattr(comparison_module, "build_dataset_comparison_panel", panel)
+    monkeypatch.setattr(comparison_module, "build_dataset_comparison_figure", download)
+    session = SessionState()
+    app = build_app(session)
+    section = app.comparison
+    try:
+        app.comparison_intake.mode.value = "multiple"
+        section.load_path.value = str(store.root)
+        section.load_button.clicks += 1
+        assert app.navigator.current == "potential" and section.state.saved
+        select = section.peak_selects[entry.cohort_id]
+        keys = [value for value in select.options.values() if value]
+        assert len({key[0] for key in keys}) == 2
+        select.value = keys[-1]
+        section.baseline_select.value = (entry.cohort_id, keys[0])
+        section.show_spots.value = True
+        section.render()
+        final = panel_calls[-1][1]
+        assert final["selected_peaks"] == {entry.cohort_id: keys[-1]}
+        assert final["baseline_peak"] == keys[0]
+        assert final["voltage_domain"] == (0.0, 2.0)
+        assert section.peak_selects[entry.cohort_id] is select
+        downloads = section.overview.select(pn.widgets.FileDownload)
+        assert len(downloads) == 1
+        assert downloads[0].callback().read().startswith(b"\x89PNG\r\n\x1a\n")
+        assert download_calls[-1] == {key: final[key] for key in (
+            "visible_cohort_ids", "selected_peaks", "visible_reference_ids", "show_spots",
+            "baseline_cohort_id", "baseline_peak", "voltage_domain")}
+        assert {name for name, _options, _rows in panel_calls} == {"position", "shift", "spectrum"}
+        assert len(section.figure_tabs) == 4
+    finally:
+        app.comparison_intake.close()
+        section.state.close()
+        session.close()

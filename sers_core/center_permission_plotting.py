@@ -25,3 +25,18 @@ def annotate_center_permissions(
     title.set_text(title.get_text() + "\n" + note)
     title.set_gid("center-trend-permission-status")
     figure.set_size_inches(figure.get_figwidth(), figure.get_figheight() + 0.45)
+    status = next((text for text in figure.texts
+                   if text.get_gid() == "center-quantification-status"), None)
+    if status is not None:
+        # The permission note expands the title after the summary laid out its
+        # status line. Measure the final header before reserving the plot area.
+        height = figure.get_figheight()
+        figure.suptitle(title.get_text(), y=1 - 0.10 / height)
+        figure.draw_without_rendering()
+        title_box = title.get_window_extent().transformed(figure.transFigure.inverted())
+        status.set_position((0.5, title_box.y0 - 0.08 / height))
+        figure.draw_without_rendering()
+        status_box = status.get_window_extent().transformed(figure.transFigure.inverted())
+        engine = figure.get_layout_engine()
+        left, bottom, width, _height = engine.get()["rect"]
+        engine.set(rect=(left, bottom, width, status_box.y0 - 0.10 / height - bottom))

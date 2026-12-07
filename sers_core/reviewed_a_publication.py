@@ -46,6 +46,7 @@ from ._reviewed_package_io import (
     verify_inventory,
 )
 from .nir_publication_quantities import publication_quantities
+from .display_formatting import format_measurement
 from .fit_status import FitQuantificationStatus, final_fit_status
 from .plotting import (
     COMPONENT_LINESTYLES, MATPLOTLIB_LOCK, _result_intensity_units, component_curve,
@@ -938,11 +939,14 @@ def _summary_ko_bytes(rows: Sequence[AFigureRow]) -> bytes:
     writer.writerow(_A_SUMMARY_COLUMNS)
     for row in rows:
         series, precision = _A_SUMMARY_SERIES[row.series]
+        value, error = format_measurement(row.y, row.standard_error)
+        if row.standard_error is None:
+            value = f"{row.y:z.{precision}f}"
         writer.writerow((
             "" if row.potential_v is None else f"{row.potential_v:.3f}",
             series,
-            f"{row.y:.{precision}f}",
-            "불확도 없음" if row.standard_error is None else f"{row.standard_error:.{precision}f}",
+            value,
+            "불확도 없음" if error == "unavailable" else error,
             "피팅 완료" if row.status == "fit_success" else row.status,
             row.record_id,
             row.region_id,

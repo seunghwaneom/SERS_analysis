@@ -1,4 +1,4 @@
-"""Server-local default folder and shortcuts shared by both intake modes."""
+"""Server-local default folder and shortcuts shared by intake and export."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ from typing import Callable
 import panel as pn
 
 from sers_core.ui_text import tr
+from sers_core.folder_defaults import default_data_root
 
-from . import theme, workspace_root
+from . import theme
 
 
 def preferences_path() -> Path:
@@ -31,7 +32,7 @@ def default_folder() -> str:
         saved = ""
     if saved and Path(saved).is_dir():
         return saved
-    return os.environ.get("SERS_DATA_ROOT", str(workspace_root() / "Data"))
+    return str(default_data_root())
 
 
 def save_default_folder(value: str) -> str:

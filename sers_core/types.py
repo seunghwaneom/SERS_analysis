@@ -29,6 +29,7 @@ FrozenJsonMap: TypeAlias = tuple[tuple[str, FrozenJsonValue], ...]
 CandidateFlag = Literal[
     "edge",
     "plateau",
+    "broad_unresolved",
     "suspected_overlap",
     "possible_saturation",
     "baseline_sensitive",
@@ -73,6 +74,7 @@ AggregateSlopeStatus = Literal[
     "aggregate_slope_single_spot",
     "aggregate_slope_ci_unavailable",
     "aggregate_slope_unavailable_no_valid_spots",
+    "aggregate_slope_unavailable_incompatible_targets",
 ]
 GalleryStatus = Literal[
     "complete",
@@ -81,7 +83,10 @@ GalleryStatus = Literal[
     "cancelled",
     "failed",
 ]
-ModelFamily = Literal["pseudo_voigt", "asymmetric_pseudo_voigt"]
+ModelFamily = Literal[
+    "pseudo_voigt", "asymmetric_pseudo_voigt",
+    "generalized_gaussian", "uniform_lorentzian",
+]
 DraftLifecycle = Literal[
     "needs_baseline_review",
     "needs_discovery",
@@ -339,6 +344,13 @@ class RegionSearchConfig:
 
 @dataclass(frozen=True, slots=True)
 class CandidateDiscoveryConfig:
+    """Configuration for peak candidate discovery.
+
+    ``smoothing_window_cm1`` is deprecated and unused by primary native-grid
+    peak detection; it is retained only for schema-v1 plan compatibility and
+    legacy ``rolling_ball``/``snip`` challenger fallback defaults.
+    """
+
     minimum_prominence_noise_ratio: float
     minimum_relative_prominence: float
     minimum_separation_cm1: float
@@ -347,6 +359,7 @@ class CandidateDiscoveryConfig:
     maximum_candidates: int
     baseline: BaselineSpec
     challengers: BaselineChallengeSpec
+    # Deprecated/unused in primary native-grid peak detection; kept for schema-v1 replay.
     smoothing_window_cm1: float | None
     aggregation_tolerance_cm1: float
     minimum_support_fraction: float
@@ -1101,6 +1114,16 @@ class AggregateSlopeResult:
                 raise ValueError("No-valid-spots aggregates cannot expose estimates or intervals.")
             if self.uncertainty_unavailable_reason != "no_valid_spot_slopes":
                 raise ValueError("No-valid-spots aggregates require reason no_valid_spot_slopes.")
+        elif self.status == "aggregate_slope_unavailable_incompatible_targets":
+            if self.valid_spot_count < 1 or self.method != "none" or any(
+                value is not None for value in (
+                    self.mean_slope, self.standard_error, self.interval_95,
+                    self.interval_type, self.between_spot_sd, self.inference, self.aggregation,
+                )
+            ):
+                raise ValueError("Incompatible-target aggregates cannot expose estimates, intervals, or aggregation annotations.")
+            if self.uncertainty_unavailable_reason != "incompatible_target_mappings":
+                raise ValueError("Incompatible-target aggregates require reason incompatible_target_mappings.")
         elif self.status == "aggregate_slope_available":
             if self.valid_spot_count < 2 or self.mean_slope is None or self.standard_error is None or self.interval_95 is None:
                 raise ValueError("An available aggregate interval requires at least two valid spots and complete interval values.")
@@ -1363,6 +1386,21 @@ class FinalRegionDecision:
     override_reason: str | None
     decided_by: str | None
     decided_at: str | None
+    peak_names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        names = _typed_tuple("peak_names", self.peak_names, str)
+        if names and len(names) != self.choice.component_count:
+            raise ValueError("peak_names must contain one name per fitted component.")
+        names = tuple(name.strip() for name in names)
+        object.__setattr__(self, "peak_names", names if any(names) else ())
+
+    def peak_name(self, component_id: str) -> str:
+        """Look up a display annotation by fixed fitted slot, not chemical identity."""
+        for index, name in enumerate(self.peak_names):
+            if component_id.startswith(f"component-{index}-"):
+                return name
+        return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1407,11 +1445,13 @@ class PeakComponentFit:
     candidate_id: str | None
     height: float
     center_cm1: float
-    sigma_cm1: float
-    eta: float
+    sigma_cm1: float | None
+    eta: float | None
     asymmetry: float | None
     fwhm_cm1: float
     standard_errors: tuple[ParameterUncertainty, ...]
+    power: float | None = None
+    ratio: float | None = None
 
 
 @dataclass(slots=True)
@@ -1603,6 +1643,33 @@ class VoltageIndependentRegionResult:
         object.__setattr__(self, "record_errors", errors)
 
 
+@dataclass(frozen=True, slots=True)
+class OptimizerIterationTrace:
+    """One solver call's SciPy per-iteration callback samples (session-only evidence).
+
+    ``objective`` is twice SciPy's ``cost`` (weighted residual sum of squares) on the
+    grid named by ``objective_context``. Warm and full phases may use different grids,
+    so their objectives are not comparable. Samples come only from SciPy's
+    ``callback`` invocations; no initial point or evaluation count is synthesised.
+    """
+
+    region_id: str
+    matrix_id: str
+    round_number: int
+    attempt_index: int
+    phase: str
+    objective_context: str
+    iterations: tuple[int, ...]
+    objectives: tuple[float, ...]
+    elapsed_seconds: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if self.phase not in {"warm", "full"}:
+            raise ValueError("Optimizer trace phase must be 'warm' or 'full'.")
+        if not (len(self.iterations) == len(self.objectives) == len(self.elapsed_seconds)):
+            raise ValueError("Optimizer trace columns must have equal length.")
+
+
 @dataclass(slots=True)
 class AnalysisResult:
     records: tuple[SpectralRecord, ...]
@@ -1617,6 +1684,8 @@ class AnalysisResult:
     source_records: tuple[SpectralRecord, ...] = ()
     producer_context: FrozenJsonMap = ()
     input_admission: AdmissionLedgerSnapshot | None = None
+    #: ``None`` means the producer recorded no traces (historical or loaded result).
+    optimizer_traces: tuple[OptimizerIterationTrace, ...] | None = None
 
     def __post_init__(self) -> None:
         self.source_records = _typed_tuple("source_records", self.source_records, SpectralRecord)

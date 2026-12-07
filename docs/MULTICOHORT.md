@@ -62,6 +62,25 @@ Cohort summaries show the median, minimum-to-maximum range, and valid/total
 SPOT counts. These summaries are descriptive, with no pooling, weighting,
 cross-cohort estimator, or significance test.
 
+## Absolute and relative wavenumber overlays
+
+The comparison overview and response panels calculate relative wavenumber as
+`ν(V) − ν(0 V)` independently for each selected dataset and peak. The baseline
+uses measured applied 0 V records: average repeats within each SPOT, then
+average the SPOT means equally. Each dataset/peak's 0 V mean is exactly zero
+on the relative plot. OCV and near-zero potentials are not substitutes for
+measured 0 V. An unavailable baseline is reported rather than borrowed from
+another dataset or peak. Error bars retain between-SPOT sample SD conditional
+on the fixed baseline; baseline uncertainty is not propagated.
+
+The additional comparison selector offers separate absolute and relative
+Au/Ag overlays, each with all measured potentials or exact common measured
+potentials. Absolute overlays show original fitted wavenumbers and remain
+available without a 0 V measurement. Both use independent equal-SPOT means
+and sample SD, with descriptive free-intercept OLS on the displayed means
+when at least three distinct potentials exist. Display changes do not refit
+spectra or alter stored analysis results.
+
 ## Reference rows
 
 OCV rows use the label `OCV`; non-electrochemical rows use `no potential
@@ -122,15 +141,39 @@ tab in steps 2-4.
   one cohort.
 - Step 3: **Find candidates in all cohorts**, build regions in one tab, then
   **Copy regions to other cohorts of the same molecule**. Each copied range
-  is built from the target cohort's own candidates inside it; only a range
-  with no candidate inside becomes exact manual bounds. Copies never replace
-  or overlap existing regions.
-- Step 4: **Assess models in all cohorts**, then **Accept recommended models
+  is built from the target cohort's own candidates inside it; a range with
+  no candidate inside is skipped. Copies never replace or overlap existing
+  regions. **Align overlapping regions to the wider bounds** expands matching
+  actual fitting regions to the minimum lower and maximum upper bound, within
+  each literal molecule. The before/after bounds are shown above the tabs.
+  Matching requires a shared interval and exactly one region per cohort;
+  ambiguous neighbor matches and expansions outside available coverage are
+  refused. Changes keep local region IDs and local candidate evidence, clear
+  old assessments/model decisions/results, and record the prior plan and
+  matched intervals in the plan's alignment history. Reassess and refit the
+  changed cohorts; saved comparison packages remain immutable.
+- Step 4: **Assess models in all cohorts** evaluates cohorts in separate
+  processes. **Align overlapping same-molecule regions before batch assessment**
+  is enabled by default and applies the same expansion before evaluation.
+  Disable it to assess intentionally different domains. **Concurrent assessment
+  datasets** defaults to **Automatic (up
+  to 4)**, bounded by available CPUs and cohort count; choose 1, 2, 4 or 8
+  to limit concurrent work and memory use. The submitted limit applies to
+  that assessment batch. Cohorts keep their own model candidates, screening
+  budgets, random seeds and fitting options. Progress and cancellation stay
+  available per cohort; cancelled or failed assessments never replace its
+  published draft. Then **Accept recommended models
   where unambiguous**. Only recommendations with no auto-confirm blocking code
   are accepted; the rest wait in **Needs your decision** for an explicit
   analyst choice. **New comparison output folder** is prefilled with a new
   `output/comparisons/comparison-YYYYMMDD-HHMMSS` path. Press **Fit reviewed
-  cohorts independently**.
+  cohorts independently**. **Concurrent fitting datasets** defaults to
+  **Automatic (up to 4)**: one process per cohort, bounded by available CPUs
+  and the number of cohorts. Select **1 (sequential)** or an explicit limit
+  of 2, 4 or 8 to control concurrency and memory use. This setting is captured
+  when starting the run; changing it does not refit anything. The running
+  status shows the submitted limit. Each cohort retains its reviewed model,
+  fitting settings and random seed; standalone references still run sequentially.
 - Step 5: **Comparison results** opens when the run finishes.
 - Step 6 isn't used. Joint fitting and reviewed publication stay in
   single-dataset mode.

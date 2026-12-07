@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import CancelledError
-import importlib
 import hashlib
+import importlib
+import inspect
 import json
 import os
 import shutil
 import sys
+import threading
 import time
 import traceback
+import warnings
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -17,17 +20,19 @@ from typing import Any, Callable, Mapping, Sequence, cast
 
 import matplotlib
 import numpy as np
+from sers_core.folder_defaults import default_data_root
 from sers_core.run_spec import NIRRunSpec, RunSpec, normalize_analysis_modality
 from sers_core.types import AnalysisPlanDraft, CancelCheck, ResolvedAnalysisPlan
 
 
+_CLI_LOAD_STATE = threading.local()
+
+
 PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_DATA_ROOT = Path(
-    os.environ.get("SERS_DATA_ROOT", str(Path.cwd()))
-)
+DEFAULT_DATA_ROOT = default_data_root()
 DEFAULT_NIR_DATA_ROOT = DEFAULT_DATA_ROOT
 DEFAULT_UVVIS_DATA_ROOT = Path(
-    os.environ.get("SERS_UVVIS_DATA_ROOT", str(DEFAULT_NIR_DATA_ROOT.parent / "UV Vis"))
+    os.environ.get("SERS_UVVIS_DATA_ROOT", str(DEFAULT_NIR_DATA_ROOT))
 )
 UVVIS_FILE_EXTENSIONS = (".asc", ".csv", ".tsv", ".txt")
 @dataclass(frozen=True, slots=True)
@@ -41,8 +46,8 @@ class NIRSpeedProfile:
 
 NIR_SPEED_PROFILES: Mapping[str, NIRSpeedProfile] = MappingProxyType(
     {
-        "accurate": NIRSpeedProfile(6, 3, 2, "arpls", 50),
-        "balanced": NIRSpeedProfile(4, 2, 1, "arpls", 30),
+        "accurate": NIRSpeedProfile(6, 3, 2, "iarpls", 50),
+        "balanced": NIRSpeedProfile(4, 2, 1, "iarpls", 30),
         "fast": NIRSpeedProfile(2, 1, 1, "endpoint", 15),
     }
 )
@@ -427,12 +432,17 @@ def _profile_from_staged_json(value: object):
 def _load_staged_acquisition_profile(source: str):
     from sers_core.config import (
         BUILT_IN_ACQUISITION_PROFILE_ID,
+        RECOMMENDED_ACQUISITION_PROFILE_ID,
         STABLE_ACQUISITION_PROFILE_ID,
         built_in_acquisition_profile,
     )
 
     source_text = str(source).strip()
-    if source_text in {BUILT_IN_ACQUISITION_PROFILE_ID, STABLE_ACQUISITION_PROFILE_ID}:
+    if source_text in {
+        BUILT_IN_ACQUISITION_PROFILE_ID,
+        STABLE_ACQUISITION_PROFILE_ID,
+        RECOMMENDED_ACQUISITION_PROFILE_ID,
+    }:
         return built_in_acquisition_profile(source_text), "built_in"
     path = Path(source_text).expanduser()
     if not path.is_file():
@@ -520,9 +530,38 @@ def _staged_arpls_baseline(template, max_iter: int):
     )
 
 
+def _staged_iarpls_baseline(template):
+    from sers_core.config import (
+        RECOMMENDED_ACQUISITION_PROFILE_ID,
+        built_in_acquisition_profile,
+    )
+    from sers_core.types import BaselineSpec, freeze_json_mapping
+
+    active = (
+        template
+        if template.method == "iarpls"
+        else built_in_acquisition_profile(
+            RECOMMENDED_ACQUISITION_PROFILE_ID
+        ).discovery.baseline
+    )
+    parameters = _thaw_staged_json(active.parameters)
+    if not isinstance(parameters, dict):
+        raise CLIUsageError("iarPLS baseline parameters are invalid.")
+    return BaselineSpec(
+        method="iarpls",
+        parameters=freeze_json_mapping(parameters),
+        context_pad_cm1=active.context_pad_cm1,
+        provider="pybaselines",
+        provider_version="1.2.1",
+        irregular_grid_policy="uniform_baseline_interpolation",
+    )
+
+
 def _staged_baseline_for_method(template, method: str, arpls_max_iter: int):
     from sers_core.types import BaselineSpec, freeze_json_mapping
 
+    if method == "iarpls":
+        return _staged_iarpls_baseline(template)
     if method == "arpls":
         return _staged_arpls_baseline(template, arpls_max_iter)
     if method == "endpoint":
@@ -534,7 +573,7 @@ def _staged_baseline_for_method(template, method: str, arpls_max_iter: int):
             provider_version="project-endpoint/v1",
             irregular_grid_policy="uniform_baseline_interpolation",
         )
-    raise CLIUsageError("CLI baseline method must be arpls or endpoint.")
+    raise CLIUsageError("CLI baseline method must be iarpls, arpls, or endpoint.")
 
 
 def _parse_staged_challengers(value: str | None, current):
@@ -583,11 +622,20 @@ def _resolve_new_staged_profile(args: argparse.Namespace):
         base.region_search,
         optimization_iterations=speed.optimization_iterations,
     )
+    speed_baseline_method = (
+        "endpoint"
+        if speed.baseline_method == "endpoint"
+        else (
+            base.discovery.baseline.method
+            if base.discovery.baseline.method in {"arpls", "iarpls"}
+            else speed.baseline_method
+        )
+    )
     discovery = replace(
         base.discovery,
         baseline=_staged_baseline_for_method(
             base.discovery.baseline,
-            speed.baseline_method,
+            speed_baseline_method,
             speed.arpls_max_iter,
         ),
     )
@@ -612,6 +660,7 @@ def _resolve_new_staged_profile(args: argparse.Namespace):
         "step_cm1": args.roi_step,
     }
     discovery_overrides = {
+        "minimum_relative_prominence": getattr(args, "minimum_relative_prominence", None),
         "minimum_separation_cm1": args.minimum_separation_cm1,
         "minimum_width_cm1": args.minimum_width_cm1,
         "maximum_width_cm1": args.maximum_width_cm1,
@@ -1078,8 +1127,10 @@ def load_records_from_dirs(
 
     if cancel_check is not None:
         cancel_check()
+    _CLI_LOAD_STATE.admissions = ()
     records_by_path: dict[str, Any] = {}
     counts: dict[str, int] = {}
+    loaded_admissions: list[Any] = []
     for directory in directories:
         if cancel_check is not None:
             cancel_check()
@@ -1109,6 +1160,7 @@ def load_records_from_dirs(
                 f"skip files silently. Move or fix them, then rerun. Excluded: "
                 f"{skipped}"
             ) from exc
+        loaded_admissions.append(admission)
         loaded = admission.records
         if cancel_check is not None:
             cancel_check()
@@ -1123,9 +1175,52 @@ def load_records_from_dirs(
     )
     if cancel_check is not None:
         cancel_check()
+    _CLI_LOAD_STATE.admissions = tuple(loaded_admissions)
     for warning in partial_parse_warnings(records):
         print(warning)
     return records, counts
+
+
+def _merge_cli_admissions(
+    admissions: Sequence[Any],
+    selected_records: Sequence[Any],
+) -> Any | None:
+    if not admissions or not selected_records:
+        return None
+    if any(getattr(record, "admission_binding", None) is None for record in selected_records):
+        return None
+    if len(admissions) == 1 and {
+        record.filepath for record in admissions[0].records
+    } == {record.filepath for record in selected_records}:
+        return admissions[0]
+    from sers_core.io import AdmissionResult
+
+    discovered = tuple(dict.fromkeys(
+        filepath for admission in admissions for filepath in admission.discovered
+    ))
+    loaded_by_path: dict[str, Any] = {}
+    skipped_by_path: dict[str, Any] = {}
+    for admission in admissions:
+        for entry in admission.loaded:
+            loaded_by_path[entry.filepath] = entry
+        for entry in admission.skipped:
+            if entry.filepath not in loaded_by_path:
+                skipped_by_path[entry.filepath] = entry
+    loaded = tuple(
+        loaded_by_path[filepath]
+        for filepath in discovered
+        if filepath in loaded_by_path
+    )
+    skipped = tuple(
+        skipped_by_path[filepath]
+        for filepath in discovered
+        if filepath in skipped_by_path
+    )
+    return AdmissionResult(
+        discovered=discovered,
+        loaded=loaded,
+        skipped=skipped,
+    )
 
 
 def _staged_nir_scope_summary(
@@ -1384,8 +1479,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--acquisition-profile",
-        default="nir-cn-v1",
+        default="nir-cn-iarpls-v3",
         metavar="ID_OR_JSON",
+        help=(
+            "Built-in acquisition profile ID (nir-cn-iarpls-v3 [default], "
+            "nir-cn-stable-v2, nir-cn-v1) or JSON path."
+        ),
     )
     parser.add_argument(
         "--search-range",
@@ -1404,6 +1503,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--region-width", type=float, default=None)
     parser.add_argument("--roi-step", type=float, default=None)
+    parser.add_argument("--minimum-relative-prominence", type=float, default=None)
     parser.add_argument("--minimum-separation-cm1", type=float, default=None)
     parser.add_argument("--minimum-width-cm1", type=float, default=None)
     parser.add_argument("--maximum-width-cm1", type=float, default=None)
@@ -1413,7 +1513,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--smoothing-window-cm1", type=float, default=None)
     parser.add_argument(
         "--baseline-method",
-        choices=("arpls", "endpoint"),
+        choices=("iarpls", "arpls", "endpoint"),
         default=None,
     )
     parser.add_argument(
@@ -1432,20 +1532,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--voltage-solver",
         choices=("lsmr", "dense-exact"),
-        default="lsmr",
+        default="dense-exact",
         help=(
-            "Voltage-set least-squares solver; dense-exact is opt-in and recorded "
-            "in diagnostics (default: lsmr)."
+            "Voltage-set least-squares solver; dense-exact is the CLI default "
+            "and recorded in diagnostics, while lsmr selects the legacy Krylov "
+            "solver (default: dense-exact)."
         ),
     )
     parser.add_argument(
         "--covariance-conditioning",
         choices=("raw", "column-scaled"),
-        default="raw",
+        default="column-scaled",
         help=(
-            "Covariance conditioning; column-scaled is opt-in, judges covariance "
-            "rank/condition on column-normalized parameters, and is recorded in "
-            "the audit (default: raw)."
+            "Covariance conditioning; column-scaled is the CLI default, judges "
+            "covariance rank/condition on column-normalized parameters, and is "
+            "recorded in the audit; raw selects legacy unscaled conditioning "
+            "(default: column-scaled)."
+        ),
+    )
+    parser.add_argument(
+        "--noise-model",
+        choices=("roi-first-diff-mad", "flank-ar1-profile"),
+        default="roi-first-diff-mad",
+        help=(
+            "Noise and IC model for staged fitting; flank-ar1-profile uses "
+            "flank AR(1) noise and profile-QAICc (default: roi-first-diff-mad)."
         ),
     )
     parser.add_argument(
@@ -1512,7 +1623,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--save-diagnostics", default=None)
     parser.add_argument("--matplotlib-backend", default=None)
-    parser.add_argument("--gui", action="store_true")
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the active interactive UI (Panel browser console by default).",
+    )
+    parser.add_argument(
+        "--legacy-tk",
+        action="store_true",
+        help="Use the frozen legacy Tk desktop GUI instead of Panel when launching --gui.",
+    )
     parser.add_argument(
         "--debug", action="store_true",
         help="Show a traceback for unexpected runtime failures.",
@@ -1796,7 +1916,8 @@ def _apply_staged_decisions(
             raise CLIUsageError(f"{name} must be nonblank when supplied.")
     geometry = (
         "region", "search_range", "fallback_region", "region_width", "roi_step",
-        "minimum_separation_cm1", "minimum_width_cm1", "maximum_width_cm1",
+        "minimum_relative_prominence", "minimum_separation_cm1",
+        "minimum_width_cm1", "maximum_width_cm1",
         "aggregation_tolerance_cm1", "minimum_support_fraction",
         "minimum_support_records", "smoothing_window_cm1",
     )
@@ -1825,10 +1946,7 @@ def _apply_staged_decisions(
         if recommendation is None:
             raise CLIUsageError(f"Unknown assessed region: {region_id}")
         try:
-            if family == "pseudo_voigt" or family == "asymmetric_pseudo_voigt":
-                choice = ModelChoice(family, int(count_text))
-            else:
-                raise ValueError("family must be pseudo_voigt or asymmetric_pseudo_voigt.")
+            choice = ModelChoice(family, int(count_text))
         except (TypeError, ValueError) as exc:
             raise CLIUsageError(f"Invalid model choice for {region_id}: {exc}") from exc
         assessment = next(
@@ -2373,9 +2491,10 @@ def _preflight_potential_response_task(args: argparse.Namespace) -> None:
         if value not in (None, [], ""):
             conflicts.append(f"--{name.replace('_', '-')}")
     for name, default in (
-        ("acquisition_profile", "nir-cn-v1"),
+        ("acquisition_profile", "nir-cn-iarpls-v3"),
         ("speed_profile", "balanced"),
         ("normalization", "none"),
+        ("noise_model", "roi-first-diff-mad"),
         ("io_workers", 4),
         ("despike_enabled", True),
         ("endpoint_leveling_enabled", True),
@@ -2801,11 +2920,17 @@ def run_from_args(
             partial_decisions=prior_plan.partial_decisions,
             preprocessing_provenance=provenance,
         )
+    _CLI_LOAD_STATE.admissions = ()
     records, dir_counts = load_records_from_dirs(
         analysis_dirs,
         max_workers=run_spec.io_workers,
         cancel_check=cancel_check,
     )
+    cli_input_admission = _merge_cli_admissions(
+        getattr(_CLI_LOAD_STATE, "admissions", ()),
+        records,
+    )
+    _CLI_LOAD_STATE.admissions = ()
     if cancel_check is not None:
         cancel_check()
     if not records:
@@ -2841,6 +2966,22 @@ def run_from_args(
     width_parametrization = args.width_parametrization
     if width_parametrization != "sigma":
         print(f"STAGED_WIDTH_PARAMETRIZATION: {width_parametrization}")
+    noise_model = args.noise_model.replace("-", "_")
+    if noise_model != "roi_first_diff_mad":
+        print(f"STAGED_NOISE_MODEL: {noise_model}")
+    run_signature = inspect.signature(run_analysis_on_records)
+    accepts_admission = (
+        "input_admission" in run_signature.parameters
+        or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in run_signature.parameters.values()
+        )
+    )
+    admission_kwargs = (
+        {"input_admission": cli_input_admission}
+        if cli_input_admission is not None and accepts_admission
+        else {}
+    )
     result = run_analysis_on_records(
         records,
         config,
@@ -2850,7 +2991,9 @@ def run_from_args(
         voltage_solver=voltage_solver,
         covariance_conditioning=covariance_conditioning,
         width_parametrization=width_parametrization,
+        noise_model=noise_model,
         assessment_only=extra_prior is not None,
+        **admission_kwargs,
     )
     if cancel_check is not None:
         cancel_check()
@@ -2872,6 +3015,8 @@ def run_from_args(
                 voltage_solver=voltage_solver,
                 covariance_conditioning=covariance_conditioning,
                 width_parametrization=width_parametrization,
+                noise_model=noise_model,
+                **admission_kwargs,
             )
             if cancel_check is not None:
                 cancel_check()
@@ -2936,15 +3081,15 @@ def main(argv: list[str] | None = None) -> int:
                 backend = matplotlib.rcsetup.validate_backend(args.matplotlib_backend)
             except ValueError as exc:
                 raise CLIUsageError(f"Invalid --matplotlib-backend: {exc}") from exc
-            if args.gui and backend.casefold() != "tkagg":
-                raise CLIUsageError("--gui requires --matplotlib-backend TkAgg.")
+            if args.gui and args.legacy_tk and backend.casefold() != "tkagg":
+                raise CLIUsageError("--gui --legacy-tk requires --matplotlib-backend TkAgg.")
         if args.gui:
             if _is_potential_response_task(args):
                 _preflight_potential_response_task(args)
                 initial_task = "potential_response"
             else:
                 initial_task = "peak"
-            return run_gui(initial_task=initial_task)
+            return run_gui(initial_task=initial_task, legacy_tk=bool(args.legacy_tk))
         if args.matplotlib_backend:
             matplotlib.use(backend)
         elif args.plot_scope == "none":
@@ -2971,8 +3116,23 @@ def main(argv: list[str] | None = None) -> int:
     return outcome.exit_code
 
 
-def run_gui(*, initial_task: str = "peak") -> int:
+def run_gui(*, initial_task: str = "peak", legacy_tk: bool = False) -> int:
     ensure_project_on_path()
+    if not legacy_tk:
+        if initial_task == "potential_response":
+            print(
+                "Note: Interactive potential response review is integrated as Step 5 of the Panel console.",
+                file=sys.stderr,
+            )
+        from sers_panel.launcher import main as run_panel_main
+
+        return int(run_panel_main([]))
+
+    warnings.warn(
+        "Tk desktop GUI (sers_local_gui) is legacy and frozen; Panel (sers_panel) is the unified interactive UI.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     from sers_local_gui import run_gui as run_gui_impl
 
     return run_gui_impl(sys.modules[__name__], initial_task=initial_task)

@@ -394,7 +394,7 @@ def _shape_rows(views, bounds):
         total_area = float(np.sum(areas))
         for index, (component, quantity) in enumerate(zip(fit.components, quantities.components, strict=True)):
             errors = quantity.standard_errors
-            asymmetry = 0. if fit.model_family == "pseudo_voigt" else component.asymmetry
+            asymmetry = component.asymmetry if fit.model_family == "asymmetric_pseudo_voigt" else 0.
             asymmetry_se = None
             if fit.model_family == "asymmetric_pseudo_voigt" and fit.covariance is not None and quantities.uncertainty_kind == "conditional_local":
                 parameter = fit.parameter_order.index(f"component_{index}.asymmetry")

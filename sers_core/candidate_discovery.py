@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from math import ceil
 import json
-from typing import TYPE_CHECKING, Mapping, cast
+from typing import TYPE_CHECKING, Callable, Mapping, cast
 
 import numpy as np
 from scipy.signal import find_peaks, peak_widths, savgol_filter
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 _FLAG_ORDER: tuple[CandidateFlag, ...] = (
     "edge",
     "plateau",
+    "broad_unresolved",
     "suspected_overlap",
     "possible_saturation",
     "baseline_sensitive",
@@ -817,16 +818,18 @@ def _record_observations(
             flags.add("irregular_grid")
 
         if width_exceeds_maximum:
+            # Curvature candidates are hypotheses within this broad envelope,
+            # not evidence that its physical component count is resolved.
+            # Retain the measured parent evidence on both split and unsplit paths.
+            flags.add("broad_unresolved")
+            overlap_observations: list[PeakObservation] = []
             if (
-                "possible_saturation" in flags
-                and plateau_width_cm1 is not None
-                and plateau_width_cm1 >= discovery.minimum_separation_cm1
+                "possible_saturation" not in flags
+                and left_ip is not None
+                and right_ip is not None
+                and width_cm1 is not None
             ):
-                continue
-            if left_ip is None or right_ip is None or width_cm1 is None:
-                continue
-            observations.extend(
-                _overlap_component_observations(
+                overlap_observations = _overlap_component_observations(
                     record_id=record.record_id,
                     x_search=x_search,
                     detection_y=detection_y,
@@ -841,8 +844,12 @@ def _record_observations(
                     profile=profile,
                     inherited_flags=flags,
                 )
-            )
-            continue
+            if overlap_observations:
+                # Keep the established curvature-supported identities without
+                # also counting their parent envelope as another component.
+                observations.extend(overlap_observations)
+                continue
+            # Saturated plateaus remain visible but never seed a split here.
 
         observations.append(
             PeakObservation(
@@ -900,6 +907,8 @@ def _aggregate_candidates(
     total_record_count: int,
     warnings: list[str],
     cancel_check: CancelCheck | None,
+    *,
+    filter_counts_out: dict[str, int] | None = None,
 ) -> tuple[PeakCandidate, ...]:
     _check_cancel(cancel_check)
     clusters: list[_ObservationCluster] = []
@@ -1011,11 +1020,32 @@ def _aggregate_candidates(
             )
         )
 
+    candidate_filter = profile.region_search.candidate_filter_cm1
+    discovered_before_filter = len(candidates)
+    if filter_counts_out is not None:
+        filter_counts_out["discovered"] = discovered_before_filter
+    if candidate_filter is not None:
+        # Apply window bounds after full-domain clustering and support screening,
+        # before relative prominence and maximum_candidates truncation so huge or
+        # numerous out-of-window peaks never suppress in-window candidates.
+        candidates = [
+            item
+            for item in candidates
+            if candidate_filter[0] <= item.center_cm1 <= candidate_filter[1]
+        ]
+        prominence_observations = [
+            observation
+            for candidate in candidates
+            for observation in candidate.observations
+        ]
+    else:
+        prominence_observations = observations
+
     # Compare dimensionless evidence, not detector counts from different
     # subsets of records. Normalizing this scalar evidence within each record
     # does not normalize or resample the spectra, or change stored prominence.
     record_prominence: dict[str, float] = {}
-    for observation in observations:
+    for observation in prominence_observations:
         record_prominence[observation.record_id] = max(
             record_prominence.get(observation.record_id, 0.0),
             observation.prominence,
@@ -1111,9 +1141,11 @@ def _discover_for_spec(
     cancel_check: CancelCheck | None,
     *,
     role: str,
+    progress_callback: Callable[[int, int], None] | None = None,
+    filter_counts_out: dict[str, int] | None = None,
 ) -> tuple[PeakCandidate, ...]:
     observations: list[PeakObservation] = []
-    for record in records:
+    for completed, record in enumerate(records, 1):
         observations.extend(
             _record_observations(
                 record,
@@ -1125,12 +1157,15 @@ def _discover_for_spec(
                 role=role,
             )
         )
+        if progress_callback is not None:
+            progress_callback(completed, len(records))
     return _aggregate_candidates(
         observations,
         profile,
         len(records),
         warnings,
         cancel_check,
+        filter_counts_out=filter_counts_out,
     )
 
 
@@ -1290,11 +1325,12 @@ def _apply_challenger_evidence(
 def discover_peak_candidates_from_background(
     background: "DiscoveryBackground", profile: AcquisitionProfile, *,
     cancel_check: CancelCheck | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> CandidateSet:
     """Detect from the prepared native-grid correction without re-estimation."""
     from .discovery_background import discover_peak_candidates_from_background as detect
 
-    return detect(background, profile, cancel_check=cancel_check)
+    return detect(background, profile, cancel_check=cancel_check, progress_callback=progress_callback)
 
 
 def discover_peak_candidates(
@@ -1380,6 +1416,7 @@ def discover_peak_candidates(
         f"lower={effective_range[0]:.17g}:upper={effective_range[1]:.17g}"
     )
 
+    primary_filter_counts: dict[str, int] = {}
     primary = _discover_for_spec(
         working,
         effective_profile,
@@ -1388,6 +1425,7 @@ def discover_peak_candidates(
         warnings,
         cancel_check,
         role="primary",
+        filter_counts_out=primary_filter_counts,
     )
     challengers = effective_profile.discovery.challengers
     if challengers.enabled:
@@ -1413,7 +1451,7 @@ def discover_peak_candidates(
 
     _check_cancel(cancel_check)
     if candidate_filter is not None:
-        discovered_count = len(primary)
+        discovered_count = primary_filter_counts.get("discovered", len(primary))
         primary = tuple(
             item for item in primary
             if candidate_filter[0] <= item.center_cm1 <= candidate_filter[1]

@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
-from sers_core.fitters import assessment_policy_for_selected_peaks
+from sers_core.fitters import (
+    LEGACY_FIT_POLICY,
+    MODEL_FAMILIES,
+    assessment_policy_for_selected_peaks,
+)
 from sers_core.types import ModelChoice, SelectedRegion
 
 
@@ -29,10 +35,23 @@ def test_candidate_pool_compares_every_count_and_family(count: int) -> None:
 
 
 def test_zero_selected_candidates_block_assessment() -> None:
-    operation, choices, _ = assessment_policy_for_selected_peaks(_region(0))
+    migrated_operation, migrated_choices, _ = assessment_policy_for_selected_peaks(
+        replace(_region(0), selection_origin="migrated"),
+    )
+    assert migrated_operation == "peak_selection_required"
+    assert migrated_choices == ()
 
-    assert operation == "peak_selection_required"
-    assert choices == ()
+    legacy_operation, legacy_choices, _ = assessment_policy_for_selected_peaks(
+        _region(0), policy=LEGACY_FIT_POLICY,
+    )
+    assert legacy_operation == "peak_selection_required"
+    assert legacy_choices == ()
+
+    manual_operation, manual_choices, _ = assessment_policy_for_selected_peaks(_region(0))
+    assert manual_operation == "ready"
+    assert manual_choices == tuple(
+        ModelChoice(family, 1) for family in MODEL_FAMILIES
+    )
 
 
 @pytest.mark.parametrize("requested", (1, 2, 3))

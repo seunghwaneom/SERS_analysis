@@ -12,9 +12,10 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from .comparison_plot_evidence import decode_comparison_plot_result, validate_comparison_plot_binding
 from .multicohort_types import CohortProjection, ComparisonRequest, ItemStatus, ReferenceRow
 from .scenarios import archived_analysis_plan_from_dict
-from .types import ResolvedAnalysisPlan, canonical_json_bytes
+from .types import AnalysisResult, ResolvedAnalysisPlan, canonical_json_bytes
 
 COMPARISON_WINDOW_POLICY = "molecule_selected_region_intersection"
 COMPARISON_WINDOW_VERSION = 1
@@ -83,9 +84,15 @@ class StoredComparison:
     cohorts: Mapping[str, CohortProjection]
     references: Mapping[str, tuple[ReferenceRow, ...]]
     comparison_windows: Mapping[str, Mapping[str, Any]] = field(default_factory=lambda: MappingProxyType({}))
+    folder_results: Mapping[str, AnalysisResult] = field(default_factory=lambda: MappingProxyType({}))
+    # Ephemeral combined replay: view id -> (original package path, original id).
+    # Audits remain exactly as validated in those packages, including their hashes.
+    source_items: Mapping[str, tuple[str, str]] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def window_policy(self) -> str:
+        if self.source_items and self.comparison_windows:
+            return "saved_package_windows"
         return COMPARISON_WINDOW_POLICY if self.comparison_windows else "cohort_selected_region"
 
     @property
@@ -142,10 +149,14 @@ class ComparisonStore:
         comparison_window: Mapping[str, Any] | None = None,
         references: tuple[ReferenceRow, ...] = (),
         source_bindings: tuple[tuple[str, str], ...] | None = None,
+        gallery_evidence: bytes | None = None,
     ) -> None:
         buffer = io.BytesIO()
         np.savez_compressed(buffer, allow_pickle=False, **_arrays(projection))
         assets = {"analysis-summary.json": projection.canonical_json(), "display-arrays.npz": buffer.getvalue()}
+        if gallery_evidence is not None:
+            validate_comparison_plot_binding(decode_comparison_plot_result(gallery_evidence), projection, plan)
+            assets["gallery-result.json"] = gallery_evidence
         if plan is not None:
             assets["analysis-plan.json"] = canonical_json_bytes(plan)
         if admission is not None:
@@ -213,6 +224,7 @@ def load_comparison(root: str | Path) -> StoredComparison:
     audits = {}
     item_projections = {}
     evidence = {}
+    folder_results = {}
     for item in index["items"]:
         status = ItemStatus.from_dict(item["status"])
         if status.item_id in {s.item_id for s in statuses}:
@@ -246,6 +258,10 @@ def load_comparison(root: str | Path) -> StoredComparison:
                 ):
                     raise ValueError("Display arrays differ from the bound projection.")
             cohorts[status.item_id] = projection
+            if "gallery-result.json" in assets:
+                result = decode_comparison_plot_result(assets["gallery-result.json"])
+                validate_comparison_plot_binding(result, projection, evidence[status.item_id].get("analysis-plan.json"))
+                folder_results[status.item_id] = result
             if "reference-summary.json" in assets:
                 rows = tuple(ReferenceRow.from_dict(row) for row in json.loads(assets["reference-summary.json"]))
         elif status.state == "resolved":
@@ -253,6 +269,8 @@ def load_comparison(root: str | Path) -> StoredComparison:
             if any(row.owner_id != status.item_id for row in rows):
                 raise ValueError("Reference owner differs from stored item.")
             references[status.item_id] = rows
+        if "gallery-result.json" in assets and status.item_id not in folder_results:
+            raise ValueError("Only resolved cohorts carry gallery evidence.")
         if "comparison-window.json" in assets:
             if status.state != "resolved":
                 raise ValueError("Only resolved items carry a comparison window audit.")
@@ -266,7 +284,7 @@ def load_comparison(root: str | Path) -> StoredComparison:
     statuses.sort(key=lambda s: order.index(s.item_id))
     _validate_window_audits(request, tuple(statuses), audits, item_projections, evidence)
     return StoredComparison(request, tuple(statuses), MappingProxyType(cohorts), MappingProxyType(references),
-                            _immutable(audits))
+                            _immutable(audits), MappingProxyType(folder_results))
 
 
 def _validate_window_audits(request, statuses, audits, projections, evidence) -> None:

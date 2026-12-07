@@ -32,6 +32,7 @@ import matplotlib
 import numpy as np
 
 from ._atomic_publication import _atomic_rename_noreplace
+from .display_formatting import format_measurement
 from ._reviewed_uncertainty import (
     REASON_NO_USED_SPOTS,
     SPOT_INDEPENDENCE_NOT_ESTABLISHED,
@@ -4368,12 +4369,12 @@ def _c_summary_number(value: str, unit: str) -> str:
         return "값 없음"
     number = float(value)
     if unit == "cm^-1":
-        return f"{number:.2f}"
+        return f"{number:z.2f}"
     if unit == "V":
-        return f"{number:.3f}"
+        return f"{number:z.3f}"
     if unit in ("counts*cm^-1", "counts cm^-1"):
-        return f"{number:.1f}"
-    return f"{number:.3g}"
+        return f"{number:z.1f}"
+    return f"{number:z.3g}"
 
 
 def _c_summary_csv_bytes(data: PreparedPotentialFigureData) -> bytes:
@@ -4385,16 +4386,27 @@ def _c_summary_csv_bytes(data: PreparedPotentialFigureData) -> bytes:
     for row in source:
         unit = row["unit"]
         uncertainty = row["uncertainty_value"]
+        error = float(uncertainty) if uncertainty else None
+        value_text, error_text = format_measurement(
+            float(row["observable_value"]) if row["observable_value"] else None, error,
+        )
+        available = error_text != "unavailable"
         writer.writerow(tuple(_csv_value(item) for item in (
             row["source_id"], row["spot_id"], row["group_id"], row["model_id"],
             _C_SUMMARY_OBSERVABLES.get(row["observable"], row["observable"].replace("_", " ")),
             row["feature"].replace("_", " "), row["role_id"],
             _c_summary_number(row["voltage_V"], "V"),
             _c_summary_number(row["axis_x_cm1"], "cm^-1"),
-            _c_summary_number(row["observable_value"], unit), unit,
-            _c_summary_number(uncertainty, unit) if uncertainty else "불확도 없음",
-            _c_summary_number(row["lower"], unit) if row["lower"] else "불확도 없음",
-            _c_summary_number(row["upper"], unit) if row["upper"] else "불확도 없음",
+            value_text if available else _c_summary_number(row["observable_value"], unit), unit,
+            error_text if available else "불확도 없음",
+            (
+                format_measurement(float(row["lower"]), error)[0] if available
+                else _c_summary_number(row["lower"], unit)
+            ) if row["lower"] else "불확도 없음",
+            (
+                format_measurement(float(row["upper"]), error)[0] if available
+                else _c_summary_number(row["upper"], unit)
+            ) if row["upper"] else "불확도 없음",
         )))
     return output.getvalue().encode("utf-8-sig")
 

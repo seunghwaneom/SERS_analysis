@@ -230,10 +230,14 @@ def test_each_step_owns_its_advanced_settings(session):
         row["pane"].object for row in app.advanced_rows if row["widget"] is widget
     ) for widget in inherited)
     assert potential.form.widgets["settings_path"].disabled is False
-    # FileSelector's own disabled transfer hint is the only text area.
+    # FileSelector's own disabled transfer hint and Step 1's saved-fit paths are the only text areas.
     pickers = app.select(pn.widgets.FileSelector)
-    hints = {id(picker._selector._placeholder) for picker in pickers}
-    assert all(id(area) in hints for area in app.select(pn.widgets.TextAreaInput))
+    allowed_areas = {id(picker._selector._placeholder) for picker in pickers} | {
+        id(app.sections["saved_fits"].load_paths),
+    }
+    assert all(id(area) in allowed_areas for area in app.select(pn.widgets.TextAreaInput))
+    assert app.sections["saved_fits"].load_paths in tuple(descendants(app.steps["source"]))
+    assert app.sections["saved_fits"].load_paths not in children
     assert candidate.create_button in tuple(descendants(app.steps["discovery"]))
     assert potential.validate_button in tuple(descendants(app.steps["potential"]))
 
@@ -248,7 +252,7 @@ def test_each_step_owns_its_advanced_settings(session):
 
 def test_candidate_warning_is_localized_with_raw_detail(session, monkeypatch):
     from sers_panel.sections.candidates import CandidateSection
-    from sers_core import explorer_redesign
+    from sers_core import staged_views
 
     draft = SimpleNamespace(
         selected_regions=(), candidates=SimpleNamespace(candidates=(
@@ -256,7 +260,7 @@ def test_candidate_warning_is_localized_with_raw_detail(session, monkeypatch):
                             flags=("suspected_overlap", "irregular_grid")),
         )))
     monkeypatch.setattr(SessionWorkflow, "draft", property(lambda _self: draft))
-    monkeypatch.setattr(explorer_redesign, "build_staged_candidate_cards",
+    monkeypatch.setattr(staged_views, "build_staged_candidate_cards",
                         lambda _draft: (SimpleNamespace(
                             candidate_id="peak-1", center_cm1=2200.0,
                             width_cm1=10.0, support_record_count=2,
@@ -889,7 +893,7 @@ def test_the_mean_is_gated_while_busy(session, tmp_path):
 def test_the_summary_sits_between_the_staged_path_and_the_optional_one(session):
     app = build_app(session)
     assert list(app.sections) == ["source", "candidates", "models", "results",
-                                  "summary", "potential"]
+                                  "saved_fits", "summary", "potential"]
 
 
 # -- an unsaved A result is never discarded by a single click ------------

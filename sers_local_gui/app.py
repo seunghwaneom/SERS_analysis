@@ -17,12 +17,14 @@ import re
 import threading
 import tkinter as tk
 import traceback
+import warnings
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Literal, Mapping, NamedTuple, Sequence
 from uuid import uuid4
 
 import matplotlib
 from matplotlib.figure import Figure
+from sers_core.folder_defaults import default_data_root
 from sers_core.spot_combination import (
     SpotCombinationSpec, spot_record_id, spot_cohort_id, build_spot_combination_spec,
     build_total_spot_sum_figure, export_total_spot_sum,
@@ -1710,7 +1712,7 @@ class SersGuiApp:
         self.root.rowconfigure(0, weight=1)
         configure_app_style(root)
 
-        default_root = str(getattr(core, "DEFAULT_DATA_ROOT", Path.cwd()))
+        default_root = str(getattr(core, "DEFAULT_DATA_ROOT", default_data_root()))
         self.state: GuiState = create_gui_state(root, default_root)
         self.output = OutputWindow(root, self.state.status_var)
         self.events: queue.SimpleQueue[tuple[Any, ...]] = queue.SimpleQueue()
@@ -2800,6 +2802,7 @@ class SersGuiApp:
             return
         selected = filedialog.askopenfilename(
             title="Choose metadata override JSON",
+            initialdir=self.state.data_root_var.get() or str(default_data_root()),
             filetypes=(("JSON metadata", "*.json"), ("All files", "*.*")),
         )
         if not selected:
@@ -2820,10 +2823,14 @@ class SersGuiApp:
     def choose_potential_source(self) -> None:
         if self._is_busy():
             return
-        source = filedialog.askdirectory(title="Choose original raw spectra for potential response")
+        initial_dir = self.state.data_root_var.get() or str(default_data_root())
+        source = filedialog.askdirectory(
+            title="Choose original raw spectra for potential response", initialdir=initial_dir,
+        )
         if not source:
             source = filedialog.askopenfilename(
                 title="Choose one original raw spectrum",
+                initialdir=initial_dir,
                 filetypes=(("ASC spectra", "*.asc"), ("All files", "*.*")),
             )
         if not source:
@@ -3170,7 +3177,7 @@ class SersGuiApp:
         if not view.has_current_result or view.result is None:
             messagebox.showerror("Save potential-response report", "Run a current potential response before exporting.")
             return
-        initial_dir = self.state.base_dir_var.get().strip() or self._potential_source_label or str(Path.cwd())
+        initial_dir = self.state.base_dir_var.get().strip() or self._potential_source_label or str(default_data_root())
         parent = filedialog.askdirectory(
             title="Choose a parent folder for a new potential-response report",
             initialdir=initial_dir,
@@ -5460,7 +5467,10 @@ class SersGuiApp:
         try:
             records = self._raw_spot_cohort()
             if destination is None:
-                destination = filedialog.asksaveasfilename(title="New directory for raw full-total export", initialfile="total-spot-sum")
+                destination = filedialog.asksaveasfilename(
+                    title="New directory for raw full-total export", initialfile="total-spot-sum",
+                    initialdir=self.state.data_root_var.get() or str(default_data_root()),
+                )
             if not destination:
                 return
             if Path(destination).exists():
@@ -6407,6 +6417,11 @@ class SersGuiApp:
 
 
 def run_gui(core: Any, *, initial_task: str = "peak") -> int:
+    warnings.warn(
+        "sers_local_gui.run_gui is legacy and frozen; use sers_panel (SERS data analysis panel.py or --gui) instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     matplotlib.use("TkAgg", force=True)
     root = tk.Tk()
     app = SersGuiApp(core, root, initial_task=initial_task)

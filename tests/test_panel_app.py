@@ -501,7 +501,7 @@ def test_english_status_passes_through_unchanged():
     message = "Assessment complete; confirm a fitted model for each region."
     assert format_status_text(message) == message
     assert format_status_text("publication_original_fit: 3/35") == (
-        "Publication original fit: 3/35"
+        "Publication original fit: 8% (3/35)"
     )
 
 
@@ -733,6 +733,7 @@ def test_multiple_mode_header_cancels_only_the_comparison_and_cohort_reviews(ses
     review = SimpleNamespace(
         state=SimpleNamespace(busy=True, workflow=SimpleNamespace(
             background=None, draft=None, cancel=lambda: cancelled.append("review"),
+            status="final_fit: 1/2",
         )),
         close=lambda: None,
     )
@@ -741,6 +742,7 @@ def test_multiple_mode_header_cancels_only_the_comparison_and_cohort_reviews(ses
     try:
         intake.reviews["cohort"] = review
         intake.mode.value = "multiple"
+        assert "Final fitting: 50% (1/2)" in shell.status.object
         assert shell.cancel_button.visible
         assert not shell.cancel_button.disabled
         assert not shell.reset_button.visible
@@ -843,7 +845,7 @@ def test_multiple_mode_header_cancel_stops_a_folder_load_and_its_queue(session, 
         assert intake.intake_busy
         assert not intake.comparison.busy
         assert not intake.reviews
-        assert ">Busy<" in shell.status.object
+        assert "Load dataset folder" in shell.status.object
         assert not shell.cancel_button.disabled
         shell.cancel_button.clicks += 1
         _publish(intake.loader)
@@ -852,7 +854,7 @@ def test_multiple_mode_header_cancel_stops_a_folder_load_and_its_queue(session, 
         assert intake.folders == set()
         assert "Folder loading cancelled; 1 queued folders were not added." in intake.notice.object
         assert shell.cancel_button.disabled
-        assert ">Busy<" not in shell.status.object
+        assert "Load dataset folder" not in shell.status.object
     finally:
         intake.close()
         app.comparison.state.close()

@@ -15,7 +15,7 @@ import numpy as np
 from scipy.integrate import quad_vec
 from scipy.optimize import brentq
 
-from .models import _pseudo_voigt_value_and_jacobian
+from .models import _pseudo_voigt_value_and_jacobian, component_fields, component_parameters
 from .nir_publication_quantity_types import PublicationQuantityError
 from .types import ModelFamily, PeakComponentFit
 
@@ -33,53 +33,21 @@ def _component_parameters(
     component: PeakComponentFit,
     family: ModelFamily,
 ) -> tuple[np.ndarray, tuple[str, ...]]:
-    match family:
-        case "pseudo_voigt":
-            parameters = np.array(
-                [
-                    component.height,
-                    component.center_cm1,
-                    component.sigma_cm1,
-                    component.eta,
-                ],
-                dtype=float,
-            )
-            names = ("height", "center_cm1", "sigma_cm1", "eta")
-        case "asymmetric_pseudo_voigt":
-            if component.asymmetry is None:
-                raise PublicationQuantityError(
-                    "invalid_component",
-                    "An asymmetric pseudo-Voigt component requires asymmetry.",
-                )
-            parameters = np.array(
-                [
-                    component.height,
-                    component.center_cm1,
-                    component.sigma_cm1,
-                    component.eta,
-                    component.asymmetry,
-                ],
-                dtype=float,
-            )
-            names = (
-                "height",
-                "center_cm1",
-                "sigma_cm1",
-                "eta",
-                "asymmetry",
-            )
-        case unreachable:
-            assert_never(unreachable)
+    try:
+        parameters = component_parameters(component, family)
+        names = component_fields(family)
+    except ValueError as exc:
+        raise PublicationQuantityError("invalid_component", str(exc)) from exc
 
     if not np.all(np.isfinite(parameters)):
         raise PublicationQuantityError(
             "invalid_component",
             f"Component {component.component_id!r} contains a non-finite parameter.",
         )
-    if component.height <= 0.0 or component.sigma_cm1 <= 0.0:
+    if component.height <= 0.0 or parameters[2] <= 0.0:
         raise PublicationQuantityError(
             "invalid_component",
-            f"Component {component.component_id!r} requires positive height and sigma.",
+            f"Component {component.component_id!r} requires positive height and width.",
         )
     return parameters, names
 
@@ -189,6 +157,7 @@ def _symmetric_area_and_gradient(
 def _asymmetric_area_and_gradient(
     parameters: np.ndarray,
     bounds: tuple[float, float],
+    family: ModelFamily = "asymmetric_pseudo_voigt",
 ) -> tuple[float, np.ndarray]:
     integrated, _error = quad_vec(
         lambda x: np.insert(
@@ -196,7 +165,7 @@ def _asymmetric_area_and_gradient(
                 evaluation := _value_and_jacobian(
                     x,
                     parameters,
-                    "asymmetric_pseudo_voigt",
+                    family,
                 )
             )[1],
             0,
@@ -226,11 +195,8 @@ def project_component(
                 parameters,
                 bounds,
             )
-        case "asymmetric_pseudo_voigt":
-            area, area_gradient = _asymmetric_area_and_gradient(
-                parameters,
-                bounds,
-            )
+        case "asymmetric_pseudo_voigt" | "generalized_gaussian" | "uniform_lorentzian":
+            area, area_gradient = _asymmetric_area_and_gradient(parameters, bounds, family)
         case unreachable:
             assert_never(unreachable)
 

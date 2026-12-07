@@ -149,6 +149,69 @@ def test_matrix_local_component_ids_do_not_increase_component_count() -> None:
     assert [s.centre_slopes[0].rank for s in projection.spots] == [1, 1]
 
 
+@pytest.mark.parametrize("count", [1, 3])
+def test_unassigned_candidates_keep_one_row_per_component_and_withhold_slopes(count) -> None:
+    fits = [_fit(str(v), v) for v in (0, 1, 2)]
+    for fit in fits:
+        fit.components = tuple(replace(
+            fit.components[0], candidate_id=None, component_id=f"component-{index}-unassigned",
+            center_cm1=2210 + 20 * index + fit.voltage,
+        ) for index in range(count))
+    slopes = tuple(SpotSlopeResult(
+        region_id="region", matrix_id="a" * 64, selected_choice_id="synthetic-choice",
+        candidate_id="unassigned", component_id=f"component-{index}-unassigned", spot_id="A",
+        status="slope_ineligible_candidate_identity", method="none", voltage_count=3,
+        uncertainty_unavailable_reason="candidate_component_identity_unavailable",
+    ) for index in range(count))
+
+    projection = _summarize_region(_region(fits, slopes, count), "replicate_first")
+    rows = projection.spots[0].centre_slopes
+    assert projection.component_count == len(rows) == count
+    for index, (row, slope) in enumerate(zip(rows, slopes, strict=True)):
+        assert row.rank == index + 1
+        assert row.median_center_cm1 == 2211 + 20 * index
+        assert (row.candidate_id, row.component_id) == (slope.candidate_id, slope.component_id)
+        assert (row.status, row.voltage_count, row.reason) == (
+            slope.status, slope.voltage_count, slope.uncertainty_unavailable_reason,
+        )
+        assert row.slope_cm1_per_v is None and row.standard_error is None
+
+
+@pytest.mark.parametrize("alias_differs", [False, True])
+def test_repeated_spot_matrices_keep_model_count_without_pooling_slopes(alias_differs) -> None:
+    fits, slopes = [], []
+    for repeat, matrix in enumerate(("a" * 64, "b" * 64), 1):
+        keys = ("low", "middle", f"high-{repeat}" if alias_differs else "high")
+        for voltage in (0, 1, 2):
+            fit = _fit(f"SPOT A{repeat}/{voltage}.asc", voltage, spot_folder=f"SPOT A{repeat}")
+            fit.global_fit_id = matrix
+            fit.components = tuple(replace(
+                fit.components[0], candidate_id=key, component_id=key,
+                center_cm1=2210 + 20 * index + voltage,
+            ) for index, key in enumerate(keys))
+            fits.append(fit)
+        slopes.extend(replace(_slope(key, float(repeat + index)), matrix_id=matrix)
+                      for index, key in enumerate(keys))
+    region = _region(fits, tuple(slopes), 3)
+    projection = _summarize_region(region, "replicate_first")
+    assert projection.component_count == 3
+    assert len(projection.spots) == 1  # A1/A2 remain repeats of physical SPOT A.
+    spot = projection.spots[0]
+    assert spot.spot_id == "A" and spot.record_count == 6
+    assert len(spot.observables) == spot.rel_a_n_valid == 6
+    assert spot.c_slope_n == 6
+    assert [row.rank for row in spot.centre_slopes] == [1, 2, 3]
+    assert [row.median_center_cm1 for row in spot.centre_slopes] == [2211, 2231, 2251]
+    for index, row in enumerate(spot.centre_slopes):
+        expected = ("candidate_identity_differs_between_matrices" if alias_differs and index == 2
+                    else "multiple_matrix_slopes_require_review")
+        assert row.reason == expected
+        assert row.slope_cm1_per_v is None and row.standard_error is None
+    # The source inference retains every separate slope and its uncertainty.
+    assert region.spot_slopes == tuple(slopes)
+    assert all(slope.status == "slope_included" for slope in region.spot_slopes)
+
+
 def _resolved_comparison_plan(
     regions: tuple[SelectedRegion, ...], record_ids: tuple[str, ...],
 ) -> ResolvedAnalysisPlan:

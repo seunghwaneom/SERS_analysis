@@ -508,16 +508,13 @@ def test_broad_overlapping_envelope_is_split_into_supported_overlap_candidates()
         [1993.0, 2017.0], abs=2.0
     )
 
-    result = discover_peak_candidates(
-        records,
-        _endpoint_profile(
-            minimum_width_cm1=0.5,
-            maximum_width_cm1=40.0,
-            minimum_relative_prominence=0.1,
-            minimum_separation_cm1=5.0,
-        ),
-        ProjectBaselineProvider(),
+    profile = _endpoint_profile(
+        minimum_width_cm1=0.5,
+        maximum_width_cm1=40.0,
+        minimum_relative_prominence=0.1,
+        minimum_separation_cm1=5.0,
     )
+    result = discover_peak_candidates(records, profile, ProjectBaselineProvider())
 
     candidates = sorted(result.candidates, key=lambda candidate: candidate.center_cm1)
     assert [candidate.center_cm1 for candidate in candidates] == pytest.approx(
@@ -525,6 +522,28 @@ def test_broad_overlapping_envelope_is_split_into_supported_overlap_candidates()
     )
     assert all(candidate.support_record_count == 3 for candidate in candidates)
     assert all("suspected_overlap" in candidate.flags for candidate in candidates)
+    # Curvature locations remain hypotheses within the measured broad envelope.
+    assert all("broad_unresolved" in candidate.flags for candidate in candidates)
+    assert all(
+        {"broad_unresolved", "suspected_overlap"} <= set(observation.flags)
+        for candidate in candidates
+        for observation in candidate.observations
+    )
+    assert all(candidate.width_cm1 < 40.0 for candidate in candidates)
+    from sers_core.config import build_analysis_plan_draft, candidate_region_bounds
+    from sers_core.scenarios import analysis_plan_from_dict, analysis_plan_to_dict
+
+    # Inheriting source-envelope evidence must not enlarge overlap windows.
+    without_broad = tuple(replace(
+        candidate, flags=tuple(flag for flag in candidate.flags if flag != "broad_unresolved")
+    ) for candidate in candidates)
+    assert candidate_region_bounds(profile, tuple(candidates), result.search_range_cm1) == (
+        candidate_region_bounds(profile, without_broad, result.search_range_cm1)
+    )
+    draft = build_analysis_plan_draft(
+        lifecycle="discovered", acquisition_profile=profile, candidates=result,
+    )
+    assert analysis_plan_from_dict(analysis_plan_to_dict(draft)) == draft
     assert all(
         observation.left_base_cm1 is not None
         and observation.left_base_cm1 < half_height_left
@@ -535,7 +554,28 @@ def test_broad_overlapping_envelope_is_split_into_supported_overlap_candidates()
     )
 
 
-def test_broad_single_gaussian_is_not_retained_or_split_as_an_overlap() -> None:
+@pytest.mark.parametrize("limit_offset, expected_broad", [(None, False), (0, False), (-1, True)])
+def test_broad_flag_uses_strict_measured_width_boundary(limit_offset, expected_broad) -> None:
+    x = np.linspace(1800.0, 2200.0, 4001)
+    record = _record("width-boundary", x, _gaussian(x, 2005.0, 20.0))
+    profile = _endpoint_profile(maximum_width_cm1=None)
+    uncapped = discover_peak_candidates([record], profile, ProjectBaselineProvider())
+    width = uncapped.candidates[0].width_cm1
+    limit = None if limit_offset is None else (width if limit_offset == 0 else np.nextafter(width, -np.inf))
+    capped = discover_peak_candidates(
+        [record], replace(profile, discovery=replace(profile.discovery, maximum_width_cm1=limit)),
+        ProjectBaselineProvider(),
+    )
+    assert len(capped.candidates) == 1
+    candidate = capped.candidates[0]
+    assert ("broad_unresolved" in candidate.flags) is expected_broad
+    assert ("broad_unresolved" in candidate.observations[0].flags) is expected_broad
+    assert candidate.candidate_id == uncapped.candidates[0].candidate_id
+    assert candidate.width_cm1 == width
+    assert candidate.center_cm1 == uncapped.candidates[0].center_cm1
+
+
+def test_broad_single_gaussian_is_retained_without_an_overlap_split() -> None:
     x = np.linspace(1800.0, 2200.0, 4001)
     y = _gaussian(x, 2005.0, 20.0)
     maxima = find_peaks(y)[0]
@@ -554,7 +594,66 @@ def test_broad_single_gaussian_is_not_retained_or_split_as_an_overlap() -> None:
         ProjectBaselineProvider(),
     )
 
-    assert result.candidates == ()
+    assert len(result.candidates) == 1
+    candidate = result.candidates[0]
+    assert candidate.center_cm1 == pytest.approx(2005.0)
+    assert candidate.width_cm1 == pytest.approx(2.0 * np.sqrt(2.0 * np.log(2.0)) * 20.0, rel=1e-4)
+    assert "broad_unresolved" in candidate.flags
+    assert "suspected_overlap" not in candidate.flags
+    assert "possible_saturation" not in candidate.flags
+    assert candidate.observations[0].width_cm1 == candidate.width_cm1
+    assert "broad_unresolved" in candidate.observations[0].flags
+
+
+@pytest.mark.parametrize("ceiling", [None, 1.0])
+def test_broad_saturated_plateau_is_retained_without_curvature_splitting(monkeypatch, ceiling) -> None:
+    from sers_core import candidate_discovery
+
+    def unexpected_split(**kwargs):
+        pytest.fail("A saturated plateau must not create overlap components.")
+
+    monkeypatch.setattr(candidate_discovery, "_overlap_component_observations", unexpected_split)
+    x = np.linspace(1800.0, 2200.0, 4001)
+    y = np.minimum(_gaussian(x, 2005.0, 30.0, 2.0), 1.0)
+    result = discover_peak_candidates(
+        [_record("broad-saturated", x, y, ceiling=ceiling)],
+        _endpoint_profile(maximum_width_cm1=40.0),
+        ProjectBaselineProvider(),
+    )
+
+    assert len(result.candidates) == 1
+    candidate = result.candidates[0]
+    assert candidate.width_cm1 > 40.0
+    assert {"broad_unresolved", "plateau", "possible_saturation"} <= set(candidate.flags)
+    assert "suspected_overlap" not in candidate.flags
+    assert candidate.observations[0].plateau_width_cm1 > 40.0
+
+
+def test_broad_candidate_region_contains_measured_band_and_respects_native_domain() -> None:
+    from sers_core.config import build_analysis_plan_draft, candidate_region_bounds
+    from sers_core.scenarios import analysis_plan_from_dict, analysis_plan_to_dict
+
+    profile = _endpoint_profile(maximum_width_cm1=40.0)
+    x = np.linspace(1800.0, 2200.0, 4001)
+    result = discover_peak_candidates(
+        [_record("broad-region", x, _gaussian(x, 2005.0, 20.0))],
+        profile,
+        ProjectBaselineProvider(),
+    )
+    candidate = result.candidates[0]
+    bounds = candidate_region_bounds(profile, (candidate,), result.search_range_cm1)
+    assert bounds == pytest.approx((
+        candidate.center_cm1 - candidate.width_cm1,
+        candidate.center_cm1 + candidate.width_cm1,
+    ))
+    bounded = candidate_region_bounds(profile, (candidate,), (1980.0, 2030.0))
+    assert bounded == (1980.0, 2030.0)
+    draft = build_analysis_plan_draft(
+        lifecycle="discovered",
+        acquisition_profile=profile,
+        candidates=result,
+    )
+    assert analysis_plan_from_dict(analysis_plan_to_dict(draft)) == draft
 
 
 def test_discovery_uses_full_common_record_domain() -> None:
@@ -1127,3 +1226,41 @@ def test_equal_centre_region_members_follow_content_not_candidate_ids() -> None:
         ))
     assert orders[0] == orders[1]
     assert orders[0][0] == orders[0][1] and len(orders[0][0]) == 1
+
+
+def test_candidate_filter_applies_before_relative_prominence_and_candidate_limit() -> None:
+    x = np.linspace(1000.0, 2300.0, 2601)
+    y = (
+        _gaussian(x, 1100.0, 3.0, 10.0)
+        + _gaussian(x, 1200.0, 3.0, 9.0)
+        + _gaussian(x, 2220.0, 3.0, 1.0)
+        + _gaussian(x, 2255.0, 3.0, 0.5)
+    )
+    single_record = _record("window-order-single", x, y)
+    multi_records = [_record(f"window-order-{i}", x, y) for i in range(2)]
+
+    base = _endpoint_profile(
+        minimum_width_cm1=0.5,
+        minimum_relative_prominence=0.25,
+        maximum_candidates=2,
+    )
+    filtered_profile = validate_acquisition_profile(
+        replace(
+            base,
+            region_search=replace(base.region_search, candidate_filter_cm1=(2200.0, 2280.0)),
+        )
+    )
+
+    single_result = discover_peak_candidates(
+        [single_record], filtered_profile, ProjectBaselineProvider(),
+    )
+    multi_result = discover_peak_candidates(
+        multi_records, filtered_profile, ProjectBaselineProvider(),
+    )
+
+    assert [item.center_cm1 for item in single_result.candidates] == pytest.approx([2220.0, 2255.0])
+    assert [item.center_cm1 for item in multi_result.candidates] == pytest.approx([2220.0, 2255.0])
+    assert any(
+        warning == "candidate_filter_applied:lower=2200:upper=2280:retained=2:discovered=4"
+        for warning in multi_result.warnings
+    )

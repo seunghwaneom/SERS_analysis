@@ -3,11 +3,43 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from html import escape
 from typing import Literal, assert_never
 
 import matplotlib as mpl
 from cycler import cycler
+from matplotlib import font_manager
+
+
+_CJK_FALLBACK_FONTS = (
+    "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans KR",
+    "Apple SD Gothic Neo", "AppleGothic", "WenQuanYi Zen Hei",
+)
+
+
+@cache
+def installed_cjk_fallback_fonts() -> tuple[str, ...]:
+    """Choose one installed glyph fallback, preferring regular and bold faces.
+
+    Matplotlib resolves every family in a fallback list, even when an earlier
+    family supplies the glyph. Appending all installed CJK families therefore
+    requests missing weights from regular-only or thin variable-font entries.
+    Keep a partial family when it is the only option so Hangul is still drawn;
+    genuine missing-weight warnings remain visible in that case.
+    """
+    weights: dict[str, set[int]] = {}
+    for font in font_manager.fontManager.ttflist:
+        if font.name not in _CJK_FALLBACK_FONTS or font.style != "normal":
+            continue
+        weight = font_manager.weight_dict.get(font.weight, font.weight)
+        weights.setdefault(font.name, set()).add(int(weight))
+    installed = [name for name in _CJK_FALLBACK_FONTS if name in weights]
+    for required in ({400, 700}, {400}):
+        for name in installed:
+            if required <= weights[name]:
+                return (name,)
+    return tuple(installed[:1])
 
 
 @dataclass(frozen=True, slots=True)

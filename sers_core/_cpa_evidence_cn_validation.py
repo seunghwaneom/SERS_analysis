@@ -104,10 +104,9 @@ def _validate_fit(fit: FitResult, choice: ModelChoice, location: str) -> None:
     if np.any(roi[3] <= 0.0):
         _fail(f"{location}.sigma", "successful fit sigma must be strictly positive")
     for index, component in enumerate(fit.components):
-        values = (
-            component.height, component.center_cm1, component.sigma_cm1,
-            component.eta, component.fwhm_cm1,
-        )
+        from .models import component_parameters
+
+        values = (*component_parameters(component, fit.model_family), component.fwhm_cm1)
         if not all(math.isfinite(value) for value in values) or (
             component.asymmetry is not None and not math.isfinite(component.asymmetry)
         ):

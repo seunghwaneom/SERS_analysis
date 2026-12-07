@@ -6,7 +6,6 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
-from matplotlib import font_manager
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.text import Text
@@ -16,6 +15,7 @@ from .plotting import MATPLOTLIB_LOCK
 from .discovery_background import DiscoveryBackgroundTrace
 from .spot_summary import SpotSummary, build_spot_mean_figure
 from .types import AnalysisPlanDraft, PeakCandidate, SpectralRecord
+from .visuals import installed_cjk_fallback_fonts
 from .workspace_ux import result_intensity_unit
 
 #: DESIGN.md section 2 tokens. This is a preview figure, so it follows the
@@ -36,11 +36,7 @@ PREVIEW_DPI = 200
 def _png(figure: Figure) -> bytes:
     # Preview labels and source filenames may contain Hangul. Preserve each
     # artist's configured font, adding installed glyph fallbacks locally.
-    installed = {font.name for font in font_manager.fontManager.ttflist}
-    fallback = [name for name in (
-        "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans KR",
-        "Apple SD Gothic Neo", "AppleGothic",
-    ) if name in installed]
+    fallback = installed_cjk_fallback_fonts()
     for text in figure.findobj(match=Text):
         families = text.get_fontfamily()
         text.set_fontfamily(families + [name for name in fallback if name not in families])
@@ -224,8 +220,6 @@ def potential_raw_preview(record: SpectralRecord, window_cm1: Sequence[float],
 
 
 def gallery_preview(registry: AnalysisGalleryRegistry, selection: GallerySelection) -> tuple[bytes, str]:
-    import matplotlib.pyplot as plt
-
     with MATPLOTLIB_LOCK:
         figure = registry.build(selection)
         try:
@@ -234,5 +228,4 @@ def gallery_preview(registry: AnalysisGalleryRegistry, selection: GallerySelecti
             figure.savefig(stream, format="png", dpi=PREVIEW_DPI)
             return stream.getvalue(), registry.caption(selection)
         finally:
-            plt.close(figure)
             figure.clear()

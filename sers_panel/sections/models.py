@@ -19,7 +19,7 @@ from sers_core.ui_text import count_noun, tr
 
 from .. import theme
 from ..display import model_label, region_names
-from ..state import SessionState
+from ..state import SessionState, SubmitForm
 
 
 _EXTRA_SEARCH_TABLE_CSS = """
@@ -52,14 +52,20 @@ class ModelSection:
         action_css = [*css, theme.ACTION_BUTTON_CSS]
         #: Confirmed regions the analyst reopened with "Change model".
         self._expanded: set[str] = set()
+        #: Whether Step 4 options are temporarily unfolded for re-assessment.
+        self._editing_fit_options: bool = False
+        self.peak_name_forms: dict[str, SubmitForm] = {}
+        self._peak_name_keys: dict[str, tuple] = {}
+        self._peak_name_layouts: dict[str, pn.Column] = {}
+        self.peak_names = pn.Column(sizing_mode="stretch_width", stylesheets=css)
 
         self.covariance_conditioning_select = pn.widgets.Select(
             label=tr("Covariance judgement", "공분산 판정"),
             options={
-                tr("Default (raw)", "기본 (raw)"): "raw",
-                tr("Unit-free (column-scaled)", "단위 무관 (열 정규화)"): "column_scaled",
+                tr("Unit-free (column-scaled · default)", "단위 무관 (열 정규화 · 기본)"): "column_scaled",
+                tr("Unscaled (raw)", "비정규화 (raw)"): "raw",
             },
-            value="raw", disabled=True, sizing_mode="stretch_width", stylesheets=css,
+            value="column_scaled", disabled=True, sizing_mode="stretch_width", stylesheets=css,
         )
         self.width_parametrization_select = pn.widgets.Select(
             label=tr("Width variable", "폭 변수"),
@@ -69,15 +75,41 @@ class ModelSection:
             },
             value="sigma", disabled=True, sizing_mode="stretch_width", stylesheets=css,
         )
+        self.voltage_solver_select = pn.widgets.Select(
+            label=tr("Global voltage solver", "전위 전역 해법"),
+            options={
+                tr("Dense QR/SVD (exact · default)", "직접 해법 dense_exact (기본)"): "dense_exact",
+                tr("Iterative LSMR (legacy)", "반복 해법 LSMR (레거시)"): "lsmr",
+            },
+            value="dense_exact", disabled=True, sizing_mode="stretch_width", stylesheets=css,
+        )
+        self.noise_model_select = pn.widgets.Select(
+            label=tr("Noise estimator", "잡음 추정 모형"),
+            options={
+                tr("ROI 1st-diff MAD (default)", "ROI 1차차분 MAD (기본)"): "roi_first_diff_mad",
+                tr("Flank AR(1) profile", "측면 AR(1) 프로파일"): "flank_ar1_profile",
+            },
+            value="roi_first_diff_mad", disabled=True, sizing_mode="stretch_width", stylesheets=css,
+        )
         self.fit_options_note = pn.pane.HTML(
             '<p class="sers-muted-note">' + escape(tr(
-                "Both alternatives are opt-in and recorded in the audit.",
-                "두 대안 모두 선택 적용하며 감사 기록에 남습니다.",
+                "All fit options are recorded in the assessment audit; column-scaled covariance and dense_exact voltage solving are active by default in Panel.",
+                "모든 피팅 옵션은 평가 감사 기록에 남으며, Panel에서는 열 정규화 공분산과 dense_exact 전역 해법이 기본 적용됩니다.",
             )) + "</p>", sizing_mode="stretch_width", stylesheets=css,
         )
         #: The applied fit options, read-only, once an assessment has used them.
         self.fit_options_summary = pn.pane.HTML(
             visible=False, sizing_mode="stretch_width", stylesheets=css)
+        self.edit_fit_options_button = pn.widgets.Button(
+            label=tr("Change fit options", "피팅 옵션 변경"),
+            disabled=True, visible=False, stylesheets=action_css,
+        )
+        self.edit_fit_options_button.on_click(self._on_edit_fit_options)
+        self.reassess_options_button = pn.widgets.Button(
+            label=tr("Reassess with these options", "이 옵션으로 다시 평가"),
+            disabled=True, visible=False, color="primary", stylesheets=action_css,
+        )
+        self.reassess_options_button.on_click(self._on_reassess_options)
         self.assess_button = pn.widgets.Button(
             label=tr("Assess models", "모델 피팅 평가"), disabled=True,
             color="primary", stylesheets=action_css,
@@ -143,6 +175,14 @@ class ModelSection:
 
     # -- actions -------------------------------------------------------
 
+    def _selected_fit_options(self) -> dict[str, str]:
+        return {
+            "covariance_conditioning": str(self.covariance_conditioning_select.value),
+            "width_parametrization": str(self.width_parametrization_select.value),
+            "voltage_solver": str(self.voltage_solver_select.value),
+            "noise_model": str(self.noise_model_select.value),
+        }
+
     def _on_assess(self, _event: Any) -> None:
         draft = self.state.workflow.draft
         # Assessment only runs on freshly selected regions; otherwise it is
@@ -153,16 +193,34 @@ class ModelSection:
             and not self.state.confirm_discard(("assess",), self.assess_discard_notice)
         ):
             return
-        covariance = self.covariance_conditioning_select.value
-        width = self.width_parametrization_select.value
+        selected = self._selected_fit_options()
 
         def assess() -> None:
-            self.state.workflow.set_fit_options(
-                covariance_conditioning=covariance, width_parametrization=width,
-            )
+            self.state.workflow.set_fit_options(**selected)
             self.state.workflow.assess()
 
         self.state.execute(assess, tr("Model assessment", "모델 평가"))
+
+    def _on_edit_fit_options(self, _event: Any) -> None:
+        """Unfold Step 4 fit options before any decision is confirmed."""
+        self._editing_fit_options = True
+        self.render()
+
+    def _on_reassess_options(self, _event: Any) -> None:
+        draft = self.state.workflow.draft
+        if (
+            draft is not None
+            and draft.lifecycle in {"assessed", "awaiting_decisions"}
+            and not draft.partial_decisions
+            and not self.state.confirm_discard(("assess",), self.assess_discard_notice)
+        ):
+            return
+        selected = self._selected_fit_options()
+        self._editing_fit_options = False
+        self.state.execute(
+            lambda: self.state.workflow.reassess_with_fit_options(**selected),
+            tr("Model reassessment", "모델 재평가"),
+        )
 
     def _on_accept(self, _event: Any) -> None:
         if not self.state.confirm_discard(("accept",), self.accept_discard_notice):
@@ -193,7 +251,7 @@ class ModelSection:
 
     def render(self) -> None:
         from sers_core.config import can_accept_recommended_decisions
-        from sers_core.explorer_redesign import (
+        from sers_core.staged_views import (
             assessment_warning_categories,
             build_staged_assessment_cards,
             build_staged_assessment_table_html,
@@ -206,15 +264,29 @@ class ModelSection:
         # The core assesses only freshly selected regions and refuses otherwise,
         # so the button is offered exactly while regions await assessment.
         awaiting = ready and getattr(draft, "lifecycle", None) == "regions_selected"
+        can_edit_assessed = (
+            ready and draft is not None
+            and getattr(draft, "lifecycle", None) in {"assessed", "awaiting_decisions"}
+            and not getattr(draft, "partial_decisions", ())
+        )
+        if not can_edit_assessed:
+            self._editing_fit_options = False
+        editing_assessed = can_edit_assessed and self._editing_fit_options
         self.assess_button.disabled = workflow.busy or not awaiting
-        if self.assess_button.disabled:
-            # While regions await assessment the analyst's pending choice stays;
-            # otherwise the selects show the options the workflow applied.
+        if not awaiting and not editing_assessed:
+            # While regions await assessment or options are opened for reassessment,
+            # preserve the analyst's pending choices (even during a busy refresh);
+            # otherwise display the options stored in the workflow.
             options = workflow.fit_options
             self.covariance_conditioning_select.value = options["covariance_conditioning"]
             self.width_parametrization_select.value = options["width_parametrization"]
-        self.covariance_conditioning_select.disabled = self.assess_button.disabled
-        self.width_parametrization_select.disabled = self.assess_button.disabled
+            self.voltage_solver_select.value = options.get("voltage_solver", "dense_exact")
+            self.noise_model_select.value = options.get("noise_model", "roi_first_diff_mad")
+        controls_disabled = workflow.busy or (not awaiting and not editing_assessed)
+        self.covariance_conditioning_select.disabled = controls_disabled
+        self.width_parametrization_select.disabled = controls_disabled
+        self.voltage_solver_select.disabled = controls_disabled
+        self.noise_model_select.disabled = controls_disabled
         # In a cohort tab the batch "Assess models in all cohorts" is the primary.
         self.assess_button.color = "primary" if awaiting and self.cohort is None else "default"
         self.assess_button.description = (
@@ -246,14 +318,24 @@ class ModelSection:
                "같은 조건에서 시작점 수와 시작점당 피팅 예산을 각각 두 배로 늘려 "
                "다시 평가합니다. 총 계산량은 약 네 배입니다.")
         )
-        # Once assessed, the fit options cannot change until the regions are
-        # selected again, so the disabled selects fold into a read-only line.
-        folded = self.assess_button.disabled and bool(assessments)
-        for widget in (self.covariance_conditioning_select,
-                       self.width_parametrization_select, self.fit_options_note):
+        # Once assessed, the fit options fold into a read-only line until the
+        # analyst explicitly opens them before confirming model decisions.
+        has_assessments = bool(assessments)
+        folded = (not awaiting) and has_assessments and (not editing_assessed)
+        for widget in (
+            self.covariance_conditioning_select,
+            self.width_parametrization_select,
+            self.voltage_solver_select,
+            self.noise_model_select,
+            self.fit_options_note,
+        ):
             widget.visible = not folded
         self.fit_options_summary.visible = folded
         self.fit_options_summary.object = self._fit_options_html() if folded else ""
+        self.edit_fit_options_button.visible = folded
+        self.edit_fit_options_button.disabled = workflow.busy or not can_edit_assessed
+        self.reassess_options_button.visible = editing_assessed and has_assessments
+        self.reassess_options_button.disabled = workflow.busy or not editing_assessed
         self._render_extra_search(workflow.extra_search_comparison)
         self.evidence.object = (
             "" if assessments else
@@ -277,6 +359,12 @@ class ModelSection:
             for card in assessments for assessment in card.assessments
         }
         regions = {region.region_id: region for region in draft.selected_regions} if draft else {}
+        for region_id in tuple(self.peak_name_forms):
+            if not any(card.region_id == region_id and card.decision is not None
+                       for card in decision_cards):
+                self.peak_name_forms.pop(region_id)
+                self._peak_name_keys.pop(region_id)
+                self._peak_name_layouts.pop(region_id)
         first_open = next(
             (card.region_id for card in decision_cards if card.decision is None), None,
         )
@@ -292,6 +380,12 @@ class ModelSection:
             ))
         self.decision_rows = rows
         self.decisions.objects = cards
+        name_controls = [
+            self._peak_names_form(card, names[card.region_id])
+            for card in decision_cards if card.decision is not None
+        ]
+        if self.peak_names.objects != name_controls:
+            self.peak_names.objects = name_controls
 
         self.accept_button.disabled = (
             workflow.busy or draft is None
@@ -310,9 +404,14 @@ class ModelSection:
         self._render_audit(draft)
 
     def _fit_options_html(self) -> str:
-        """The applied covariance and width options as one read-only line."""
+        """The applied covariance, width, solver, and noise options as one read-only block."""
         facts, values = [], []
-        for select in (self.covariance_conditioning_select, self.width_parametrization_select):
+        for select in (
+            self.covariance_conditioning_select,
+            self.width_parametrization_select,
+            self.voltage_solver_select,
+            self.noise_model_select,
+        ):
             names = {value: name for name, value in select.options.items()}
             values.append(str(select.value))
             facts.append(
@@ -321,12 +420,13 @@ class ModelSection:
             )
         return (
             f'<ul class="sers-facts" data-covariance="{escape(values[0])}" '
-            f'data-width="{escape(values[1])}">' + "".join(facts) + "</ul>"
+            f'data-width="{escape(values[1])}" data-voltage-solver="{escape(values[2])}" '
+            f'data-noise-model="{escape(values[3])}">' + "".join(facts) + "</ul>"
             '<p class="sers-muted-note">' + escape(tr(
-                "Fit options of this assessment, read-only. They can change only after "
-                "the regions are selected again in step 3.",
-                "이번 평가에 쓴 피팅 옵션입니다 (읽기 전용). 3단계에서 영역을 다시 지정한 "
-                "뒤에만 바꿀 수 있습니다.",
+                "Fit options of this assessment. Before confirming any model decision, "
+                "use Change fit options to edit them and reassess without re-selecting regions.",
+                "이번 평가에 쓴 피팅 옵션입니다. 모델 결정을 확정하기 전에는 '피팅 옵션 변경'으로 "
+                "영역 재선택 없이 옵션을 바꾸어 다시 평가할 수 있습니다.",
             )) + "</p>"
         )
 
@@ -658,6 +758,88 @@ class ModelSection:
         column.region_id = card.region_id  # type: ignore[attr-defined]
         return column
 
+    def apply_pending_peak_names(self) -> None:
+        """The explicit comparison-run action also submits its name annotations."""
+        for region_id, form in tuple(self.peak_name_forms.items()):
+            decision = next(item for item in self.state.workflow.draft.partial_decisions
+                            if item.region_id == region_id)
+            entered = tuple(str(widget.value).strip() for widget in form.widgets.values())
+            if entered == (decision.peak_names or ("",)*decision.choice.component_count):
+                continue
+            form.submit()
+            if self.state.notice or self.state.workflow.error:
+                raise ValueError(self.state.notice or self.state.workflow.error)
+
+    def _peak_names_form(self, card: Any, name: str) -> pn.Column:
+        """Keep pending names through refreshes until explicitly submitted."""
+        workflow = self.state.workflow
+        css = [theme.component_css()]
+        key = (id(workflow.draft.candidates), card.decision.choice,
+               card.decision.peak_names)
+        previous = self._peak_name_keys.get(card.region_id)
+        if previous is None or previous[:2] != key[:2]:
+            saved = card.decision.peak_names
+            widgets = {
+                str(index): pn.widgets.TextInput(
+                    label=tr(f"{name} · peak {index + 1} name",
+                             f"{name} · 피크 {index + 1} 이름"),
+                    value=saved[index] if saved else "",
+                    placeholder=tr("Optional, e.g. CN stretch", "선택 입력 · 예: CN stretch"),
+                    sizing_mode="stretch_width", stylesheets=css,
+                )
+                for index in range(card.decision.choice.component_count)
+            }
+            # A run click must also include text typed without pressing Enter.
+            # Keep it pending in the form until Apply or the comparison run.
+            for widget in widgets.values():
+                widget.param.watch(
+                    lambda event: setattr(event.obj, "value", event.new), "value_input",
+                )
+
+            def apply_names(values: dict[str, str]) -> None:
+                self.state.execute(
+                    lambda: workflow.set_peak_names(card.region_id, tuple(values.values())),
+                    tr("Peak names", "피크 이름"), background=False,
+                )
+
+            self.peak_name_forms[card.region_id] = SubmitForm(
+                widgets, submit_label=tr("Apply peak names", "피크 이름 적용"),
+                on_submit=apply_names, stylesheets=css,
+            )
+            self.peak_name_forms[card.region_id].submit_button.color = "default"
+            self._peak_name_layouts.pop(card.region_id, None)
+        form = self.peak_name_forms[card.region_id]
+        if previous != key:
+            form.adopt({
+                str(index): card.decision.peak_names[index]
+                if card.decision.peak_names else ""
+                for index in range(card.decision.choice.component_count)
+            })
+        self._peak_name_keys[card.region_id] = key
+        disabled = workflow.busy or workflow.result is not None
+        for widget in (*form.widgets.values(), form.submit_button):
+            widget.disabled = disabled
+        if card.region_id in self._peak_name_layouts:
+            return self._peak_name_layouts[card.region_id]
+        layout = pn.Column(
+            pn.pane.HTML(
+                '<p class="sers-muted-note">' + escape(tr(
+                    "Optional names for this model's component slots. Apply before final "
+                    "fitting; blanks keep the default labels. Changing the model clears "
+                    "the names. Running a comparison also applies entered names. "
+                    "Names do not establish chemical identity.",
+                    "최종 피팅 전에 모델의 각 성분 이름을 입력하고 적용하세요. 빈칸은 "
+                    "기본 표시를 사용하며 모델을 바꾸면 이름이 초기화됩니다. "
+                    "비교 피팅을 실행할 때도 입력한 이름을 함께 적용합니다. "
+                    "이름은 화학적 동정을 뜻하지 않습니다.",
+                )) + "</p>", stylesheets=css, sizing_mode="stretch_width",
+            ),
+            *form.widgets.values(), form.submit_button,
+            sizing_mode="stretch_width", stylesheets=css,
+        )
+        self._peak_name_layouts[card.region_id] = layout
+        return layout
+
     def _decision_row(self, card: Any, name: str | None = None,
                       warning_kinds: dict[Any, int] | None = None) -> pn.Row:
         css = [theme.component_css()]
@@ -735,6 +917,17 @@ class ModelSection:
                 stylesheets=css),
             pn.pane.HTML(
                 '<p class="sers-muted-note">' + escape(tr(
+                    "Models: pseudo-Voigt, asymmetric pseudo-Voigt, Generalized Gaussian "
+                    "(super-Gaussian), and Uniform distribution–Lorentzian convolution. All are compared "
+                    "by Assess models on the same selected observations. The two new "
+                    "families always use exact FWHM; the width option applies to PV/APV.",
+                    "비교 모델: pseudo-Voigt, asymmetric pseudo-Voigt, Generalized Gaussian "
+                    "(super-Gaussian), Uniform distribution–Lorentzian convolution. 모델 피팅 평가에서 "
+                    "같은 선택 데이터로 함께 비교합니다. 새 두 모델의 폭은 항상 FWHM이며, "
+                    "폭 매개변수 옵션은 PV·APV에 적용됩니다.",
+                )) + "</p>", stylesheets=css),
+            pn.pane.HTML(
+                '<p class="sers-muted-note">' + escape(tr(
                     "Recommendation: the lowest finite AICc among fitted models. A near "
                     "tie in AICc or a different BIC winner is shown as a warning and does "
                     "not remove the recommendation. Reduced χ² describes fit quality; it does not "
@@ -747,8 +940,12 @@ class ModelSection:
                 )) + "</p>", stylesheets=css),
             self.covariance_conditioning_select,
             self.width_parametrization_select,
+            self.voltage_solver_select,
+            self.noise_model_select,
             self.fit_options_note,
+            self.reassess_options_button,
             self.fit_options_summary,
+            self.edit_fit_options_button,
             pn.FlexBox(
                 self.assess_button, self.extra_search_button, self.accept_button,
                 flex_wrap="wrap", gap=theme.SPACE["space-2"],
@@ -760,6 +957,7 @@ class ModelSection:
             self.evidence,
             self.extra_search_evidence,
             self.decisions,
+            self.peak_names,
             self.decision_discard_notice,
             self.readiness,
             self.audit_summary,

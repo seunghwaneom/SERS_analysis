@@ -539,6 +539,29 @@ def test_number_formatter_never_turns_missing_values_into_zero():
     assert workspace_ux.format_number_ko(float("inf"), "uncertainty") == "no uncertainty"
 
 
+@pytest.mark.parametrize(("value", "error", "unit", "expected"), [
+    (0.234567, 0.000234, "photons", ("0.23457 photons", "0.00023 photons")),
+    (2240.123456, 0.000123, "cm⁻¹", ("2240.12346 cm⁻¹", "0.00012 cm⁻¹")),
+    (0.012345, 0.0000123, "units unknown·cm⁻¹",
+     ("0.012345 units unknown·cm⁻¹", "0.000012 units unknown·cm⁻¹")),
+    (1.23456, None, "counts", ("1.23 counts", "no uncertainty")),
+    (1.23456, -1.0, "counts", ("1.23 counts", "no uncertainty")),
+    (1.23456, float("nan"), "counts", ("1.23 counts", "no uncertainty")),
+    (1.23456, 0.0, "", ("1.23", "0")),
+    (None, 0.123, "cm⁻¹", ("not computable", "0.12 cm⁻¹")),
+])
+def test_measurement_display_pairs_precision_without_inventing_uncertainty(
+        value, error, unit, expected):
+    assert workspace_ux.format_measurement_ko(value, error, unit) == expected
+
+
+def test_measurement_display_localizes_only_unavailable_values(korean_interface):
+    assert workspace_ux.format_measurement_ko(None, None, "counts") == (
+        "계산 불가", "불확도 없음")
+    assert workspace_ux.format_measurement_ko(0.234567, 0.000234, "photons") == (
+        "0.23457 photons", "0.00023 photons")
+
+
 def test_korean_number_formatter_never_turns_missing_values_into_zero(korean_interface):
     assert workspace_ux.format_number_ko(None, "cm1") == "계산 불가"
     assert workspace_ux.format_number_ko(float("nan"), "counts") == "계산 불가"

@@ -244,9 +244,12 @@ def plot_uvvis_summary(
     normalize: bool = False,
     title: str = "UV/Vis intensity",
 ):
-    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
 
-    figure, axis = plt.subplots(figsize=(8, 4.8))
+    figure = Figure(figsize=(8, 4.8))
+    FigureCanvasAgg(figure)
+    axis = figure.subplots()
     for record in records:
         wavelengths = record.wavelengths
         absorbance = record.absorbance

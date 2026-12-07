@@ -12,7 +12,8 @@ from ._cpa_evidence_values import (
     _decode_array, _decode_optional_array, _decode_value, _encode_array,
     _encode_optional_array, _encode_value,
 )
-from .types import FitResult, ParameterUncertainty, PeakComponentFit, SpectralRecord
+from .types import FitResult, ModelFamily, ParameterUncertainty, PeakComponentFit, SpectralRecord
+from .models import FWHM_MODEL_FAMILIES, MODEL_FAMILIES
 
 def _record_payload(record: SpectralRecord) -> dict[str, JsonValue]:
     if not isinstance(record, SpectralRecord):
@@ -74,17 +75,27 @@ def _component_payload(component: PeakComponentFit) -> dict[str, JsonValue]:
         "fwhm_cm1": _encode_relaxed(component.fwhm_cm1),
         "height": _encode_relaxed(component.height),
         "sigma_cm1": _encode_relaxed(component.sigma_cm1),
+        **({"power": _encode_relaxed(component.power)} if component.power is not None else {}),
+        **({"ratio": _encode_relaxed(component.ratio)} if component.ratio is not None else {}),
         "standard_errors": [
             {"name": item.name, "standard_error": _encode_relaxed(item.standard_error)}
             for item in component.standard_errors
         ],
     }
 
-def _component_from_payload(value: JsonValue, location: str) -> PeakComponentFit:
+def _component_from_payload(
+    value: JsonValue, location: str, family: ModelFamily = "pseudo_voigt",
+) -> PeakComponentFit:
+    shape_key = {"generalized_gaussian": "power", "uniform_lorentzian": "ratio"}.get(family)
     data = _closed(value, location, {
         "asymmetry", "candidate_id", "center_cm1", "component_id", "eta", "fwhm_cm1",
         "height", "sigma_cm1", "standard_errors",
-    })
+    } | ({shape_key} if shape_key else set()))
+    if family in FWHM_MODEL_FAMILIES and any(
+        _decode_relaxed(data[name], f"{location}.{name}") is not None
+        for name in ("sigma_cm1", "eta", "asymmetry")
+    ):
+        _fail(location, "FWHM families cannot carry pseudo-Voigt sigma, eta or asymmetry")
     errors: list[ParameterUncertainty] = []
     for index, item in enumerate(_sequence(data["standard_errors"], f"{location}.standard_errors")):
         error = _closed(item, f"{location}.standard_errors[{index}]", {"name", "standard_error"})
@@ -97,11 +108,13 @@ def _component_from_payload(value: JsonValue, location: str) -> PeakComponentFit
         candidate_id=_string(data["candidate_id"], f"{location}.candidate_id", optional=True),
         height=_required_relaxed(data["height"], f"{location}.height"),
         center_cm1=_required_relaxed(data["center_cm1"], f"{location}.center_cm1"),
-        sigma_cm1=_required_relaxed(data["sigma_cm1"], f"{location}.sigma_cm1"),
-        eta=_required_relaxed(data["eta"], f"{location}.eta"),
+        sigma_cm1=(_decode_relaxed if shape_key else _required_relaxed)(data["sigma_cm1"], f"{location}.sigma_cm1"),
+        eta=(_decode_relaxed if shape_key else _required_relaxed)(data["eta"], f"{location}.eta"),
         asymmetry=_decode_relaxed(data["asymmetry"], f"{location}.asymmetry"),
         fwhm_cm1=_required_relaxed(data["fwhm_cm1"], f"{location}.fwhm_cm1"),
         standard_errors=tuple(errors),
+        power=_required_relaxed(data["power"], f"{location}.power") if shape_key == "power" else None,
+        ratio=_required_relaxed(data["ratio"], f"{location}.ratio") if shape_key == "ratio" else None,
     )
 
 def _fit_result_payload(fit: FitResult) -> dict[str, JsonValue]:
@@ -192,7 +205,7 @@ def _fit_result_from_payload(value: JsonValue, location: str) -> FitResult:
     if not isinstance(baseline, dict) or not isinstance(shared, dict):
         _fail(location, "baseline/global parameter provenance must be mappings")
     family = _string(data["model_family"], f"{location}.model_family")
-    if family not in ("pseudo_voigt", "asymmetric_pseudo_voigt"):
+    if family not in MODEL_FAMILIES:
         _fail(f"{location}.model_family", "is outside the closed model domain")
     strategy = _string(data["fit_strategy"], f"{location}.fit_strategy")
     if strategy not in ("individual", "global_voltage_set"):
@@ -207,7 +220,7 @@ def _fit_result_from_payload(value: JsonValue, location: str) -> FitResult:
                            _finite(bounds[1], f"{location}.region_bounds_cm1[1]")),
         model_family=family,
         components=tuple(
-            _component_from_payload(item, f"{location}.components[{index}]")
+            _component_from_payload(item, f"{location}.components[{index}]", family)
             for index, item in enumerate(_sequence(data["components"], f"{location}.components"))
         ),
         parameter_order=tuple(

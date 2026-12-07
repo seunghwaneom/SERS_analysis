@@ -20,7 +20,7 @@ from sers_core.session_workflow import SessionWorkflow
 from tests.test_reporting import _a_reference_result
 
 
-def resolved_a_workflow(tmp_path, *, auto_range=False, narrowed=False):
+def resolved_a_workflow(tmp_path, *, auto_range=False, narrowed=False, padded=False):
     source = tmp_path / "Spot A"
     source.mkdir()
     x = np.linspace(2160, 2320, 321)
@@ -44,7 +44,10 @@ def resolved_a_workflow(tmp_path, *, auto_range=False, narrowed=False):
         workflow.draft.candidates.candidates,
         key=lambda item: abs(item.center_cm1 - 2240),
     )
-    workflow.select_candidates((candidate.candidate_id,))
+    if padded:
+        workflow.select_padded_candidates((candidate.candidate_id,), padding_cm1=20.0)
+    else:
+        workflow.select_candidates((candidate.candidate_id,))
     workflow.assess()
     card, = build_staged_decision_cards(workflow.draft)
     workflow.decide(card.region_id, card.recommendation or card.eligible_choices[0])
@@ -52,10 +55,11 @@ def resolved_a_workflow(tmp_path, *, auto_range=False, narrowed=False):
     return workflow
 
 
-def test_real_a_result_preserves_candidate_window_without_audit_ids_in_science(tmp_path):
-    workflow = resolved_a_workflow(tmp_path)
+@pytest.mark.parametrize("padded", [False, True])
+def test_real_a_result_preserves_candidate_window_without_audit_ids_in_science(tmp_path, padded):
+    workflow = resolved_a_workflow(tmp_path, padded=padded)
     try:
-        references = build_a_references(workflow.result)
+        references = workflow.prepare_a_result_review()
         science = references.result_ref.to_dict()["projection"]["preprocessing"]
         evidence = references.evidence_ref.to_dict()["projection"]["preprocessing"]
         assert science["candidate_window"] == {
@@ -72,8 +76,47 @@ def test_real_a_result_preserves_candidate_window_without_audit_ids_in_science(t
         assert evidence["optimization_audit"]["regions"]
         assert "optimization_audit" not in science
         assert references.evidence_ref.to_dict()["projection"]["diagnostics"]["final_optimization_audit"]["regions"]
+        if padded:
+            from sers_core.reporting import _plain_json, validate_a_evidence_reference
+
+            audit = _plain_json(workflow.result.plan.preprocessing_provenance)["fit_window_review"]
+            assert evidence["fit_window_review"] == audit
+            assert "fit_window_review" not in science
+            validate_a_evidence_reference(references.evidence_ref.to_dict())
     finally:
         workflow.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"unexpected": True},
+    {"policy": "unknown"},
+    {"padding_cm1": -1},
+    {"padding_cm1": True},
+    {"selected_candidate_ids": []},
+    {"selected_candidate_ids": ["selected", "selected"]},
+    {"additional_candidate_ids": ["selected"]},
+    {"width_unavailable_candidate_ids": ["unknown"]},
+    {"requested_bounds_cm1": [float("nan"), 1200]},
+    {"actual_bounds_cm1": [1200, 1000]},
+    {"actual_bounds_cm1": [1000]},
+    {"actual_bounds_cm1": [0, 1200]},
+    {"clipped": True},
+    {"clipped": 0},
+    {"caveat": ""},
+])
+def test_fit_window_review_rejects_malformed_evidence(tmp_path, change):
+    from sers_core.fit_window_review import padded_peak_region
+    from sers_core.reporting import _a_preprocessing_payload
+    from tests.test_padded_fit_window import candidate_set
+
+    result = _a_reference_result(str(tmp_path / "source.asc"))
+    _, audit = padded_peak_region(candidate_set(), ("selected",), padding_cm1=50.0)
+    preprocessing = {
+        **dict(result.plan.preprocessing_provenance),
+        "fit_window_review": [{**audit, **change}],
+    }
+    with pytest.raises(ValueError, match="fit_window_review"):
+        _a_preprocessing_payload(preprocessing)
 
 
 @pytest.mark.parametrize("change", [

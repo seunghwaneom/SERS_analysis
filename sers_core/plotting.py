@@ -5,6 +5,7 @@ from collections.abc import Collection, Mapping
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 from threading import RLock
 from textwrap import fill
@@ -18,18 +19,29 @@ import shutil
 import stat
 from typing import Any, Callable, cast
 
-import matplotlib.pyplot as plt
+import matplotlib as mpl
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.axes import Axes
-from matplotlib.colors import ListedColormap, Normalize
+from matplotlib.colors import BoundaryNorm, ListedColormap, Normalize, to_rgba
 from matplotlib.layout_engine import ConstrainedLayoutEngine
 from matplotlib.patches import Patch
 from matplotlib.cm import ScalarMappable
 from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter, MaxNLocator
 import numpy as np
 
 from .analysis import _linear_fit_with_scores, compute_correlated_slope_inference
+from .chart_theme import COMPONENT_SERIES_COLORS, SERIES_CYCLE
 from .config import validate_resolved_analysis_plan
+from .display_formatting import (
+    format_measurement,
+    format_millivolt,
+    format_wavenumber,
+    voltage_axis_limits,
+    voltage_colour_position,
+    voltage_palette_index,
+)
 from .models import asymmetric_pseudo_voigt, pseudo_voigt
 from .publication_export import export_publication_figure
 from .nir_publication_plot import (
@@ -60,7 +72,7 @@ from .workspace_ux import result_intensity_unit
 # One lock shared by native canvases, notebook rendering, and the Agg worker.
 MATPLOTLIB_LOCK = RLock()
 _HEADLESS_FIGURES: ContextVar[bool] = ContextVar("sers_headless_figures", default=False)
-COMPONENT_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
+COMPONENT_COLORS = COMPONENT_SERIES_COLORS
 COMPONENT_LINESTYLES = ("--", "-.", ":")
 JOINT_GALLERY_FIGURE_NAMES = ("joint-component-overlay", "joint-center-voltage")
 
@@ -104,7 +116,14 @@ def _serialized_matplotlib_iterator(function):
 
 
 def _figure(**kwargs) -> Figure:
-    return Figure(**kwargs) if _HEADLESS_FIGURES.get() else plt.figure(**kwargs)
+    figure = Figure(**kwargs)
+    FigureCanvasAgg(figure)
+    return figure
+
+
+def _close_figure(figure: Figure) -> None:
+    """Release figure artists without relying on pyplot global state."""
+    figure.clear()
 
 
 def _subplots(nrows=1, ncols=1, *, squeeze=True, sharex=False, sharey=False,
@@ -140,8 +159,12 @@ def export_nir_publication_figures(
 #: One colour and marker per SPOT letter A-G, shared by display figures. The
 #: first six colours match the publication palette order; G uses dark grey
 #: instead of the low-contrast yellow.
-SPOT_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#4D4D4D")
+SPOT_COLORS = SERIES_CYCLE
 SPOT_MARKERS = ("o", "s", "^", "D", "v", "P", "X")
+
+# Smoothly ordered colours in fixed -1000..1000 mV, 50 mV steps.
+# The same potential keeps its colour when datasets or display ranges change.
+VOLTAGE_COLORS = tuple(tuple(colour) for colour in mpl.colormaps["turbo"](np.linspace(0, 1, 41)))
 
 
 def spot_style(spot: str) -> tuple[str, str]:
@@ -188,6 +211,72 @@ def _result_intensity_units(result: AnalysisResult) -> str | None:
 
 def _with_intensity_units(quantity: str, units: str | None) -> str:
     return quantity if units in (None, "units unknown", "단위 미상") else f"{quantity} ({units})"
+
+
+def voltage_label(voltage: float, voltage_domain: tuple[float, float] | None) -> str:
+    """Figure text in volts by default, or in mV once a shared domain is supplied."""
+    return f"{voltage:g} V" if voltage_domain is None else format_millivolt(voltage)
+
+
+def voltage_colour(voltage: float, domain: tuple[float, float] | None = None) -> tuple[float, ...]:
+    """Fixed ordered 50 mV colours, independent of the measured axis domain."""
+    if domain is not None:
+        voltage_colour_position(voltage, domain)  # Validate coverage, without rescaling colour.
+    index = voltage_palette_index(voltage)
+    if index is None:
+        return (0.5, 0.5, 0.5, 1.0)
+    return to_rgba(VOLTAGE_COLORS[index])
+
+
+def shared_voltage_colorbar(figure: Figure, axis: Axes, voltages, domain: tuple[float, float],
+                            *, label: str, **kwargs: Any):
+    """Discrete key for measured potentials using the fixed voltage palette."""
+    values = np.asarray(sorted(set(voltages)), dtype=float)
+    colors = ListedColormap([voltage_colour(value, domain) for value in values])
+    if len(values) == 1:
+        boundaries = np.array([values[0] - 0.025, values[0] + 0.025])
+    else:
+        boundaries = np.r_[values[0] - (values[1] - values[0]) / 2,
+                           (values[:-1] + values[1:]) / 2,
+                           values[-1] + (values[-1] - values[-2]) / 2]
+    return figure.colorbar(
+        ScalarMappable(norm=BoundaryNorm(boundaries, colors.N), cmap=colors), ax=axis,
+        boundaries=boundaries, values=values, ticks=values,
+        spacing="uniform", drawedges=True, label=label,
+        format=FuncFormatter(lambda value, _position: format_millivolt(value, unit=False)),
+        **kwargs,
+    )
+
+
+class _OneDecimalLocator(MaxNLocator):
+    """Never places cm-1 ticks closer together than one-decimal labels can show."""
+
+    def tick_values(self, vmin, vmax):
+        ticks = super().tick_values(vmin, vmax)
+        if ticks.size < 2 or ticks[1] - ticks[0] >= 0.1 - 1e-9:
+            return ticks
+        lower, upper = sorted((vmin, vmax))
+        return np.arange(np.ceil(lower * 10 - 1e-9), np.floor(upper * 10 + 1e-9) + 1) / 10
+
+
+def wavenumber_axis_labels(axis: Axes, which: str = "x") -> None:
+    """One-decimal cm-1 tick labels; plotted coordinates stay native."""
+    ticker, limits, set_limits = ((axis.xaxis, axis.get_xlim(), axis.set_xlim) if which == "x"
+                                  else (axis.yaxis, axis.get_ylim(), axis.set_ylim))
+    low, high = sorted(limits)
+    if high - low < 0.2:  # Keep at least two distinct one-decimal ticks in view.
+        middle = (low + high) / 2
+        set_limits(middle - 0.1, middle + 0.1)
+    # Fixed bins: "auto" budgets for shorter labels than "2200.0" and crowds them.
+    # No 2.5 step: a 0.25 tick cannot be labelled truthfully at one decimal.
+    ticker.set_major_locator(_OneDecimalLocator(nbins=6, steps=[1, 2, 5, 10]))
+    ticker.set_major_formatter(FuncFormatter(lambda value, _position: format_wavenumber(value)))
+
+
+def millivolt_axis_labels(axis: Axes, which: str = "x") -> None:
+    """mV tick labels over coordinates that remain in volts."""
+    (axis.xaxis if which == "x" else axis.yaxis).set_major_formatter(
+        FuncFormatter(lambda value, _position: format_millivolt(value, unit=False)))
 
 
 def intensity_axis_label(result: AnalysisResult, quantity: str = "Intensity") -> str:
@@ -351,23 +440,9 @@ def _fit_curve_xy(
 
 
 def component_curve(fit: FitResult, component: object, x: np.ndarray) -> np.ndarray:
-    if fit.model_family == "asymmetric_pseudo_voigt" and component.asymmetry is not None:
-        return asymmetric_pseudo_voigt(
-            x,
-            component.height,
-            component.center_cm1,
-            component.sigma_cm1,
-            component.eta,
-            component.asymmetry,
-        )
-    return pseudo_voigt(
-        x,
-        component.height,
-        component.center_cm1,
-        component.sigma_cm1,
-        component.eta,
-    )
+    from .models import evaluate_component
 
+    return evaluate_component(x, component, fit.model_family)
 
 
 _component_curve = component_curve
@@ -537,7 +612,7 @@ def iter_staged_fit_overlay_figures(
         return
     except BaseException:
         if current is not None:
-            plt.close(current)
+            _close_figure(current)
         raise
 
 
@@ -556,7 +631,7 @@ def build_staged_center_voltage_figures(
         return figures
     except BaseException:
         for figure in figures.values():
-            plt.close(figure)
+            _close_figure(figure)
         raise
 
 
@@ -695,7 +770,7 @@ def iter_staged_center_voltage_figures(
             current = figure_factory(figsize=(7.6, 4.8))
             axis = current.subplots()
             groups = sorted({item[4] for item in values})
-            colors = plt.get_cmap("tab10")
+            colors = mpl.colormaps["tab10"]
             displayed_error_count = 0
             displayed_center_count = 0
             summary = [
@@ -852,7 +927,7 @@ def iter_staged_center_voltage_figures(
         return
     except BaseException:
         if current is not None:
-            plt.close(current)
+            _close_figure(current)
         raise
 
 
@@ -996,9 +1071,11 @@ def build_staged_voltage_set_summary_figures(
     region_ids: tuple[str, ...] | None = None,
     global_only: bool = False,
     _grouped_fits: Mapping | None = None,
+    voltage_domain: tuple[float, float] | None = None,
 ) -> dict[tuple[str, str], Figure]:
     del group
     _require_resolved_result(result)
+    voltage_axis_label = "Voltage (V)" if voltage_domain is None else "Voltage (mV)"
     allowed_regions = None if region_ids is None else frozenset(region_ids)
     indexed_groups = (_grouped_fits if _grouped_fits is not None else
                       group_voltage_fits(result, global_only=global_only, cancel_check=cancel_check))
@@ -1039,7 +1116,7 @@ def build_staged_voltage_set_summary_figures(
             else:
                 map_axis = None
 
-            colors = plt.get_cmap("viridis")
+            colors = mpl.colormaps["viridis"]
             voltage_values = np.asarray([fit.voltage for fit in ordered], dtype=float)
             voltage_norm = Normalize(float(np.min(voltage_values)), float(np.max(voltage_values)))
             covariance_index = covariance_indices[region_id]
@@ -1061,7 +1138,8 @@ def build_staged_voltage_set_summary_figures(
                 if values is None:
                     continue
                 x, y = values
-                color = colors(voltage_norm(float(fit.voltage)))
+                color = (colors(voltage_norm(float(fit.voltage))) if voltage_domain is None
+                         else voltage_colour(float(fit.voltage), voltage_domain))
                 offset = index * offset_step
                 stack_axis.plot(
                     x,
@@ -1087,8 +1165,12 @@ def build_staged_voltage_set_summary_figures(
                 Line2D([], [], color="#334155", marker=".", lw=0.6, label="observed"),
                 Line2D([], [], color="#334155", lw=1.35, label="fit"),
             ), fontsize=7, loc="upper left")
-            current.colorbar(ScalarMappable(norm=voltage_norm, cmap=colors), ax=stack_axis,
-                             fraction=0.046, pad=0.04, label="Voltage (V)")
+            if voltage_domain is None:
+                current.colorbar(ScalarMappable(norm=voltage_norm, cmap=colors), ax=stack_axis,
+                                 fraction=0.046, pad=0.04, label="Voltage (V)")
+            else:
+                shared_voltage_colorbar(current, stack_axis, np.unique(voltage_values), voltage_domain,
+                                        label=voltage_axis_label, fraction=0.046, pad=0.04)
 
             shift_available = shift_total = 0
             references = []
@@ -1099,7 +1181,7 @@ def build_staged_voltage_set_summary_figures(
                 for spot, indices in spot_series:
                     reference_index = int(indices[np.argmin(np.abs(voltage_values[indices]))])
                     if component_index == 0:
-                        references.append(f"{spot}: {voltage_values[reference_index]:g} V")
+                        references.append(f"{spot}: {voltage_label(voltage_values[reference_index], voltage_domain)}")
                     shifts = centers[indices] - centers[reference_index]
                     label = f"P{component_index + 1} · {np.median(centers[indices]):.1f} {CM_INV}"
                     if len(spot_series) > 1:
@@ -1122,10 +1204,10 @@ def build_staged_voltage_set_summary_figures(
                                      color=style["color"], ls=style["ls"], label=label)
             shift_axis.axhline(0.0, color="gray", lw=0.8, ls=":")
             shift_axis.set_title("Relative peak shift (±1 SE)")
-            shift_axis.set_xlabel("Voltage (V)")
+            shift_axis.set_xlabel(voltage_axis_label)
             shift_axis.set_ylabel(f"Δ center ({CM_INV})")
             height_axis.set_title("Peak height")
-            height_axis.set_xlabel("Voltage (V)")
+            height_axis.set_xlabel(voltage_axis_label)
             height_axis.set_ylabel(intensity_axis_label(result, "Height"))
 
             chi_square_values = np.asarray([_fit_chi_square(fit) for fit in ordered], dtype=float)
@@ -1135,7 +1217,7 @@ def build_staged_voltage_set_summary_figures(
                                   lw=1.2, label=f"Spot {_compact_display_label(spot, 22)}",
                                   gid="fit-chi-square")
             quality_axis.set_title("Fit quality")
-            quality_axis.set_xlabel("Voltage (V)")
+            quality_axis.set_xlabel(voltage_axis_label)
             quality_axis.set_ylabel("χ²")
             missing_chi_square = int(np.count_nonzero(~np.isfinite(chi_square_values)))
             if missing_chi_square:
@@ -1168,7 +1250,7 @@ def build_staged_voltage_set_summary_figures(
                             color=style["color"])
                         separation_total += len(indices)
                 separation_axis.set_title("Adjacent peak separation (±1 SE)")
-                separation_axis.set_xlabel("Voltage (V)")
+                separation_axis.set_xlabel(voltage_axis_label)
                 separation_axis.set_ylabel(f"Separation ({CM_INV})")
 
             if map_axis is not None:
@@ -1211,7 +1293,7 @@ def build_staged_voltage_set_summary_figures(
                     row_ticks = np.unique(np.linspace(0, len(fitted_rows) - 1,
                                                      min(10, len(fitted_rows)), dtype=int))
                     map_axis.set_yticks(row_ticks, [
-                        f"{_compact_display_label(_fit_spot_identity(mapped_fits[i]), 14)} · {mapped_fits[i].voltage:g} V"
+                        f"{_compact_display_label(_fit_spot_identity(mapped_fits[i]), 14)} · {voltage_label(mapped_fits[i].voltage, voltage_domain)}"
                         for i in row_ticks
                     ], fontsize=7)
                     map_axis.set_ylabel("Spectrum (spot · voltage)")
@@ -1223,6 +1305,18 @@ def build_staged_voltage_set_summary_figures(
                 if any(fit.fit_strategy == "global_voltage_set" for fit in ordered)
                 else "Individual fit summary"
             )
+            if voltage_domain is not None:
+                wavenumber_axis_labels(stack_axis)
+                wavenumber_axis_labels(shift_axis, "y")
+                for axis in (shift_axis, height_axis, quality_axis):
+                    millivolt_axis_labels(axis)
+                    axis.set_xlim(voltage_axis_limits(voltage_domain))
+                if separation_axis is not None:
+                    wavenumber_axis_labels(separation_axis, "y")
+                    millivolt_axis_labels(separation_axis)
+                    separation_axis.set_xlim(voltage_axis_limits(voltage_domain))
+                if map_axis is not None:
+                    wavenumber_axis_labels(map_axis)
             spot_label = ", ".join(sorted({_fit_spot_identity(fit) for fit in ordered}))
             current.suptitle(
                 f"{_compact_display_label(region_id, 30)} / "
@@ -1254,9 +1348,9 @@ def build_staged_voltage_set_summary_figures(
         return figures
     except BaseException:
         if current is not None:
-            plt.close(current)
+            _close_figure(current)
         for figure in figures.values():
-            plt.close(figure)
+            _close_figure(figure)
         raise
 
 
@@ -1397,7 +1491,7 @@ def export_staged_center_voltage_plots(
                     )
             finally:
                 with MATPLOTLIB_LOCK:
-                    plt.close(figure)
+                    _close_figure(figure)
                     figure.clear()
             region_id, component_id = key
             for extension, companion in companions.items():
@@ -1655,7 +1749,7 @@ def build_voltage_matrix_qc_figure(
                 va="center",
                 color=visual.text,
                 fontsize=visual.title_size,
-                weight="semibold",
+                weight="bold",
                 transform=axis.transAxes,
             )
             axis.text(
@@ -1743,13 +1837,217 @@ def build_voltage_matrix_qc_figure(
             f"{region_result.region.region_id} · voltage matrix QC",
             fontsize=visual.title_size,
             color=visual.text,
-            weight="semibold",
+            weight="bold",
         )
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
+
+
+_MODEL_EVIDENCE_FIGURE_WIDTH_IN = 9.4
+_MODEL_EVIDENCE_ROW_IN = 0.5
+# Detail table columns as (header, left edge, width) in fractions of the table width.
+_MODEL_EVIDENCE_TABLE_COLUMNS = (
+    ("Model", 0.0, 0.26), ("AICc", 0.26, 0.185), ("ΔAICc", 0.445, 0.185),
+    ("BIC", 0.63, 0.185), ("ΔBIC", 0.815, 0.185),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelEvidenceRow:
+    label: str
+    status: str
+    selected: bool
+    eligible: bool
+    delta_aicc: float | None
+    delta_bic: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelEvidenceCell:
+    x: float
+    y: float
+    text: str
+    emphasis: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelEvidenceLayout:
+    rows: tuple[_ModelEvidenceRow, ...]
+    header: str
+    cells: tuple[_ModelEvidenceCell, ...]
+    rules: tuple[tuple[float, str], ...]
+    table_units: float
+    chart_in: float
+    table_in: float
+
+
+def _chars_that_fit(width_in: float, fontsize: float) -> int:
+    """Conservative character capacity of a text span (average glyph ≈ 0.64 em)."""
+    return max(8, int(width_in * 72.0 / (fontsize * 0.64)))
+
+
+def _wrap_cell(text: str, capacity: int) -> str:
+    return fill(text, width=capacity, break_long_words=True, break_on_hyphens=False)
+
+
+def _minimum_finite(values: tuple[float | None, ...]) -> float | None:
+    finite = [value for value in values if value is not None]
+    return min(finite) if finite else None
+
+
+def _score_text(value: float | None) -> str:
+    return "Unavailable" if value is None else repr(value)
+
+
+def _delta_text(delta: float | None, *, full_precision: bool = False) -> str:
+    if delta is None:
+        return "Unavailable"
+    if delta == 0:
+        return "0 (min)"
+    return f"+{delta!r}" if full_precision else f"+{delta:.6g}"
+
+
+def _minimum_line(metric: str, values: tuple[float | None, ...], labels: tuple[str, ...]) -> str:
+    minimum = _minimum_finite(values)
+    if minimum is None:
+        return f"Minimum finite {metric}: unavailable"
+    holders = [label for value, label in zip(values, labels, strict=True) if value == minimum]
+    tie = " (exact tie)" if len(holders) > 1 else ""
+    return f"Minimum finite {metric}: {minimum!r} · {', '.join(holders)}{tie}"
+
+
+def _model_evidence_layout(region_result: RegionAnalysisResult, visual: VisualStyle) -> _ModelEvidenceLayout:
+    """Lay out the paired delta chart and the detail table without drawing.
+
+    Deltas are measured from each metric's minimum finite score over every supplied
+    assessment (never from the recommendation or the selected model) and ties are
+    exact. Non-finite scores stay unavailable: no bar, no delta, no fabricated zero.
+    """
+    assessments = tuple(region_result.recommendation.assessments)
+    decision = region_result.final_decision
+    recommended = region_result.recommendation.recommendation
+    labels = tuple(_choice_label(item.choice) for item in assessments)
+    aicc_values = tuple(_finite_number(item.aicc) for item in assessments)
+    bic_values = tuple(_finite_number(item.bic) for item in assessments)
+    min_aicc, min_bic = _minimum_finite(aicc_values), _minimum_finite(bic_values)
+    table_width_in = _MODEL_EVIDENCE_FIGURE_WIDTH_IN - 0.5
+    full_capacity = _chars_that_fit(table_width_in, visual.tick_size)
+    capacities = [_chars_that_fit(width * table_width_in, visual.tick_size) for _name, _left, width in _MODEL_EVIDENCE_TABLE_COLUMNS]
+    rows: list[_ModelEvidenceRow] = []
+    cells: list[_ModelEvidenceCell] = []
+    rules: list[tuple[float, str]] = []
+    cursor = 1.2
+    for name, left, _width in _MODEL_EVIDENCE_TABLE_COLUMNS:
+        cells.append(_ModelEvidenceCell(left, cursor, name, "header"))
+    cursor += 1.25
+    rules.append((cursor, "strong"))
+    cursor += 0.35
+    for item, label, aicc, bic in zip(assessments, labels, aicc_values, bic_values, strict=True):
+        selected = item.choice == decision.choice
+        emphasis = "selected" if selected else ("eligible" if item.eligible else "ineligible")
+        delta_aicc = None if aicc is None or min_aicc is None else aicc - min_aicc
+        delta_bic = None if bic is None or min_bic is None else bic - min_bic
+        score_texts = (
+            _score_text(aicc), _delta_text(delta_aicc, full_precision=True),
+            _score_text(bic), _delta_text(delta_bic, full_precision=True),
+        )
+        wrapped = [
+            "\n".join(_wrap_cell(part, capacities[0]) for part in label.split(" · ")),
+            *(_wrap_cell(text, capacity) for text, capacity in zip(score_texts, capacities[1:], strict=True)),
+        ]
+        for (_name, left, _width), text in zip(_MODEL_EVIDENCE_TABLE_COLUMNS, wrapped, strict=True):
+            cells.append(_ModelEvidenceCell(left, cursor, text, emphasis))
+        cursor += max(text.count("\n") + 1 for text in wrapped) + 0.25
+        selection = []
+        if recommended is not None and item.choice == recommended:
+            selection.append("pooled recommendation")
+        if selected:
+            selection.append(f"selected for analysis ({decision.origin.replace('_', ' ')})")
+        fit_status = "unavailable" if item.fit_status is None else item.fit_status
+        for text in (
+            f"Eligibility: {'eligible' if item.eligible else 'ineligible'} · "
+            f"Selection: {'; '.join(selection) or 'not selected'} · Fit status: {fit_status}",
+            "Rejection reasons: " + ("; ".join(item.rejection_reasons) or "none"),
+        ):
+            detail = _wrap_cell(text, full_capacity)
+            cells.append(_ModelEvidenceCell(0.012, cursor, detail, "detail"))
+            cursor += detail.count("\n") + 1 + 0.15
+        cursor += 0.2
+        rules.append((cursor, "soft"))
+        cursor += 0.45
+        status = " · ".join((["selected for analysis"] if selected else []) + ["eligible" if item.eligible else "ineligible"])
+        rows.append(_ModelEvidenceRow(label, status, selected, item.eligible, delta_aicc, delta_bic))
+    selected_label = f"{_choice_label(decision.choice)} ({decision.origin.replace('_', ' ')})"
+    header_capacity = _chars_that_fit(_MODEL_EVIDENCE_FIGURE_WIDTH_IN - 0.3, visual.subtitle_size)
+    header = "\n".join(_wrap_cell(line, header_capacity) for line in (
+        _minimum_line("AICc", aicc_values, labels),
+        _minimum_line("BIC", bic_values, labels),
+        f"Selected for analysis: {selected_label}",
+    ))
+    header_in = (header.count("\n") + 1) * visual.subtitle_size * 1.35 / 72.0 + 0.2
+    chart_in = _MODEL_EVIDENCE_ROW_IN * (len(rows) + 1) + header_in + 0.8
+    table_in = cursor * visual.tick_size * 1.4 / 72.0 + 0.25
+    return _ModelEvidenceLayout(tuple(rows), header, tuple(cells), tuple(rules), cursor, chart_in, table_in)
+
+
+def _draw_model_evidence_chart(axis: Axes, layout: _ModelEvidenceLayout, visual: VisualStyle) -> None:
+    rows = layout.rows
+    y = np.arange(len(rows), dtype=float)
+    series = (
+        (-0.18, visual.accent, None, tuple(row.delta_aicc for row in rows)),
+        (0.18, visual.accent_alt, "//", tuple(row.delta_bic for row in rows)),
+    )
+    finite = [delta for *_style, deltas in series for delta in deltas if delta is not None]
+    span = max(finite) if finite else 0.0
+    axis.set_xlim(0.0, span * 1.25 if span > 0 else 1.0)
+    for offset, color, hatch, deltas in series:
+        positions = [(y[index] + offset, delta) for index, delta in enumerate(deltas)]
+        axis.barh(
+            [position for position, delta in positions if delta is not None],
+            [delta for _position, delta in positions if delta is not None],
+            height=0.32, color=color, edgecolor=visual.text, linewidth=0.6, hatch=hatch,
+        )
+        for position, delta in positions:
+            axis.annotate(
+                "unavailable" if delta is None else _delta_text(delta),
+                (0.0 if delta is None else delta, position), xytext=(4, 0), textcoords="offset points",
+                va="center", ha="left", fontsize=visual.legend_fontsize,
+                color=visual.muted_text if delta is None else visual.text,
+                style="italic" if delta is None else "normal",
+            )
+    axis.set_yticks(y, [f"{row.label}\n{row.status}" for row in rows])
+    for label, row in zip(axis.get_yticklabels(), rows, strict=True):
+        label.set_fontweight("bold" if row.selected else "normal")
+        label.set_color(visual.text if row.eligible else visual.muted_text)
+    axis.set_ylim(len(rows) - 0.5, -1.1)
+    axis.set_xlabel("Δ from each metric's minimum finite score in this region (lower is better)")
+    axis.axvline(0.0, color=visual.text, lw=0.9, linestyle=":")
+    axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
+    axis.legend(
+        handles=[
+            Patch(facecolor=visual.accent, edgecolor=visual.text, linewidth=0.6, label="ΔAICc"),
+            Patch(facecolor=visual.accent_alt, edgecolor=visual.text, linewidth=0.6, hatch="//", label="ΔBIC"),
+        ],
+        loc="upper right", ncol=2, frameon=False, fontsize=visual.legend_fontsize,
+    )
+
+
+def _draw_model_evidence_table(axis: Axes, layout: _ModelEvidenceLayout, visual: VisualStyle) -> None:
+    axis.set_axis_off()
+    axis.set_xlim(0.0, 1.0)
+    axis.set_ylim(layout.table_units, 0.0)
+    for cell in layout.cells:
+        axis.text(
+            cell.x, cell.y, cell.text, va="top", ha="left", fontsize=visual.tick_size, linespacing=1.15,
+            weight="bold" if cell.emphasis in {"header", "selected"} else "normal",
+            color=visual.muted_text if cell.emphasis in {"ineligible", "detail"} else visual.text,
+        )
+    for position, strength in layout.rules:
+        strong = strength == "strong"
+        axis.axhline(position, color=visual.text if strong else visual.edge, lw=0.8 if strong else 0.7)
 
 
 @_serialized_matplotlib
@@ -1759,77 +2057,32 @@ def build_global_model_evidence_figure(
     style: VisualStyle | None = None,
 ) -> Figure:
     visual = _scientific_style(style)
-    assessments = tuple(region_result.recommendation.assessments)
-    figure, axis = _subplots(figsize=(9.4, max(4.8, 0.68 * len(assessments) + 2.4)), constrained_layout=True)
+    layout = _model_evidence_layout(region_result, visual) if region_result.recommendation.assessments else None
+    height_in = 4.8 if layout is None else 0.45 + layout.chart_in + layout.table_in
+    figure = _figure(figsize=(_MODEL_EVIDENCE_FIGURE_WIDTH_IN, height_in), constrained_layout=True)
     try:
-        if not assessments:
+        if layout is None:
+            axis = figure.subplots()
             axis.set_axis_off()
             axis.text(0.5, 0.55, "No pooled model evidence available", ha="center", va="center", transform=axis.transAxes)
             axis.text(0.5, 0.43, region_result.recommendation.rationale, ha="center", va="center", color=visual.muted_text, transform=axis.transAxes)
         else:
-            labels = [_choice_label(item.choice) for item in assessments]
-            finite_aicc = [float(item.aicc) for item in assessments if _finite_number(item.aicc) is not None]
-            finite_bic = [float(item.bic) for item in assessments if _finite_number(item.bic) is not None]
-            min_aicc = min(finite_aicc) if finite_aicc else None
-            min_bic = min(finite_bic) if finite_bic else None
-            delta_aicc = [np.nan if _finite_number(item.aicc) is None or min_aicc is None else float(item.aicc) - min_aicc for item in assessments]
-            delta_bic = [np.nan if _finite_number(item.bic) is None or min_bic is None else float(item.bic) - min_bic for item in assessments]
-            y = np.arange(len(assessments), dtype=float)
-            axis.barh(y - 0.16, delta_aicc, height=0.28, color=visual.accent, edgecolor=visual.text, linewidth=0.6, label="ΔAICc")
-            axis.barh(y + 0.16, delta_bic, height=0.28, color=visual.accent_alt, edgecolor=visual.text, linewidth=0.6, hatch="//", label="ΔBIC")
-            axis.set_yticks(y, labels)
-            axis.invert_yaxis()
-            axis.set_xlabel("Pooled evidence difference (lower is better)")
-            axis.axvline(0.0, color=visual.text, lw=0.9, linestyle=":")
-            axis.grid(axis="x", color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
-            for index, assessment in enumerate(assessments):
-                selected = assessment.choice == region_result.final_decision.choice
-                eligibility = "eligible" if assessment.eligible else "ineligible"
-                flags = [eligibility]
-                if selected:
-                    flags.append("selected")
-                if assessment.fit_status == "fit_failed":
-                    flags.append("fit_failed")
-                if assessment.rejection_reasons:
-                    flags.extend(assessment.rejection_reasons)
-                axis.text(
-                    1.02,
-                    index,
-                    fill(" · ".join(dict.fromkeys(flags)), width=34),
-                    va="center",
-                    transform=axis.get_yaxis_transform(),
-                    fontsize=8,
-                    color=visual.text if assessment.eligible else visual.muted_text,
-                    weight="semibold" if selected else "normal",
-                )
-                axis.scatter(
-                    [0.0],
-                    [index],
-                    marker="*" if selected else ("o" if assessment.eligible else "X"),
-                    s=100 if selected else 55,
-                    facecolor=visual.success if assessment.eligible else visual.error,
-                    edgecolor=visual.text,
-                    linewidth=0.7,
-                    zorder=5,
-                )
-            axis.legend(frameon=False, fontsize=visual.legend_fontsize, loc="lower right")
-            axis.set_title(
-                fill(_model_evidence_subtitle(region_result), width=75),
-                loc="left",
-                pad=10,
-                fontsize=visual.subtitle_size,
-                color=visual.muted_text,
-            )
+            chart, table = figure.subfigures(2, 1, hspace=0.0, height_ratios=(layout.chart_in, layout.table_in))
+            for part in (chart, table):
+                part.set_facecolor("none")
+            chart.suptitle(layout.header, x=0.01, ha="left", fontsize=visual.subtitle_size, color=visual.muted_text)
+            _draw_model_evidence_chart(chart.subplots(), layout, visual)
+            _draw_model_evidence_table(table.subplots(), layout, visual)
         figure.suptitle(
             f"{region_result.region.region_id} · pooled global model evidence",
             fontsize=visual.title_size,
             color=visual.text,
-            weight="semibold",
+            weight="bold",
         )
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -1925,6 +2178,9 @@ def _slope_peak_label(
     candidate_id: str,
     component_id: str,
 ) -> str:
+    name = region_result.final_decision.peak_name(component_id)
+    if name:
+        return name
     matched = [
         (index + 1, component.center_cm1)
         for fit in region_result.fits
@@ -2072,12 +2328,12 @@ def build_spot_slope_small_multiples_figure(
             "Peak center trends and spot slopes",
             fontsize=visual.title_size,
             color=visual.text,
-            weight="semibold",
+            weight="bold",
         )
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -2448,15 +2704,16 @@ def _slope_definition_lines(item: Mapping[str, Any]) -> list[str]:
     if item.get("spot_ols_slope_mean") is None:
         first = "(a) mean of per-SPOT OLS slopes: unavailable"
     else:
-        first = (f"(a) mean of per-SPOT OLS slopes: {item['spot_ols_slope_mean']:.3g}"
+        mean_text, sd_text = format_measurement(item["spot_ols_slope_mean"], item["spot_ols_slope_sd"])
+        first = (f"(a) mean of per-SPOT OLS slopes: {mean_text}"
                  + ("" if item["spot_ols_slope_sd"] is None
-                    else f" ± {item['spot_ols_slope_sd']:.2g} SD (SE {item['spot_ols_slope_se']:.2g})")
+                    else f" ± {sd_text} SD (SE {item['spot_ols_slope_se']:.2g})")
                  + f" {unit}, n={item['spot_ols_slope_n']}"
                  + ("" if item["spot_slope_mean"] is None
                     else f" · registered GLS mean {item['spot_slope_mean']:.3g}"))
     refit = item.get("spot_mean_refit")
     second = (None if refit is None
-              else f"(b) SPOT-mean joint refit, shape shared: {refit['slope']:.3g} ± {refit['standard_error']:.2g}"
+              else f"(b) SPOT-mean joint refit, shape shared: {' ± '.join(format_measurement(refit['slope'], refit['standard_error']))}"
               f" SE {unit}" + ("" if refit["r2"] is None else f", R² {refit['r2']:.3f}")
               if refit["slope"] is not None
               else f"(b) SPOT-mean joint refit: unavailable ({refit['reason']})")
@@ -2473,16 +2730,19 @@ def _slope_definition_lines(item: Mapping[str, Any]) -> list[str]:
                       ("spot_mean_centroid", "centroid in fixed window (auxiliary)")):
         value = item.get(key)
         if value is not None and value["slope"] is not None:
-            extra.append(f"{name}: {value['slope']:.3g} ± {value['standard_error']:.2g} SE {unit}")
+            extra.append(f"{name}: {' ± '.join(format_measurement(value['slope'], value['standard_error']))} SE {unit}")
     fit = item["spot_mean_centre_fit"]
-    prime = (f"(b′) mean of SPOT fitted centres (OLS): {fit['slope']:.3g} ± {fit['standard_error']:.2g} SE {unit}"
+    prime = (f"(b′) mean of SPOT fitted centres (OLS): {' ± '.join(format_measurement(fit['slope'], fit['standard_error']))} SE {unit}"
              + ("" if fit["r2"] is None else f", R² {fit['r2']:.3f}")
              if fit["slope"] is not None else f"(b′) mean of SPOT fitted centres: unavailable ({fit['reason']})")
+    aggregate_text, aggregate_error_text = format_measurement(
+        item["aggregate_slope"], item["aggregate_standard_error"],
+    )
     third = ("(c) registered all-SPOT slope: unavailable: " + str(item["aggregate_reason"] or "no estimate")
              if item["aggregate_slope"] is None
-             else f"(c) registered all-SPOT slope: {item['aggregate_slope']:.3g}"
+             else f"(c) registered all-SPOT slope: {aggregate_text}"
              + ("" if item["aggregate_standard_error"] is None
-                else f" ± {item['aggregate_standard_error']:.2g} SE")
+                else f" ± {aggregate_error_text} SE")
              + f" {unit}" + (f" · {item['aggregate_method']}" if item["aggregate_method"] else ""))
     return [line for line in (first, second, *extra, prime, third) if line is not None]
 
@@ -2508,7 +2768,7 @@ def build_peak_vs_potential_figure(
             axes[0, 0].text(0.5, 0.5, "No centre-vs-potential results available", ha="center",
                             va="center", transform=axes[0, 0].transAxes)
         spot_ids = sorted({spot["spot_id"] for item in components for spot in item["spots"]})
-        palette = plt.get_cmap("viridis")(np.linspace(0.0, 0.85, max(1, len(spot_ids))))
+        palette = mpl.colormaps["viridis"](np.linspace(0.0, 0.85, max(1, len(spot_ids))))
         colors = dict(zip(spot_ids, palette))
         for index, item in enumerate(components):
             axis, mean_axis = axes[2 * index:2 * index + 2, 0]
@@ -2553,7 +2813,7 @@ def build_peak_vs_potential_figure(
                           linestyle="--" if withheld else "-", zorder=4,
                           label="(c) registered all-SPOT")
             axis.text(0.01, 0.98, "\n".join(_slope_definition_lines(item)), transform=axis.transAxes,
-                      va="top", fontsize=8.2, weight="semibold",
+                      va="top", fontsize=8.2, weight="bold",
                       color=visual.error if withheld else visual.text,
                       bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background,
                             "edgecolor": visual.error if withheld else visual.edge, "alpha": 0.95})
@@ -2592,7 +2852,7 @@ def build_peak_vs_potential_figure(
                 mean_grid = np.linspace(float(fit["voltages"].min()), float(fit["voltages"].max()), 50)
                 mean_axis.plot(mean_grid, fit["intercept"] + fit["slope"] * mean_grid, color=visual.success,
                                lw=2.2, zorder=4, label="(b′) OLS line of SPOT-mean centres")
-                slope_text = (f"(b′) OLS slope {fit['slope']:.3g} ± {fit['standard_error']:.2g} SE {CM_INV}/V"
+                slope_text = (f"(b′) OLS slope {' ± '.join(format_measurement(fit['slope'], fit['standard_error']))} SE {CM_INV}/V"
                               + ("" if fit["r2"] is None else f" · R² {fit['r2']:.3f}"))
             else:
                 slope_text = f"(b′) OLS slope unavailable ({fit['reason']})"
@@ -2626,12 +2886,12 @@ def build_peak_vs_potential_figure(
                  "\nslope: (a) mean per-SPOT OLS · (b) SPOT-mean joint refit · (c) registered")
         if withheld:
             title += "\nCentres withheld for this model · slopes are descriptive, not conclusions"
-        figure.suptitle(title, fontsize=visual.title_size, weight="semibold",
+        figure.suptitle(title, fontsize=visual.title_size, weight="bold",
                         color=visual.error if withheld else visual.text)
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -2740,16 +3000,16 @@ def build_peak_vs_potential_exclude_outlier_figure(
                     f"excluded: SPOT {excluded} · RMS distance {item['distances'][excluded]:.2f} {CM_INV}"
                     + ("" if diff is None else f" · slope − others {diff:+.2f} {unit}"),
                     "without it (n={}): {}".format(len(item["kept_spots"]), "unavailable" if kept["slope"] is None
-                                                    else f"{kept['slope']:.3g} ± {kept['standard_error']:.2g} SE {unit}"
+                                                    else f"{' ± '.join(format_measurement(kept['slope'], kept['standard_error']))} SE {unit}"
                                                     + ("" if kept["r2"] is None else f", R² {kept['r2']:.3f}")),
                     "all SPOTs (n={}): {}".format(len(item["kept_spots"]) + 1, "unavailable"
                                                   if every is None or every["slope"] is None
-                                                  else f"{every['slope']:.3g} ± {every['standard_error']:.2g} SE {unit}"
+                                                  else f"{' ± '.join(format_measurement(every['slope'], every['standard_error']))} SE {unit}"
                                                   + ("" if every["r2"] is None else f", R² {every['r2']:.3f}")),
                     "error bars: min–max of remaining SPOTs",
                 ]
             axis.text(0.01, 0.98, "\n".join(lines), transform=axis.transAxes, va="top", fontsize=8.2,
-                      weight="semibold", color=visual.error if withheld else visual.text,
+                      weight="bold", color=visual.error if withheld else visual.text,
                       bbox={"boxstyle": "round,pad=0.35", "facecolor": visual.panel_background,
                             "edgecolor": visual.error if withheld else visual.edge, "alpha": 0.95})
             axis.set_title(item["label"] + (f" · SPOT {excluded} excluded" if excluded else ""),
@@ -2775,12 +3035,12 @@ def build_peak_vs_potential_exclude_outlier_figure(
             title += f"\nexcluded: SPOT {', '.join(dict.fromkeys(excluded_names))}"
         if withheld:
             title += "\nCentres withheld for this model · slopes are descriptive, not conclusions"
-        figure.suptitle(title, fontsize=visual.title_size, weight="semibold",
+        figure.suptitle(title, fontsize=visual.title_size, weight="bold",
                         color=visual.error if withheld else visual.text)
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -2990,24 +3250,13 @@ def build_spot_mean_slope_figure(
                               fontsize=visual.legend_fontsize)
         figure.suptitle(
             "All SPOT slopes · candidate assignment kept" + (" · low-R² highlighted" if highlight_low_r2_spots else ""),
-            fontsize=visual.title_size, color=visual.text, weight="semibold",
+            fontsize=visual.title_size, color=visual.text, weight="bold",
         )
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
-
-
-def _model_evidence_subtitle(region_result: RegionAnalysisResult) -> str:
-    """Name the lowest-AICc candidate and the selected model separately."""
-    recommendation = region_result.recommendation.recommendation
-    lowest = (f"{recommendation.family.replace('_', ' ')} K={recommendation.component_count}"
-              if recommendation is not None else "none")
-    decision = region_result.final_decision
-    selected = (f"{decision.choice.family.replace('_', ' ')} K={decision.choice.component_count}"
-                f" ({decision.origin.replace('_', ' ')})" if decision is not None else "not selected")
-    return f"Lowest finite AICc: {lowest} · Selected for analysis: {selected}"
 
 
 def _region_result(result: AnalysisResult, region_id: str) -> RegionAnalysisResult | None:
@@ -3109,51 +3358,64 @@ def spot_mean_voltage_view(
 @_serialized_matplotlib
 def build_spot_mean_voltage_fit_figure(
     result: AnalysisResult, region_id: str, *, style: VisualStyle | None = None,
+    voltage_domain: tuple[float, float] | None = None,
 ) -> Figure:
+    from .voltage_mean_plotting import component_mean_groups
+
     visual = _scientific_style(style)
     view = spot_mean_voltage_view(result, region_id)
     rows = [row for row in view["rows"] if row["reason"] is None]
-    figure, (stack_axis, residual_axis) = _subplots(
-        2, 1, figsize=(8.6, 9.0), sharex=True, gridspec_kw={"height_ratios": [3.0, 1.6]},
+    figure, (stack_axis, residual_axis, height_axis) = _subplots(
+        3, 1, figsize=(8.6, 12.0), gridspec_kw={"height_ratios": [3.0, 1.6, 1.8]},
         constrained_layout=True,
     )
+    residual_axis.sharex(stack_axis)
+    stack_axis.tick_params(labelbottom=False)
     try:
         if not rows:
             stack_axis.set_axis_off()
             residual_axis.set_axis_off()
-            reason = "\n".join(f"{row['voltage']:g} V: {row['reason']}" for row in view["rows"])
+            height_axis.set_axis_off()
+            reason = "\n".join(f"{voltage_label(row['voltage'], voltage_domain)}: {row['reason']}"
+                               for row in view["rows"])
             stack_axis.text(0.5, 0.5, "Applied-potential SPOT mean unavailable\n" + (
                 reason or "No eligible applied-potential voltage sets; reference fits are shown separately."),
                 ha="center", va="center", transform=stack_axis.transAxes)
             return figure
-        # Stop before viridis' pale yellow so the top potential and its label stay legible.
-        colors = ListedColormap(plt.get_cmap("viridis")(np.linspace(0.0, 0.85, 256)))
-        norm = Normalize(min(row["voltage"] for row in rows), max(row["voltage"] for row in rows))
+        # Use one color per measured potential, stopping before viridis' pale yellow.
+        voltages = np.asarray([row["voltage"] for row in rows])
+        colors = ListedColormap(mpl.colormaps["viridis"](np.linspace(0.0, 0.85, len(voltages))))
+        if len(voltages) > 1:
+            boundaries = np.r_[voltages[0] - (voltages[1] - voltages[0]) / 2,
+                               (voltages[:-1] + voltages[1:]) / 2,
+                               voltages[-1] + (voltages[-1] - voltages[-2]) / 2]
+        else:
+            boundaries = np.array([voltages[0] - 0.5, voltages[0] + 0.5])
+        norm = BoundaryNorm(boundaries, colors.N)
         span = max(float(np.ptp(row["mean_observed"])) for row in rows) or 1.0
         residual_span = max(float(np.ptp(row["mean_residual"])) for row in rows) or 1.0
         for index, row in enumerate(rows):
-            color = colors(norm(row["voltage"]))
+            color = (colors(norm(row["voltage"])) if voltage_domain is None
+                     else voltage_colour(row["voltage"], voltage_domain))
             offset = index * span * 0.35
             x = row["x"]
-            if row["spot_sd"] is not None:
-                stack_axis.fill_between(x, row["mean_observed"] - row["spot_sd"] + offset,
-                                        row["mean_observed"] + row["spot_sd"] + offset,
-                                        color=color, alpha=0.18, lw=0)
             stack_axis.plot(x, row["mean_observed"] + offset, color=color, lw=1.1)
             stack_axis.plot(x, row["mean_fitted"] + offset, color=visual.text, lw=1.0, ls="--")
-            stack_axis.text(x[-1], row["mean_observed"][-1] + offset,
-                            f" {row['voltage']:+.2f} V · n={row['spot_count']}", fontsize=7, va="center",
-                            color=color)
             residual_offset = index * residual_span * 1.2
             residual_axis.axhline(residual_offset, color=visual.muted_text, lw=0.6, ls=":")
             residual_axis.plot(x, row["mean_residual"] + residual_offset, color=color, lw=1.0)
         stack_axis.legend(handles=(
             Line2D([], [], color="#334155", lw=1.1, label="mean observed"),
             Line2D([], [], color=visual.text, lw=1.0, ls="--", label="mean of per-record fits (no refit)"),
-            Patch(color="#334155", alpha=0.18, label="SPOT-to-SPOT ±1 SD (not SE, CI or fit uncertainty)"),
         ), fontsize=7.5, loc="lower left", bbox_to_anchor=(0.0, 1.12), borderaxespad=0.0)
-        figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
-                        label="Potential (V)")
+        if voltage_domain is None:
+            figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
+                            boundaries=boundaries, values=voltages, ticks=voltages,
+                            spacing="uniform", drawedges=True,
+                            label="Potential (V)")
+        else:
+            shared_voltage_colorbar(figure, stack_axis, voltages, voltage_domain,
+                                    label="Potential (mV)", fraction=0.04, pad=0.02)
         stack_axis.set_ylabel("Relative intensity (÷ SPOT mean fitted peak) + offset")
         stack_axis.set_title(f"Offset {span * 0.35:.3g} per potential · common intensity scale",
                              fontsize=visual.subtitle_size)
@@ -3161,7 +3423,45 @@ def build_spot_mean_voltage_fit_figure(
         residual_axis.set_xlabel(f"Raman shift ({CM_INV})")
         residual_axis.set_title("Mean observed − mean fit (same SPOTs; can hide cancelling residuals)",
                                 fontsize=visual.subtitle_size)
-        for axis in (stack_axis, residual_axis):
+        fits = [fit for (key_region, _label), group in group_voltage_fits(result, global_only=True).items()
+                if key_region == region_id for fit in group
+                if _fit_spot_identity(fit) in view["common_spots"] and _fit_curve_xy(fit) is not None]
+        identities = {(fit.metal_group, fit.compound, fit.model_family) for fit in fits}
+        region_result = _region_result(result, region_id)
+        groups = (component_mean_groups(
+            fits, view["common_spots"], voltages,
+            single_component=bool(region_result and region_result.final_decision.choice.component_count == 1),
+        ) if len(identities) == 1 else [])
+        for index, group in enumerate(groups):
+            scales = np.asarray([view["spot_scales"][spot] for spot in group["spots"]])
+            values = group["heights"] / scales[:, None]
+            mean = values.mean(axis=0)
+            color = component_style(index)["color"]
+            name = region_result.final_decision.peak_name(group["component_id"]) if region_result else ""
+            height_axis.plot(voltages, mean, marker=SPOT_MARKERS[index % len(SPOT_MARKERS)],
+                             ls="none", color=color, ms=5, label=name or f"Peak {index + 1}",
+                             gid="mean-component-height")
+            if len(values) > 1:
+                height_axis.errorbar(voltages, mean, yerr=values.std(axis=0, ddof=1),
+                                     fmt="none", color=color, capsize=3, lw=1.0)
+        height_axis.set_xlabel("Potential (V)" if voltage_domain is None else "Potential (mV)")
+        height_axis.set_ylabel("Relative component height")
+        height_axis.set_title("Peak height · mean ± SPOT SD", fontsize=visual.subtitle_size)
+        height_axis.set_xticks(voltages)
+        if voltage_domain is not None:
+            wavenumber_axis_labels(residual_axis)
+            millivolt_axis_labels(height_axis)
+            height_axis.set_xlim(voltage_axis_limits(voltage_domain))
+        if groups:
+            height_axis.legend(fontsize=visual.legend_fontsize)
+            single_spots = [f"Peak {index + 1}" for index, group in enumerate(groups) if len(group["spots"]) == 1]
+            if single_spots:
+                height_axis.text(0.01, 0.02, "SD unavailable (one SPOT): " + ", ".join(single_spots),
+                                 transform=height_axis.transAxes, fontsize=7, color=visual.muted_text)
+        else:
+            height_axis.text(0.5, 0.5, "No compatible component identities for peak-height averaging",
+                             ha="center", va="center", transform=height_axis.transAxes, fontsize=8)
+        for axis in (stack_axis, residual_axis, height_axis):
             axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
         used = sum(row["record_count"] for row in rows)
         notes = [
@@ -3170,22 +3470,28 @@ def build_spot_mean_voltage_fit_figure(
             "each SPOT ÷ its own mean fitted peak over potentials (display normalization;"
             " relative changes within a SPOT, not absolute intensity)",
             f"model: {_model_label(_region_result(result, region_id))} · display only; registered aggregates unchanged",
+            "height: repeats averaged within SPOT, then equal SPOT weights; bars: sample SD, not SE or fit uncertainty",
         ]
+        if groups:
+            notes.append("height SPOTs: " + "; ".join(
+                f"Peak {index + 1}: {len(group['spots'])} used, {len(group['excluded_spots'])} excluded"
+                for index, group in enumerate(groups)))
         if view["excluded_spots"]:
             notes.append("excluded: " + "; ".join(f"{spot} ({why})" for spot, why in view["excluded_spots"].items()))
         refused = [row for row in view["rows"] if row["reason"] is not None]
         if refused:
-            notes.append("not averaged: " + "; ".join(f"{row['voltage']:g} V ({row['reason']})" for row in refused))
+            notes.append("not averaged: " + "; ".join(
+                f"{voltage_label(row['voltage'], voltage_domain)} ({row['reason']})" for row in refused))
         engine = figure.get_layout_engine()
         if isinstance(engine, ConstrainedLayoutEngine):
             engine.set(rect=(0.0, 0.025 * (len(notes) + 1), 1.0, 1.0 - 0.025 * (len(notes) + 1)))
         figure.text(0.01, 0.005, "\n".join(notes), ha="left", va="bottom", fontsize=7.4, color=visual.muted_text)
         figure.suptitle("Fits by potential · mean over SPOTs", fontsize=visual.title_size, color=visual.text,
-                        weight="semibold")
+                        weight="bold")
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -3193,6 +3499,7 @@ def build_spot_mean_voltage_fit_figure(
 def build_spot_mean_selection_figure(
     result: AnalysisResult, region_id: str, spot_ids: Collection[str] | None,
     *, style: VisualStyle | None = None,
+    voltage_domain: tuple[float, float] | None = None,
 ) -> Figure:
     """Mean over the checked SPOTs against the mean over every eligible SPOT (display only)."""
     visual = _scientific_style(style)
@@ -3215,14 +3522,15 @@ def build_spot_mean_selection_figure(
             stack_axis.text(0.5, 0.5, f"Selected-SPOT mean unavailable: {why}",
                             ha="center", va="center", transform=stack_axis.transAxes)
             return figure
-        colors = ListedColormap(plt.get_cmap("viridis")(np.linspace(0.0, 0.85, 256)))
+        colors = ListedColormap(mpl.colormaps["viridis"](np.linspace(0.0, 0.85, 256)))
         voltages = [row["voltage"] for row, _all in pairs]
         norm = Normalize(min(voltages), max(voltages))
         span = max(float(np.ptp(base["mean_observed"])) for _row, base in pairs) or 1.0
         diffs = [row["mean_observed"] - base["mean_observed"] for row, base in pairs]
         diff_span = max(float(np.ptp(diff)) for diff in diffs) or 1.0
         for index, ((row, base), diff) in enumerate(zip(pairs, diffs)):
-            color = colors(norm(row["voltage"]))
+            color = (colors(norm(row["voltage"])) if voltage_domain is None
+                     else voltage_colour(row["voltage"], voltage_domain))
             offset = index * span * 0.35
             x = row["x"]
             if row["spot_sd"] is not None:
@@ -3232,7 +3540,9 @@ def build_spot_mean_selection_figure(
             stack_axis.plot(x, base["mean_observed"] + offset, color=visual.text, lw=1.0, ls="--")
             stack_axis.plot(x, row["mean_observed"] + offset, color=color, lw=1.3)
             stack_axis.text(x[-1], row["mean_observed"][-1] + offset,
-                            f" {row['voltage']:+.2f} V · n={row['spot_count']}/{base['spot_count']}",
+                            (f" {row['voltage']:+.2f} V" if voltage_domain is None
+                             else f" {format_millivolt(row['voltage'])}")
+                            + f" · n={row['spot_count']}/{base['spot_count']}",
                             fontsize=7, va="center", color=color)
             diff_offset = index * diff_span * 1.2
             diff_axis.axhline(diff_offset, color=visual.muted_text, lw=0.6, ls=":")
@@ -3242,14 +3552,20 @@ def build_spot_mean_selection_figure(
             Line2D([], [], color=visual.text, lw=1.0, ls="--", label="mean of all eligible SPOTs"),
             Patch(color="#334155", alpha=0.16, label="checked SPOTs ±1 SD (between SPOTs)"),
         ), fontsize=7.5, loc="upper left")
-        figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
-                        label="Potential (V)")
+        if voltage_domain is None:
+            figure.colorbar(ScalarMappable(norm=norm, cmap=colors), ax=stack_axis, fraction=0.04, pad=0.02,
+                            label="Potential (V)")
+        else:
+            shared_voltage_colorbar(figure, stack_axis, voltages, voltage_domain,
+                                    label="Potential (mV)", fraction=0.04, pad=0.02)
         stack_axis.set_ylabel("Relative intensity (÷ SPOT mean fitted peak) + offset")
         stack_axis.set_title(f"Observed SPOT means · offset {span * 0.35:.3g} per potential",
                              fontsize=visual.subtitle_size)
         diff_axis.set_ylabel("Checked − all + offset")
         diff_axis.set_xlabel(f"Raman shift ({CM_INV})")
         diff_axis.set_title("Checked-SPOT mean − all-SPOT mean (0 = identical)", fontsize=visual.subtitle_size)
+        if voltage_domain is not None:
+            wavenumber_axis_labels(diff_axis)
         for axis in (stack_axis, diff_axis):
             axis.grid(True, color=visual.grid, alpha=visual.grid_alpha, linestyle=":")
         notes = [
@@ -3266,11 +3582,11 @@ def build_spot_mean_selection_figure(
             engine.set(rect=(0.0, 0.025 * (len(notes) + 1), 1.0, 1.0 - 0.025 * (len(notes) + 1)))
         figure.text(0.01, 0.005, "\n".join(notes), ha="left", va="bottom", fontsize=7.4, color=visual.muted_text)
         figure.suptitle("Checked SPOTs vs all SPOTs · mean by potential", fontsize=visual.title_size,
-                        color=visual.text, weight="semibold")
+                        color=visual.text, weight="bold")
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -3310,7 +3626,7 @@ def build_residual_atlas_figure(
             axis.text(0.5, 0.5, "No retained fits for this region",
                       ha="center", va="center", transform=axis.transAxes)
             return figure
-        cmap = plt.get_cmap("RdBu_r").copy()
+        cmap = mpl.colormaps["RdBu_r"].copy()
         norm = Normalize(-3.0, 3.0)
         extreme, over, unavailable = 0.0, 0, []
         mesh = None
@@ -3344,7 +3660,7 @@ def build_residual_atlas_figure(
             f"max |z| {extreme:.2f} · cells |z|>3: {over} · unavailable rows: {len(unavailable)}"
             "\nDisplay saturated at ±3; not a test or exclusion rule", fontsize=visual.subtitle_size)
         figure.suptitle("Residual map · every record", fontsize=visual.title_size, color=visual.text,
-                        weight="semibold")
+                        weight="bold")
         if shared_prefix:
             source_key = 'Filename = shared prefix + row filename suffix. Shared prefix: '
             figure.supxlabel(fill(source_key + repr(shared_prefix), width=112,
@@ -3357,7 +3673,7 @@ def build_residual_atlas_figure(
         axis.tick_params(axis="y", labelsize=6.5)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -3585,11 +3901,11 @@ def build_protocol_observables_figure(
         c_axis.legend(fontsize=7, ncol=2)
         figure.suptitle("C(V) and A(V) beside model centers · computed on demand from the final corrected spectra; "
                         "conditional SE bars; display only, not in the registered report",
-                        fontsize=visual.title_size - 2, color=visual.text, weight="semibold")
+                        fontsize=visual.title_size - 2, color=visual.text, weight="bold")
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -3662,7 +3978,7 @@ def build_shape_summary_figure(
             notes.append("single component: area fraction is 1 by construction")
         notes.append("FWHM shared within each SPOT across potential: shown once per SPOT")
         figure.suptitle("Shape summary · model-fixed panels replaced by constraint notes", fontsize=visual.title_size,
-                        color=visual.text, weight="semibold")
+                        color=visual.text, weight="bold")
         engine = figure.get_layout_engine()
         if isinstance(engine, ConstrainedLayoutEngine):
             engine.set(rect=(0.0, 0.06, 1.0, 0.94))
@@ -3670,7 +3986,7 @@ def build_shape_summary_figure(
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -3803,12 +4119,12 @@ def build_aggregate_slope_forest_figure(
             "Spot slopes and covariance-weighted mean (±1 SE)",
             fontsize=visual.title_size,
             color=visual.text,
-            weight="semibold",
+            weight="bold",
         )
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -3898,11 +4214,11 @@ def build_representative_fit_residual_figure(
             footer_height = min(0.30, 0.027 * len(detail_lines) + 0.025)
             figure.get_layout_engine().set(rect=(0, footer_height, 1, 1 - footer_height))
             figure.text(0.09, 0.018, "\n".join(detail_lines), fontsize=7.2, color=visual.muted_text)
-        figure.suptitle(f"{_compact_display_label(region_result.region.region_id, 48)} · fit quality", fontsize=visual.title_size, color=visual.text, weight="semibold")
+        figure.suptitle(f"{_compact_display_label(region_result.region.region_id, 48)} · fit quality", fontsize=visual.title_size, color=visual.text, weight="bold")
         _style_scientific_figure(figure, visual)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -4229,7 +4545,7 @@ def _close_gallery_figures(*collections: dict[object, Figure]) -> None:
     for collection in collections:
         for figure in collection.values():
             if id(figure) not in closed:
-                plt.close(figure)
+                _close_figure(figure)
                 closed.add(id(figure))
 
 
@@ -4244,7 +4560,7 @@ def _build_fit_status_figure(status: str) -> Figure:
         figure.subplots_adjust(left=0.06, right=0.94, top=0.82, bottom=0.16)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -4278,7 +4594,7 @@ def _build_empty_gallery_status_figure(figure_name: str) -> Figure:
         figure.subplots_adjust(left=0.06, right=0.94, top=0.82, bottom=0.16)
         return figure
     except BaseException:
-        plt.close(figure)
+        _close_figure(figure)
         raise
 
 
@@ -4578,7 +4894,7 @@ def build_region_scientific_figures(
         return figures
     except BaseException:
         for figure in figures.values():
-            plt.close(figure)
+            _close_figure(figure)
         raise
 
 

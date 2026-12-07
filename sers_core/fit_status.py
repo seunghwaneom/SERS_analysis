@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Literal
 
+from .models import component_parameters
 from .types import FitResult, ModelAssessment, ModelChoice
 
 
@@ -100,11 +101,11 @@ def descriptive_final_fit_status(
         for component in fit.components:
             if not component.component_id or not component.candidate_id:
                 reasons.append("component_identity_ambiguous")
-            values = (
-                component.center_cm1, component.height, component.sigma_cm1,
-                component.eta, component.fwhm_cm1,
-                *((component.asymmetry,) if component.asymmetry is not None else ()),
-            )
+            try:
+                values = (*component_parameters(component, fit.model_family), component.fwhm_cm1)
+            except ValueError:
+                reasons.append("nonfinite_fit_output")
+                continue
             if any(not isfinite(value) for value in values):
                 reasons.append("nonfinite_fit_output")
         if fit.fitted_y is not None and any(

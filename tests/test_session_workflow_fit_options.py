@@ -64,7 +64,10 @@ def test_fit_options_defaults_are_detached_and_reset_by_configure(tmp_path, sele
     fresh = SessionWorkflow()
     try:
         assert fresh.fit_options == {
-            "covariance_conditioning": "raw", "width_parametrization": "sigma",
+            "covariance_conditioning": "column_scaled",
+            "width_parametrization": "sigma",
+            "voltage_solver": "dense_exact",
+            "noise_model": "roi_first_diff_mad",
         }
         assert fresh.extra_search_prior is None
         assert fresh.extra_search_comparison is None
@@ -75,7 +78,7 @@ def test_fit_options_defaults_are_detached_and_reset_by_configure(tmp_path, sele
     exposed["width_parametrization"] = "fwhm"
     assert selected_workflow.fit_options["width_parametrization"] == "sigma"
     selected_workflow.set_fit_options(
-        covariance_conditioning="column_scaled", width_parametrization="fwhm",
+        covariance_conditioning="raw", width_parametrization="fwhm",
     )
     assert selected_workflow.draft is before
     assert analysis_plan_to_dict(selected_workflow.draft) == analysis_plan_to_dict(before)
@@ -84,17 +87,29 @@ def test_fit_options_defaults_are_detached_and_reset_by_configure(tmp_path, sele
 
 
 @pytest.mark.parametrize(
-    "conditioning,width", [("invalid", "sigma"), ("raw", "invalid")],
+    "conditioning,width,solver,noise",
+    [
+        ("invalid", "sigma", "dense_exact", "roi_first_diff_mad"),
+        ("column_scaled", "invalid", "dense_exact", "roi_first_diff_mad"),
+        ("column_scaled", "sigma", "invalid", "roi_first_diff_mad"),
+        ("column_scaled", "sigma", "dense_exact", "invalid"),
+    ],
 )
-def test_set_fit_options_rejects_unknown_values(selected_workflow, conditioning, width):
+def test_set_fit_options_rejects_unknown_values(selected_workflow, conditioning, width, solver, noise):
     before = selected_workflow.draft
     with pytest.raises(ValueError, match="must be one of"):
         selected_workflow.set_fit_options(
-            covariance_conditioning=conditioning, width_parametrization=width,
+            covariance_conditioning=conditioning,
+            width_parametrization=width,
+            voltage_solver=solver,
+            noise_model=noise,
         )
     assert selected_workflow.draft is before
     assert selected_workflow.fit_options == {
-        "covariance_conditioning": "raw", "width_parametrization": "sigma",
+        "covariance_conditioning": "column_scaled",
+        "width_parametrization": "sigma",
+        "voltage_solver": "dense_exact",
+        "noise_model": "roi_first_diff_mad",
     }
 
 
@@ -131,22 +146,28 @@ def test_set_fit_options_requires_selected_regions(tmp_path, monkeypatch, lifecy
 
 
 @pytest.mark.parametrize(
-    "conditioning,width,expected",
+    "conditioning,width,solver,noise,expected",
     [
-        ("raw", "sigma", {}),
-        ("column_scaled", "sigma", {"covariance_conditioning": "column_scaled"}),
-        ("raw", "fwhm", {"width_parametrization": "fwhm"}),
-        ("column_scaled", "fwhm", {
+        ("raw", "sigma", "lsmr", "roi_first_diff_mad", {}),
+        ("column_scaled", "sigma", "dense_exact", "roi_first_diff_mad", {
+            "covariance_conditioning": "column_scaled", "voltage_solver": "dense_exact",
+        }),
+        ("raw", "fwhm", "lsmr", "flank_ar1_profile", {
+            "width_parametrization": "fwhm", "noise_model": "flank_ar1_profile",
+        }),
+        ("column_scaled", "fwhm", "dense_exact", "flank_ar1_profile", {
             "covariance_conditioning": "column_scaled", "width_parametrization": "fwhm",
+            "voltage_solver": "dense_exact", "noise_model": "flank_ar1_profile",
         }),
     ],
 )
 def test_only_nondefault_options_reach_assessment_extra_search_and_final(
-    selected_workflow, monkeypatch, conditioning, width, expected,
+    selected_workflow, monkeypatch, conditioning, width, solver, noise, expected,
 ):
     calls = _capture_pipeline(monkeypatch)
     selected_workflow.set_fit_options(
         covariance_conditioning=conditioning, width_parametrization=width,
+        voltage_solver=solver, noise_model=noise,
     )
     selected_workflow.assess()
     selected_workflow.extra_search()
@@ -294,3 +315,23 @@ def test_extra_search_retains_real_assessment_and_changes_its_digest(tmp_path):
         assert workflow.run_final().plan is not None
     finally:
         workflow.close()
+
+
+def test_reassess_with_fit_options_reassesses_undecided_and_rejects_decided(selected_workflow, monkeypatch):
+    calls = _capture_pipeline(monkeypatch)
+    selected_workflow.assess()
+    assert len(calls) == 1
+    reassessed = selected_workflow.reassess_with_fit_options(
+        covariance_conditioning="raw", width_parametrization="fwhm",
+        voltage_solver="lsmr", noise_model="flank_ar1_profile",
+    )
+    assert reassessed.lifecycle == "assessed"
+    assert len(calls) == 2
+    assert calls[1][1]["width_parametrization"] == "fwhm"
+    assert calls[1][1]["noise_model"] == "flank_ar1_profile"
+    recommendation, = reassessed.recommendations
+    selected_workflow.decide(recommendation.region_id, recommendation.recommendation)
+    with pytest.raises(ValueError, match="decisions"):
+        selected_workflow.reassess_with_fit_options(
+            covariance_conditioning="column_scaled", width_parametrization="sigma",
+        )

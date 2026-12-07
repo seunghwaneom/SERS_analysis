@@ -37,12 +37,33 @@ def test_search_range_becomes_an_explicit_candidate_filter(runner):
     assert spec.acquisition_profile.region_search.candidate_filter_cm1 == (2212.0, 2240.0)
 
 
+@pytest.mark.parametrize("speed", ["accurate", "balanced"])
+def test_default_cli_resolves_to_iarpls_v3_with_fixed_iteration_budget(runner, speed):
+    args = runner["build_parser"]().parse_args([
+        "--base-dir", "synthetic",
+        "--speed-profile", speed,
+    ])
+
+    spec, _ = runner["resolve_staged_nir_request"](args, source_paths=("synthetic",))
+
+    parameters = dict(spec.acquisition_profile.discovery.baseline.parameters)
+    assert spec.acquisition_profile.discovery.baseline.method == "iarpls"
+    assert parameters["max_iter"] == 200
+    assert parameters["reference_dx_cm1"] == 0.63
+    expected_id = "nir-cn-iarpls-v3" if speed == "accurate" else "nir-cn-iarpls-v3@"
+    if speed == "accurate":
+        assert spec.profile_id == expected_id
+    else:
+        assert spec.profile_id.startswith(expected_id)
+
+
 def test_gui_importable_profile_matches_builtin_policy(runner):
-    path = Path(__file__).resolve().parents[1] / "config/acquisition_profiles/nir-cn-stable-v2.json"
+    for profile_id in ("nir-cn-stable-v2", "nir-cn-iarpls-v3"):
+        path = Path(__file__).resolve().parents[1] / f"config/acquisition_profiles/{profile_id}.json"
 
-    imported = runner["load_staged_acquisition_profile"](path)
+        imported = runner["load_staged_acquisition_profile"](path)
 
-    assert imported == built_in_acquisition_profile("nir-cn-stable-v2")
+        assert imported == built_in_acquisition_profile(profile_id)
 
 
 def test_fallback_region_remains_an_explicit_geometry_override(runner):

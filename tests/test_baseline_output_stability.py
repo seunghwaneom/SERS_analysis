@@ -169,3 +169,35 @@ def test_real_provider_public_api_runs_on_synthetic_spectrum() -> None:
     assert np.all(np.isfinite(result.corrected))
     if result.termination == "iteration_limit":
         assert diagnostics["output_stability"]["comparison_max_iter"] == 400
+
+
+def test_recommended_iarpls_profile_and_generalized_stability_bounds() -> None:
+    from sers_core.config import RECOMMENDED_ACQUISITION_PROFILE_ID
+    from sers_core.types import BaselineSpec
+
+    profile = built_in_acquisition_profile(RECOMMENDED_ACQUISITION_PROFILE_ID)
+    assert profile.profile_id == "nir-cn-iarpls-v3"
+    assert profile.discovery.baseline.method == "iarpls"
+    assert dict(profile.discovery.baseline.parameters)["reference_dx_cm1"] == pytest.approx(0.63)
+
+    x = np.linspace(0.0, 8.0, 9)
+    y = np.array((-1.0, 1.0, -0.5, 1.5, -1.5, 0.5, -1.0, 1.0, -0.5))
+    spec = BaselineSpec(
+        method="iarpls",
+        parameters=freeze_json_mapping({
+            "lam": 1e5, "tol": 1e-6, "max_iter": 150, "diff_order": 2,
+            "stability_comparison_max_iter": 300, "stability_max_difference_noise_ratio": 0.25,
+        }),
+        context_pad_cm1=25.0,
+        provider="pybaselines",
+        provider_version="1.2.1",
+        irregular_grid_policy="uniform_baseline_interpolation",
+    )
+
+    def fake_iarpls(_self, values, **parameters):
+        return np.zeros_like(values), {"tol_history": np.full(parameters["max_iter"], 1.0)}
+
+    with patch("pybaselines.Baseline.iarpls", autospec=True, side_effect=fake_iarpls):
+        result = estimate_baseline(x, y, spec)
+    assert _diagnostics(result)["output_stability"]["passed"] is True
+    assert _diagnostics(result)["output_stability"]["comparison_max_iter"] == 300

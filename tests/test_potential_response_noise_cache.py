@@ -106,3 +106,27 @@ def test_objective_curves_and_noise_invalidation_are_exact(model, penalty, monke
             assert len(problem._noise_cache) == 2
     other_model = joint._ModelProblem(model, records[:2], settings, 0.0, None)
     assert not other_model._noise_cache
+
+
+@pytest.mark.parametrize("model", ["R", "RS", "E3"])
+def test_objective_only_evaluation_skips_lstsq_without_changing_values(model, monkeypatch):
+    group, settings = synthetic_joint_group()
+    settings = replace(settings, baseline_penalty=4.0)
+    _, _, records = joint._normalise_group(group, settings, None)
+    problem = joint._ModelProblem(model, records[:2], settings, 0.0, None)
+    vector = problem.initial()
+    noise = joint._Noise(0.35, 2.75)
+
+    with_curves = problem.evaluate(vector, noise, curves=True)
+
+    def forbidden_lstsq(*_args, **_kwargs):
+        raise AssertionError("np.linalg.lstsq must not run when curves=False")
+
+    with monkeypatch.context() as context:
+        context.setattr(projection.np.linalg, "lstsq", forbidden_lstsq)
+        objective_only = problem.evaluate(vector, noise, curves=False)
+
+    assert objective_only["objective"].hex() == with_curves["objective"].hex()
+    assert objective_only["wrss"].hex() == with_curves["wrss"].hex()
+    assert objective_only["penalty"].hex() == with_curves["penalty"].hex()
+    assert objective_only["records"] == []

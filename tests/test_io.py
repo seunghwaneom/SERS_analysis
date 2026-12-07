@@ -272,6 +272,64 @@ class IOTests(unittest.TestCase):
             self.assertEqual(r3.metadata["reference_wavenumber_cm1"], 1200)
             self.assertEqual(r3.metadata["metal_group_path"], "Au")
 
+    def test_voltage_parsing_blocks_date_wavenumber_concat_supports_mv_and_physical_bounds(self) -> None:
+        self.assertEqual(extract_voltage_info("PhCN_20260826_0V.asc")[:4], (0.0, 0, "applied", "0.00V"))
+        self.assertTrue(extract_voltage_info("PhCN_20260826_0V.asc")[4])
+        self.assertEqual(extract_voltage_info("sample_2200_0V.asc")[:4], (0.0, 0, "applied", "0.00V"))
+        self.assertTrue(extract_voltage_info("sample_2200_0V.asc")[4])
+        self.assertEqual(extract_voltage_info("sample_-0_50V.asc")[:4], (-0.5, 0, "applied", "-0.50V"))
+        self.assertEqual(extract_voltage_info("sample_-200mV.asc")[:4], (-0.2, 0, "applied", "-0.20V"))
+        self.assertEqual(extract_voltage_info("sample +500 mV.asc")[:4], (0.5, 0, "applied", "0.50V"))
+        self.assertEqual(extract_voltage_info("sample_15V.asc"), (0.0, 0, "none", "ambiguous", False))
+        self.assertEqual(extract_voltage_info("sample_12_05V.asc"), (0.0, 0, "none", "ambiguous", False))
+        self.assertEqual(extract_voltage_info("SPOT_A_-0_005V.asc"), (-0.005, 0, "applied", "-0.005V", True))
+        self.assertEqual(extract_voltage_info("SPOT_A_0_025V.asc"), (0.025, 0, "applied", "0.025V", True))
+        self.assertEqual(extract_voltage_info("SPOT_1_0V.asc"), (0.0, 0, "applied", "0.00V", True))
+        self.assertEqual(extract_voltage_info("SPOT_2_1V.asc"), (1.0, 0, "applied", "1.00V", True))
+        self.assertEqual(extract_voltage_info("1500_01_0V.asc"), (0.0, 0, "applied", "0.00V", True))
+
+    def test_spot_parsing_supports_underscores_hyphens_numbers_and_avoids_words(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            files = {
+                "flat/SPOT_A_-0_005V.asc": ("A", -0.005, "-0.005V"),
+                "flat/SPOT-B_0_025V.asc": ("B", 0.025, "0.025V"),
+                "flat/SPOT_1_0V.asc": ("1", 0.0, "0.00V"),
+                "flat/SPOT_2_1V.asc": ("2", 1.0, "1.00V"),
+                "spotlight/sample_0_10V.asc": (None, 0.1, "0.10V"),
+            }
+            for rel_path in files:
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("2200 10\n2201 11\n", encoding="utf-8")
+
+            records = {
+                Path(record.filepath).relative_to(root).as_posix(): record
+                for record in load_spectral_data(str(root)).records
+            }
+            for rel_path, (expected_spot, expected_voltage, expected_label) in files.items():
+                record = records[rel_path]
+                self.assertEqual(record.spot_letter, expected_spot)
+                self.assertAlmostEqual(record.voltage, expected_voltage, places=9)
+                self.assertEqual(record.metadata["voltage_label"], expected_label)
+                self.assertTrue(record.metadata["is_voltage_applied"])
+
+    def test_asc_parser_supports_comma_semicolon_and_numeric_header(self) -> None:
+        from sers_core.io import parse_wavenumber_intensity_with_counts
+
+        for sep in (",", ", ", ";"):
+            content = "\n".join([
+                "785 nm laser",
+                "2200 cm-1 range",
+                f"2200{sep}10.5",
+                f"2201{sep}12.0",
+            ])
+            x, y, counts = parse_wavenumber_intensity_with_counts(content)
+            self.assertEqual(x.tolist(), [2200.0, 2201.0])
+            self.assertEqual(y.tolist(), [10.5, 12.0])
+            self.assertEqual(counts.malformed_rows, 0)
+            self.assertEqual(counts.valid_points, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -613,7 +613,8 @@ def test_no_decision_rows_without_a_draft(session):
     assert section.decisions.objects == []
 
 
-def _assessed_model_section(session, tmp_path, *, status="recommended", two_regions=False):
+def _assessed_model_section(session, tmp_path, *, status="recommended", two_regions=False,
+                            merged_peaks=False):
     from dataclasses import replace
 
     from sers_core.config import build_analysis_plan_draft, derive_acquisition_profile
@@ -634,10 +635,15 @@ def _assessed_model_section(session, tmp_path, *, status="recommended", two_regi
         ))
     controller._discover_candidates = lambda _paths, profile: _candidate_set(profile)
     controller.preview((str(tmp_path),))
-    workflow.select_candidates(("candidate-a", "candidate-c") if two_regions else ("candidate-a",))
+    workflow.select_candidates(
+        ("candidate-a", "candidate-b") if merged_peaks else
+        ("candidate-a", "candidate-c") if two_regions else ("candidate-a",),
+        merge=merged_peaks,
+    )
 
     def recommendations(_paths, draft):
-        items = tuple(_recommendation(region.region_id) for region in draft.selected_regions)
+        items = tuple(_recommendation(region.region_id, selected_peak_count=len(region.candidate_ids))
+                      for region in draft.selected_regions)
         if status == "review_required_no_finite_aicc":
             return tuple(replace(item, status=status, recommendation=None,
                                  assessments=tuple(replace(assessment, aicc=None,
@@ -699,6 +705,85 @@ def test_bulk_button_accepts_remaining_after_explicit_decision(session, tmp_path
     assert session.workflow.draft.partial_decisions[1].choice == second.recommendation
 
 
+def test_peak_names_are_submitted_per_region_and_survive_refresh(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path, two_regions=True)
+    section.accept_button.clicks += 1
+    first, second = session.workflow.draft.partial_decisions
+    form = section.peak_name_forms[first.region_id]
+    name_layout = section.peak_names.objects[0]
+    form.widgets["0"].value = "  CN stretch  "
+
+    session.refresh(force=True)
+    assert section.peak_name_forms[first.region_id] is form
+    assert section.peak_names.objects[0] is name_layout
+    assert session.workflow.draft.partial_decisions[0].peak_names == ()
+    form.submit()
+
+    decisions = {item.region_id: item for item in session.workflow.draft.partial_decisions}
+    assert decisions[first.region_id].peak_names == ("CN stretch",)
+    assert decisions[second.region_id].peak_names == ()
+    assert section.peak_name_forms[first.region_id].widgets["0"].value == "CN stretch"
+    assert section.peak_name_forms[first.region_id] is form
+    assert section.peak_names.objects[0] is name_layout
+
+
+@pytest.mark.parametrize("merged_peaks", [False, True])
+def test_peak_name_inputs_follow_model_component_count_and_clear_on_change(session, tmp_path, merged_peaks):
+    from sers_core.explorer_redesign import build_staged_decision_cards
+
+    section = _assessed_model_section(session, tmp_path, merged_peaks=merged_peaks)
+    card, = build_staged_decision_cards(session.workflow.draft)
+    section._on_decide(card.region_id, card.choices[-1])
+    form = section.peak_name_forms[card.region_id]
+    names = tuple(f"Named peak {index}" for index in range(card.choices[-1].component_count))
+    assert len(form.widgets) == len(names)
+    for widget, name in zip(form.widgets.values(), names, strict=True):
+        widget.value = name
+    form.submit()
+    assert session.workflow.draft.partial_decisions[0].peak_names == names
+
+    section._on_decide(card.region_id, card.choices[0])
+
+    form = section.peak_name_forms[card.region_id]
+    assert len(form.widgets) == card.choices[0].component_count
+    assert tuple(widget.value for widget in form.widgets.values()) == ("",) * card.choices[0].component_count
+    assert session.workflow.draft.partial_decisions[0].peak_names == ()
+
+
+def test_comparison_run_submits_pending_names_from_every_region(session, tmp_path):
+    section = _assessed_model_section(session, tmp_path, two_regions=True)
+    section.accept_button.clicks += 1
+    first, second = session.workflow.draft.partial_decisions
+    section.peak_name_forms[first.region_id].widgets["0"].value_input = "  Ring low  "
+    section.peak_name_forms[second.region_id].widgets["0"].value = "CN"
+    session.refresh(force=True)
+    assert all(not decision.peak_names for decision in session.workflow.draft.partial_decisions)
+
+    section.apply_pending_peak_names()
+
+    assert [decision.peak_names for decision in session.workflow.draft.partial_decisions] == [
+        ("Ring low",), ("CN",),
+    ]
+    saved = session.workflow.draft
+    section.apply_pending_peak_names()
+    assert session.workflow.draft is saved
+
+
+def test_comparison_run_surfaces_name_validation_failure(session, tmp_path, monkeypatch):
+    section = _assessed_model_section(session, tmp_path)
+    section.accept_button.clicks += 1
+    form, = section.peak_name_forms.values()
+    form.widgets["0"].value = "CN"
+
+    def refuse(*args):
+        raise ValueError("Peak name validation failed")
+
+    monkeypatch.setattr(session.workflow, "set_peak_names", refuse)
+    with pytest.raises(ValueError, match="Peak name validation failed"):
+        section.apply_pending_peak_names()
+    assert session.workflow.draft.partial_decisions[0].peak_names == ()
+
+
 # -- stages 4 and 5: the final run and the export gate -----------------
 
 
@@ -739,7 +824,7 @@ def test_per_record_table_projects_workflow_rows_without_fitting(session, tmp_pa
     assert len(columns) == len(rows) == 4
     assert {"region", "record", "spot", "potential_v", "model", "component", "center_cm1",
             "height", "area", "fwhm_cm1", "reduced_chi2", "warnings"} <= set(columns.columns)
-    assert columns["center_cm1"].tolist() == ["2,228.00 cm⁻¹", "2,240.00 cm⁻¹"] * 2
+    assert columns["center_cm1"].tolist() == ["2228.00 cm⁻¹", "2240.00 cm⁻¹"] * 2
     assert columns["record"].tolist() == [Path(row.filepath).name for row in rows]
     assert set(columns["center_uncertainty"]) == {"no uncertainty"}
     assert "0" not in set(columns["height_uncertainty"])
@@ -788,12 +873,12 @@ def test_result_table_reads_component_parameter_uncertainties(session, monkeypat
     displayed = section.per_record_table.value
     unavailable = format_number_ko(None, "uncertainty")
     assert displayed["center_uncertainty"].tolist() == [
-        f"{format_number_ko(0.0818, 'uncertainty')} cm⁻¹",
-        f"{format_number_ko(0.205, 'uncertainty')} cm⁻¹",
+        "0.082 cm⁻¹",
+        "0.20 cm⁻¹",
         unavailable,
     ]
     assert displayed["height_uncertainty"].tolist() == [
-        f"{format_number_ko(184.0, 'uncertainty')} units unknown",
+        "180 units unknown",
         unavailable,
         unavailable,
     ]
@@ -813,7 +898,7 @@ def test_result_table_units_follow_all_published_records(
     from dataclasses import replace
 
     from sers_core.types import ParameterUncertainty
-    from sers_core.workspace_ux import format_number_ko
+    from sers_core.workspace_ux import format_measurement_ko, format_number_ko
     from tests.test_reporting import _staged_reporting_result
 
     first_path, second_path = (str(tmp_path / name) for name in ("first.asc", "second.asc"))
@@ -848,21 +933,13 @@ def test_result_table_units_follow_all_published_records(
         height_key = f"component_{component_indices[row.component_id]}.height"
         assert errors[height_key] == 0.123456
         assert errors["area"] is not None
-        assert cell["height"] == (
-            f"{format_number_ko(row.height, 'counts').removesuffix(' counts')} {display_unit}"
-        )
-        assert cell["area"] == (
-            f"{format_number_ko(row.area, 'area').removesuffix(' counts·cm⁻¹')} "
-            f"{display_unit}·cm⁻¹"
-        )
-        assert cell["height_uncertainty"] == (
-            f"{format_number_ko(errors[height_key], 'uncertainty')} {display_unit}"
-        )
-        assert cell["area_uncertainty"] == (
-            f"{format_number_ko(errors['area'], 'uncertainty')} {display_unit}·cm⁻¹"
-        )
-        assert cell["center_cm1"] == format_number_ko(row.center_cm1, "cm1")
-        assert cell["fwhm_cm1"] == format_number_ko(row.fwhm_cm1, "cm1")
+        assert (cell["height"], cell["height_uncertainty"]) == format_measurement_ko(
+            row.height, errors[height_key], display_unit)
+        assert (cell["area"], cell["area_uncertainty"]) == format_measurement_ko(
+            row.area, errors["area"], f"{display_unit}·cm⁻¹")
+        assert cell["center_cm1"] == format_measurement_ko(row.center_cm1, None, "cm⁻¹")[0]
+        assert cell["fwhm_cm1"] == format_measurement_ko(
+            row.fwhm_cm1, errors.get("fwhm_cm1"), "cm⁻¹")[0]
         assert cell["potential_v"] == format_number_ko(row.potential_v, "voltage")
         assert cell["reduced_chi2"] == format_number_ko(row.reduced_chi2, "chi2")
 
@@ -980,9 +1057,9 @@ def test_previews_are_suppressed_while_busy(session, tmp_path):
 def test_the_console_carries_every_stage(session):
     app = build_app(session)
     assert set(app.sections) == {
-        "source", "summary", "candidates", "models", "results", "potential",
+        "source", "summary", "candidates", "models", "results", "potential", "saved_fits",
     }
-    assert len({id(section) for section in app.sections.values()}) == 6
+    assert len({id(section) for section in app.sections.values()}) == 7
 
 
 def test_candidate_model_and_result_controls_belong_to_their_review_steps(session):

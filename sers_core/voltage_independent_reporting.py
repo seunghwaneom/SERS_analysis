@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 
 import numpy as np
 
+from .display_formatting import format_measurement
 from .assessment_reporting import _closed, _validate_json
 from .cpa_band import (
     CPABandResult,
@@ -124,6 +125,17 @@ def _voltage_rows(results: Iterable[CPABandResult]) -> list[dict[str, object]]:
 
 
 def _voltage_panel(context: Mapping[str, object]) -> tuple[str, str]:
+    measurements = [
+        {
+            name: format_measurement(row[name], row[error_name])
+            for name, error_name in (
+                ("center_cm1", "local_center_standard_error_cm1"),
+                ("area_counts_cm1", "local_area_standard_error_counts_cm1"),
+                ("fwhm_cm1", "local_fwhm_standard_error_cm1"),
+            )
+        }
+        for row in context.get("voltage_rows", ())
+    ]
     evidence = html.escape(json.dumps({key: context[key] for key in (
         "region", "global_assessment_input_sha256", "global_rejection_reasons", "maximum_component_count", "independent_policy",
     )}, ensure_ascii=False, indent=2))
@@ -136,12 +148,18 @@ def _voltage_panel(context: Mapping[str, object]) -> tuple[str, str]:
 <div id="voltage-legend" class="note"></div>
 <table id="voltage-components"></table>
 <p><a href="voltage_components.csv">Download all voltage-component diagnostics (CSV)</a> · <a href="../../index.html">Return to fallback overview and record-error ledger</a></p>'''
-    script = r'''
+    script = "const voltageMeasurements = " + _json_text(measurements) + ";\n" + r'''
 const voltageRows = DATA.manifest.voltage_independent_context.voltage_rows;
 function renderVoltageAnalysis() {
   const key = model.value || currentRecord()?.preferred_model || selectedFit(currentRecord() || {fits:[]})?.choice.key;
   const items = voltageRows.filter(r => (!metal.value || r.metal === metal.value) && (!spot.value || r.spot === spot.value) && (!key || r.model_key === key));
-  table(document.getElementById("voltage-components"), ["record / replicate", "metal", "spot", "voltage", "model", "component", "identity", "interpretation", "center cm⁻¹", "area counts·cm⁻¹", "FWHM cm⁻¹", "local center SE", "local area SE", "local FWHM SE", "start span", "sensitivity drift", "assignment RMS", "runner-up RMS", "flags / identity note"], items.map(r => [r.filepath + " · " + r.record_id, r.metal, r.spot, r.voltage_label || (r.voltage === null ? "missing voltage" : fmt(r.voltage,3)), r.model_key, r.component_label || r.component_index, r.identity_status, r.interpretation, fmt(r.center_cm1,3), fmt(r.area_counts_cm1,2), fmt(r.fwhm_cm1,3), fmt(r.local_center_standard_error_cm1,3), fmt(r.local_area_standard_error_counts_cm1,3), fmt(r.local_fwhm_standard_error_cm1,3), fmt(r.center_start_span_cm1,3), fmt(r.sensitivity_center_drift_cm1,3), fmt(r.assignment_rms_cm1,3), fmt(r.assignment_runner_up_rms_cm1,3), r.flags + " " + r.identity_note]));
+  table(document.getElementById("voltage-components"), ["record / replicate", "metal", "spot", "voltage", "model", "component", "identity", "interpretation", "center cm⁻¹", "area counts·cm⁻¹", "FWHM cm⁻¹", "local center SE", "local area SE", "local FWHM SE", "start span", "sensitivity drift", "assignment RMS", "runner-up RMS", "flags / identity note"], items.map(r => {
+    const d = voltageMeasurements[voltageRows.indexOf(r)];
+    return [r.filepath + " · " + r.record_id, r.metal, r.spot, r.voltage_label || (r.voltage === null ? "missing voltage" : fmt(r.voltage,3)), r.model_key, r.component_label || r.component_index, r.identity_status, r.interpretation,
+      d.center_cm1[0], d.area_counts_cm1[0], d.fwhm_cm1[0],
+      d.center_cm1[1], d.area_counts_cm1[1], d.fwhm_cm1[1],
+      fmt(r.center_start_span_cm1,3), fmt(r.sensitivity_center_drift_cm1,3), fmt(r.assignment_rms_cm1,3), fmt(r.assignment_runner_up_rms_cm1,3), r.flags + " " + r.identity_note];
+  }));
   const canvas = document.getElementById("voltage-plot"), ctx = canvas.getContext("2d");
   ctx.clearRect(0,0,canvas.width,canvas.height);
   const applied = items.filter(r => r.is_voltage_applied && Number.isFinite(r.voltage));

@@ -644,6 +644,86 @@ def test_all_spots_fits_by_potential_shows_the_spot_mean_and_residual_map_builds
             close_figure(figure)
 
 
+@pytest.mark.parametrize("voltage_count", [1, 3])
+def test_spot_mean_spectra_use_discrete_colors_without_shading_or_curve_labels(voltage_count):
+    result = scientific_result()
+    region = result.region_results[0]
+    voltages = sorted({fit.voltage for fit in region.fits})[:voltage_count]
+    region = replace(region, fits=tuple(fit for fit in region.fits if fit.voltage in voltages))
+    result = replace(result, region_results=(region,))
+    figure = AnalysisGalleryRegistry(result).build(
+        GallerySelection(region.region.region_id, "voltage", "spot-mean-voltage-fit"))
+    try:
+        FigureCanvasAgg(figure).draw()
+        stack, residual = figure.axes[:2]
+        colorbar = figure.axes[-1]
+        assert not stack.collections
+        assert not stack.texts
+        assert len(stack.get_legend().get_texts()) == 2
+        np.testing.assert_allclose(colorbar.get_yticks(), voltages)
+        blocks = colorbar.collections[-1]
+        assert len(blocks.get_facecolors()) == len(voltages)
+        for index, color in enumerate(blocks.get_facecolors()):
+            np.testing.assert_allclose(stack.lines[2 * index].get_color(), color)
+            np.testing.assert_allclose(residual.lines[2 * index + 1].get_color(), color)
+    finally:
+        close_figure(figure)
+
+
+@pytest.mark.parametrize("spot_count", [1, 2])
+def test_spot_mean_peak_heights_show_equal_spot_means_and_sample_sd(spot_count):
+    result = scientific_result()
+    region = result.region_results[0]
+    spots = sorted({plotting._fit_spot_identity(fit) for fit in region.fits})[:spot_count]
+    fits = [fit for fit in region.fits if plotting._fit_spot_identity(fit) in spots]
+    repeated = replace(
+        fits[0], filepath=fits[0].filepath + "-repeat",
+        components=tuple(replace(component, height=component.height * 3) for component in fits[0].components),
+        fitted_y=fits[0].fitted_y * 3, y_roi=fits[0].y_roi * 3,
+    )
+    fits.append(repeated)
+    fits = [replace(fit, components=tuple(reversed(fit.components))) if index % 2 else fit
+            for index, fit in enumerate(fits)]
+    result = replace(result, region_results=(replace(region, fits=tuple(fits)),))
+    voltages = sorted({fit.voltage for fit in fits})
+    scales = {
+        spot: np.mean([
+            np.mean([np.max(fit.fitted_y) for fit in fits
+                     if plotting._fit_spot_identity(fit) == spot and fit.voltage == voltage])
+            for voltage in voltages])
+        for spot in spots
+    }
+    figure = AnalysisGalleryRegistry(result).build(
+        GallerySelection(region.region.region_id, "voltage", "spot-mean-voltage-fit"))
+    try:
+        axis = next(axis for axis in figure.axes if axis.get_xlabel() == "Potential (V)")
+        points = [line for line in axis.lines if line.get_gid() == "mean-component-height"]
+        assert len(points) == len(region.fits[0].components)
+        for index, component in enumerate(region.fits[0].components):
+            values = np.asarray([
+                [np.mean([item.height for fit in fits
+                          if plotting._fit_spot_identity(fit) == spot and fit.voltage == voltage
+                          for item in fit.components if item.candidate_id == component.candidate_id
+                          and item.component_id == component.component_id]) / scales[spot]
+                 for voltage in voltages]
+                for spot in spots
+            ])
+            np.testing.assert_allclose(points[index].get_xdata(), voltages)
+            np.testing.assert_allclose(points[index].get_ydata(), values.mean(axis=0))
+            assert points[index].get_linestyle() == "None"
+            if spot_count > 1:
+                segments = axis.containers[index].lines[2][0].get_segments()
+                expected = values.mean(axis=0)
+                sd = values.std(axis=0, ddof=1)
+                np.testing.assert_allclose(
+                    np.asarray(segments)[:, :, 1], np.column_stack((expected - sd, expected + sd)))
+        if spot_count == 1:
+            assert not axis.containers
+            assert any("SD unavailable" in text.get_text() for text in axis.texts)
+    finally:
+        close_figure(figure)
+
+
 def test_final_status_rows_count_fits_and_quantification():
     result = scientific_result()
     rows = plotting.final_status_rows(result)

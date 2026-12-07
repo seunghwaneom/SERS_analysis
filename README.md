@@ -6,10 +6,13 @@ acquisition folders, keeps source and quality-control metadata attached to each
 record, supports explicit analyst decisions, and evaluates final spectral fits
 on the acquired wavenumber coordinates.
 
-The command-line interface, Tk desktop application, and Panel browser console
-reuse the analysis code in `sers_core`. Notebook-compatible controls also remain
-available. The `nir` name in the code and CLI is a historical modality label for
-the Raman/SERS path; it does not establish the excitation wavelength of a dataset.
+The command-line interface and the unified **Panel browser console** (`sers_panel`)
+reuse the analysis code in `sers_core`. The Panel console (`SERS data analysis panel.py`
+or `SERS data analysis local.py --gui`) is the sole active interactive UI; the
+older Tk desktop surface (`sers_local_gui`, opt-in via `--gui --legacy-tk`) and
+ipywidgets notebook explorer (`sers_core/explorer_redesign.py`) remain frozen
+legacy compatibility layers. The `nir` name in the code and CLI is a historical
+modality label for the Raman/SERS path; it does not establish the excitation wavelength of a dataset.
 The optional observed-potential-response and calibrated-CC analyses have their
 own input, calibration, and interpretation contracts.
 
@@ -89,29 +92,19 @@ Run the examples from a repository checkout. The packaged application declares
 meeting that declaration; older Python 3.11/3.12 compatibility notes in migration
 documents describe earlier environments, not a current installation guarantee.
 
-### Base CLI / Tk environment on Windows
+### Active Panel console & base CLI environment on Windows
 
 ```powershell
 python --version
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
-.\.venv\Scripts\python.exe "SERS data analysis local.py" --help
-.\.venv\Scripts\python.exe "SERS data analysis local.py" --gui
-```
-
-Using the environment's interpreter explicitly avoids ambiguity about which
-Python installation runs the analysis. Tk also requires a Python installation
-with Tcl/Tk support.
-
-### Optional Panel environment
-
-```powershell
 python -m venv .venv-panel
 .\.venv-panel\Scripts\python.exe -m pip install -r requirements-panel-lock.txt
 & "./SERS panel.cmd" --port 5006
+.\.venv-panel\Scripts\python.exe "SERS data analysis local.py" --help
+.\.venv-panel\Scripts\python.exe "SERS data analysis local.py" --gui  # launches Panel
 ```
 
-The launcher uses `.venv-panel`. The console displays English by default; use
+Using the environment's interpreter explicitly avoids ambiguity about which
+Python installation runs the analysis. The Panel console displays English by default; use
 `--lang ko` or `SERS_UI_LANGUAGE=ko` for Korean display text:
 
 ```powershell
@@ -121,6 +114,8 @@ The launcher uses `.venv-panel`. The console displays English by default; use
 Language selection changes display text, not record identities, results, or
 exported scientific values. A browser folder picker selects paths on the
 machine running the Panel server. Details are in [PANEL.md](docs/PANEL.md).
+Headless CLI runs only require [requirements-lock.txt](requirements-lock.txt);
+the frozen legacy Tk GUI (`--gui --legacy-tk`) additionally requires Tcl/Tk support.
 
 ### Packaged application with uv
 
@@ -167,11 +162,14 @@ For example, to discover candidates and save a plan for review:
   --write-analysis-plan "D:\SERS\plans\discovery.json"
 ```
 
-Relevant options include `--data-root`, `--analysis-plan`, `--report-output`,
-`--frozen-protocol`, `--normalization`, `--extra-search`,
-`--covariance-conditioning`, and `--width-parametrization`. Extra search requires
-an existing `--analysis-plan` and a distinct `--write-analysis-plan`; see
-[FIT_WARNINGS.md](docs/FIT_WARNINGS.md) for the constraints.
+Relevant options include `--data-root`, `--acquisition-profile` (default:
+`nir-cn-iarpls-v3`; legacy `nir-cn-stable-v2` and `nir-cn-v1` remain available),
+`--analysis-plan`, `--report-output`, `--frozen-protocol`, `--normalization`,
+`--extra-search`, `--voltage-solver` (default: `dense-exact`),
+`--covariance-conditioning` (default: `column-scaled`), `--noise-model`
+(default: `roi-first-diff-mad`), and `--width-parametrization`. Extra search
+requires an existing `--analysis-plan` and a distinct `--write-analysis-plan`;
+see [FIT_WARNINGS.md](docs/FIT_WARNINGS.md) for the constraints.
 
 The default `--normalization none` disables intensity normalization. Despiking,
 endpoint leveling, and baseline correction are separate settings; it does not
@@ -238,10 +236,10 @@ it requires explicitly reviewed settings as described in
 
 | Layer | Important files | Relationship to the analysis |
 | --- | --- | --- |
-| CLI | [SERS data analysis local.py](SERS%20data%20analysis%20local.py) | `build_parser`, `resolve_staged_nir_request`, and `run_from_args` dispatch validated task settings and plans to the relevant core route. |
-| Tk | [sers_local_gui/app.py](sers_local_gui/app.py), [state.py](sers_local_gui/state.py), [frames.py](sers_local_gui/frames.py), `analysis_*`, `publication_review*` | `AnalysisController` and `SersGuiApp` own desktop state and review. Tk calls the shared pipeline while retaining its own controller. |
-| Panel | [sers_panel/app.py](sers_panel/app.py), [state.py](sers_panel/state.py), [sections/](sers_panel/sections/), [display.py](sers_panel/display.py), [theme.py](sers_panel/theme.py) | `SessionState` wraps [SessionWorkflow](sers_core/session_workflow.py). Stage sections present source, summary, candidates, models, results, potential response, and multiple-dataset controls. Worker completion is published through owner-thread state handling. |
-| Notebook compatibility | [explorer_redesign.py](sers_core/explorer_redesign.py), [gui.py](sers_core/gui.py) | Notebook/controller widgets remain in `sers_core`; the package should not be described as entirely free of UI helpers. |
+| CLI | [SERS data analysis local.py](SERS%20data%20analysis%20local.py) | `build_parser`, `resolve_staged_nir_request`, and `run_from_args` dispatch validated task settings and plans to the relevant core route; `--gui` launches Panel by default (`--legacy-tk` opts into frozen Tk). |
+| Panel (Active UI) | [sers_panel/app.py](sers_panel/app.py), [state.py](sers_panel/state.py), [sections/](sers_panel/sections/), [display.py](sers_panel/display.py), [theme.py](sers_panel/theme.py) | `SessionState` wraps [SessionWorkflow](sers_core/session_workflow.py). Sole active interactive UI presenting source, summary, candidates, models, results, potential response, and multiple-dataset controls. Worker completion is published through owner-thread state handling. |
+| Tk (Frozen Legacy) | [sers_local_gui/app.py](sers_local_gui/app.py), [state.py](sers_local_gui/state.py), [frames.py](sers_local_gui/frames.py), `analysis_*`, `publication_review*` | Frozen legacy desktop UI retained for `--gui --legacy-tk` backward compatibility. |
+| Notebook compatibility (Frozen Legacy) | [explorer_redesign.py](sers_core/explorer_redesign.py), [staged_views.py](sers_core/staged_views.py), [gui.py](sers_core/gui.py) | Widget-free staged view/controller helpers live in `staged_views.py`; `explorer_redesign.py` is frozen legacy compatibility for notebooks. |
 | Reports and figures | [reporting.py](sers_core/reporting.py), [plotting.py](sers_core/plotting.py), [gallery_rendering.py](sers_core/gallery_rendering.py), task-specific reporting/plotting modules | Render results, residuals, comparisons, tables, and manifests from the relevant result objects. |
 | Reviewed export | [reviewed_a_publication.py](sers_core/reviewed_a_publication.py), [frozen_export.py](sers_core/frozen_export.py), [publication_provenance.py](sers_core/publication_provenance.py), [potential_response_reporting.py](sers_core/potential_response_reporting.py) | Bind evidence, preparation, and approvals to specific result identities. General reports and reviewed A/potential packages have distinct validation and publication rules. |
 | Recording and replay | [recording.py](sers_core/recording.py), [multicohort_store.py](sers_core/multicohort_store.py) | Record sessions/notebooks and persist comparison evidence. Saved comparison-store replay can use retained arrays without reopening original ASC files. |
@@ -420,7 +418,7 @@ upstream projects or their official documentation.
 | Project | Requirement / direct pin | Use in this repository |
 | --- | --- | --- |
 | [NumPy](https://numpy.org/) | `>=1.24` / `2.4.6` | Native spectral arrays, vectorized profiles, matrix operations, covariance, and numerical summaries throughout `sers_core`. |
-| [SciPy](https://scipy.org/) | `>=1.10` / `1.17.1` | Optimization, sparse baseline solves, peak detection/widths, Savitzky–Golay operations, interpolation, distributions, and numerical inference. See `preprocess.py`, `fitters.py`, and the specialized fit engines. |
+| [SciPy](https://scipy.org/) | `>=1.16` / `1.17.1` | Optimization, sparse baseline solves, peak detection/widths, Savitzky–Golay operations, interpolation, distributions, and numerical inference. See `preprocess.py`, `fitters.py`, and the specialized fit engines. |
 | [pybaselines](https://pybaselines.readthedocs.io/en/stable/) | `==1.2.1` / `1.2.1` | Direct baseline provider and a comparison reference for native ALS/arPLS implementations; details below. |
 | [Matplotlib](https://matplotlib.org/) | `>=3.7` / `3.11.1` | Spectra, residuals, model/uncertainty/comparison figures, and PNG/SVG/PDF figure export. |
 | [ipywidgets](https://ipywidgets.readthedocs.io/) | `>=8,<9` / `8.1.9` | Notebook explorer controls in `explorer_redesign.py`, distinct from Panel controls. |

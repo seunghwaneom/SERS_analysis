@@ -1041,3 +1041,59 @@ def test_select_all_candidates_groups_touching_windows_and_keeps_separate_peaks(
     status, choices, _ = assessment_policy_for_selected_peaks(region)
     assert status == "ready"
     assert {choice.component_count for choice in choices} == {1, 2, 3}
+
+
+def test_arpls_stable_and_manual_bounds_only_region_reach_final_publication_bundle(tmp_path):
+    from sers_core.reporting import (
+        build_a_references,
+        validate_a_evidence_reference,
+        validate_a_result_reference,
+    )
+
+    source_dir = tmp_path / "cohort"
+    source_dir.mkdir()
+    x = np.linspace(2160.0, 2320.0, 321)
+    for spot in ("SPOT_A", "SPOT_B"):
+        spot_dir = source_dir / spot
+        spot_dir.mkdir()
+        for idx, (label, shift) in enumerate((("-0_1V", -0.5), ("0_0V", 0.0), ("0_1V", 0.5))):
+            # Keep the primary discovery peak at 2240 cm-1 while placing a weak shoulder near 2212 cm-1.
+            y = 100.0 + pseudo_voigt(x, 120.0, 2240.0, 4.0, 0.45) + pseudo_voigt(x, 18.0, 2212.0 + shift, 3.0, 0.4)
+            np.savetxt(spot_dir / f"{spot}_{idx}_{label}.asc", np.c_[x, y])
+
+    workflow = SessionWorkflow()
+    try:
+        workflow.configure(
+            str(source_dir),
+            2200.0,
+            2280.0,
+            baseline="arpls_stable",
+            assessment_fit_attempts=1,
+            assessment_fit_maxfev=250,
+        )
+        assert workflow.draft is not None
+        assert workflow.draft.acquisition_profile.profile_id.startswith("nir-cn-stable-v2")
+
+        workflow.discover()
+        manual_region = workflow.select_manual_region(2202.0, 2222.0).selected_regions[0]
+        assert manual_region.selection_origin == "manual"
+        assert manual_region.candidate_ids == ()
+
+        assessed = workflow.assess()
+        assert assessed.recommendations[0].assessment_operation == "ready"
+        workflow.accept_recommendations()
+        final_result = workflow.run_final()
+        assert final_result.plan is not None and final_result.draft is None
+        components = final_result.region_results[0].fits[0].components
+        assert len(components) == 1
+        assert components[0].candidate_id == f"manual-{manual_region.region_id}-0"
+
+        refs = build_a_references(final_result)
+        validate_a_result_reference(refs.result_ref)
+        validate_a_evidence_reference(refs.evidence_ref)
+
+        exported = workflow.export_result(str(tmp_path / "manual_report"))
+        manifest = load_report_manifest(exported)
+        assert manifest["regions"][0]["region"]["candidate_ids"] == ()
+    finally:
+        workflow.close()

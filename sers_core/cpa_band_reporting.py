@@ -13,6 +13,7 @@ from typing import Any, Iterable, Mapping
 import numpy as np
 
 from .cpa_band import BandModelFit, CPABandResult, voltage_independent_models
+from .display_formatting import format_measurement
 from .types import CancelCheck
 
 
@@ -414,7 +415,29 @@ def _report_metrics(
 
 
 def _render_html(manifest: Mapping[str, object], records: list[dict[str, object]]) -> str:
-    manifest_json = _html_json_text({"manifest": manifest, "records": records})
+    measurements = {
+        record["id"]: {
+            fit["choice"]["key"]: {
+                name: [
+                    format_measurement(
+                        value,
+                        fit[error_name][index] if index < len(fit[error_name]) else None,
+                    )
+                    for index, value in enumerate(fit[name])
+                ]
+                for name, error_name in (
+                    ("centers_cm1", "center_standard_errors_cm1"),
+                    ("fwhm_cm1", "fwhm_standard_errors_cm1"),
+                    ("component_areas", "component_area_standard_errors"),
+                )
+            }
+            for fit in record["fits"]
+        }
+        for record in records
+    }
+    manifest_json = _html_json_text({
+        "manifest": manifest, "records": records, "measurements": measurements,
+    })
     context = manifest.get("voltage_independent_context")
     preprocessed_input = bool(context) and context.get("independent_policy", {}).get("input") == "audited_preprocessed_native_spectrum"
     curve_label = "preprocessed" if preprocessed_input else "raw"
@@ -657,12 +680,12 @@ function renderRecord() {{
   table(document.getElementById("models"), ["model","status","rounds","stopped","AICc","BIC","RMSE","rho1","centers","FWHM","flags"], r.fits.map(f => [
     f.choice.key, f.eligible ? "eligible" : (f.success ? "review" : "failed"), fmt(f.optimization_rounds,0), terminationLabel(f),
     fmt(f.aicc,2), fmt(f.bic,2), fmt(f.rmse_counts,2), fmt(f.residual_lag1,3),
-    f.centers_cm1.map(v => fmt(v,2)).join(", "), f.fwhm_cm1.map(v => fmt(v,2)).join(", "), f.flags.join(", ")
+    DATA.measurements[r.id][f.choice.key].centers_cm1.map(v => v[0]).join(", "), DATA.measurements[r.id][f.choice.key].fwhm_cm1.map(v => v[0]).join(", "), f.flags.join(", ")
   ]));
   const componentRows = [];
   for (const f of r.fits) f.centers_cm1.forEach((center, i) => componentRows.push([
-    f.choice.key, (f.component_labels[i] || String(i+1)), f.component_identity_status, fmt(center,2), fmt(f.fwhm_cm1[i],2), fmt(f.component_areas[i],1),
-    fmt(f.center_standard_errors_cm1[i],3), fmt(f.center_start_spans_cm1[i],3),
+    f.choice.key, (f.component_labels[i] || String(i+1)), f.component_identity_status, DATA.measurements[r.id][f.choice.key].centers_cm1[i][0], DATA.measurements[r.id][f.choice.key].fwhm_cm1[i][0], DATA.measurements[r.id][f.choice.key].component_areas[i][0],
+    DATA.measurements[r.id][f.choice.key].centers_cm1[i][1], fmt(f.center_start_spans_cm1[i],3),
     (r.center_drifts_cm1[f.choice.key] || [])[i] === undefined ? "" : fmt(r.center_drifts_cm1[f.choice.key][i],3)
   ]));
   table(document.getElementById("components"), ["model","component","identity status","center","FWHM","area","local SE","start span","sensitivity drift"], componentRows);
