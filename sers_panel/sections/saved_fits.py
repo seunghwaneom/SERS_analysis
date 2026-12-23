@@ -126,6 +126,9 @@ class SavedFitsSection:
                 f"Saved: {self.library.last_saved}", f"저장 완료: {self.library.last_saved}",
             )) + "</p>" if self.library.last_saved else
             '<p class="sers-muted-note">' + escape(tr(
+                "Ready to save this fitted result.", "현재 피팅 결과를 저장할 수 있습니다.",
+            )) + "</p>" if not self.save_button.disabled else
+            '<p class="sers-muted-note">' + escape(tr(
                 "Available after the single fit finishes.", "단일 피팅 완료 후 저장할 수 있습니다.",
             )) + "</p>"
         )

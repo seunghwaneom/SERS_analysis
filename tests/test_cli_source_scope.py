@@ -8,6 +8,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 
 def _load_runner_module():
     module_path = Path(__file__).resolve().parents[1] / "SERS data analysis local.py"
@@ -88,6 +90,89 @@ def test_single_nested_asc_folder_is_implicitly_selected(tmp_path) -> None:
     )
 
     assert resolved == [nested.resolve()]
+
+
+def test_mixed_root_and_nested_spectra_require_explicit_scope(tmp_path, capsys) -> None:
+    runner = _load_runner_module()
+    root = tmp_path / "data"
+    _write_asc(root / "sample_0.00V.asc")
+    _write_asc(root / "SPOTB1" / "sample_0.50V.asc")
+    options = ["--baseline-method", "endpoint", "--plot-scope", "none"]
+    result = _fake_result()
+
+    with (
+        patch.object(runner, "_require_staged_profile_provider"),
+        patch("sers_core.pipeline.run_analysis_on_records", return_value=result) as pipeline,
+        patch.object(
+            runner, "_complete_staged_outcome",
+            return_value=runner.CLIOutcome(0, result, object(), None, result.plan),
+        ),
+    ):
+        assert runner.main(["--data-root", str(root), *options]) == 2
+        pipeline.assert_not_called()
+        error = capsys.readouterr().err
+        assert ". (1 .asc)" in error
+        assert "SPOTB1 (1 .asc)" in error
+        assert "--base-dir" in error
+
+        assert runner.main(["--base-dir", str(root), *options]) == 0
+        pipeline.assert_called_once()
+        assert {Path(record.filepath).parent for record in pipeline.call_args.args[0]} == {
+            root, root / "SPOTB1",
+        }
+
+
+def test_implicit_scope_ignores_marked_output_subtrees(tmp_path) -> None:
+    from sers_core.io import P0_OUTPUT_MARKER
+
+    runner = _load_runner_module()
+    _write_asc(tmp_path / "SPOTA1" / "sample_0.00V.asc")
+    _write_asc(tmp_path / "previous" / "export" / "sample_0.50V.asc")
+    (tmp_path / "previous" / P0_OUTPUT_MARKER).touch()
+
+    assert runner.resolve_analysis_dirs(SimpleNamespace(base_dir=None), tmp_path) == [
+        (tmp_path / "SPOTA1").resolve()
+    ]
+    with pytest.raises(runner.CLIUsageError, match="prior run output"):
+        runner.resolve_base_dir(None, tmp_path / "previous")
+
+
+def test_implicit_scope_requires_a_complete_scan(tmp_path) -> None:
+    runner = _load_runner_module()
+    _write_asc(tmp_path / "sample_0.00V.asc")
+    assert runner.find_asc_parent_counts(tmp_path, 1, require_complete=True) == {tmp_path: 1}
+    _write_asc(tmp_path / "SPOTB1" / "sample_0.50V.asc")
+    with pytest.raises(runner.CLIUsageError, match="--base-dir"):
+        runner.find_asc_parent_counts(tmp_path, 1, require_complete=True)
+    with patch.object(runner.os, "scandir", side_effect=PermissionError):
+        with pytest.raises(runner.CLIUsageError, match="--base-dir"):
+            runner.resolve_base_dir(None, tmp_path)
+        assert runner.resolve_base_dir(str(tmp_path), tmp_path) == tmp_path.resolve()
+
+
+def test_bounded_scan_keeps_breadth_first_order_and_counts_non_spectra(tmp_path):
+    runner = _load_runner_module()
+    deep, shallow = tmp_path / "a" / "deeper", tmp_path / "B"
+    _write_asc(deep / "first.asc")
+    _write_asc(shallow / "second.ASC")
+    (tmp_path / "notes.txt").touch()
+
+    assert runner.find_first_asc_parent(tmp_path, 1) is None
+    assert runner.find_first_asc_parent(tmp_path, 2) == shallow
+    assert runner.find_asc_parent_counts(tmp_path, 2) == {shallow: 1}
+    assert list(runner.find_asc_parent_counts(tmp_path, 3, require_complete=True)) == [
+        shallow, deep,
+    ]
+
+
+def test_potential_response_does_not_infer_a_mixed_source(tmp_path, capsys) -> None:
+    runner = _load_runner_module()
+    _write_asc(tmp_path / "sample_0.00V.asc")
+    _write_asc(tmp_path / "SPOTB1" / "sample_0.50V.asc")
+    with patch("sers_core.potential_response_inputs.load_potential_response_records") as load:
+        assert runner.main(["--task", "potential_response", "--data-root", str(tmp_path)]) == 2
+        load.assert_not_called()
+    assert "--base-dir" in capsys.readouterr().err
 
 
 def test_direct_asc_data_root_proceeds_and_prints_record_scope(

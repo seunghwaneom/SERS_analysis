@@ -44,6 +44,16 @@ def patch_file(root, path, before, after):
     source.write_text(text.replace(before, after), encoding="utf-8")
 
 
+def test_retained_server_compiles_only_its_own_view_modules(monkeypatch):
+    retained = live_update.VIEW_MODULES - {"sers_panel.cn_local_plot_view"}
+    monkeypatch.setattr(live_update, "VIEW_MODULES", retained)
+    code = live_update.PresentationCode()
+    try:
+        assert set(code.sources) == retained
+    finally:
+        code.close()
+
+
 def test_button_applies_disk_patch_and_preserves_inputs_and_other_window(view, patch_root):
     other = build_app()
     try:
@@ -52,7 +62,7 @@ def test_button_applies_disk_patch_and_preserves_inputs_and_other_window(view, p
         source.widgets["source"].value = "unsubmitted-folder-edit"
         submitted = source.value
         workflow = view.session.workflow
-        patch_file(patch_root, "sers_panel/app.py", "SERS Lab Console</div>", "PATCH APPLIED</div>")
+        patch_file(patch_root, "sers_panel/console_shell.py", "SERS Lab Console</div>", "PATCH APPLIED</div>")
         view.shell.update_button.clicks += 1
         assert "PATCH APPLIED" in view.shell.header.object
         assert "PATCH APPLIED" not in other.shell.header.object

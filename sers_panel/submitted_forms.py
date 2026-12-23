@@ -1,0 +1,128 @@
+"""Capture explicit widget submissions and keep table selections stable by id."""
+from __future__ import annotations
+
+from typing import Any, Callable, Mapping, Sequence
+
+
+class SubmitForm:
+    """Widget values reach an action only when the analyst submits them.
+
+    The surface this replaces used a form whose value stayed ``None`` until
+    submitted, and three scientific gates depend on that: an action must act on
+    what was reviewed and submitted, never on whatever a widget happens to hold
+    at the moment the button is pressed.  Panel widgets are live, so the
+    snapshot has to be taken explicitly.
+
+    Read ``form.value`` in an action handler.  Never read ``widget.value``.
+    """
+
+    def __init__(
+        self,
+        widgets: dict[str, Any],
+        *,
+        submit_label: str,
+        on_submit: Callable[[dict[str, Any]], None] | None = None,
+        before_submit: Callable[[dict[str, Any]], bool] | None = None,
+        stylesheets: list[str] | None = None,
+    ) -> None:
+        import panel as pn
+
+        self._widgets = dict(widgets)
+        self._value: dict[str, Any] | None = None
+        self._subscribers: list[Callable[[], None]] = []
+        self._on_submit = on_submit
+        # A veto keeps the previous snapshot: a declined submit was never applied.
+        self._before_submit = before_submit
+        self.submit_button = pn.widgets.Button(
+            label=submit_label, color="primary",
+            stylesheets=stylesheets or [],
+        )
+        self.submit_button.on_click(self._submit)
+
+    @property
+    def value(self) -> dict[str, Any] | None:
+        """The submitted snapshot, or ``None`` before the first submit."""
+        return None if self._value is None else dict(self._value)
+
+    @property
+    def widgets(self) -> dict[str, Any]:
+        return dict(self._widgets)
+
+    def subscribe(self, callback: Callable[[], None]) -> None:
+        self._subscribers.append(callback)
+
+    def _submit(self, _event: Any = None) -> None:
+        snapshot = {name: widget.value for name, widget in self._widgets.items()}
+        if self._before_submit is not None and not self._before_submit(dict(snapshot)):
+            return
+        self._value = snapshot
+        if self._on_submit is not None:
+            self._on_submit(dict(self._value))
+        for callback in self._subscribers:
+            callback()
+
+    def submit(self) -> None:
+        """Take the snapshot now, exactly as pressing the submit button does."""
+        self._submit()
+
+    def adopt(self, values: dict[str, Any]) -> None:
+        """Record values an action applied on the analyst's behalf.
+
+        Both the widgets and the submitted snapshot take them, so what the form
+        reports as submitted stays equal to what the workflow actually used.
+        """
+        for name, value in values.items():
+            self._widgets[name].value = value
+        if self._value is not None:
+            self._value.update(values)
+
+    def invalidate(self) -> None:
+        """Drop the snapshot, so a dependent action is gated again."""
+        self._value = None
+        for callback in self._subscribers:
+            callback()
+
+
+class SelectionTracker:
+    """Table selection that survives a rebuild, because it travels as ids.
+
+    A table is rebuilt whenever published state moves, and a row-index
+    selection then points at whatever now occupies that position.  The desktop
+    surface carried the same defect in its candidate list until it was fixed by
+    keying the highlight on candidate id; this keeps the browser surface from
+    repeating it.  An id that disappears is simply dropped rather than handed
+    to a different row.
+    """
+
+    def __init__(self, id_column: str = "candidate_id") -> None:
+        self.id_column = id_column
+        self._ids: tuple[str, ...] = ()
+
+    def remember(self, rows: Sequence[Mapping[str, Any]], indices: Sequence[int]) -> None:
+        self._ids = tuple(
+            str(rows[index][self.id_column])
+            for index in indices
+            if 0 <= index < len(rows)
+        )
+
+    def indices_for(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        wanted = set(self._ids)
+        return [
+            index for index, row in enumerate(rows)
+            if str(row[self.id_column]) in wanted
+        ]
+
+    def selected_ids(self, rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+        """Only the ids still present, in the table's current order."""
+        wanted = set(self._ids)
+        return tuple(
+            str(row[self.id_column]) for row in rows
+            if str(row[self.id_column]) in wanted
+        )
+
+    def discard(self, ids: Sequence[str]) -> None:
+        blocked = set(ids)
+        self._ids = tuple(candidate_id for candidate_id in self._ids if candidate_id not in blocked)
+
+    def clear(self) -> None:
+        self._ids = ()

@@ -101,6 +101,38 @@ def show_browse_root(browser: Any, root: str) -> None:
     browser._directory.param.trigger("enter_pressed")
 
 
+def navigate_browse_folder(select: Any, browser: Any, path: str) -> None:
+    """Ensure ``path`` is listed as a browse root, select it, and display it."""
+    if path not in select.options:
+        select.options = [*select.options, path]
+    select.value = path
+    show_browse_root(browser, path)
+
+
+def apply_typed_browse_path(select: Any, browser: Any, raw: Any) -> tuple[bool, str | None]:
+    """Validate a typed FileSelector directory and re-root when outside current root."""
+    path = os.path.abspath(os.path.expanduser(str(raw or "")))
+    root = browser.root_directory
+    inside = root is not None and (
+        os.path.normcase(path) == os.path.normcase(str(root))
+        or os.path.normcase(path).startswith(os.path.normcase(os.path.join(str(root), "")))
+    )
+    if not os.path.isdir(path):
+        return False, tr(
+            f"Not moved: the folder does not exist: {path}",
+            f"존재하지 않는 폴더라 이동하지 않았습니다: {path}",
+        )
+    if not inside:
+        # This server only listens on loopback and a typed path can already read
+        # any local folder, so an explicitly typed existing folder becomes a
+        # browse root instead of being refused.
+        if path not in select.options:
+            select.options = [*select.options, path]
+        select.value = path
+        return True, None
+    return False, None
+
+
 def localize_file_selector(browser: Any) -> None:
     """Translate the picker's built-in list headings and hints in Korean mode.
 
@@ -164,6 +196,7 @@ class SourceSection:
             sizing_mode="stretch_width",
             stylesheets=[*css, theme.SCROLL_X_CSS],
         )
+        self.browser._directory.name = tr("Directory", "폴더 경로")
         localize_file_selector(self.browser)
         roots = browse_roots()
         self.browse_root_select = pn.widgets.Select(
@@ -184,7 +217,7 @@ class SourceSection:
             stylesheets=css,
             description=tr(
                 "Uses the folder shown in the browser's Directory field as the data path.",
-                "파일 브라우저의 Directory 칸에 보이는 폴더를 자료 경로로 지정합니다.",
+                "파일 브라우저의 '폴더 경로' 칸에 보이는 폴더를 자료 경로로 지정합니다.",
             ),
         )
         self.use_folder_button.on_click(self._on_use_folder)
@@ -297,7 +330,7 @@ class SourceSection:
             configuration=theme.tabulator_configuration(),
             disabled=True,
             sizing_mode="stretch_width",
-            stylesheets=css,
+            stylesheets=[*css, theme.CONTAINER_SHRINK_CSS],
         )
         self.warnings = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.intake_voltage_warning = pn.pane.HTML(
@@ -322,7 +355,7 @@ class SourceSection:
             label=tr("Experiment folder (cohort)", "실험 폴더(cohort) 선택"),
             options={},
             sizing_mode="stretch_width",
-            stylesheets=css,
+            stylesheets=[*css, theme.CONTAINER_SHRINK_CSS],
         )
         self.spot_selection = SpotSelection()
         self.spot_selection.subscribe(self._sync_buttons)
@@ -1165,10 +1198,7 @@ class SourceSection:
     # -- server-local browser roots -------------------------------------
 
     def _navigate_folder(self, path: str) -> None:
-        if path not in self.browse_root_select.options:
-            self.browse_root_select.options = [*self.browse_root_select.options, path]
-        self.browse_root_select.value = path
-        show_browse_root(self.browser, path)
+        navigate_browse_folder(self.browse_root_select, self.browser, path)
         self._render_browse_notice()
 
     def _on_browse_root(self, event: Any) -> None:
@@ -1213,29 +1243,11 @@ class SourceSection:
             self.form.widgets["source_mode"].value = "browser"
 
     def _on_browse_path(self, event: Any) -> None:
-        path = os.path.abspath(os.path.expanduser(str(event.new or "")))
-        root = self.browser.root_directory
-        inside = os.path.normcase(path) == os.path.normcase(root) or os.path.normcase(
-            path
-        ).startswith(os.path.normcase(os.path.join(root, "")))
-        if not os.path.isdir(path):
-            self._render_browse_notice(
-                tr(f"Not moved: the folder does not exist: {path}",
-                   f"존재하지 않는 폴더라 이동하지 않았습니다: {path}")
-            )
-            return
-        if not inside:
-            # This server only listens on loopback and the typed-path mode can
-            # already read any local folder, so an explicitly typed existing
-            # folder becomes a browse root instead of being refused.
-            if path not in self.browse_root_select.options:
-                self.browse_root_select.options = [
-                    *self.browse_root_select.options,
-                    path,
-                ]
-            self.browse_root_select.value = path
-            return
-        self._render_browse_notice()
+        rerooted, error = apply_typed_browse_path(self.browse_root_select, self.browser, event.new)
+        if error is not None:
+            self._render_browse_notice(error)
+        elif not rerooted:
+            self._render_browse_notice()
 
     def _on_use_folder(self, _event: Any) -> None:
         path = os.path.abspath(os.path.expanduser(str(self.browser.directory or "")))
@@ -1254,6 +1266,7 @@ class SourceSection:
     ) -> None:
         root = self.browser.root_directory
         use_label = self.use_folder_button.label
+        field = self.browser._directory.name
         apply_label = self.form.submit_button.label if hasattr(self, "form") else tr(
             "Apply settings · load data", "설정 적용 · 자료 불러오기")
         text = (
@@ -1261,13 +1274,13 @@ class SourceSection:
             + escape(tr(
                 f"Current browse root: {root}. Open a folder (double-click), then "
                 f"press '{use_label}' to make it the data path. For another folder "
-                "or drive, type its path in the Directory field below and press "
+                f"or drive, type its path in the {field} field below and press "
                 "Enter. Frequently used locations listed in the SERS_BROWSE_ROOTS "
                 f"environment variable (paths separated by '{os.pathsep}') appear "
                 "in the root list above.",
                 f"현재 탐색 루트: {root}. 폴더 안으로 들어간 뒤(두 번 클릭) "
                 f"'{use_label}'을 누르면 그 폴더가 자료 경로가 됩니다. 다른 "
-                "폴더·드라이브는 아래 Directory 칸에 경로를 적고 Enter를 누르면 그 "
+                f"폴더·드라이브는 아래 '{field}' 칸에 경로를 적고 Enter를 누르면 그 "
                 "폴더로 이동합니다. 자주 쓰는 위치는 SERS_BROWSE_ROOTS 환경변수(경로를 "
                 f"{os.pathsep}로 구분)에 넣으면 위 루트 목록에 미리 나타납니다.",
             ))
@@ -1358,7 +1371,7 @@ class SourceSection:
             self.spot_table,
             self.metal_table,
             sizing_mode="stretch_width",
-            stylesheets=css,
+            stylesheets=[*css, theme.CONTAINER_SHRINK_CSS],
         )
 
     def discovery_layout(self) -> pn.Column:
@@ -1374,5 +1387,5 @@ class SourceSection:
             self.discover_reason,
             self.discover_discard_notice,
             sizing_mode="stretch_width",
-            stylesheets=css,
+            stylesheets=[*css, theme.CONTAINER_SHRINK_CSS],
         )

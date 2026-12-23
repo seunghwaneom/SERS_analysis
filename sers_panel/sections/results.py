@@ -15,7 +15,7 @@ import re
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 import panel as pn
@@ -73,6 +73,29 @@ def result_tab_labels() -> dict[str, str]:
         "evidence": tr("Model and preprocessing evidence", "모델·전처리 근거"),
         "report": tr("Registered report and publication", "등록 보고서·출판"),
     }
+
+
+def tab_figures_for_region(registry: Any, region: str, status_rows: Any) -> dict[str, list[tuple[str, str]]]:
+    available = {(category, name) for category in ("quality", "voltage", "evidence", "publication")
+                 for name, _label in registry.choices(category, region)}
+    status = next((row for row in status_rows if row["region_id"] == region), None)
+    tabs: dict[str, list[tuple[str, str]]] = {}
+    for key, pairs in RESULT_TAB_FIGURES.items():
+        chosen = [pair for pair in pairs if pair in available]
+        if key == "evidence" and status is not None and status["qc_fully_normal"]:
+            chosen = [pair for pair in chosen if pair[1] != "voltage-matrix-qc"]
+        if key == "report":
+            chosen += [("publication", name) for name, _label in registry.choices("publication", region)]
+        if chosen:
+            tabs[key] = chosen
+    return tabs
+
+
+def split_figure_choice(value: Any) -> tuple[str | None, str | None]:
+    if not value or "|" not in str(value):
+        return None, None
+    category, name = str(value).split("|", 1)
+    return category, name
 
 
 def _csv_rows(data: bytes | None) -> int | None:
@@ -148,9 +171,19 @@ class ResultSection:
             stylesheets=css,
             description=tr("Every selected region needs a confirmed fitting model.",
                            "선택한 모든 영역의 피팅 모델을 확정해야 합니다."))
-        self.final_button.on_click(lambda _e: self.state.execute(
-            self.state.workflow.run_final,
-            tr("Final fit · slope analysis", "최종 피팅 · 기울기 분석")))
+        self.final_discard_notice = state.register_discard_notice(
+            pn.pane.HTML(sizing_mode="stretch_width", margin=0, stylesheets=css)
+        )
+
+        def _run_final(_event: Any) -> None:
+            if not self.state.confirm_discard(("run_final",), self.final_discard_notice):
+                return
+            self.state.execute(
+                self.state.workflow.run_final,
+                tr("Final fit · slope analysis", "최종 피팅 · 기울기 분석"),
+            )
+
+        self.final_button.on_click(_run_final)
         #: Why the final analysis cannot run yet, or what it will cover.
         self.final_reason = pn.pane.HTML(sizing_mode="stretch_width", stylesheets=css)
         self.random_refit = RandomRefitControls(state)
@@ -265,11 +298,11 @@ class ResultSection:
         # The figure on screen as a vector file; built on demand, display only.
         self.download_pdf = pn.widgets.FileDownload(
             callback=lambda: self._figure_file("pdf"), filename="figure.pdf",
-            label=tr("Download PDF", "PDF 내려받기"), color="light", embed=False,
+            label=tr("Download PDF", "PDF 내려받기"), color="default", embed=False,
             visible=False, stylesheets=css)
         self.download_svg = pn.widgets.FileDownload(
             callback=lambda: self._figure_file("svg"), filename="figure.svg",
-            label=tr("Download SVG", "SVG 내려받기"), color="light", embed=False,
+            label=tr("Download SVG", "SVG 내려받기"), color="default", embed=False,
             visible=False, stylesheets=css)
         for widget in (self.region_select, self.category_select):
             widget.param.watch(lambda _e: self._sync_gallery_options(), "value")
@@ -351,6 +384,7 @@ class ResultSection:
         self.figure_records_select = pn.widgets.MultiChoice(
             label=tr("Records by potential", "전위별 기록"),
             options={}, value=[],
+            placeholder=tr("Records by potential", "전위별 기록"),
             sizing_mode="stretch_width",
             # Up to ~45 long record chips: keep the list scrollable instead of a page-long column.
             stylesheets=[*css, ".choices__list--multiple { display: block; max-height: 12rem; "
@@ -448,7 +482,7 @@ class ResultSection:
                 if result is not None and result.plan is not None and result.draft is None
                 else ()
             )
-            options = {tr("Select · region", "선택 · 영역"): None}
+            options: dict[str, str | None] = {tr("Select · region", "선택 · 영역"): None}
             names = region_names(region.region.region_id for region in regions)
             options.update({
                 f"{names[region.region.region_id]} · "
@@ -464,7 +498,7 @@ class ResultSection:
                 if item.region.region_id == self.figure_region_select.value
             ), None)
             records = {}
-            if region is not None:
+            if region is not None and result is not None and result.plan is not None:
                 for index, fit in enumerate(region.fits, start=1):
                     reference = (
                         "OCV" if fit.voltage_label == "OCV" else
@@ -485,7 +519,7 @@ class ResultSection:
                 value for value in self.figure_records_select.value if value in records.values()
             ]
             count = 0
-            if region is not None:
+            if region is not None and result is not None and result.plan is not None:
                 decision = next(
                     item for item in result.plan.final_decisions
                     if item.region_id == region.region.region_id
@@ -866,7 +900,7 @@ class ResultSection:
         if workflow.busy:
             return tr("Available after the running operation finishes.",
                       "진행 중인 작업이 끝나면 실행할 수 있습니다.")
-        if not regions:
+        if draft is None or not regions:
             return tr("Select fitting regions in step 3 first.",
                       "3단계에서 피팅 영역을 먼저 지정하세요.")
         names = region_names(region.region_id for region in regions)
@@ -895,9 +929,10 @@ class ResultSection:
         """The next action in the result and evidence review, in words."""
         workflow = self.state.workflow
         if workflow.a_result_review is not None:
-            return tr("Approved. The result and its evidence are bound; continue to "
-                      "step 5 to prepare figures.",
-                      "승인됨. 결과와 근거가 연결되었습니다. 5단계에서 그림을 준비하세요.")
+            return tr("Approved. The result and its evidence are bound; review step 5 or "
+                      "continue to step 6 to prepare figures and save.",
+                      "승인됨. 결과와 근거가 연결되었습니다. 5단계를 검토하거나 6단계에서 "
+                      "그림 준비 및 저장을 진행하세요.")
         if self._export_blocked():
             if workflow.busy:
                 return tr("Available after the running operation finishes.",
@@ -942,8 +977,9 @@ class ResultSection:
         paths = []
         if workflow.last_export:
             paths.append(str(workflow.last_export))
-        if workflow.publication_package is not None:
-            paths.append(str(workflow.publication_package.output_dir))
+        package = cast(Any, workflow.publication_package)
+        if package is not None:
+            paths.append(str(package.output_dir))
         if workflow.a_reviewed_export:
             paths.append(str(workflow.a_reviewed_export))
         path_summary = escape(tr("Details · save path", "상세 · 저장 경로"))
@@ -968,7 +1004,7 @@ class ResultSection:
             return
         self._registry_key = key
         if result is not None and result.plan is not None and result.draft is None:
-            package = workflow.publication_package
+            package = cast(Any, workflow.publication_package)
             self._registry = AnalysisGalleryRegistry(
                 result,
                 publication_context=package.context if package is not None else None,
@@ -999,17 +1035,21 @@ class ResultSection:
 
     def _render_reference_errors(self) -> None:
         result = self.state.workflow.result
-        resolved = result is not None and result.plan is not None and result.draft is None
-        rows = tuple(
-            row
-            for region in (result.region_results if resolved else ())
-            for row in reference_peak_rows(result, region.region.region_id, owner_id="session")
+        resolved_result = result if (result is not None and result.plan is not None and result.draft is None) else None
+        rows = (
+            tuple(
+                row
+                for region in resolved_result.region_results
+                for row in reference_peak_rows(resolved_result, region.region.region_id, owner_id="session")
+            )
+            if resolved_result is not None
+            else ()
         )
         self.reference_results.visible = bool(rows)
         names = short_record_names([row.record_id for row in rows])
         regions = region_names(row.region_id for row in rows)
         decisions = {item.region.region_id: item.final_decision
-                     for item in (getattr(result, "region_results", ()) if resolved else ())}
+                     for item in (getattr(resolved_result, "region_results", ()) if resolved_result is not None else ())}
         component_labels = {}
         for region_id in dict.fromkeys(row.region_id for row in rows):
             ids = dict.fromkeys(row.component_id for row in rows if row.region_id == region_id)
@@ -1044,17 +1084,17 @@ class ResultSection:
     def _render_result_rows(self) -> None:
         workflow = self.state.workflow
         result = workflow.result
-        resolved = result is not None and result.plan is not None and result.draft is None
+        resolved_result = result if (result is not None and result.plan is not None and result.draft is None) else None
         # Rows read by region, SPOT and applied potential (the order of step 5), not
         # by file name, where "+0.40 V" sorts before "-0.20 V". A file's components
         # keep their order, since the sort is stable.
         rows = sorted(
-            workflow.staged_result_rows if resolved else (),
+            workflow.staged_result_rows if resolved_result is not None else (),
             key=lambda row: (str(row.region_id), str(row.spot),
                              potential_sort_value(row.potential_v), str(row.filepath)),
         )
-        failures = workflow.staged_result_failures if resolved else ()
-        records = result.raw_records if resolved else ()
+        failures = workflow.staged_result_failures if resolved_result is not None else ()
+        records = resolved_result.raw_records if resolved_result is not None else ()
         # The stored unit is a data value; only its display follows the language.
         intensity_unit = ux.display_intensity_unit(
             result_intensity_unit(records, (row.filepath for row in rows)))
@@ -1088,10 +1128,10 @@ class ResultSection:
             [row.filepath for row in rows] + [row.filepath for row in failures])
         regions = region_names(
             item.region.region_id
-            for item in (getattr(result, "region_results", ()) if resolved else ()))
+            for item in (getattr(resolved_result, "region_results", ()) if resolved_result is not None else ()))
         counts: dict[tuple[str, str], int] = {}
         decisions = {item.region.region_id: item.final_decision
-                     for item in (getattr(result, "region_results", ()) if resolved else ())}
+                     for item in (getattr(resolved_result, "region_results", ()) if resolved_result is not None else ())}
         displayed_rows = []
         for row in rows:
             key = (row.region_id, row.filepath)
@@ -1145,19 +1185,7 @@ class ResultSection:
         } for row in failures), columns=self.failed_fit_ledger.value.columns)
 
     def _tab_figures(self, registry: Any, region: str) -> dict[str, list[tuple[str, str]]]:
-        available = {(category, name) for category in ("quality", "voltage", "evidence", "publication")
-                     for name, _label in registry.choices(category, region)}
-        status = next((row for row in self._status_rows if row["region_id"] == region), None)
-        tabs: dict[str, list[tuple[str, str]]] = {}
-        for key, pairs in RESULT_TAB_FIGURES.items():
-            chosen = [pair for pair in pairs if pair in available]
-            if key == "evidence" and status is not None and status["qc_fully_normal"]:
-                chosen = [pair for pair in chosen if pair[1] != "voltage-matrix-qc"]
-            if key == "report":
-                chosen += [("publication", name) for name, _label in registry.choices("publication", region)]
-            if chosen:
-                tabs[key] = chosen
-        return tabs
+        return tab_figures_for_region(registry, region, self._status_rows)
 
     def _reml_slope_summary_html(self, region: str | None) -> str:
         from sers_core.analysis import summarize_spot_slopes_reml
@@ -1306,7 +1334,7 @@ class ResultSection:
 
         bounds_by_region = {
             item.region.region_id: item.region.bounds_cm1
-            for item in self.state.workflow.result.region_results
+            for item in (result.region_results if result is not None else ())
         }
         regions = {
             (tr("All regions", "모든 영역") if key == "all-regions" else
@@ -1437,11 +1465,7 @@ class ResultSection:
         return tuple(sorted(self.spot_checks.value or ()))
 
     def _selected_figure(self) -> tuple[str | None, str | None]:
-        value = self.figure_select.value
-        if not value or "|" not in str(value):
-            return None, None
-        category, name = str(value).split("|", 1)
-        return category, name
+        return split_figure_choice(self.figure_select.value)
 
     def render_preview(self) -> None:
         from sers_core.gallery_rendering import GallerySelection
@@ -1537,6 +1561,7 @@ class ResultSection:
                          + tr("Final analysis", "최종 분석")
                          + '</h3>', stylesheets=css),
             self.final_button,
+            self.final_discard_notice,
             self.final_reason,
             self.summary,
             self.status_strip,

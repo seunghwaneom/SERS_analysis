@@ -58,7 +58,10 @@ SPACE = {name: f"{4 * step}px" for name, step in (
 MIN_VIEWPORT = (360, 640)
 
 #: Lets a row of controls wrap onto the next line instead of overflowing.
-ROW_WRAP_CSS = ":host { flex-wrap: wrap; row-gap: var(--sers-space-2); }"
+ROW_WRAP_CSS = (
+    ":host { flex-wrap: wrap; row-gap: var(--sers-space-2); "
+    "min-width: 0 !important; max-width: 100%; box-sizing: border-box; }"
+)
 
 
 def responsive_row(*objects: Any, **params: Any) -> Any:
@@ -67,6 +70,11 @@ def responsive_row(*objects: Any, **params: Any) -> Any:
 
     params["stylesheets"] = [*params.get("stylesheets", ()), ROW_WRAP_CSS]
     return pn.Row(*objects, **params)
+
+
+#: Lets flex/column hosts shrink cleanly below Panel's summed child min-widths
+#: without clipping focus rings or dropdown popovers.
+CONTAINER_SHRINK_CSS = ":host { min-width: 0 !important; max-width: 100%; box-sizing: border-box; }"
 
 
 #: Lets a wide composite (the server folder browser) shrink to a phone width
@@ -162,7 +170,10 @@ BUTTON_STATE_CSS = """
 HEADER_STATUS_STYLES = {"flex": "1 1 240px", "min-width": "0", "max-width": "100%"}
 
 #: Plain-text panes wrap instead of widening the page with one long line.
-PRE_WRAP_CSS = "pre { white-space: pre-wrap; overflow-wrap: anywhere; }"
+PRE_WRAP_CSS = (
+    f"pre {{ font-family: var(--sers-font-data, {FONTS['data']}); "
+    "white-space: pre-wrap; overflow-wrap: anywhere; }"
+)
 
 
 def wrapping_str(*objects: Any, **params: Any) -> Any:
@@ -654,6 +665,49 @@ _COMPONENT_CLASSES = """
   font-family: var(--sers-font-ui);
   white-space: pre-wrap;
 }
+.sers-blocked {
+  margin: var(--sers-space-2) 0;
+  padding: var(--sers-space-2) var(--sers-space-3);
+  background: var(--sers-danger-soft);
+  border-left: 3px solid var(--sers-danger);
+  border-radius: 6px;
+  font-family: var(--sers-font-ui);
+  font-size: 14px;
+  color: var(--sers-ink);
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+.sers-warning {
+  margin: var(--sers-space-2) 0;
+  padding: var(--sers-space-2) var(--sers-space-3);
+  border: 2px solid var(--sers-signal);
+  border-radius: 6px;
+  background: var(--sers-white);
+  font-family: var(--sers-font-ui);
+  font-size: 14px;
+  color: var(--sers-ink);
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+.sers-data-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: var(--sers-space-2) 0;
+  font-family: var(--sers-font-ui);
+  font-size: 13px;
+  color: var(--sers-ink);
+  background: var(--sers-surface);
+}
+.sers-data-table th,
+.sers-data-table td {
+  border: 1px solid var(--sers-border);
+  padding: var(--sers-space-1) var(--sers-space-2);
+  text-align: left;
+}
+.sers-data-table th {
+  background: var(--sers-surface-alt);
+  font-weight: bold;
+}
 """
 
 #: The step list. Every step is a real ``<button>``; the state is carried by
@@ -815,6 +869,9 @@ ACTION_BUTTON_CSS = """
 #: Cancel and Reset sit on the dark header band. ``!important`` is needed
 #: because the bundled design styles the default button after these rules.
 HEADER_BUTTON_CSS = """
+:host {
+  flex: 0 0 auto;
+}
 :host .bk-btn.bk-btn-default {
   min-height: 40px;
   padding: 6px 16px;

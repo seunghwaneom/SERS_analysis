@@ -8,7 +8,6 @@ the existing view and its subscriptions in place.
 from __future__ import annotations
 
 import builtins
-import copy
 import importlib
 import importlib.util
 import sys
@@ -16,15 +15,16 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import panel as pn
-from param.parameterized import discard_events
 
 from sers_core.plotting import MATPLOTLIB_LOCK
 from sers_core.ui_text import tr
-from .state import SessionState, SubmitForm
+
+from .presentation_controls import _controls, _restore_controls
+from .state import SessionState
 
 # Controllers, numerical policy, evidence contracts and exporters stay loaded.
 # Intake owns confirmed membership and cohort reviews, so it stays intact too.
@@ -32,8 +32,26 @@ from .state import SessionState, SubmitForm
 # servers compile their original allowlist before they can build a new view.
 VIEW_MODULES = frozenset(
     f"sers_panel.{name}" for name in (
-        "app", "theme", "display", "permission_display", "refit_audit", "plot_cache",
-        "convergence_view", "cn_local_view", "cn_local_plot_view", "sections.source", "sections.candidates",
+        "app", "theme", "widgets", "display", "permission_display", "refit_audit", "plot_cache",
+        "console_advanced", "console_comparison", "console_header", "console_joint",
+        "console_navigation", "console_progress", "console_rail", "console_shell", "console_status",
+        "sections.comparison_details", "sections.comparison_overview",
+        "sections.comparison_overview_markup", "sections.comparison_response",
+        "sections.comparison_response_notes", "sections.comparison_response_table",
+        "sections.comparison_responsive", "sections.comparison_run", "sections.comparison_selection",
+        "sections.comparison_tables", "sections.comparison_widgets", "sections.potential_actions",
+        "sections.potential_audit", "sections.potential_bootstrap", "sections.potential_controls",
+        "sections.potential_figure_options", "sections.potential_figure_scope",
+        "sections.potential_figure_submission", "sections.potential_gates",
+        "sections.potential_input_widgets", "sections.potential_joint", "sections.potential_labels",
+        "sections.potential_layout", "sections.potential_output_widgets",
+        "sections.potential_result", "sections.potential_result_figures",
+        "sections.potential_review", "sections.potential_roles", "sections.potential_save",
+        "sections.potential_settings", "sections.potential_summary",
+        "sections.potential_summary_plots",
+        "convergence_view", "cn_local_view", "cn_local_plot_view",
+        "potential_views", "random_refit", "adaptive_peak_search_view",
+        "sections.source", "sections.candidates",
         "sections.models", "sections.results", "sections.summary",
         "sections.potential", "sections.comparison", "sections.folder_gallery", "sections.saved_fits",
     )
@@ -79,7 +97,7 @@ class PresentationCode:
         module = ModuleType(alias)
         module.__package__ = name.rpartition(".")[0]
         module.__file__ = str(self.root / (name.replace(".", "/") + ".py"))
-        module.__builtins__ = dict(vars(builtins), __import__=self._import)
+        setattr(module, "__builtins__", dict(vars(builtins), __import__=self._import))
         self.modules[name] = module
         sys.modules[alias] = module  # dataclasses/Param resolve their defining module
         parent, _, child = name.rpartition(".")
@@ -87,11 +105,11 @@ class PresentationCode:
         exec(self.sources[name], module.__dict__)
         if name == "sers_core.plotting":
             # Every generation and the engine must serialize on the SAME lock.
-            module.MATPLOTLIB_LOCK = MATPLOTLIB_LOCK
+            setattr(module, "MATPLOTLIB_LOCK", MATPLOTLIB_LOCK)
         return module
 
     def _import(self, name, globals=None, locals=None, fromlist=(), level=0):
-        absolute = (importlib.util.resolve_name("." * level + name, globals["__package__"])
+        absolute = (importlib.util.resolve_name("." * level + name, cast(dict[str, str], globals)["__package__"])
                     if level else name)
         if absolute in VIEW_MODULES or any(item.startswith(absolute + ".") for item in VIEW_MODULES):
             module = self.load(absolute)
@@ -125,76 +143,6 @@ class ViewBindings:
         for items, added in zip(self.lists, self.added):
             identities = {id(item) for item in added}
             items[:] = [item for item in items if id(item) not in identities]
-
-
-def _controls(view: Any) -> dict[tuple, Any]:
-    """Stable attribute/dictionary paths, never table row positions."""
-    controls: dict[tuple, Any] = {}
-    seen: set[int] = set()
-
-    def visit(value: Any, path: tuple) -> None:
-        if id(value) in seen:
-            return
-        seen.add(id(value))
-        if isinstance(value, SubmitForm):
-            controls[path] = value
-            for name, widget in value.widgets.items():
-                visit(widget, (*path, "widgets", name))
-        elif isinstance(value, pn.viewable.Viewable) and "value" in value.param:
-            if not isinstance(value, (pn.widgets.Tabulator, pn.widgets.FileSelector)):
-                controls[path] = value
-        elif isinstance(value, (pn.Card, pn.Tabs)):
-            controls[path] = value
-        elif isinstance(value, dict):
-            for name, item in value.items():
-                visit(item, (*path, name))
-        elif (type(value).__module__.startswith(("sers_panel.", "_sers_view_"))
-              and not isinstance(value, SessionState)):
-            for name, item in vars(value).items():
-                if not name.startswith("_") and name not in {"state", "comparison_intake", "workflow"}:
-                    visit(item, (*path, name))
-
-    visit(view.sections, ("sections",))
-    visit(view.comparison, ("comparison",))
-    visit(view.advanced, ("advanced",))
-    visit(view.review_tabs, ("review_tabs",))
-    return controls
-
-
-def _restore_controls(old: Any, new: Any) -> None:
-    controls = _controls(new)
-    for path, source in _controls(old).items():
-        target = controls.get(path)
-        if target is None:
-            continue  # A removed presentation control cannot change evidence.
-        if isinstance(source, SubmitForm) and isinstance(target, SubmitForm):
-            target._value = copy.copy(source.value)
-            continue
-        field = "collapsed" if isinstance(source, pn.Card) else "active" if isinstance(source, pn.Tabs) else "value"
-        value = getattr(source, field)
-        # Output tables, downloads and file payloads are rebuilt from evidence.
-        if not isinstance(value, (str, bool, int, float, list, tuple, type(None))):
-            continue
-        with discard_events(target):
-            try:
-                setattr(target, field, copy.copy(value))
-            except (ValueError, TypeError):
-                # A changed set of plot options may retire a display choice.
-                # Submitted scientific settings must never silently fall back.
-                if "widgets" in path:
-                    raise ValueError(f"Cannot preserve input setting: {path}") from None
-    # Carry an older two-way display toggle into the per-dataset position controls.
-    positions = getattr(new.comparison, "dataset_positions", {})
-    old_reverse = getattr(old.comparison, "reverse_datasets", None)
-    if not hasattr(old.comparison, "dataset_positions") and getattr(old_reverse, "value", False):
-        for position, target in enumerate(reversed(list(positions.values())), 1):
-            with discard_events(target):
-                target.value = position
-    # Comparison freshness refers to the existing run, not this view's lifetime.
-    for name in ("_run_output", "_run_digests"):
-        if hasattr(old.comparison, name):
-            setattr(new.comparison, name, getattr(old.comparison, name))
-    new.navigator.selector.value = old.navigator.current
 
 
 class LiveUpdate:

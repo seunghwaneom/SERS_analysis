@@ -32,11 +32,14 @@ def test_spot_edits_are_pending_until_confirm_and_original_admission_is_preserve
     first = intake.reviews[key]
     _publish(first.state)
     assert intake.membership_current
+    membership = intake.confirmed_membership()
+    assert membership == {key: first.item}
 
     next(iter(spots.checks.values())).value = False
     selected = spots.value
     assert len(selected) == 3
     assert not intake.membership_current
+    assert intake.confirmed_membership() == membership
     assert intake.blocked_reason() is not None
     assert intake.reviews[key] is first
     assert first.item is original or first.item == original
@@ -50,6 +53,8 @@ def test_spot_edits_are_pending_until_confirm_and_original_admission_is_preserve
     assert not intake._errors
     second = intake.reviews[key]
     assert second is not first
+    assert intake.confirmed_membership() == {key: second.item}
+    assert intake.confirmed_membership() != membership
     _publish(second.state)
     assert intake.membership_current
     assert second.item.entry.member_paths == tuple(sorted(selected))
@@ -117,7 +122,8 @@ def test_membership_replacement_requires_matching_unsaved_confirmation(
         _publish(current.state)
     review = intake.reviews[key]
     result = object()
-    monkeypatch.setattr(review.state, "unsaved_result_warning", lambda: "Unsaved final result.")
+    monkeypatch.setattr(review.state, "unsaved_result_warning",
+                        lambda *, action_key=None: "Unsaved final result.")
     monkeypatch.setattr(review.state, "_unsaved_lane_result_objects", lambda _lanes: (result, None))
     if remove:
         intake.selection.value = [other for other in intake.selection.value if other != key]

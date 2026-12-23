@@ -5,17 +5,20 @@ from __future__ import annotations
 import atexit
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from sers_core.multicohort_store import StoredComparison, load_comparison
 from sers_core.multicohort_types import ComparisonRequest, ItemStatus
 from sers_core.multicohort_workflow import MultiCohortWorkflow
 from sers_core.ui_text import tr
 
-from .state import BUSY_POLL_PERIOD_MS, POLL_PERIOD_MS
+from .state import _DocumentPoller
+
+if TYPE_CHECKING:
+    from .sections.comparison_intake import IntakeItem
 
 
-class ComparisonState:
+class ComparisonState(_DocumentPoller):
     """Consume only published snapshots; replay never calls the analysis runner."""
 
     def __init__(self, workflow: MultiCohortWorkflow | None = None) -> None:
@@ -24,13 +27,17 @@ class ComparisonState:
         self._closed = False
         self._atexit_registered = False
         self.request: ComparisonRequest | None = None
+        # Keep the submitted selection through presentation-only view reloads.
+        self.run_membership: dict[str, IntakeItem] | None = None
         self.stored: StoredComparison | None = None
         self.root: Path | None = None
+        self.saved_fit_paths: tuple[str, ...] = ()
         #: The shown result was loaded from disk, not produced by a run here.
         self.saved = False
         self.notice = ""
         self._subscribers: list[Callable[[], None]] = []
         self._periodic: Any = None
+        self._doc: Any = None
         if self._owns_workflow:
             self._register_atexit()
 
@@ -38,10 +45,6 @@ class ComparisonState:
         if not self._atexit_registered:
             atexit.register(self.close)
             self._atexit_registered = True
-
-    def _sync_poll_period(self) -> None:
-        if self._periodic is not None:
-            self._periodic.period = BUSY_POLL_PERIOD_MS if self.busy else POLL_PERIOD_MS
 
     @property
     def busy(self) -> bool:
@@ -94,23 +97,37 @@ class ComparisonState:
         self._closed = False
         self._register_atexit()
         self.request, self.root = request, Path(output)
+        self.run_membership = None
         self.stored = None
         self.saved = False
+        self.saved_fit_paths = ()
         self.notice = ""
         self._notify()
         self._sync_poll_period()
 
     def load(self, root: str) -> None:
         # Validate first: a corrupt replay must not retire the currently shown run.
-        stored = load_comparison(root)
+        self._adopt_saved(load_comparison(root), root=Path(root), paths=())
+
+    def adopt_saved_fits(self, stored: StoredComparison, paths: tuple[str, ...]) -> None:
+        """Adopt saved single/comparison archives as a read-only comparison."""
+        self._adopt_saved(stored, root=None, paths=tuple(paths))
+
+    def _adopt_saved(
+        self, stored: StoredComparison, *, root: Path | None, paths: tuple[str, ...]
+    ) -> None:
         self.workflow.close()
         self.workflow = MultiCohortWorkflow()
         self._owns_workflow = True
         self._closed = False
         self._register_atexit()
-        self.stored, self.request, self.root = stored, stored.request, Path(root)
+        self.stored = stored
+        self.request = stored.request
+        self.run_membership = None
+        self.root = root
         self.saved = True
         self.notice = ""
+        self.saved_fit_paths = paths
         self._notify()
         self._sync_poll_period()
 
@@ -130,34 +147,6 @@ class ComparisonState:
             self._notify()
         self._sync_poll_period()
         return changed
-
-    def start_polling(self) -> Any:
-        import panel as pn
-
-        document = pn.state.curdoc
-        if (
-            not self._closed
-            and self._periodic is None
-            and document is not None
-            and document.session_context is not None
-        ):
-            self._periodic = pn.state.add_periodic_callback(
-                self._tick,
-                BUSY_POLL_PERIOD_MS if self.busy else POLL_PERIOD_MS,
-            )
-            pn.state.on_session_destroyed(lambda _context: self.close())
-        return self._periodic
-
-    def _tick(self) -> None:
-        import panel as pn
-
-        with pn.io.hold():
-            self.refresh()
-
-    def stop_polling(self) -> None:
-        if self._periodic is not None:
-            self._periodic.stop()
-            self._periodic = None
 
     def close(self) -> None:
         if self._closed:
